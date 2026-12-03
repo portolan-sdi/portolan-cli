@@ -215,6 +215,30 @@ class TestSyncResult:
         assert result.push_result is not None
         assert result.push_result.versions_pushed == 1
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("success", "landed"), [(False, True), (False, False), (True, False)])
+    def test_push_data_says_landed_only_for_a_failed_push_that_landed(
+        self, success: bool, landed: bool
+    ) -> None:
+        """A failed push that landed is live, so the sync data says so."""
+        from portolan_cli.sync.core import SyncResult
+        from portolan_cli.sync.push import PushResult
+
+        push = PushResult(success=success, files_uploaded=8, versions_pushed=1, landed=landed)
+        result = SyncResult(
+            success=success,
+            pull_result=None,
+            init_performed=False,
+            scan_result=None,
+            check_result=None,
+            push_result=push,
+        )
+
+        expected: dict[str, Any] = {"files_uploaded": 8, "versions_pushed": 1, "conflicts": []}
+        if landed:
+            expected["landed"] = True
+        assert result.to_dict()["push"] == expected
+
 
 # =============================================================================
 # Orchestration Sequence Tests
