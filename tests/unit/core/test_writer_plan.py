@@ -909,6 +909,19 @@ class TestItemNamedLikeAContainer:
             {"rel": link["rel"], "href": link["href"]} for link in collection["links"]
         ]
 
+    def test_a_style_asset_of_an_item_named_collection_names_no_style(self) -> None:
+        documents = golden_documents()
+        item = copy.deepcopy(documents[f"{SOUTH}/Estación Sur.json"])
+        item["id"] = "collection"
+        north = "environment/air-quality/station-north/station-north.json"
+        item["assets"]["style"] = {"href": f"../../{north}", "roles": ["style"]}
+        documents["boundaries/collection/collection.json"] = item
+
+        puts = _puts(plan_catalog(documents, golden_documentation()))
+
+        assert puts[north].media_type == "application/geo+json"
+        assert puts["boundaries/collection/collection.json"].media_type == "application/geo+json"
+
     def test_an_item_does_not_own_documentation(self) -> None:
         documents = golden_documents()
         documents["boundaries/catalog/catalog.json"] = copy.deepcopy(

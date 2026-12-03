@@ -695,7 +695,7 @@ def _style_keys(documents: Mapping[str, object], base: str | None) -> set[str]:
     named: set[str] = set()
     for key, doc in documents.items():
         assets = doc.get("assets") if isinstance(doc, dict) else None
-        if PurePosixPath(key).name != "collection.json" or not isinstance(assets, dict):
+        if _kind(key, doc) != "collection" or not isinstance(assets, dict):
             continue
         for asset in assets.values():
             roles = asset.get("roles") if isinstance(asset, dict) else None
