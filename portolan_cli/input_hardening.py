@@ -27,9 +27,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from urllib.parse import urlparse
-
-from portolan_cli.utils import redact_credentials, sanitize_url
+from urllib.parse import urlparse, urlunparse
 
 # ASCII control characters sit below the space character.
 _FIRST_PRINTABLE = 0x20
@@ -269,8 +267,9 @@ def validate_remote_url(url: str) -> str:
     except ValueError as e:
         # A URL that does not parse can hide a credential anywhere, so the error shows none of it.
         raise InputValidationError("Malformed URL") from e
-    # An error message shows the URL without its user, password, or credential parameters.
-    shown = redact_credentials(sanitize_url(url))
+    # An error shows the URL without its userinfo, query, and fragment, which can hold a secret.
+    netloc = parsed.netloc.rpartition("@")[2]
+    shown = urlunparse(parsed._replace(netloc=netloc, params="", query="", fragment=""))
 
     # Validate scheme
     allowed_schemes = {"s3", "gs", "az", "http", "https"}
