@@ -567,3 +567,17 @@ class TestSpecVersion:
     def test_a_version_that_rashid_does_not_bundle_is_refused(self, version: str) -> None:
         with pytest.raises(CatalogWriteError, match=re.escape(repr(version))):
             _plan(spec_version=version)
+
+
+def test_managed_keys_pass_back_when_an_asset_names_a_put_key() -> None:
+    """A prior key that the new plan puts again is not a delete, so the asset check skips it."""
+    documents = golden_documents()
+    documents["boundaries/collection.json"]["assets"]["readme"] = {
+        "href": "./README.md",
+        "roles": ["metadata"],
+    }
+    first = plan_catalog(documents, golden_documentation())
+
+    second = plan_catalog(documents, golden_documentation(), prior_managed_keys=first.managed_keys)
+
+    assert second == first

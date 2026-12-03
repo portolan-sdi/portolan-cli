@@ -46,7 +46,8 @@ What the planner never does
 - It deletes only keys from ``prior_managed_keys``. Each prior key that is not
   a new put key becomes a delete. A prior key must name a ``.json`` file, a
   ``README.md``, or an ``AGENTS.md``. It must not be a ``versions.json``, and no
-  asset href of the new documents may resolve to it. The planner cannot know
+  asset href of the new documents may resolve to it. These checks skip a prior
+  key that the new plan puts again. The planner cannot know
   whether another ``.json`` key is an item or a data file that nothing links,
   so the caller must list only keys that a previous plan put. The
   ``managed_keys`` of that plan are those keys.
@@ -240,8 +241,10 @@ def plan_catalog(
     if "catalog.json" not in copies:
         raise InvalidDocumentError("the tree has no root catalog.json")
     assets = {path.casefold() for key, doc in copies.items() for path in _asset_paths(key, doc)}
-    prior = {_check_prior(key, assets) for key in prior_managed_keys}
-    deleted = prior - copies.keys() - documentation.keys()
+    written = copies.keys() | documentation.keys()
+    # A prior key that the plan puts again is no delete, so only its form is checked.
+    prior = {_check_key(k) if k in written else _check_prior(k, assets) for k in prior_managed_keys}
+    deleted = prior - written
     _check_case(copies.keys() | documentation.keys() | deleted)
 
     dropped = {key: _strip(key, doc) for key, doc in copies.items()}
