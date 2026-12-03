@@ -6,7 +6,9 @@ fields from metadata.yaml are properly rendered in the README.
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -109,7 +111,9 @@ class TestKeywordsSection:
         output = "\n".join(sections)
         # Should have badge-style images
         assert "![census]" in output
-        assert "shields.io" in output
+        badge = re.search(r"\]\((https?://[^)\s]+)\)", output)
+        assert badge is not None
+        assert urlsplit(badge[1]).hostname == "img.shields.io"
 
     @pytest.mark.unit
     def test_skips_when_no_keywords(self) -> None:
