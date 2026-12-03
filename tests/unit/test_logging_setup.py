@@ -263,8 +263,9 @@ class TestCredentialsStayOutOfTheLog:
         assert "basemaps.cartocdn.com/light_all/8/135/95.png" in err
         assert self.SECRET not in err
         record = json.loads(file_text)
-        url = urlsplit(re.search(r"https?://\S+", record["msg"]).group())
-        assert url.hostname == "a.basemaps.cartocdn.com"
+        match = re.search(r"https?://\S+", record["msg"])
+        assert match
+        assert urlsplit(match[0]).hostname == "a.basemaps.cartocdn.com"
         assert "OSError" in record["exc"]
         assert self.SECRET not in file_text
 
