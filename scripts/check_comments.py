@@ -146,7 +146,10 @@ def rendered_objects(root: Path) -> dict[str, set[str]]:
 
 def check(path: Path, root: Path, rendered: dict[str, set[str]]) -> list[str]:
     """Return the findings for one file as ``path:line: CODE message`` lines."""
-    rel = Path(os.path.relpath(path.resolve(), root.resolve())).as_posix()
+    try:
+        rel = Path(os.path.relpath(path.resolve(), root.resolve())).as_posix()
+    except ValueError:  # Windows: the file is on another drive than the repo.
+        rel = path.as_posix()
     rows = path.read_text(encoding="utf-8").splitlines()
     if any(SYNCED in row for row in rows[:5]):
         return []

@@ -215,3 +215,13 @@ def test_main_ignores_other_paths_and_reports(
     bad.write_text("x = 1  # used to\n", encoding="utf-8")
     assert main([str(bad)]) == 1
     assert capsys.readouterr().out == f"{bad}:1: COM-HIST history in a comment\n"
+
+
+def test_a_file_on_another_drive_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def other_drive(path: str, start: str) -> str:
+        raise ValueError("path is on mount 'C:', start on mount 'D:'")
+
+    monkeypatch.setattr("scripts.check_comments.os.path.relpath", other_drive)
+    assert _codes(tmp_path, "a.py", "x = 1  # used to\n") == ["COM-HIST"]
