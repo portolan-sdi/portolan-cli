@@ -2995,7 +2995,9 @@ class PushAllResult:
         successful_collections: Number of collections successfully pushed.
         failed_collections: Number of collections that failed to push.
         total_files_uploaded: Aggregate count of files uploaded across all collections.
+            A collection that failed after it landed adds its count too.
         total_versions_pushed: Aggregate count of versions pushed across all collections.
+            A collection that failed after it landed adds its count too.
         dry_run: True if this was a dry-run operation (no network calls made).
         total_would_push_files: In dry-run mode, max asset files that would be uploaded
             (upper bound; actual count depends on remote state).
@@ -3007,6 +3009,9 @@ class PushAllResult:
         verify: Sum of the ``--verify`` counts of all collections that
             returned a result. A collection that raised adds no counts. None
             when push did not verify.
+        landed_collections: Number of failed collections whose push landed.
+            The remote versions.json of each names the new version, so it is
+            live. A cleanup error after the landing failed the collection.
     """
 
     success: bool
@@ -3021,6 +3026,7 @@ class PushAllResult:
     collection_errors: dict[str, list[str]] = field(default_factory=dict)
     verify: VerifyReport | None = None
     collection_exceptions: dict[str, BaseException] = field(default_factory=dict)
+    landed_collections: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON data of ``portolan push`` for every collection."""
@@ -3028,6 +3034,7 @@ class PushAllResult:
             "total_collections": self.total_collections,
             "successful_collections": self.successful_collections,
             "failed_collections": self.failed_collections,
+            "landed_collections": self.landed_collections,
             "total_files_uploaded": self.total_files_uploaded,
             "total_versions_pushed": self.total_versions_pushed,
             "dry_run": self.dry_run,
@@ -3169,6 +3176,9 @@ def _push_all_process_result(
         )
         stats["failed"] += 1
         stats["landed"] += result.landed
+        if result.landed:
+            stats["total_files"] += result.files_uploaded
+            stats["total_versions"] += result.versions_pushed
         stats["errors"][coll] = errors_list
         # A push can fail after verify. Its counts still describe the store.
         if result.verify is not None and stats["verify"] is not None:
@@ -3676,6 +3686,7 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
         collection_errors=stats["errors"],
         verify=stats["verify"],
         collection_exceptions=stats["exceptions"],
+        landed_collections=stats["landed"],
     )
 
 
