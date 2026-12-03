@@ -3,8 +3,9 @@
 An application gives :func:`plan_catalog` its STAC documents and the text of
 each ``README.md`` and ``AGENTS.md``. It gets a :class:`WritePlan`: the objects
 to put and to delete, in the order to apply them. The application applies the
-plan with :func:`apply_plan` and a :class:`Sink`, or it loops over
-``plan.operations`` and writes through its own storage layer.
+plan with :func:`apply_plan` and a :class:`Sink`, or with
+:func:`apply_plan_async` and an :class:`AsyncSink` in an event loop. It can
+also loop over ``plan.operations`` and write through its own storage layer.
 
 Supported contract
 ------------------
@@ -12,7 +13,11 @@ The names in ``__all__`` are the supported interface. ``PutOperation``,
 ``DeleteOperation``, and ``WritePlan`` are frozen dataclasses of plain values
 (``str``, ``bytes``, and tuples), so ``dataclasses.asdict`` gives plain data.
 The ``Sink`` protocol has two methods, ``put(key, content, media_type)`` and
-``delete(key)``. Any object with these two methods is a sink.
+``delete(key)``. Any object with these two methods is a sink. The
+``AsyncSink`` protocol has ``put_async`` and ``delete_async`` with the same
+arguments. ``ObstoreSink`` has all four methods. ``LocalSink``, and an
+``ObstoreSink`` over a ``LocalStore`` with a prefix, remove each directory that
+a delete leaves empty, up to the root.
 
 What the planner does
 ---------------------
@@ -25,30 +30,44 @@ What the planner does
 - It sets the ``collection`` field of each item, as STAC 1.1.0 requires with
   a ``collection`` link.
 - It adds an ``agents`` link to ``./AGENTS.md`` and a ``describedby`` link to
-  ``./README.md`` on each catalog and collection. An input link with the same
-  rel to the same file gives its other fields, such as ``title`` and
-  ``hreflang``. Every other link passes through after these.
-- It adds the newest Portolan profile URI that rashid bundles to a catalog or
-  collection that declares none.
-- It writes no ``self`` link. STAC requires a ``self`` link to be absolute,
-  and the planner does not know the published URL.
+  ``./README.md`` on each catalog and collection. Every other link passes
+  through after these.
+- A made link keeps the other fields of an input link with the same rel and
+  the same target, such as ``auth:refs`` and ``hreflang``. The made ``rel``,
+  ``href``, and ``type`` win. A non-empty input ``title`` wins over the
+  derived title. An input link to another target gives no fields.
+- It adds a Portolan profile URI to a catalog or collection that declares
+  none. The URI names ``spec_version``, or else the newest profile that rashid
+  bundles.
+- It writes a ``self`` link only when the caller gives ``base_url``. STAC
+  requires a ``self`` link to be absolute, and only the caller knows the
+  published URL. Without ``base_url``, an input ``self`` link passes through
+  unchanged.
 
 What the planner never does
 ---------------------------
 - It never reads storage and never reads asset bytes. It writes only catalog
-  JSON and the documentation files. An asset passes through unchanged, so a
+  JSON and the documentation files, with one narrow exception. A style file
+  that the caller gives in ``documents`` is written too. That is a ``.json``
+  key that an asset with the role ``style`` of a collection in ``documents``
+  names. It gets the media type ``application/vnd.mapbox.style+json``
+  (formats.md) and stays out of the structural links. An asset passes through unchanged, so a
   directory asset such as a Zarr store keeps the ``file:size`` the caller gave
   and gets no ``file:checksum``.
 - It deletes only keys from ``prior_managed_keys``. Each prior key that is not
   a new put key becomes a delete. A prior key must name a ``.json`` file, a
   ``README.md``, or an ``AGENTS.md``. It must not be a ``versions.json``, and no
-  asset href of the new documents may resolve to it. The planner cannot know
+  asset href of the new documents may resolve to it. These checks skip a prior
+  key that the new plan puts again. The planner cannot know
   whether another ``.json`` key is an item or a data file that nothing links,
-  so the caller must list only keys that a previous plan put.
+  so the caller must list only keys that a previous plan put. The
+  ``managed_keys`` of that plan are those keys.
 
 Keys are root-relative POSIX paths. ``key_prefix`` goes in front of every put
 key and every delete key. ``prior_managed_keys`` are root-relative and carry no
-prefix, the same form as the keys the caller passes in.
+prefix, the same form as the keys the caller passes in. The planner does not
+refuse a prior key that starts with the prefix, because a collection directory
+can have the name of the prefix.
 
 Order: the puts come first. A put comes after the puts of every object it
 links down to, so a reader that starts at the root never meets a link to an
@@ -65,7 +84,7 @@ planner applies this rule on every host, so a plan does not depend on where
 it was made.
 
 Every check on the input runs before the planner makes any operation. A
-failure raises a :class:`CatalogWriteError` subclass.
+failure raises :class:`CatalogWriteError` or a subclass.
 """
 
 from __future__ import annotations
@@ -76,11 +95,13 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
     CatalogGraph,
     Node,
+    bundled_profile_versions,
     expected_links,
     is_absolute_href,
     newest_profile_version,
@@ -89,12 +110,15 @@ from rashid_core.api import (
     resolve_local_href,
 )
 
+from portolan_core.stac_links import carry_link_fields
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from obstore.store import ObjectStore
 
 __all__ = [
+    "AsyncSink",
     "CatalogWriteError",
     "DeleteOperation",
     "InvalidDocumentError",
@@ -106,6 +130,7 @@ __all__ = [
     "Sink",
     "WritePlan",
     "apply_plan",
+    "apply_plan_async",
     "plan_catalog",
 ]
 
@@ -113,6 +138,7 @@ __all__ = [
 _DOCUMENTATION = {"AGENTS.md": "agents", "README.md": "describedby"}
 _MARKDOWN = "text/markdown"
 _KINDS = {"catalog.json": "catalog", "collection.json": "collection"}
+_STYLE = "application/vnd.mapbox.style+json"
 
 
 class CatalogWriteError(ValueError):
@@ -149,9 +175,14 @@ class DeleteOperation:
 
 @dataclass(frozen=True)
 class WritePlan:
-    """The operations that write a catalog, in the order to apply them."""
+    """The operations that write a catalog, in the order to apply them.
+
+    ``managed_keys`` holds the sorted root-relative keys of the puts, without
+    ``key_prefix``. Store it, and pass it as ``prior_managed_keys`` to the next plan.
+    """
 
     operations: tuple[PutOperation | DeleteOperation, ...]
+    managed_keys: tuple[str, ...] = ()
 
 
 class Sink(Protocol):
@@ -164,12 +195,24 @@ class Sink(Protocol):
         """Delete the object at ``key``. A missing object is not an error."""
 
 
+class AsyncSink(Protocol):
+    """Storage that :func:`apply_plan_async` writes through."""
+
+    async def put_async(self, key: str, content: bytes, media_type: str) -> None:
+        """Write ``content`` at ``key``, replacing any object there."""
+
+    async def delete_async(self, key: str) -> None:
+        """Delete the object at ``key``. A missing object is not an error."""
+
+
 def plan_catalog(
     documents: Mapping[str, object],
     documentation: Mapping[str, str] | None = None,
     *,
     prior_managed_keys: Iterable[str] = (),
     key_prefix: str = "",
+    spec_version: str | None = None,
+    base_url: str | None = None,
 ) -> WritePlan:
     """Plan the writes that publish a catalog.
 
@@ -177,14 +220,23 @@ def plan_catalog(
         documents: STAC catalogs, collections, and items, keyed by
             root-relative path (``catalog.json``,
             ``boundaries/collection.json``, ``boundaries/item-1/item-1.json``).
-            The planner copies them and does not change them.
+            The planner copies them and does not change them. A ``.json`` key
+            that a ``style`` asset of a collection names holds a MapLibre style.
         documentation: Markdown text keyed by the path of a ``README.md`` or
             ``AGENTS.md``. Each file belongs to the catalog or collection in
             its directory. Every catalog and collection needs both.
-        prior_managed_keys: Root-relative keys this writer put before. Each one
-            that the new plan does not put becomes a delete.
+        prior_managed_keys: The ``managed_keys`` of the previous plan. Each
+            key that the new plan does not put becomes a delete.
         key_prefix: A prefix such as ``catalogs/demo`` for every put and
             delete key.
+        spec_version: The Portolan profile version, such as ``v0.3.0``, for a
+            catalog or collection that declares no profile. ``None`` gives the
+            newest version that rashid bundles.
+        base_url: The published URL of the catalog root directory, such as
+            ``https://data.example.org/catalogs/demo``. Each document then gets
+            an absolute ``self`` link, and every input ``self`` link goes. The
+            URL does not depend on ``key_prefix``. ``None`` leaves each input
+            ``self`` link as it is.
 
     A translated root counts as a language root only when the root catalog
     links it with a relative ``alternate`` link of type ``application/json``.
@@ -192,33 +244,53 @@ def plan_catalog(
     the containment links of an ordinary subdirectory.
 
     Raises:
+        CatalogWriteError: ``spec_version`` is not a version that rashid bundles.
+            ``base_url`` has no scheme or host, or has a user, a query, or a
+            fragment.
         InvalidKeyError: A key or the prefix is absolute, holds ``..``, a
             backslash, a hidden directory, or an empty segment. A key starts
             with a drive such as ``C:``, on any host. Two keys or two directories of
             the plan differ only by case. A prior key names a file that the
-            writer does not manage, a ``versions.json``, or an asset.
+            writer does not manage, a ``versions.json``, or an asset. A style
+            is a ``versions.json``.
         InvalidDocumentError: A document is not the STAC object its file name
             says, has links or assets of the wrong shape, lacks a title or
             description, lacks its README.md or AGENTS.md, or is not inside
             the tree. A collection holds another collection: core.md, "Nested
             Catalogs, Flat Collections", says "A collection MUST NOT contain a
-            child collection" (PORTO-CORE-004, PORTO-CORE-018).
+            child collection" (PORTO-CORE-004, PORTO-CORE-018). A style is not
+            a JSON object, or is a STAC object.
         MissingOwnerError: A documentation file has no owner.
     """
     documentation = documentation or {}
+    version = newest_profile_version() if spec_version is None else spec_version
+    if version not in bundled_profile_versions():
+        raise CatalogWriteError(
+            f"spec_version is not a profile version that rashid bundles: {spec_version!r}"
+            f" (bundled: {', '.join(bundled_profile_versions())})"
+        )
+    base = _check_base(base_url) if base_url is not None else None
     # One trailing slash is allowed. Any other empty segment is an error.
     prefix = _check_key(key_prefix.removesuffix("/")) if key_prefix else ""
-    copies = {_check_key(key): _copy(key, doc) for key, doc in documents.items()}
+    style_keys = _style_keys(documents)
+    styles = {_check_key(k): _copy_style(k, doc) for k, doc in documents.items() if k in style_keys}
+    copies = {
+        _check_key(key): _copy(key, doc, version)
+        for key, doc in documents.items()
+        if key not in style_keys
+    }
     for key in documentation:
         _check_documentation(_check_key(key), copies)
     if "catalog.json" not in copies:
         raise InvalidDocumentError("the tree has no root catalog.json")
     assets = {path.casefold() for key, doc in copies.items() for path in _asset_paths(key, doc)}
-    prior = {_check_prior(key, assets) for key in prior_managed_keys}
-    deleted = prior - copies.keys() - documentation.keys()
-    _check_case(copies.keys() | documentation.keys() | deleted)
+    written = copies.keys() | styles.keys() | documentation.keys()
+    # A prior key that the plan puts again is no delete, so only its form is checked.
+    prior = {_check_key(k) if k in written else _check_prior(k, assets) for k in prior_managed_keys}
+    deleted = prior - written
+    _check_case(written | deleted)
 
-    sidecars = {key: _strip(key, doc) for key, doc in copies.items()}
+    dropped = {key: _strip(key, doc, drop_self=base is not None) for key, doc in copies.items()}
     try:
         graph = CatalogGraph.from_documents(Path(), copies)
     except ValueError as exc:
@@ -231,7 +303,10 @@ def plan_catalog(
                 " contain a child collection (core.md, Nested Catalogs, Flat Collections)"
             )
     links = {
-        node.path.as_posix(): _links(graph, node, documentation, sidecars[node.path.as_posix()])
+        node.path.as_posix(): [
+            *_self_link(base, graph, node),
+            *_links(graph, node, documentation, dropped[node.path.as_posix()]),
+        ]
         for node in graph.iter()
     }
 
@@ -239,28 +314,51 @@ def plan_catalog(
     for key, doc in copies.items():
         doc["links"] = [*links[key], *doc["links"]]
         text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-        content[key] = (
-            text.encode(),
-            "application/geo+json" if _kind(key) == "item" else "application/json",
-        )
+        content[key] = (text.encode(), _media_type(key))
+    for key, style in styles.items():
+        content[key] = ((json.dumps(style, indent=2, ensure_ascii=False) + "\n").encode(), _STYLE)
     for key, text in documentation.items():
         content[key] = (text.encode(), _MARKDOWN)
 
     def full(key: str) -> str:
         return f"{prefix}/{key}" if prefix else key
 
-    puts = [PutOperation(full(k), *content[k]) for k in sorted(content, key=_order)]
+    # A style links to no catalog object, so every style comes first.
+    order = sorted(content, key=lambda k: (k not in styles, _order(k)))
+    puts = [PutOperation(full(k), *content[k]) for k in order]
     deletes = [DeleteOperation(full(k)) for k in sorted(deleted, key=_order)]
-    return WritePlan(operations=(*puts, *deletes))
+    return WritePlan(operations=(*puts, *deletes), managed_keys=tuple(sorted(content)))
 
 
 def apply_plan(plan: WritePlan, sink: Sink) -> None:
-    """Apply each operation of ``plan`` to ``sink`` in plan order."""
+    """Apply each operation of ``plan`` to ``sink`` in plan order.
+
+    Args:
+        plan: The plan from :func:`plan_catalog`.
+        sink: The storage to write through.
+    """
     for operation in plan.operations:
         if isinstance(operation, PutOperation):
             sink.put(operation.key, operation.content, operation.media_type)
         else:
             sink.delete(operation.key)
+
+
+async def apply_plan_async(plan: WritePlan, sink: AsyncSink) -> None:
+    """Await each operation of ``plan`` on ``sink`` in plan order, one at a time.
+
+    The order is the order of :func:`apply_plan`. So a reader that starts at
+    the root never meets a link to an object that is not written yet.
+
+    Args:
+        plan: The plan from :func:`plan_catalog`.
+        sink: The storage to write through.
+    """
+    for operation in plan.operations:
+        if isinstance(operation, PutOperation):
+            await sink.put_async(operation.key, operation.content, operation.media_type)
+        else:
+            await sink.delete_async(operation.key)
 
 
 class LocalSink:
@@ -308,42 +406,117 @@ class LocalSink:
             raise
 
     def delete(self, key: str) -> None:
-        """Remove the file. A missing file is not an error."""
-        self._path(key).unlink(missing_ok=True)
+        """Remove the file, then each parent directory that is empty, up to the root."""
+        path = self._path(key)
+        path.unlink(missing_ok=True)
+        _remove_empty_parents(path, self.root)
 
 
 class ObstoreSink:
-    """A sink that writes to an obstore store: S3, GCS, Azure, local, or memory."""
+    """A sink that writes to an obstore store: S3, GCS, Azure, local, or memory.
 
-    def __init__(self, store: ObjectStore) -> None:
-        """Write to ``store``. A store prefix applies before the plan's keys."""
+    It has the methods of :class:`Sink` and of :class:`AsyncSink`, so it
+    works with :func:`apply_plan` and with :func:`apply_plan_async`.
+    """
+
+    def __init__(self, store: ObjectStore, attributes: Mapping[str, str] | None = None) -> None:
+        """Write to ``store``. A store prefix applies before the plan's keys.
+
+        Args:
+            store: The obstore store.
+            attributes: Object attributes for each put, such as
+                ``{"Cache-Control": "max-age=60"}``. The media type of the
+                operation sets ``Content-Type``. A ``LocalStore`` gets none.
+        """
         self.store = store
+        self.attributes = dict(attributes or {})
 
     def put(self, key: str, content: bytes, media_type: str) -> None:
-        """Put the object with its Content-Type."""
+        """Put the object with the attributes and its Content-Type."""
         import obstore  # Lazy, so a caller that only plans never loads obstore.
-        from obstore.store import LocalStore
 
-        # LocalStore refuses attributes, and a file has no Content-Type.
-        local = isinstance(self.store, LocalStore)
-        attributes = {} if local else {"Content-Type": media_type}
         # Catalog JSON and Markdown are small, so a single-part put is enough.
-        obstore.put(self.store, key, content, attributes=attributes)
+        obstore.put(self.store, key, content, attributes=self._attributes(media_type))
+
+    async def put_async(self, key: str, content: bytes, media_type: str) -> None:
+        """Put the object with the attributes and its Content-Type, without a block."""
+        import obstore
+
+        await obstore.put_async(self.store, key, content, attributes=self._attributes(media_type))
 
     def delete(self, key: str) -> None:
-        """Delete the object. A missing object is not an error."""
+        """Delete the object. A missing object is not an error.
+
+        Raises:
+            OSError: The store gave a 404, but the object stays.
+        """
         import obstore
 
         try:
             obstore.delete(self.store, key)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             # obstore reports every 404 as FileNotFoundError. A 404 for the
             # bucket can leave the object in place, so check that it is gone.
             try:
                 obstore.head(self.store, key)
             except FileNotFoundError:
-                return
-            raise
+                pass
+            else:
+                raise OSError(_still_there(key, exc)) from exc
+        self._tidy(key)
+
+    async def delete_async(self, key: str) -> None:
+        """Delete the object without a block. A missing object is not an error.
+
+        Raises:
+            OSError: The store gave a 404, but the object stays.
+        """
+        import obstore
+
+        try:
+            await obstore.delete_async(self.store, key)
+        except FileNotFoundError as exc:
+            try:
+                await obstore.head_async(self.store, key)
+            except FileNotFoundError:
+                pass
+            else:
+                raise OSError(_still_there(key, exc)) from exc
+        self._tidy(key)
+
+    def _attributes(self, media_type: str) -> dict[str, str]:
+        from obstore.store import LocalStore
+
+        # LocalStore refuses attributes, and a file has no Content-Type.
+        if isinstance(self.store, LocalStore):
+            return {}
+        return {**self.attributes, "Content-Type": media_type}
+
+    def _tidy(self, key: str) -> None:
+        """Remove the empty directories that a delete leaves in a ``LocalStore`` with a prefix."""
+        from obstore.store import LocalStore
+
+        # A store without a prefix has no catalog root, so a cleanup could climb to ``/``.
+
+        if isinstance(self.store, LocalStore) and self.store.prefix is not None:
+            root = Path(self.store.prefix)
+            _remove_empty_parents(root / key, root)
+
+
+def _still_there(key: str, error: BaseException) -> str:
+    return f"delete of {key!r} got a 404, but the object stays: {error}"
+
+
+def _remove_empty_parents(path: Path, root: Path) -> None:
+    """Remove each empty directory above ``path``, up to ``root`` and without it."""
+    for parent in path.parents:
+        if parent == root or not parent.is_relative_to(root):
+            return
+        try:
+            parent.rmdir()
+        except OSError:
+            # The directory is not empty, or is missing, or is not a directory.
+            return
 
 
 def _check_key(key: str) -> str:
@@ -406,13 +579,49 @@ def _kind(key: str) -> str:
     return _KINDS.get(PurePosixPath(key).name, "item")
 
 
-def _copy(key: str, document: object) -> dict[str, Any]:
-    if not key.endswith(".json"):
-        raise InvalidKeyError(f"a STAC document key must end in .json: {key!r}")
+def _style_keys(documents: Mapping[str, object]) -> set[str]:
+    """The ``.json`` keys of ``documents`` that a ``style`` asset of a collection names."""
+    named: set[str] = set()
+    for key, doc in documents.items():
+        assets = doc.get("assets") if isinstance(doc, dict) else None
+        if PurePosixPath(key).name != "collection.json" or not isinstance(assets, dict):
+            continue
+        for asset in assets.values():
+            roles = asset.get("roles") if isinstance(asset, dict) else None
+            href = asset.get("href") if isinstance(asset, dict) else None
+            if isinstance(roles, list) and "style" in roles and isinstance(href, str):
+                path = resolve_local_href(PurePosixPath(key), href)
+                if path is not None:
+                    named.add(path.as_posix())
+    return {
+        key
+        for key in named & documents.keys()
+        if key.endswith(".json") and PurePosixPath(key).name not in _KINDS
+    }
+
+
+def _copy_style(key: str, document: object) -> dict[str, Any]:
+    if PurePosixPath(key).name.casefold() == "versions.json":
+        raise InvalidKeyError(f"a style must not be a versions.json: {key!r}")
+    style = _json_copy(key, document)
+    if not isinstance(style, dict):
+        raise InvalidDocumentError(f"{key} must be a style, which is a JSON object")
+    if "stac_version" in style:
+        raise InvalidDocumentError(f"{key} is a STAC object, so it cannot be a style")
+    return style
+
+
+def _json_copy(key: str, document: object) -> Any:
     try:
-        doc: Any = json.loads(json.dumps(document, allow_nan=False))
+        return json.loads(json.dumps(document, allow_nan=False))
     except (TypeError, ValueError) as exc:
         raise InvalidDocumentError(f"{key} is not valid JSON: {exc}") from exc
+
+
+def _copy(key: str, document: object, version: str) -> dict[str, Any]:
+    if not key.endswith(".json"):
+        raise InvalidKeyError(f"a STAC document key must end in .json: {key!r}")
+    doc = _json_copy(key, document)
     kind = _kind(key)
     expected = {"catalog": "Catalog", "collection": "Collection", "item": "Feature"}[kind]
     if not isinstance(doc, dict) or doc.get("type") != expected or "stac_version" not in doc:
@@ -426,7 +635,7 @@ def _copy(key: str, document: object) -> dict[str, Any]:
         if not isinstance(extensions, list):
             raise InvalidDocumentError(f"{key} needs a list in 'stac_extensions'")
         if not any(isinstance(uri, str) and profile_version(uri) for uri in extensions):
-            extensions.append(profile_uri(newest_profile_version()))
+            extensions.append(profile_uri(version))
     links = doc.setdefault("links", [])
     if not isinstance(links, list) or not all(
         isinstance(link, dict)
@@ -451,35 +660,35 @@ def _check_documentation(key: str, documents: Mapping[str, dict[str, Any]]) -> N
         raise MissingOwnerError(f"{key} has no catalog.json or collection.json beside it")
 
 
-def _strip(key: str, doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Drop the links the planner makes, and return the dropped sidecar links by rel.
-
-    The planner makes the local structural links and the links to the managed
-    README.md and AGENTS.md. Every other link stays, in its input order.
-    """
+def _strip(key: str, doc: dict[str, Any], *, drop_self: bool) -> list[dict[str, Any]]:
+    """Drop the links the planner makes, and return them without the ``self`` links."""
     path = PurePosixPath(key)
     owned = (
         {}
         if _kind(key) == "item"
         else {rel: path.parent / name for name, rel in _DOCUMENTATION.items()}
     )
-    sidecars: dict[str, dict[str, Any]] = {}
+    dropped: list[dict[str, Any]] = []
     kept = []
     for link in doc["links"]:
         rel, href = link["rel"], link["href"]
-        if rel in owned and resolve_local_href(path, href) == owned[rel]:
-            sidecars.setdefault(rel, link)
-        elif rel not in STRUCTURAL_RELS or is_absolute_href(href):
+        if drop_self and rel == "self":
+            continue
+        if (rel in owned and resolve_local_href(path, href) == owned[rel]) or (
+            rel in STRUCTURAL_RELS and not is_absolute_href(href)
+        ):
+            dropped.append(link)
+        else:
             kept.append(link)
     doc["links"] = kept
-    return sidecars
+    return dropped
 
 
 def _links(
     graph: CatalogGraph,
     node: Node,
     documentation: Mapping[str, str],
-    sidecars: Mapping[str, dict[str, Any]],
+    dropped: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     key = node.path.as_posix()
     links: list[dict[str, Any]] = []
@@ -495,15 +704,53 @@ def _links(
     if node.kind == "item":
         if "collection" not in {link["rel"] for link in links}:
             raise InvalidDocumentError(f"{key} is an item outside every collection")
-        return links
+        return carry_link_fields(node.path, links, dropped)
     for name, rel in _DOCUMENTATION.items():
         sidecar = (node.path.parent / name).as_posix()
         if sidecar not in documentation:
             raise InvalidDocumentError(f"{sidecar} is missing for {key}")
-        made = {"rel": rel, "href": f"./{name}", "type": _MARKDOWN}
-        # An input link to the same file keeps fields such as title and hreflang.
-        links.append({**sidecars.get(rel, {}), **made})
-    return links
+        links.append({"rel": rel, "href": f"./{name}", "type": _MARKDOWN})
+    return carry_link_fields(node.path, links, dropped)
+
+
+def _check_base(base_url: str) -> str:
+    """Return ``base_url`` without one trailing slash, or refuse a URL that is not absolute."""
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        parts = None
+    # A user name or password in a published self link would leak a credential.
+    if (
+        parts is None
+        or not parts.scheme
+        or not parts.hostname
+        or "@" in parts.netloc
+        or any(mark in base_url for mark in "?#")
+    ):
+        # The message leaves out the user, query, and fragment, which can hold a secret.
+        shown = "an unparsable URL" if parts is None else repr(_bare(parts))
+        raise CatalogWriteError(
+            "base_url must be an absolute URL with a host, and no user, query, or"
+            f" fragment: {shown}"
+        )
+    return base_url.removesuffix("/")
+
+
+def _bare(parts: SplitResult) -> str:
+    netloc = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _self_link(base: str | None, graph: CatalogGraph, node: Node) -> list[dict[str, Any]]:
+    """The absolute ``self`` link of ``node``. The graph path encodes each name once."""
+    if base is None:
+        return []
+    href = f"{base}/{graph.href_path(node)}"
+    return [{"rel": "self", "href": href, "type": _media_type(node.path.as_posix())}]
+
+
+def _media_type(key: str) -> str:
+    return "application/geo+json" if _kind(key) == "item" else "application/json"
 
 
 def _title(node: Node) -> str:

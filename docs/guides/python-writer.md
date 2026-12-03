@@ -22,6 +22,30 @@ Pass `plan_catalog` your STAC documents and the text of each `README.md` and
 The planner copies your documents and adds the links, titles, and profile URI
 that the spec requires. The writes come later, when you call `apply_plan`.
 
+A link that the planner makes keeps the other fields of your link with the
+same `rel` and target, such as `auth:refs` or a hand-written `title`.
+
+`plan_catalog` also takes these keyword arguments:
+
+- `spec_version` sets the Portolan profile version, such as `"v0.3.0"`, for a
+  catalog or collection that declares no profile. Without it, the planner uses
+  the newest profile that `rashid-core` bundles. Set it to make the same
+  catalog with each `rashid-core` release.
+- `base_url` is the URL of the published catalog root, such as
+  `"https://data.example.org/city"`. Each document then gets an absolute
+  `self` link. Without it, the planner writes no `self` link, and a `self` link
+  in your input stays as it is.
+- `key_prefix` puts a prefix, such as `"catalogs/city"`, in front of each key.
+  It does not change the `self` links.
+
+### Styles
+
+A collection with PMTiles names its MapLibre style with an asset that has the
+`style` role. Put the style JSON in `documents` at the key that the asset
+`href` names, such as `parks/styles/default.json`. The planner writes it with
+the media type `application/vnd.mapbox.style+json`. Any other key in
+`documents` must be a STAC catalog, collection, or item.
+
 ## Inspect the plan
 
 A plan is plain data, a list of put and delete operations. You can print it
@@ -53,26 +77,46 @@ in-memory store:
 --8<-- "examples/python-writer/write_catalog.py:store"
 ```
 
+`attributes` adds object attributes to each put. A catalog behind a CDN needs
+`Cache-Control`, so that readers do not get an old `catalog.json`. The media
+type of each file sets `Content-Type`. A `LocalStore` gets no attributes.
+
 For other storage, write a class with the `put` and `delete` methods of the
 `Sink` protocol.
+
+## Write from an event loop
+
+A web service that runs in an event loop must not block it. `apply_plan_async`
+awaits each operation in plan order. In a service, await it in your handler:
+
+```python
+--8<-- "examples/python-writer/write_catalog.py:async"
+```
+
+`ObstoreSink` has the `put_async` and `delete_async` methods of the
+`AsyncSink` protocol. For other storage, write a class with these two methods.
 
 ## Remove files from an earlier publish
 
 The writer never lists your storage. To delete the files that a catalog no
-longer needs, pass the keys of your last plan as `prior_managed_keys`. In this
-example, the second plan drops the parks collection:
+longer needs, store the `managed_keys` of each plan. Pass them to the next
+plan as `prior_managed_keys`. In this example, the second plan drops the parks
+collection:
 
 ```python
 --8<-- "examples/python-writer/write_catalog.py:update"
 ```
 
-Each prior key that the new plan leaves out becomes a delete. Asset files stay
-in place, so remove those yourself.
+Each prior key that the new plan leaves out becomes a delete. That includes a
+style file from an earlier plan. Other asset files stay in place, so remove
+those yourself. `managed_keys` holds no `key_prefix`, so a
+plan with a prefix takes them as they are. `LocalSink` also removes each
+folder that a delete leaves empty.
 
 On Source Cooperative, use the repository as the bucket. Put the account in
 the endpoint, such as `https://data.source.coop/my-account`. With the account as
 the bucket, puts succeed but deletes fail with `NoSuchBucket`. `ObstoreSink`
-raises that error and does not ignore it.
+then raises an `OSError` that names the key and says that the object stays.
 
 ## Build STAC documents from data
 

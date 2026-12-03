@@ -52,7 +52,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 from rashid_core.api import (
     STRUCTURAL_RELS,
     CatalogGraph,
-    ExpectedLink,
     Node,
     expected_links,
     has_cog,
@@ -63,6 +62,7 @@ from rashid_core.api import (
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
 from portolan_cli.validation.remediation import Bucket, remediation_of
+from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
     from portolan_core.run_state import RunState
@@ -173,28 +173,6 @@ def _local_asset_path(node: Node, asset: dict[str, Any]) -> Path | None:
 # --------------------------------------------------------------------------
 
 
-def _reuse_link(
-    existing: list[dict[str, Any]], node: Node, graph: CatalogGraph, expected: ExpectedLink
-) -> dict[str, Any] | None:
-    """An existing link to carry forward, so titles and extras survive the repair.
-
-    Matched by where the href *resolves*, not by its spelling: ``./a/b.json`` and
-    ``a/b.json`` name the same file, and a hand-written title on either should
-    outlive the repair. A ``child``/``item`` link that resolves nowhere has no
-    counterpart to carry forward and is simply replaced.
-    """
-    same_rel = [link for link in existing if link.get("rel") == expected.rel]
-    if not same_rel:
-        return None
-    if expected.rel not in ("child", "item"):
-        return same_rel[0]
-    for link in same_rel:
-        href = link.get("href")
-        if isinstance(href, str) and graph.resolve_link(node, href) is expected.target:
-            return link
-    return None
-
-
 def _rebuilt_rels() -> frozenset[str]:
     """The rels the rebuild re-emits itself, so stale copies are dropped first.
 
@@ -208,25 +186,23 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
     """The link block ``node`` should carry: structural first, everything else after.
 
     rashid's ``expected_links`` gives each structural rel, target, href, and type,
-    as its link rules check them. This side keeps only what rashid has no use for:
-    the title and extras of an existing link, and a title for a new one.
+    as its link rules check them. ``carry_link_fields`` keeps the title and
+    extras of a matching existing link. A new child or item link gets a title.
     """
     existing = links_of(node)
-    rebuilt: list[dict[str, Any]] = []
+    made: list[dict[str, Any]] = []
     for expected in expected_links(graph, node):
         rel, target = expected.rel, expected.target
-        link = dict(_reuse_link(existing, node, graph, expected) or {})
-        link["rel"] = rel
-        link["href"] = expected.href
-        link["type"] = expected.type
-        if rel in ("child", "item") and not link.get("title"):
+        link: dict[str, Any] = {"rel": rel, "href": expected.href, "type": expected.type}
+        if rel in ("child", "item"):
             # An item holds its title under properties, a catalog at the top.
             properties = target.data.get("properties")
             own = properties if rel == "item" and isinstance(properties, dict) else target.data
             title = own.get("title") or target.id
             if isinstance(title, str) and title:
                 link["title"] = title
-        rebuilt.append(link)
+        made.append(link)
+    rebuilt = carry_link_fields(node.path, made, existing)
     rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
     return rebuilt
 

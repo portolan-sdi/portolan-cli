@@ -12,12 +12,21 @@ each section runs after the ones before it.
 
 from __future__ import annotations
 
+import asyncio
+
 # --8<-- [start:plan]
 from pathlib import Path
 
 from obstore.store import MemoryStore
 
-from portolan_core.writer import LocalSink, ObstoreSink, PutOperation, apply_plan, plan_catalog
+from portolan_core.writer import (
+    LocalSink,
+    ObstoreSink,
+    PutOperation,
+    apply_plan,
+    apply_plan_async,
+    plan_catalog,
+)
 
 PROFILE = "https://schemas.portolan-sdi.org/portolan/v0.3.0/schema.json"
 
@@ -96,11 +105,24 @@ apply_plan(plan, LocalSink(output))
 
 # --8<-- [start:store]
 store = MemoryStore()  # or S3Store("my-bucket", prefix="catalogs/city")
-apply_plan(plan, ObstoreSink(store))
+sink = ObstoreSink(store, attributes={"Cache-Control": "max-age=60"})
+apply_plan(plan, sink)
 # --8<-- [end:store]
 
+
+# --8<-- [start:async]
+async def publish() -> None:
+    """Write the plan without a block of the event loop. A web service awaits this."""
+    await apply_plan_async(plan, sink)
+
+
+# --8<-- [end:async]
+
+# This script has no event loop of its own, so it starts one.
+asyncio.run(publish())
+
 # --8<-- [start:update]
-previous_keys = [operation.key for operation in plan.operations]
+previous_keys = plan.managed_keys  # store these with your catalog
 smaller = plan_catalog(
     {key: doc for key, doc in documents.items() if not key.startswith("parks/")},
     {key: text for key, text in documentation.items() if not key.startswith("parks/")},

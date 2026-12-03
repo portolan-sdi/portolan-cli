@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from rashid_core.api import bundled_profile_versions, profile_uri
 
 from portolan_core import writer
 from tests.integration.core.test_writer_apply import _tree
@@ -47,6 +48,8 @@ OTHER_LINKS = st.builds(
     SLUG,
     TITLE,
 )
+
+STYLE_ASSET = {"href": "./styles/default.json", "roles": ["style", "default"]}
 
 Documents = dict[str, dict[str, Any]]
 Input = tuple[Documents, dict[str, str]]
@@ -100,11 +103,17 @@ def catalogs(draw: st.DrawFn) -> Input:
             continue
         directory = f"{theme}/{name}" if theme and draw(st.booleans()) else name
         documents[f"{directory}/collection.json"] = _container("Collection", directory, draw(TITLE))
+        if draw(st.booleans()):
+            # formats.md: a collection names its MapLibre style with a style asset.
+            documents[f"{directory}/collection.json"]["assets"]["style"] = STYLE_ASSET
+            documents[f"{directory}/styles/default.json"] = {"version": 8, "layers": []}
         for item_id in draw(st.lists(SLUG, max_size=3, unique=True)):
             title = draw(st.one_of(st.none(), TITLE))
             documents[f"{directory}/{item_id}/{item_id}.json"] = _item(item_id, title)
     # Links the planner does not make pass through in their input order.
-    for node in documents.values():
+    for key, node in documents.items():
+        if key.endswith("default.json"):
+            continue
         node["links"] = draw(st.lists(OTHER_LINKS, max_size=3))
     documentation = {
         f"{key.rsplit('/', 1)[0] + '/' if '/' in key else ''}{name}": f"# {name}\n"
@@ -239,3 +248,63 @@ def test_an_unsafe_key_is_always_refused(catalog: Input, key: str, place: str) -
         options["prior_managed_keys"] = [key]
     with pytest.raises(writer.InvalidKeyError):
         writer.plan_catalog(documents, documentation, **options)
+
+
+@given(catalog=catalogs(), version=st.sampled_from(bundled_profile_versions()))
+def test_spec_version_names_the_profile_of_each_document_without_one(
+    catalog: Input, version: str
+) -> None:
+    """core.md, Conformance and Versioning: "Every catalog and collection MUST
+    declare the versioned Portolan schema URI ... in its `stac_extensions`
+    array."
+
+    A document that declares none gets the profile of ``spec_version``. The
+    same input and version give the same plan.
+    """
+    documents, documentation = catalog
+    for key, node in documents.items():
+        if not key.endswith(("catalog.json", "collection.json")):
+            continue
+        del node["stac_extensions"]
+    plan = writer.plan_catalog(documents, documentation, spec_version=version)
+    for key, _media_type, body in _parsed(plan):
+        if key.endswith(("catalog.json", "collection.json")):
+            assert body["stac_extensions"] == [profile_uri(version)]
+    assert plan == writer.plan_catalog(
+        copy.deepcopy(documents), documentation, spec_version=version
+    )
+
+
+@given(catalog=catalogs(), slash=st.booleans())
+def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, slash: bool) -> None:
+    """core.md, Links: "STAC requires that a `self` link be absolute."
+
+    Each document gets exactly one ``self`` link. Its href is the base and
+    the root-relative key of the document. A trailing slash on the base
+    changes nothing.
+    """
+    documents, documentation = catalog
+    base = "https://data.example.org/c"
+    plan = writer.plan_catalog(documents, documentation, base_url=base + "/" * slash)
+    for key, _media_type, body in _parsed(plan):
+        if key.endswith(".json") and not key.endswith("default.json"):
+            selfs = [link["href"] for link in body["links"] if link["rel"] == "self"]
+            assert selfs == [f"{base}/{key}"]
+    assert plan == writer.plan_catalog(documents, documentation, base_url=base)
+
+
+@given(catalog=catalogs())
+def test_each_style_is_put_first_with_the_style_media_type(catalog: Input) -> None:
+    """formats.md, PMTiles: "the style is a MapLibre GL style file ... in a
+    `styles/` subdirectory, with media type `application/vnd.mapbox.style+json`".
+
+    A style links to no catalog object, so the planner puts each style before
+    every catalog object. Its JSON value is the input value.
+    """
+    documents, documentation = catalog
+    parsed = _parsed(writer.plan_catalog(documents, documentation))
+    styles = [key for key in documents if key.endswith("default.json")]
+    assert sorted(key for key, _, _ in parsed[: len(styles)]) == sorted(styles)
+    for key, media_type, body in parsed[: len(styles)]:
+        assert media_type == "application/vnd.mapbox.style+json"
+        assert body == documents[key]
