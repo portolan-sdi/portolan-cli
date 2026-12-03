@@ -592,9 +592,7 @@ def _resolve_s3_endpoint_settings(
 
     # Name the source, so a redirected upload is never silent.
     # The caller may print this line, so it holds no credential of the URL.
-    from portolan_cli.utils import redact_credentials
-
-    tell(report, "detail", f"Endpoint {redact_credentials(aws_endpoint)} from {source}")
+    tell(report, "detail", f"Endpoint {_redact_endpoint(aws_endpoint)} from {source}")
 
     # Both sources write a full URL, so its scheme carries the TLS setting.
     # An explicit argument or PORTOLAN_S3_USE_SSL still wins.
@@ -756,6 +754,17 @@ def _resolve_s3_region(
     return _try_infer_region_from_bucket(bucket)
 
 
+def _redact_endpoint(endpoint: str) -> str:
+    """Return the endpoint with no credential and no query. An endpoint with no scheme gets one."""
+    from portolan_cli.utils import redact_credentials, sanitize_url
+
+    # An endpoint needs no query. The rest is one URL, so the parse takes it whole.
+    has_scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", endpoint) is not None
+    url = (endpoint if has_scheme else f"http://{endpoint}").partition("?")[0]
+    clean = redact_credentials(sanitize_url(url))
+    return clean if has_scheme else clean.removeprefix("http://")
+
+
 def _normalize_s3_endpoint(endpoint: str) -> str:
     """Remove an optional scheme from an S3-compatible endpoint."""
     if endpoint.startswith("https://"):
@@ -804,7 +813,7 @@ def _create_s3_store(
 
     has_credentials = any((access_key, secret_key, session_token, credential_provider))
     if endpoint and not use_ssl and has_credentials:
-        raise InsecureS3EndpointError(_normalize_s3_endpoint(endpoint))
+        raise InsecureS3EndpointError(_normalize_s3_endpoint(_redact_endpoint(endpoint)))
 
     store_kwargs: dict[str, Any] = {}
     if region:

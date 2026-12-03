@@ -163,6 +163,9 @@ _URL_IN_TEXT = re.compile(
 
 # The userinfo of a URL: the text between "://" and the first "@" before the path.
 _USERINFO = re.compile(r"(://)[^/@\s]*@")
+# A URL with userinfo, with the quote before it. A quote can stand in userinfo,
+# but the quote that opens the URL closes it.
+_QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#@<>]*)@")
 
 
 def redact_credentials(text: str) -> str:
@@ -180,11 +183,20 @@ def redact_credentials(text: str) -> str:
     Returns:
         The text with each URL sanitized.
     """
-    text = _URL_IN_TEXT.sub(lambda match: _sanitize_url(match.group()), text)
+    text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
+    text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
-def _sanitize_url(text: str) -> str:
+def _drop_userinfo(match: re.Match[str]) -> str:
+    """Return the match with no userinfo, unless the quote before the URL ends it first."""
+    quote, scheme, userinfo = match.groups()
+    if quote and quote in userinfo:
+        return match.group()
+    return quote + scheme
+
+
+def sanitize_url(text: str) -> str:
     """Return the URL in ``text`` with no userinfo and no credential parameter.
 
     Punctuation at the end of ``text`` ends the sentence, not the URL.

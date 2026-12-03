@@ -81,6 +81,9 @@ class SyncResult:
                 "versions_pushed": self.push_result.versions_pushed,
                 "conflicts": self.push_result.conflicts,
             }
+            # A failed push that landed is live on the remote, as in PushResult.to_dict.
+            if not self.push_result.success and self.push_result.landed:
+                data["push"]["landed"] = True
         return data
 
 

@@ -772,6 +772,21 @@ class TestRollbackRestoresOverwrittenKeys:
         assert leftover
         assert all(any(k in e and "NoSuchBucket" in e for e in result.errors) for k in leftover)
         assert _stored_bytes(remote, "catalog/test/data/data.parquet") == b"bytes of 1.2.0"
+        assert result.landed is True
+        assert result.to_dict() == {
+            "landed": True,
+            "files_uploaded": result.files_uploaded,
+            "versions_pushed": 1,
+        }
+        assert result.files_uploaded > 0
+
+    @pytest.mark.unit
+    def test_failed_result_that_did_not_land_has_empty_data(self) -> None:
+        from portolan_cli.sync.push import PushResult
+
+        result = PushResult(success=False, files_uploaded=3, versions_pushed=1, errors=["x"])
+
+        assert result.to_dict() == {}
 
     @pytest.mark.unit
     def test_push_all_uploads_the_root_when_a_landed_push_keeps_a_backup(
@@ -830,6 +845,51 @@ class TestRollbackRestoresOverwrittenKeys:
             await _back_up(store, {"catalog/test/a.parquet": 3}, "catalog", 4, report=print_report)
 
         assert "Failed to delete the backup of catalog/test/a.parquet" in capsys.readouterr().err
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("head_error", ["403", "network"])
+    async def test_interrupted_backup_survives_a_failed_head_after_the_delete(
+        self,
+        head_error: str,
+        print_report: Report,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A failed HEAD keeps the cleanup loop going, and the interrupt still leaves."""
+        from obstore.exceptions import PermissionDeniedError
+
+        from portolan_cli.sync.push import _back_up
+
+        keys = ["catalog/test/a.parquet", "catalog/test/b.parquet"]
+        store = MemoryStore()
+        for key in keys:
+            obs.put(store, key, b"old")
+        deleted: list[str] = []
+        interrupt = asyncio.CancelledError("the original interrupt")
+
+        async def copy_then_stop(_store: Any, _src: str, dst: str, **_kwargs: Any) -> None:
+            obs.put(store, dst, b"old")
+            raise interrupt
+
+        async def bucket_not_found(_store: Any, key: str) -> None:
+            deleted.append(key)
+            raise FileNotFoundError("NoSuchBucket")
+
+        async def head_fails(*_args: Any, **_kwargs: Any) -> None:
+            if head_error == "403":
+                raise PermissionDeniedError("403 Forbidden")
+            raise ConnectionError("network down")
+
+        monkeypatch.setattr(obs, "copy_async", copy_then_stop)
+        monkeypatch.setattr(obs, "delete_async", bucket_not_found)
+        monkeypatch.setattr(obs, "head_async", head_fails)
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await _back_up(store, dict.fromkeys(keys, 3), "catalog", 4, report=print_report)
+
+        assert exc_info.value is interrupt
+        assert [d.split("/push-backup/")[1].split("/", 1)[1] for d in deleted] == keys
+        err = capsys.readouterr().err
+        assert all(f"Failed to delete the backup of {key}" in err for key in keys)
 
     @pytest.mark.unit
     async def test_backup_key_sits_under_the_push_prefix(self) -> None:
