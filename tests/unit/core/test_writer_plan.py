@@ -671,8 +671,11 @@ class TestBaseUrl:
         [
             ("https://user:secret@data.example.org/c", "'https://data.example.org/c'"),
             ("https://data.example.org/c?token=secret#x", "'https://data.example.org/c'"),
-            ("catalogs/demo", "'catalogs/demo'"),
+            ("catalogs/demo", "a value with no host"),
             ("https://user:secret@[bad/c", "an unparsable URL"),
+            ("alice:secret@data.example.org/catalog", "a value with no host"),
+            ("user:secret@host", "a value with no host"),
+            ("https:///secret/c", "a value with no host"),
         ],
     )
     def test_the_error_shows_no_user_query_or_fragment(self, base: str, shown: str) -> None:

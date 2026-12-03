@@ -730,7 +730,14 @@ def _check_base(base_url: str) -> str:
         or any(mark in base_url for mark in "?#")
     ):
         # The message leaves out the user, query, and fragment, which can hold a secret.
-        shown = "an unparsable URL" if parts is None else repr(_bare(parts))
+        # Without a host, a credential can sit in the scheme or the path, so no part shows.
+        shown = (
+            "an unparsable URL"
+            if parts is None
+            else repr(_bare(parts))
+            if parts.hostname
+            else "a value with no host"
+        )
         raise CatalogWriteError(
             "base_url must be an absolute URL with a host, and no user, query, or"
             f" fragment: {shown}"
