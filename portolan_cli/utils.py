@@ -11,6 +11,8 @@ from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+_KIB = 1024
+
 
 def format_size(size_bytes: int) -> str:
     """Format a file size in human-readable format.
@@ -21,7 +23,7 @@ def format_size(size_bytes: int) -> str:
     Returns:
         Human-readable size string (e.g., "4.2MB", "100B").
     """
-    if size_bytes < 1024:
+    if size_bytes < _KIB:
         return f"{size_bytes}B"
     if size_bytes < 1024 * 1024:
         return f"{size_bytes / 1024:.1f}KB"
@@ -155,8 +157,15 @@ _CREDENTIAL_VALUE = re.compile(
 # second form is a path with a query and no host. A requests error quotes the
 # request in that form: "Max retries exceeded with url: /wfs?api_key=...".
 _URL_IN_TEXT = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
 )
+
+
+# The userinfo of a URL: the text between "://" and the first "@" before the path.
+_USERINFO = re.compile(r"(://)[^/@\s]*@")
+# A URL with userinfo, with the quote before it. A scheme has at most 64
+# characters, so a long run of letters costs linear time.
+_QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
 
 
 def redact_credentials(text: str) -> str:
@@ -174,18 +183,35 @@ def redact_credentials(text: str) -> str:
     Returns:
         The text with each URL sanitized.
     """
-    text = _URL_IN_TEXT.sub(lambda match: _sanitize_url(match.group()), text)
+    text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
+    text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
-def _sanitize_url(text: str) -> str:
+def _drop_userinfo(match: re.Match[str]) -> str:
+    """Return the match with no userinfo, unless the quote before the URL ends it first."""
+    quote, scheme, userinfo = match.groups()
+    _, found, rest = userinfo.partition(quote) if quote else ("", "", "")
+    # The quote closes the URL in a list, so a comma follows it, and no ":" marks a password.
+    if found and ":" not in userinfo and rest.startswith(","):
+        return match.group()
+    return quote + scheme
+
+
+def sanitize_url(text: str) -> str:
     """Return the URL in ``text`` with no userinfo and no credential parameter.
 
     Punctuation at the end of ``text`` ends the sentence, not the URL.
     """
     url = text.rstrip(".,:;!?)")
-    parsed = urlparse(url)
-    changed = parsed.username is not None or parsed.password is not None
+    try:
+        parsed = urlparse(url)
+        changed = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        # urlparse rejects a malformed host, such as "[bad". The message must
+        # still go out, so drop the userinfo here. The caller masks the
+        # credential parameter values.
+        return _USERINFO.sub(r"\1", text)
     if changed:
         parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[1])
     pairs = parse_qsl(parsed.query, keep_blank_values=True)

@@ -2,6 +2,29 @@
 format, so the docs Vale check skips heading case in this file. -->
 <!-- vale Portolan-Mechanics.Headings = NO -->
 
+## Unreleased
+
+### BREAKING CHANGE
+
+- `create_item` raises `InvalidBboxError` for a bbox that is not WGS84.
+Before, it accepted a projected bbox and made an Item that STAC does not
+allow. `create_collection` gives the same error with the reason (#928)
+- `add` now fails on a CRS that Portolan cannot read or transform.
+`transform_bbox_to_wgs84` raises
+`CRSTransformError` (PRTLN-CNV012) in these cases (#928)
+- 22 modules move from `portolan_cli` to the new `portolan-core` package,
+and the old import paths no longer work. See the
+[migration table](https://github.com/portolan-sdi/portolan-cli/blob/main/packages/portolan-core/README.md#migration-from-portolan_cli)
+for each new path (#1133)
+
+### Feat
+
+- **api**: export the STAC builders `create_item`, `create_collection`, `add_projection_extension`, `add_vector_extension`, `add_raster_extension`, `add_table_extension`, and `wgs84_bbox` from `portolan_cli.api` as a supported API (#928)
+
+### Fix
+
+- **metadata**: read a GeoParquet PROJJSON CRS id with its own authority, so `OGC:CRS84` no longer reads as `EPSG:CRS84` (#928)
+
 ## v0.9.0 (2026-10-30)
 
 Some entries come from pull requests whose title type hides a user-facing

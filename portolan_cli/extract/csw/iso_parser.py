@@ -10,6 +10,7 @@ MD_Metadata root elements.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import defusedxml.ElementTree as ET
 
@@ -205,10 +206,19 @@ def _get_license_url(md: Element) -> str | None:
         # Check useConstraints
         for other in constraint.findall(".//gmd:otherConstraints/gmx:Anchor", NAMESPACES):
             href = other.get(f"{{{NAMESPACES['xlink']}}}href", "")
-            if "creativecommons.org" in href or "opensource.org" in href:
+            if _is_license_href(href):
                 return href
 
     return None
+
+
+_LICENSE_HOSTS = ("creativecommons.org", "opensource.org")
+
+
+def _is_license_href(href: str) -> bool:
+    """True when the host of ``href`` is creativecommons.org, opensource.org, or a subdomain."""
+    host = urlsplit(href).hostname or ""
+    return any(host == name or host.endswith(f".{name}") for name in _LICENSE_HOSTS)
 
 
 def _get_license_text(md: Element) -> str | None:
@@ -221,11 +231,7 @@ def _get_license_text(md: Element) -> str | None:
     ):
         for other in constraint.findall(".//gmd:otherConstraints/gmx:Anchor", NAMESPACES):
             href = other.get(f"{{{NAMESPACES['xlink']}}}href", "")
-            if (
-                ("creativecommons.org" in href or "opensource.org" in href)
-                and other.text
-                and other.text.strip()
-            ):
+            if _is_license_href(href) and other.text and other.text.strip():
                 return other.text.strip()
 
     return None

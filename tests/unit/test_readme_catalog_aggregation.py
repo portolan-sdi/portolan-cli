@@ -7,7 +7,9 @@ from child collections.
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -223,7 +225,7 @@ class TestGenerateCatalogReadme:
         junk = [f"vial_AP{i:03d}" for i in range(40)] + ["AP010", "orden:30"]
         (tmp_path / ".portolan").mkdir()
         (tmp_path / ".portolan" / "metadata.yaml").write_text(
-            "keywords:\n" + "".join(f"  - {k}\n" for k in junk + ["roads", "census"])
+            "keywords:\n" + "".join(f"  - {k}\n" for k in [*junk, "roads", "census"])
         )
 
         readme = generate_catalog_readme(tmp_path)
@@ -256,7 +258,9 @@ class TestGenerateCatalogReadme:
         readme = generate_catalog_readme(tmp_path)
 
         assert "![census]" in readme
-        assert "shields.io" in readme
+        badge = re.search(r"\]\((https?://[^)\s]+)\)", readme)
+        assert badge is not None
+        assert urlsplit(badge[1]).hostname == "img.shields.io"
 
     @pytest.mark.unit
     def test_includes_collections_section(self, tmp_path: Path) -> None:

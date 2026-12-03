@@ -74,17 +74,18 @@ class TestValidateSafePath:
     ) -> None:
         """Test handling of OSError from path.resolve() for deeply nested paths."""
 
-        class PathWithOSError(type(tmp_path)):
-            """Path subclass that raises OSError on resolve()."""
+        original_resolve = type(tmp_path).resolve
 
-            def resolve(self, strict: bool = False) -> Path:
-                """Simulate OSError during path resolution."""
-                if "trigger_error" in str(self):
-                    raise OSError("Path too deep or filesystem error")
-                return super().resolve(strict=strict)
+        def resolve(self: Path, strict: bool = False) -> Path:
+            """Simulate OSError during path resolution."""
+            if "trigger_error" in str(self):
+                raise OSError("Path too deep or filesystem error")
+            return original_resolve(self, strict=strict)
+
+        monkeypatch.setattr(type(tmp_path), "resolve", resolve)
 
         # Create a path that will trigger the error
-        error_path = PathWithOSError(tmp_path / "trigger_error" / "file.txt")
+        error_path = tmp_path / "trigger_error" / "file.txt"
 
         with pytest.raises(InputValidationError, match="Cannot resolve path"):
             validate_safe_path(error_path, tmp_path)
@@ -311,6 +312,27 @@ class TestValidateRemoteUrl:
             validate_remote_url("https:///path")
         with pytest.raises(InputValidationError, match="missing host/bucket"):
             validate_remote_url("gs://")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://alice:secret@[bad/x",
+            "https://alice:secret@h.example/../x",
+            "https://alice:secret@h.example/a\x00b",
+            "https://h.example/../x?token=secret",
+            "https://alice:secret word@h.example/../x",
+            "https://alice:secret word@[bad/x",
+            "https://h.example/../x?next=https://alice:secret@o.example/?token=secret",
+            "https://h.example/../x?next=https://alice:secret@o.example/&token=outer",
+            "https://h.example/../https://alice:secret@o.example/x",
+            "https://h.example/../https://alice:secret word@o.example/x",
+        ],
+    )
+    def test_an_error_shows_no_credential_of_the_url(self, url: str) -> None:
+        with pytest.raises(InputValidationError) as raised:
+            validate_remote_url(url)
+
+        assert "secret" not in str(raised.value)
 
     def test_handles_urlparse_value_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test handling of ValueError from urlparse (rare edge case)."""

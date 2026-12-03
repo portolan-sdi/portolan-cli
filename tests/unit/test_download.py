@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -601,7 +602,7 @@ class TestCustomS3Endpoint:
             mock_s3_store.assert_called_once()
             call_kwargs = mock_s3_store.call_args.kwargs
             assert "endpoint" in call_kwargs
-            assert "minio.example.com:9000" in call_kwargs["endpoint"]
+            assert urlsplit(call_kwargs["endpoint"]).netloc == "minio.example.com:9000"
 
     @pytest.mark.unit
     def test_download_file_custom_endpoint_anonymous_http(self, temp_download_dir: Path) -> None:
@@ -851,7 +852,7 @@ class TestFileIntegrity:
             mock_response.__iter__ = lambda self: fail_mid_stream()
             mock_obs.get.return_value = mock_response
 
-            remote_key, error, bytes_downloaded = _download_one_file(
+            _remote_key, error, bytes_downloaded = _download_one_file(
                 mock_store, "path/to/file.parquet", local_path, 1000
             )
 

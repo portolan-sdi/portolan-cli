@@ -24,6 +24,8 @@ from portolan_cli.sync.push import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from portolan_cli.sync.report import Report
+
 # Mark all tests in this module as unit tests
 pytestmark = pytest.mark.unit
 
@@ -243,6 +245,33 @@ class TestPushAllCollections:
         assert mock_push.call_count == 3
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
+    def test_failed_collection_that_landed_adds_its_counts(
+        self, mock_push: MagicMock, tmp_path: Path
+    ) -> None:
+        """A landed collection is live, so the totals count it. One that did not land adds none."""
+        _setup_valid_catalog(tmp_path)
+        for name in ["ok", "landed", "lost"]:
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        results = {
+            "ok": PushResult(success=True, files_uploaded=2, versions_pushed=1),
+            "landed": PushResult(
+                success=False, files_uploaded=5, versions_pushed=1, errors=["x"], landed=True
+            ),
+            "lost": PushResult(success=False, files_uploaded=3, versions_pushed=1, errors=["y"]),
+        }
+        mock_push.side_effect = lambda **kwargs: results[kwargs["collection"]]
+
+        result = push_all_collections(catalog_root=tmp_path, destination="s3://bucket/catalog")
+
+        assert (result.successful_collections, result.failed_collections) == (1, 2)
+        assert (result.total_files_uploaded, result.total_versions_pushed) == (7, 2)
+        assert result.landed_collections == 1
+        data = result.to_dict()
+        assert (data["total_files_uploaded"], data["total_versions_pushed"]) == (7, 2)
+        assert data["landed_collections"] == 1
+
+    @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_reports_all_errors_at_end(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections collects and reports all errors."""
         _setup_valid_catalog(tmp_path)
@@ -341,7 +370,11 @@ class TestPushAllCollections:
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_dry_run_reports_would_push_estimate(
-        self, mock_push: MagicMock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        mock_push: MagicMock,
+        print_report: Report,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Dry-run per-collection and summary counts use the would-push estimate.
 
@@ -372,6 +405,7 @@ class TestPushAllCollections:
             force=False,
             dry_run=True,
             profile=None,
+            report=print_report,
         )
 
         # The uploaded counts stay at 0 because a dry-run uploads nothing.
