@@ -30,7 +30,7 @@ pytestmark = pytest.mark.integration
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 GUIDE = PROJECT_ROOT / "docs" / "guides" / "python-writer.md"
 EXAMPLE = PROJECT_ROOT / "examples" / "python-writer" / "write_catalog.py"
-SECTIONS = ["plan", "inspect", "local", "store", "update"]
+SECTIONS = ["plan", "inspect", "local", "store", "async", "update"]
 BUILDER = PROJECT_ROOT / "examples" / "python-writer" / "build_item.py"
 BUILDER_SECTIONS = ["items", "collection", "write"]
 SNIPPETS = [(EXAMPLE, s) for s in SECTIONS] + [(BUILDER, s) for s in BUILDER_SECTIONS]
@@ -95,9 +95,10 @@ def test_the_guide_snippets_run_in_order(
         "AGENTS.md",
         "README.md",
         "catalog.json",
-        "parks",
     ]
-    assert list((tmp_path / "city-catalog" / "parks").iterdir()) == []
+    assert not (tmp_path / "city-catalog" / "parks").exists()
+    stored = obstore.get(namespace["store"], "catalog.json").attributes
+    assert stored == {"Cache-Control": "max-age=60", "Content-Type": "application/json"}
 
 
 def test_the_guide_tells_the_reader_to_supply_each_asset_file(
@@ -117,7 +118,15 @@ def test_the_guide_tells_the_reader_to_supply_each_asset_file(
 def test_the_guide_names_only_public_writer_names() -> None:
     """Each writer name in backticks is in portolan_core.writer.__all__."""
     guide = GUIDE.read_text(encoding="utf-8")
-    shown = {"plan_catalog", "apply_plan", "LocalSink", "ObstoreSink", "Sink"}
+    shown = {
+        "plan_catalog",
+        "apply_plan",
+        "apply_plan_async",
+        "LocalSink",
+        "ObstoreSink",
+        "Sink",
+        "AsyncSink",
+    }
 
     for name in shown:
         assert f"`{name}`" in guide, name

@@ -9,11 +9,13 @@ from the package index. Then it runs itself again inside that environment with
 - No geospatial package and no portolan-cli is installed or importable.
 - The catalog of ``examples/python-writer/write_catalog.py``, with its
   ``README.md`` and ``AGENTS.md`` files, applies to a ``LocalSink`` and to an
-  ``ObstoreSink`` over an obstore ``MemoryStore``.
+  ``ObstoreSink`` over an obstore ``MemoryStore``, through ``apply_plan`` and
+  ``apply_plan_async``. Each object gets the attributes of the sink.
 - ``python -m rashid_core check --no-data`` reports no error on each result.
   The script reads the MemoryStore objects back to a folder to check them.
-- A second plan that drops a collection and lists the first plan's keys in
-  ``prior_managed_keys`` deletes that collection.
+- A second plan that drops a collection and takes the ``managed_keys`` of
+  the first plan as ``prior_managed_keys`` deletes that collection and its
+  empty folder.
 
 The inside half imports only the standard library at the top, and it runs
 with ``python -I``. So it imports portolan_core from the installed wheel and
@@ -134,6 +136,32 @@ def files_under(folder: Path) -> set[str]:
     return {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
 
 
+def check_obstore(plan: Any, put_keys: set[str], work: Path) -> None:
+    """Apply ``plan`` to two MemoryStores, sync and async, and check what each holds."""
+    import asyncio
+
+    import obstore
+    from obstore.store import MemoryStore
+
+    from portolan_core.writer import ObstoreSink, apply_plan, apply_plan_async
+
+    attributes = {"Cache-Control": "max-age=60"}
+    stores = {"memory": MemoryStore(), "memory-async": MemoryStore()}
+    apply_plan(plan, ObstoreSink(stores["memory"], attributes))
+    asyncio.run(apply_plan_async(plan, ObstoreSink(stores["memory-async"], attributes)))
+    for name, store in stores.items():
+        folder = work / name
+        for batch in obstore.list(store):
+            for meta in batch:
+                target = folder / meta["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bytes(obstore.get(store, meta["path"]).bytes()))
+        check(files_under(folder) == put_keys, f"ObstoreSink wrote {files_under(folder)}")
+        stored = obstore.get(store, "catalog.json").attributes
+        check(stored.get("Cache-Control") == "max-age=60", f"{name} attributes {stored}")
+        check_catalog(folder)
+
+
 def inside() -> None:
     """Run the checks in the environment that holds only the portolan-core wheel."""
     import importlib
@@ -162,13 +190,9 @@ def inside() -> None:
         importlib.import_module(name)
     print(f"imported {len(modules)} portolan_core modules")
 
-    import obstore
-    from obstore.store import MemoryStore
-
     from portolan_core.writer import (
         DeleteOperation,
         LocalSink,
-        ObstoreSink,
         PutOperation,
         apply_plan,
         plan_catalog,
@@ -182,6 +206,7 @@ def inside() -> None:
         {"README.md", "AGENTS.md"} <= put_keys,
         f"the plan writes no root documentation: {put_keys}",
     )
+    check(plan.managed_keys == tuple(sorted(put_keys)), f"managed keys {plan.managed_keys}")
 
     work = Path.cwd()
     local = work / "local"
@@ -189,21 +214,12 @@ def inside() -> None:
     check(files_under(local) == put_keys, f"LocalSink wrote {files_under(local)}")
     check_catalog(local)
 
-    store = MemoryStore()
-    apply_plan(plan, ObstoreSink(store))
-    memory = work / "memory"
-    for batch in obstore.list(store):
-        for meta in batch:
-            target = memory / meta["path"]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(bytes(obstore.get(store, meta["path"]).bytes()))
-    check(files_under(memory) == put_keys, f"ObstoreSink wrote {files_under(memory)}")
-    check_catalog(memory)
+    check_obstore(plan, put_keys, work)
 
     # The second plan drops the parks collection and its documentation.
     kept_documents = {k: v for k, v in documents.items() if not k.startswith("parks/")}
     kept_documentation = {k: v for k, v in documentation.items() if not k.startswith("parks/")}
-    second = plan_catalog(kept_documents, kept_documentation, prior_managed_keys=put_keys)
+    second = plan_catalog(kept_documents, kept_documentation, prior_managed_keys=plan.managed_keys)
     deleted = {op.key for op in second.operations if isinstance(op, DeleteOperation)}
     check(deleted == REMOVED_COLLECTION, f"the second plan deletes {deleted}")
     apply_plan(second, LocalSink(local))
@@ -211,6 +227,7 @@ def inside() -> None:
         files_under(local) == put_keys - REMOVED_COLLECTION,
         f"after the deletes the folder holds {files_under(local)}",
     )
+    check(not (local / "parks").exists(), "the delete left the empty parks folder")
     check_catalog(local)
     print(f"managed delete: {sorted(deleted)}")
 

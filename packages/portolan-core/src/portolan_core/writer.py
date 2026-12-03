@@ -15,9 +15,9 @@ The names in ``__all__`` are the supported interface. ``PutOperation``,
 The ``Sink`` protocol has two methods, ``put(key, content, media_type)`` and
 ``delete(key)``. Any object with these two methods is a sink. The
 ``AsyncSink`` protocol has ``put_async`` and ``delete_async`` with the same
-arguments. ``ObstoreSink`` has all four methods. ``LocalSink`` and the
-``LocalStore`` branch of ``ObstoreSink`` remove each directory that a delete
-leaves empty, up to the root.
+arguments. ``ObstoreSink`` has all four methods. ``LocalSink``, and an
+``ObstoreSink`` over a ``LocalStore`` with a prefix, remove each directory that
+a delete leaves empty, up to the root.
 
 What the planner does
 ---------------------
@@ -493,7 +493,10 @@ class ObstoreSink:
         return {**self.attributes, "Content-Type": media_type}
 
     def _tidy(self, key: str) -> None:
-        """Remove the empty directories that a delete leaves in a ``LocalStore``."""
+        """Remove the empty directories that a delete leaves in a ``LocalStore`` with a prefix.
+
+        A store without a prefix has no catalog root, so the cleanup could climb to ``/``.
+        """
         from obstore.store import LocalStore
 
         if isinstance(self.store, LocalStore) and self.store.prefix is not None:
