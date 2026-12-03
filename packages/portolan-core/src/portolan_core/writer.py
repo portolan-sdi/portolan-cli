@@ -1,94 +1,6 @@
-"""Write a Portolan catalog from STAC dictionaries held in memory (#1133).
+"""Write a Portolan catalog from STAC dictionaries held in memory.
 
-An application gives :func:`plan_catalog` its STAC documents and the text of
-each ``README.md`` and ``AGENTS.md``. It gets a :class:`WritePlan`: the objects
-to put and to delete, in the order to apply them. The application applies the
-plan with :func:`apply_plan` and a :class:`Sink`, or with
-:func:`apply_plan_async` and an :class:`AsyncSink` in an event loop. It can
-also loop over ``plan.operations`` and write through its own storage layer.
-
-Supported contract
-------------------
-The names in ``__all__`` are the supported interface. ``PutOperation``,
-``DeleteOperation``, and ``WritePlan`` are frozen dataclasses of plain values
-(``str``, ``bytes``, and tuples), so ``dataclasses.asdict`` gives plain data.
-The ``Sink`` protocol has two methods, ``put(key, content, media_type)`` and
-``delete(key)``. Any object with these two methods is a sink. The
-``AsyncSink`` protocol has ``put_async`` and ``delete_async`` with the same
-arguments. ``ObstoreSink`` has all four methods. ``LocalSink``, and an
-``ObstoreSink`` over a ``LocalStore`` with a prefix, remove each directory that
-a delete leaves empty, up to the root. They never follow a symlink for this.
-``LocalSink`` also puts and deletes through directory descriptors, so a
-directory that turns into a symlink stops the operation. A host without
-``dir_fd`` support, such as Windows, walks paths and keeps empty directories.
-
-What the planner does
----------------------
-- It adds the structural links ``root``, ``parent``, ``collection``,
-  ``child``, and ``item`` that rashid's ``expected_links`` gives. Each
-  ``child`` and ``item`` link gets the title of its target. An item without
-  ``properties.title`` gives its ``id``. It removes every relative structural
-  link the input had. An absolute structural link, such as a ``child`` link to
-  another host, passes through.
-- It sets the ``collection`` field of each item, as STAC 1.1.0 requires with
-  a ``collection`` link.
-- It adds an ``agents`` link to ``./AGENTS.md`` and a ``describedby`` link to
-  ``./README.md`` on each catalog and collection. Every other link passes
-  through after these.
-- A made link keeps the other fields of an input link with the same rel and
-  the same target, such as ``auth:refs`` and ``hreflang``. The made ``rel``,
-  ``href``, and ``type`` win. A non-empty input ``title`` wins over the
-  derived title. An input link to another target gives no fields.
-- It adds a Portolan profile URI to a catalog or collection that declares
-  none. The URI names ``spec_version``, or else the newest profile that rashid
-  bundles.
-- It writes a ``self`` link only when the caller gives ``base_url``. STAC
-  requires a ``self`` link to be absolute, and only the caller knows the
-  published URL. Without ``base_url``, an input ``self`` link passes through
-  unchanged.
-
-What the planner never does
----------------------------
-- It never reads storage and never reads asset bytes. It writes only catalog
-  JSON and the documentation files, with one narrow exception. A style file
-  that the caller gives in ``documents`` is written too. That is a ``.json``
-  key that an asset with the role ``style`` of a collection in ``documents``
-  names. It gets the media type ``application/vnd.mapbox.style+json``
-  (formats.md) and stays out of the structural links. An asset passes through unchanged, so a
-  directory asset such as a Zarr store keeps the ``file:size`` the caller gave
-  and gets no ``file:checksum``.
-- It deletes only keys from ``prior_managed_keys``. Each prior key that is not
-  a new put key becomes a delete. A prior key must name a ``.json`` file, a
-  ``README.md``, or an ``AGENTS.md``. It must not be a ``versions.json``, and no
-  asset href of the new documents may resolve to it. With ``base_url``, an
-  absolute asset href under it names the key after it. These checks skip a
-  prior key that the new plan puts again. The planner cannot know
-  whether another ``.json`` key is an item or a data file that nothing links,
-  so the caller must list only keys that a previous plan put. The
-  ``managed_keys`` of that plan are those keys.
-
-Keys are root-relative POSIX paths. ``key_prefix`` goes in front of every put
-key and every delete key. ``prior_managed_keys`` are root-relative and carry no
-prefix, the same form as the keys the caller passes in. The planner does not
-refuse a prior key that starts with the prefix, because a collection directory
-can have the name of the prefix.
-
-Order: the puts come first. A put comes after the puts of every object it
-links down to, so a reader that starts at the root never meets a link to an
-object that is not written yet. The deletes come last, after the new tree no
-longer links to them.
-
-The same input gives the same operations, byte for byte. The JSON keeps the
-key order of the input documents.
-
-The planner refuses a plan in which two keys, or two directories of its keys,
-differ only by case. On a case-insensitive store, such as Windows or the
-default macOS file system, such keys name the same file or directory. The
-planner applies this rule on every host, so a plan does not depend on where
-it was made.
-
-Every check on the input runs before the planner makes any operation. A
-failure raises :class:`CatalogWriteError` or a subclass.
+docs/guides/python-writer.md explains the planner to users.
 """
 
 from __future__ import annotations
@@ -188,8 +100,9 @@ class DeleteOperation:
 class WritePlan:
     """The operations that write a catalog, in the order to apply them.
 
-    ``managed_keys`` holds the sorted root-relative keys of the puts, without
-    ``key_prefix``. Store it, and pass it as ``prior_managed_keys`` to the next plan.
+    Attributes:
+        operations: The puts, then the deletes, in the order to apply them.
+        managed_keys: The sorted root-relative put keys. Pass them as ``prior_managed_keys`` to the next plan.
     """
 
     operations: tuple[PutOperation | DeleteOperation, ...]
@@ -228,51 +141,17 @@ def plan_catalog(
     """Plan the writes that publish a catalog.
 
     Args:
-        documents: STAC catalogs, collections, and items, keyed by
-            root-relative path (``catalog.json``,
-            ``boundaries/collection.json``, ``boundaries/item-1/item-1.json``).
-            The planner copies them and does not change them. A ``.json`` key
-            that a ``style`` asset of a collection names holds a MapLibre style.
-        documentation: Markdown text keyed by the path of a ``README.md`` or
-            ``AGENTS.md``. Each file belongs to the catalog or collection in
-            its directory. Every catalog and collection needs both.
-        prior_managed_keys: The ``managed_keys`` of the previous plan. Each
-            key that the new plan does not put becomes a delete.
-        key_prefix: A prefix such as ``catalogs/demo`` for every put and
-            delete key.
-        spec_version: The Portolan profile version, such as ``v0.3.0``, for a
-            catalog or collection that declares no profile. ``None`` gives the
-            newest version that rashid bundles.
-        base_url: The published URL of the catalog root directory, such as
-            ``https://data.example.org/catalogs/demo``. Each document then gets
-            an absolute ``self`` link, and every input ``self`` link goes. The
-            URL does not depend on ``key_prefix``. An absolute asset href under
-            this URL names the key after it. ``None`` leaves each input
-            ``self`` link as it is.
-
-    A translated root counts as a language root only when the root catalog
-    links it with a relative ``alternate`` link of type ``application/json``.
-    Rashid does not follow an absolute ``alternate`` link, so such a tree gets
-    the containment links of an ordinary subdirectory.
+        documents: STAC catalogs, collections, and items, keyed by root-relative path. The planner does not change them.
+        documentation: Markdown text keyed by the path of a ``README.md`` or ``AGENTS.md`` beside its catalog or collection.
+        prior_managed_keys: The ``managed_keys`` of the previous plan. Each one that the new plan does not put becomes a delete.
+        key_prefix: A prefix such as ``catalogs/demo`` for every put and delete key.
+        spec_version: The Portolan profile version for a catalog or collection without one. ``None`` gives the newest.
+        base_url: The published URL of the catalog root. It gives each document an absolute ``self`` link.
 
     Raises:
-        CatalogWriteError: ``spec_version`` is not a version that rashid bundles.
-            ``base_url`` has no scheme or host, or has a user, a query, or a
-            fragment.
-        InvalidKeyError: A key or the prefix is absolute, holds ``..``, a
-            backslash, a hidden directory, or an empty segment. A key starts
-            with a drive such as ``C:``, on any host. Two keys or two directories of
-            the plan differ only by case. A prior key names a file that the
-            writer does not manage, a ``versions.json``, or an asset. A style
-            or a STAC document is a ``versions.json``.
-        InvalidDocumentError: A document is not the STAC object its file name
-            says, has links or assets of the wrong shape, lacks a title or
-            description, lacks its README.md or AGENTS.md, or is not inside
-            the tree. A collection holds another collection: core.md, "Nested
-            Catalogs, Flat Collections", says "A collection MUST NOT contain a
-            child collection" (PORTO-CORE-004, PORTO-CORE-018). A style is not
-            a JSON object, or is a STAC object. A document of type ``Feature``
-            is an item under any name, as rashid reads it.
+        CatalogWriteError: ``spec_version`` is not bundled, or ``base_url`` has no host or has a user, query, or fragment.
+        InvalidKeyError: A key or the prefix is unsafe, two keys differ only by case, or a prior key is not writer metadata.
+        InvalidDocumentError: A document is not the STAC object its key says, is malformed, lacks its docs, or nests a collection.
         MissingOwnerError: A documentation file has no owner.
     """
     documentation = documentation or {}
@@ -335,13 +214,13 @@ def plan_catalog(
     for key, text in documentation.items():
         content[key] = (text.encode(), _MARKDOWN)
 
-    def full(key: str) -> str:
+    def _full(key: str) -> str:
         return f"{prefix}/{key}" if prefix else key
 
     # A style links to no catalog object, so every style comes first.
     order = sorted(content, key=lambda k: (k not in styles, _order(k)))
-    puts = [PutOperation(full(k), *content[k]) for k in order]
-    deletes = [DeleteOperation(full(k)) for k in sorted(deleted, key=_order)]
+    puts = [PutOperation(_full(k), *content[k]) for k in order]
+    deletes = [DeleteOperation(_full(k)) for k in sorted(deleted, key=_order)]
     return WritePlan(operations=(*puts, *deletes), managed_keys=tuple(sorted(content)))
 
 
@@ -361,9 +240,6 @@ def apply_plan(plan: WritePlan, sink: Sink) -> None:
 
 async def apply_plan_async(plan: WritePlan, sink: AsyncSink) -> None:
     """Await each operation of ``plan`` on ``sink`` in plan order, one at a time.
-
-    The order is the order of :func:`apply_plan`. So a reader that starts at
-    the root never meets a link to an object that is not written yet.
 
     Args:
         plan: The plan from :func:`plan_catalog`.
@@ -438,20 +314,14 @@ class LocalSink:
 
 
 class ObstoreSink:
-    """A sink that writes to an obstore store: S3, GCS, Azure, local, or memory.
-
-    It has the methods of :class:`Sink` and of :class:`AsyncSink`, so it
-    works with :func:`apply_plan` and with :func:`apply_plan_async`.
-    """
+    """A :class:`Sink` and :class:`AsyncSink` over an obstore store: S3, GCS, Azure, local, or memory."""
 
     def __init__(self, store: ObjectStore, attributes: Mapping[str, str] | None = None) -> None:
         """Write to ``store``. A store prefix applies before the plan's keys.
 
         Args:
             store: The obstore store.
-            attributes: Object attributes for each put, such as
-                ``{"Cache-Control": "max-age=60"}``. The media type of the
-                operation sets ``Content-Type``. A ``LocalStore`` gets none.
+            attributes: Object attributes for each put, such as ``{"Cache-Control": "max-age=60"}``. A ``LocalStore`` gets none.
         """
         self.store = store
         self.attributes = dict(attributes or {})
@@ -545,8 +415,7 @@ def _replace(dir_fd: int | None, path: str, content: bytes) -> None:
     except FileNotFoundError:
         old = None
     keep = old is not None and stat.S_ISREG(old.st_mode)
-    # The temporary file opens with the mode of the file it replaces, so
-    # its content is never readable by more accounts than the final file.
+    # Security: the temp file takes the old file's mode, so no wider account can read it.
     # A new file gets 0o666 minus the umask, as open() gives.
     mode = stat.S_IMODE(old.st_mode) if old is not None and keep else 0o666
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
@@ -638,8 +507,7 @@ def _check_case(keys: set[str]) -> None:
 def _check_prior(key: str, assets: set[str]) -> str:
     """Refuse a prior key that is not writer metadata. ``assets`` holds casefolded paths.
 
-    The checks ignore case, because a case-insensitive store reads
-    ``Style.json`` and ``style.json`` as one file.
+    The checks ignore case, because a case-insensitive store reads two spellings as one file.
     """
     name = PurePosixPath(_check_key(key)).name
     # versions.json is the Portolan version record. The writer never manages it.

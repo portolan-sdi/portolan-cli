@@ -121,6 +121,75 @@ the endpoint, such as `https://data.source.coop/my-account`. With the account as
 the bucket, puts succeed but deletes fail with `NoSuchBucket`. `ObstoreSink`
 then raises an `OSError` with the key in its message, which says that the object stays.
 
+## Planner rules
+
+The names in `portolan_core.writer.__all__` are the supported interface.
+`PutOperation`, `DeleteOperation`, and `WritePlan` are frozen dataclasses of
+plain values, so `dataclasses.asdict` gives plain data. Any object with the
+`put(key, content, media_type)` and `delete(key)` methods is a `Sink`.
+
+The planner changes your documents as follows:
+
+- It adds the `root`, `parent`, `collection`, `child`, and `item` links. Each
+  `child` and `item` link gets the title of its target, or the `id` of an item
+  that has no `properties.title`. It removes each relative structural link that
+  you supply. An absolute structural link, such as a `child` link to another
+  host, stays.
+- It sets the `collection` field of each item, as STAC 1.1.0 requires.
+- It adds an `agents` link to `./AGENTS.md` and a `describedby` link to
+  `./README.md` on each catalog and collection.
+- A link that it makes keeps the other fields of your link with the same rel
+  and target, such as `auth:refs` and `hreflang`. A non-empty title of your
+  link wins. All other links stay after the links that the planner makes.
+- It adds a Portolan profile URI to a catalog or collection that declares
+  none. The URI comes from `spec_version`, or from the newest profile that
+  rashid bundles.
+
+The planner reads no storage and no asset file. Each asset stays as you supply
+it. A Zarr store keeps your `file:size` and gets no `file:checksum`.
+
+The planner deletes only keys from `prior_managed_keys`. Each prior key is a
+`.json` file, a `README.md`, or an `AGENTS.md`. A `versions.json` and the
+`href` of an asset in the new plan stay. The planner has no way to tell an item
+from a data file without links, so give only the `managed_keys` of an earlier
+plan.
+
+Keys are POSIX paths from the catalog root. The planner puts `key_prefix` in
+front of each put key and each delete key. Give `prior_managed_keys` without
+the prefix, in the same form as the keys of your documents.
+
+The puts come first. Each put comes after the puts of all objects that it
+links down to, so a reader that starts at the root never finds a link to a
+missing object. The deletes come last.
+
+The same input gives the same operations, byte for byte. The JSON keeps the
+key order of your documents.
+
+The planner refuses keys or directories that differ only by case. A
+case-insensitive store, such as Windows or macOS by default, stores them as
+one file. The planner applies this rule on all hosts, so a plan does not
+change with the host that makes it.
+
+A translated root is a language root only when the root catalog links it with
+a relative `alternate` link of type `application/json`. The rashid validator
+does not follow an absolute `alternate` link, so the planner gives that tree
+the links of an ordinary subdirectory.
+
+The planner checks all input before it makes an operation. A failure raises
+`CatalogWriteError` or one of its subclasses:
+
+- `CatalogWriteError`: rashid bundles no profile for `spec_version`. Or
+  `base_url` lacks a host, or holds a user, a query, or a fragment.
+- `InvalidKeyError`: a key or the prefix is absolute, or it holds `..` or a
+  backslash. A key with a drive such as `C:` fails on any host. Keys or directories differ only by case. A prior key is
+  outside the writer files, or it is an asset.
+- `InvalidDocumentError`: the type of a document differs from its file name.
+  Its links or assets are malformed, or it has no title or description. It has no `README.md` or `AGENTS.md`, or it is outside the
+  tree. A collection holds another collection (PORTO-CORE-004,
+  PORTO-CORE-018).
+- `MissingOwnerError`: a `README.md` or `AGENTS.md` has no catalog or
+  collection in its folder.
+
 ## Build STAC documents from data
 
 The STAC builders in `portolan_cli.api` make the Items and Collections for
