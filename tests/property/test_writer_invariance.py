@@ -288,8 +288,8 @@ def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, sla
     plan = writer.plan_catalog(documents, documentation, base_url=base + "/" * slash)
     for key, _media_type, body in _parsed(plan):
         if key.endswith(".json") and not key.endswith("default.json"):
-            selfs = [link["href"] for link in body["links"] if link["rel"] == "self"]
-            assert selfs == [f"{base}/{key}"]
+            self_links = [link["href"] for link in body["links"] if link["rel"] == "self"]
+            assert self_links == [f"{base}/{key}"]
     assert plan == writer.plan_catalog(documents, documentation, base_url=base)
 
 
