@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -15,11 +17,13 @@ from obstore.store import LocalStore, MemoryStore
 from rashid_core.api import ValidationOptions, validate
 
 from portolan_core.writer import (
+    DeleteOperation,
     LocalSink,
     ObstoreSink,
     PutOperation,
     WritePlan,
     apply_plan,
+    apply_plan_async,
     plan_catalog,
 )
 from tests.support.core_catalog import (
@@ -227,8 +231,10 @@ def test_obstore_sink_raises_when_a_404_leaves_the_object_in_place(
 
     monkeypatch.setattr(obstore, "delete", bucket_not_found)
 
-    with pytest.raises(FileNotFoundError, match="NoSuchBucket"):
+    message = "delete of 'parks/collection.json' got a 404, but the object stays: NoSuchBucket"
+    with pytest.raises(OSError, match=re.escape(message)) as raised:
         ObstoreSink(store).delete("parks/collection.json")
+    assert type(raised.value) is OSError
     ObstoreSink(store).delete("never/written.json")
 
 
@@ -270,3 +276,114 @@ def test_a_written_style_resolves_and_the_validator_accepts_the_catalog(tmp_path
     written = json.loads((tmp_path / "boundaries" / "styles" / "default.json").read_bytes())
     assert written == style
     assert [(f.rule_id, f.path) for f in report.errors] == []
+
+
+def test_obstore_sink_adds_its_attributes_and_the_media_type_wins() -> None:
+    store = MemoryStore()
+    attributes = {"Cache-Control": "max-age=60", "Content-Type": "text/plain"}
+
+    apply_plan(_plan(), ObstoreSink(store, attributes=attributes))
+
+    assert obstore.get(store, "catalog.json").attributes == {
+        "Cache-Control": "max-age=60",
+        "Content-Type": "application/json",
+    }
+
+
+def test_obstore_sink_gives_a_local_store_no_attributes(tmp_path: Path) -> None:
+    sink = ObstoreSink(LocalStore(tmp_path), attributes={"Cache-Control": "max-age=60"})
+
+    apply_plan(_plan(), sink)
+
+    assert _tree(tmp_path) == golden_files()
+
+
+def test_obstore_sink_async_writes_the_golden_catalog_with_its_attributes() -> None:
+    store = MemoryStore()
+    obstore.put(store, "removed/collection.json", b"{}")  # test setup
+    plan = _plan(prior_managed_keys=["removed/collection.json"])
+
+    asyncio.run(
+        apply_plan_async(plan, ObstoreSink(store, attributes={"Cache-Control": "no-cache"}))
+    )
+
+    listed = sorted(meta["path"] for batch in obstore.list(store) for meta in batch)
+    assert listed == sorted(golden_files())
+    result = obstore.get(store, "catalog.json")
+    assert bytes(result.bytes()) == golden_files()["catalog.json"]
+    assert result.attributes == {"Cache-Control": "no-cache", "Content-Type": "application/json"}
+
+
+def test_a_custom_async_sink_receives_the_operations_in_plan_order() -> None:
+    calls: list[tuple[str, str]] = []
+
+    class RecordingSink:
+        async def put_async(self, key: str, content: bytes, media_type: str) -> None:
+            await asyncio.sleep(0)
+            calls.append(("put", key))
+
+        async def delete_async(self, key: str) -> None:
+            calls.append(("delete", key))
+
+    plan = _plan(prior_managed_keys=["old/collection.json"])
+    asyncio.run(apply_plan_async(plan, RecordingSink()))
+
+    assert calls == [
+        ("delete" if isinstance(op, DeleteOperation) else "put", op.key) for op in plan.operations
+    ]
+    assert calls[-1] == ("delete", "old/collection.json")
+
+
+def test_obstore_sink_async_delete_checks_that_a_404_removed_the_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore()
+    obstore.put(store, "parks/collection.json", b"{}")  # test setup
+
+    async def bucket_not_found(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError("NoSuchBucket")
+
+    monkeypatch.setattr(obstore, "delete_async", bucket_not_found)
+    message = "delete of 'parks/collection.json' got a 404, but the object stays: NoSuchBucket"
+
+    with pytest.raises(OSError, match=re.escape(message)):
+        asyncio.run(ObstoreSink(store).delete_async("parks/collection.json"))
+    asyncio.run(ObstoreSink(store).delete_async("never/written.json"))
+
+
+def test_local_sink_removes_empty_directories_up_to_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    apply_plan(_plan(), LocalSink(root))
+    (root / "environment" / "air-quality" / "thumbnail.png").write_bytes(b"PNG")
+    item = "environment/air-quality/station-north/station-north.json"
+
+    LocalSink(root).delete(item)
+    LocalSink(root).delete("environment/air-quality/collection.json")
+
+    assert not (root / "environment" / "air-quality" / "station-north").exists()
+    assert (root / "environment" / "air-quality" / "thumbnail.png").read_bytes() == b"PNG"
+    for key in sorted(golden_files()):
+        LocalSink(root).delete(key)
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == [
+        "environment",
+        "environment/air-quality",
+        "environment/air-quality/thumbnail.png",
+    ]
+
+
+def test_obstore_sink_removes_empty_directories_of_a_local_store(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path)
+    plan = _plan()
+    apply_plan(plan, ObstoreSink(store))
+    (tmp_path / "boundaries" / "boundaries.parquet").write_bytes(b"PAR1")
+    deletes = WritePlan(operations=tuple(DeleteOperation(key) for key in sorted(golden_files())))
+
+    apply_plan(deletes, ObstoreSink(store))
+    after_sync = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+    apply_plan(plan, ObstoreSink(store))
+    asyncio.run(apply_plan_async(deletes, ObstoreSink(store)))
+
+    expected = ["boundaries", "boundaries/boundaries.parquet"]
+    assert after_sync == expected
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == expected
+    assert tmp_path.is_dir()

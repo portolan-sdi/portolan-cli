@@ -3,8 +3,9 @@
 An application gives :func:`plan_catalog` its STAC documents and the text of
 each ``README.md`` and ``AGENTS.md``. It gets a :class:`WritePlan`: the objects
 to put and to delete, in the order to apply them. The application applies the
-plan with :func:`apply_plan` and a :class:`Sink`, or it loops over
-``plan.operations`` and writes through its own storage layer.
+plan with :func:`apply_plan` and a :class:`Sink`, or with
+:func:`apply_plan_async` and an :class:`AsyncSink` in an event loop. It can
+also loop over ``plan.operations`` and write through its own storage layer.
 
 Supported contract
 ------------------
@@ -12,7 +13,11 @@ The names in ``__all__`` are the supported interface. ``PutOperation``,
 ``DeleteOperation``, and ``WritePlan`` are frozen dataclasses of plain values
 (``str``, ``bytes``, and tuples), so ``dataclasses.asdict`` gives plain data.
 The ``Sink`` protocol has two methods, ``put(key, content, media_type)`` and
-``delete(key)``. Any object with these two methods is a sink.
+``delete(key)``. Any object with these two methods is a sink. The
+``AsyncSink`` protocol has ``put_async`` and ``delete_async`` with the same
+arguments. ``ObstoreSink`` has all four methods. ``LocalSink`` and the
+``LocalStore`` branch of ``ObstoreSink`` remove each directory that a delete
+leaves empty, up to the root.
 
 What the planner does
 ---------------------
@@ -113,6 +118,7 @@ if TYPE_CHECKING:
     from obstore.store import ObjectStore
 
 __all__ = [
+    "AsyncSink",
     "CatalogWriteError",
     "DeleteOperation",
     "InvalidDocumentError",
@@ -124,6 +130,7 @@ __all__ = [
     "Sink",
     "WritePlan",
     "apply_plan",
+    "apply_plan_async",
     "plan_catalog",
 ]
 
@@ -185,6 +192,16 @@ class Sink(Protocol):
         """Write ``content`` at ``key``, replacing any object there."""
 
     def delete(self, key: str) -> None:
+        """Delete the object at ``key``. A missing object is not an error."""
+
+
+class AsyncSink(Protocol):
+    """Storage that :func:`apply_plan_async` writes through."""
+
+    async def put_async(self, key: str, content: bytes, media_type: str) -> None:
+        """Write ``content`` at ``key``, replacing any object there."""
+
+    async def delete_async(self, key: str) -> None:
         """Delete the object at ``key``. A missing object is not an error."""
 
 
@@ -316,12 +333,34 @@ def plan_catalog(
 
 
 def apply_plan(plan: WritePlan, sink: Sink) -> None:
-    """Apply each operation of ``plan`` to ``sink`` in plan order."""
+    """Apply each operation of ``plan`` to ``sink`` in plan order.
+
+    Args:
+        plan: The plan from :func:`plan_catalog`.
+        sink: The storage to write through.
+    """
     for operation in plan.operations:
         if isinstance(operation, PutOperation):
             sink.put(operation.key, operation.content, operation.media_type)
         else:
             sink.delete(operation.key)
+
+
+async def apply_plan_async(plan: WritePlan, sink: AsyncSink) -> None:
+    """Await each operation of ``plan`` on ``sink`` in plan order, one at a time.
+
+    The order is the order of :func:`apply_plan`. So a reader that starts at
+    the root never meets a link to an object that is not written yet.
+
+    Args:
+        plan: The plan from :func:`plan_catalog`.
+        sink: The storage to write through.
+    """
+    for operation in plan.operations:
+        if isinstance(operation, PutOperation):
+            await sink.put_async(operation.key, operation.content, operation.media_type)
+        else:
+            await sink.delete_async(operation.key)
 
 
 class LocalSink:
@@ -369,42 +408,115 @@ class LocalSink:
             raise
 
     def delete(self, key: str) -> None:
-        """Remove the file. A missing file is not an error."""
-        self._path(key).unlink(missing_ok=True)
+        """Remove the file, then each parent directory that is empty, up to the root."""
+        path = self._path(key)
+        path.unlink(missing_ok=True)
+        _remove_empty_parents(path, self.root)
 
 
 class ObstoreSink:
-    """A sink that writes to an obstore store: S3, GCS, Azure, local, or memory."""
+    """A sink that writes to an obstore store: S3, GCS, Azure, local, or memory.
 
-    def __init__(self, store: ObjectStore) -> None:
-        """Write to ``store``. A store prefix applies before the plan's keys."""
+    It has the methods of :class:`Sink` and of :class:`AsyncSink`, so it
+    works with :func:`apply_plan` and with :func:`apply_plan_async`.
+    """
+
+    def __init__(self, store: ObjectStore, attributes: Mapping[str, str] | None = None) -> None:
+        """Write to ``store``. A store prefix applies before the plan's keys.
+
+        Args:
+            store: The obstore store.
+            attributes: Object attributes for each put, such as
+                ``{"Cache-Control": "max-age=60"}``. The media type of the
+                operation sets ``Content-Type``. A ``LocalStore`` gets none.
+        """
         self.store = store
+        self.attributes = dict(attributes or {})
 
     def put(self, key: str, content: bytes, media_type: str) -> None:
-        """Put the object with its Content-Type."""
+        """Put the object with the attributes and its Content-Type."""
         import obstore  # Lazy, so a caller that only plans never loads obstore.
-        from obstore.store import LocalStore
 
-        # LocalStore refuses attributes, and a file has no Content-Type.
-        local = isinstance(self.store, LocalStore)
-        attributes = {} if local else {"Content-Type": media_type}
         # Catalog JSON and Markdown are small, so a single-part put is enough.
-        obstore.put(self.store, key, content, attributes=attributes)
+        obstore.put(self.store, key, content, attributes=self._attributes(media_type))
+
+    async def put_async(self, key: str, content: bytes, media_type: str) -> None:
+        """Put the object with the attributes and its Content-Type, without a block."""
+        import obstore
+
+        await obstore.put_async(self.store, key, content, attributes=self._attributes(media_type))
 
     def delete(self, key: str) -> None:
-        """Delete the object. A missing object is not an error."""
+        """Delete the object. A missing object is not an error.
+
+        Raises:
+            OSError: The store gave a 404, but the object stays.
+        """
         import obstore
 
         try:
             obstore.delete(self.store, key)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             # obstore reports every 404 as FileNotFoundError. A 404 for the
             # bucket can leave the object in place, so check that it is gone.
             try:
                 obstore.head(self.store, key)
             except FileNotFoundError:
-                return
-            raise
+                pass
+            else:
+                raise OSError(_still_there(key, exc)) from exc
+        self._tidy(key)
+
+    async def delete_async(self, key: str) -> None:
+        """Delete the object without a block. A missing object is not an error.
+
+        Raises:
+            OSError: The store gave a 404, but the object stays.
+        """
+        import obstore
+
+        try:
+            await obstore.delete_async(self.store, key)
+        except FileNotFoundError as exc:
+            try:
+                await obstore.head_async(self.store, key)
+            except FileNotFoundError:
+                pass
+            else:
+                raise OSError(_still_there(key, exc)) from exc
+        self._tidy(key)
+
+    def _attributes(self, media_type: str) -> dict[str, str]:
+        from obstore.store import LocalStore
+
+        # LocalStore refuses attributes, and a file has no Content-Type.
+        if isinstance(self.store, LocalStore):
+            return {}
+        return {**self.attributes, "Content-Type": media_type}
+
+    def _tidy(self, key: str) -> None:
+        """Remove the empty directories that a delete leaves in a ``LocalStore``."""
+        from obstore.store import LocalStore
+
+        if isinstance(self.store, LocalStore) and self.store.prefix is not None:
+            root = Path(self.store.prefix)
+            _remove_empty_parents(root / key, root)
+
+
+def _still_there(key: str, error: BaseException) -> str:
+    return f"delete of {key!r} got a 404, but the object stays: {error}"
+
+
+def _remove_empty_parents(path: Path, root: Path) -> None:
+    """Remove each empty directory above ``path``, up to ``root`` and without it."""
+    for parent in path.parents:
+        if parent == root or not parent.is_relative_to(root):
+            return
+        try:
+            parent.rmdir()
+        except OSError:
+            # The directory is not empty, or is missing, or is not a directory.
+            return
 
 
 def _check_key(key: str) -> str:
