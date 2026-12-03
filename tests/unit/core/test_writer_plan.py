@@ -14,6 +14,7 @@ from rashid_core import _href as rashid_href
 from rashid_core.api import newest_profile_version, profile_uri
 
 from portolan_core.writer import (
+    CatalogWriteError,
     DeleteOperation,
     InvalidDocumentError,
     InvalidKeyError,
@@ -545,3 +546,24 @@ class TestManagedKeys:
             "roads/roads/README.md",
             "roads/roads/collection.json",
         ]
+
+
+class TestSpecVersion:
+    def test_a_document_without_a_profile_gets_the_given_version(self) -> None:
+        documents = golden_documents()
+        del documents["environment/catalog.json"]["stac_extensions"]
+
+        plan = plan_catalog(documents, golden_documentation(), spec_version="v0.1.0")
+
+        written = json.loads(_puts(plan)["environment/catalog.json"].content)
+        assert written["stac_extensions"] == [profile_uri("v0.1.0")]
+
+    def test_a_document_that_declares_a_profile_keeps_it(self) -> None:
+        plan = _plan(spec_version="v0.1.0")
+
+        assert _puts(plan)["catalog.json"].content == golden_files()["catalog.json"]
+
+    @pytest.mark.parametrize("version", ["v9.9.9", "0.3.0", ""])
+    def test_a_version_that_rashid_does_not_bundle_is_refused(self, version: str) -> None:
+        with pytest.raises(CatalogWriteError, match=re.escape(repr(version))):
+            _plan(spec_version=version)

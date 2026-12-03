@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from rashid_core.api import bundled_profile_versions, profile_uri
 
 from portolan_core import writer
 from tests.integration.core.test_writer_apply import _tree
@@ -239,3 +240,28 @@ def test_an_unsafe_key_is_always_refused(catalog: Input, key: str, place: str) -
         options["prior_managed_keys"] = [key]
     with pytest.raises(writer.InvalidKeyError):
         writer.plan_catalog(documents, documentation, **options)
+
+
+@given(catalog=catalogs(), version=st.sampled_from(bundled_profile_versions()))
+def test_spec_version_names_the_profile_of_each_document_without_one(
+    catalog: Input, version: str
+) -> None:
+    """core.md, Conformance and Versioning: "Every catalog and collection MUST
+    declare the versioned Portolan schema URI ... in its `stac_extensions`
+    array."
+
+    A document that declares none gets the profile of ``spec_version``. The
+    same input and version give the same plan.
+    """
+    documents, documentation = catalog
+    for key, node in documents.items():
+        if not key.endswith(("catalog.json", "collection.json")):
+            continue
+        del node["stac_extensions"]
+    plan = writer.plan_catalog(documents, documentation, spec_version=version)
+    for key, _media_type, body in _parsed(plan):
+        if key.endswith(("catalog.json", "collection.json")):
+            assert body["stac_extensions"] == [profile_uri(version)]
+    assert plan == writer.plan_catalog(
+        copy.deepcopy(documents), documentation, spec_version=version
+    )

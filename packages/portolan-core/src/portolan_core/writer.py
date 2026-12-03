@@ -31,8 +31,9 @@ What the planner does
   the same target, such as ``auth:refs`` and ``hreflang``. The made ``rel``,
   ``href``, and ``type`` win. A non-empty input ``title`` wins over the
   derived title. An input link to another target gives no fields.
-- It adds the newest Portolan profile URI that rashid bundles to a catalog or
-  collection that declares none.
+- It adds a Portolan profile URI to a catalog or collection that declares
+  none. The URI names ``spec_version``, or else the newest profile that rashid
+  bundles.
 - It writes no ``self`` link. STAC requires a ``self`` link to be absolute,
   and the planner does not know the published URL.
 
@@ -71,7 +72,7 @@ planner applies this rule on every host, so a plan does not depend on where
 it was made.
 
 Every check on the input runs before the planner makes any operation. A
-failure raises a :class:`CatalogWriteError` subclass.
+failure raises :class:`CatalogWriteError` or a subclass.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ from rashid_core.api import (
     STRUCTURAL_RELS,
     CatalogGraph,
     Node,
+    bundled_profile_versions,
     expected_links,
     is_absolute_href,
     newest_profile_version,
@@ -183,6 +185,7 @@ def plan_catalog(
     *,
     prior_managed_keys: Iterable[str] = (),
     key_prefix: str = "",
+    spec_version: str | None = None,
 ) -> WritePlan:
     """Plan the writes that publish a catalog.
 
@@ -198,6 +201,9 @@ def plan_catalog(
             key that the new plan does not put becomes a delete.
         key_prefix: A prefix such as ``catalogs/demo`` for every put and
             delete key.
+        spec_version: The Portolan profile version, such as ``v0.3.0``, for a
+            catalog or collection that declares no profile. ``None`` gives the
+            newest version that rashid bundles.
 
     A translated root counts as a language root only when the root catalog
     links it with a relative ``alternate`` link of type ``application/json``.
@@ -205,6 +211,7 @@ def plan_catalog(
     the containment links of an ordinary subdirectory.
 
     Raises:
+        CatalogWriteError: ``spec_version`` is not a version that rashid bundles.
         InvalidKeyError: A key or the prefix is absolute, holds ``..``, a
             backslash, a hidden directory, or an empty segment. A key starts
             with a drive such as ``C:``, on any host. Two keys or two directories of
@@ -219,9 +226,15 @@ def plan_catalog(
         MissingOwnerError: A documentation file has no owner.
     """
     documentation = documentation or {}
+    version = newest_profile_version() if spec_version is None else spec_version
+    if version not in bundled_profile_versions():
+        raise CatalogWriteError(
+            f"spec_version is not a profile version that rashid bundles: {spec_version!r}"
+            f" (bundled: {', '.join(bundled_profile_versions())})"
+        )
     # One trailing slash is allowed. Any other empty segment is an error.
     prefix = _check_key(key_prefix.removesuffix("/")) if key_prefix else ""
-    copies = {_check_key(key): _copy(key, doc) for key, doc in documents.items()}
+    copies = {_check_key(key): _copy(key, doc, version) for key, doc in documents.items()}
     for key in documentation:
         _check_documentation(_check_key(key), copies)
     if "catalog.json" not in copies:
@@ -419,7 +432,7 @@ def _kind(key: str) -> str:
     return _KINDS.get(PurePosixPath(key).name, "item")
 
 
-def _copy(key: str, document: object) -> dict[str, Any]:
+def _copy(key: str, document: object, version: str) -> dict[str, Any]:
     if not key.endswith(".json"):
         raise InvalidKeyError(f"a STAC document key must end in .json: {key!r}")
     try:
@@ -439,7 +452,7 @@ def _copy(key: str, document: object) -> dict[str, Any]:
         if not isinstance(extensions, list):
             raise InvalidDocumentError(f"{key} needs a list in 'stac_extensions'")
         if not any(isinstance(uri, str) and profile_version(uri) for uri in extensions):
-            extensions.append(profile_uri(newest_profile_version()))
+            extensions.append(profile_uri(version))
     links = doc.setdefault("links", [])
     if not isinstance(links, list) or not all(
         isinstance(link, dict)
