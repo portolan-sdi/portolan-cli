@@ -650,3 +650,86 @@ class TestBaseUrl:
     def test_a_relative_base_or_one_with_a_query_or_fragment_is_refused(self, base: str) -> None:
         with pytest.raises(CatalogWriteError, match=re.escape(repr(base))):
             _plan(base_url=base)
+
+
+STYLE_KEY = "boundaries/styles/default.json"
+STYLE = {"version": 8, "name": "Boundaries", "sources": {}, "layers": []}
+
+
+def _styled() -> dict[str, Any]:
+    documents: dict[str, Any] = golden_documents()
+    documents["boundaries/collection.json"]["assets"]["style"] = {
+        "href": "./styles/default.json",
+        "type": "application/vnd.mapbox.style+json",
+        "roles": ["style", "default"],
+    }
+    documents[STYLE_KEY] = copy.deepcopy(STYLE)
+    return documents
+
+
+class TestStyles:
+    def test_a_style_that_a_collection_asset_names_is_put_before_everything(self) -> None:
+        plan = plan_catalog(_styled(), golden_documentation())
+
+        first = plan.operations[0]
+        assert first == PutOperation(
+            STYLE_KEY,
+            (json.dumps(STYLE, indent=2) + "\n").encode(),
+            "application/vnd.mapbox.style+json",
+        )
+        assert STYLE_KEY in plan.managed_keys
+
+    def test_a_style_stays_out_of_the_structural_links(self) -> None:
+        plan = plan_catalog(_styled(), golden_documentation())
+
+        links = _links_of(plan, "boundaries/collection.json")
+        assert [link["href"] for link in links if "styles" in link["href"]] == []
+        assert json.loads(_puts(plan)[STYLE_KEY].content) == STYLE
+
+    def test_a_json_key_that_no_style_asset_names_is_still_a_stac_item(self) -> None:
+        documents = _styled()
+        documents["boundaries/styles/other.json"] = copy.deepcopy(STYLE)
+
+        with pytest.raises(InvalidDocumentError, match=r"boundaries/styles/other.json"):
+            plan_catalog(documents, golden_documentation())
+
+    def test_a_style_asset_of_an_item_does_not_make_a_style(self) -> None:
+        documents = golden_documents()
+        item = documents[f"{SOUTH}/Estación Sur.json"]
+        item["assets"]["style"] = {"href": "./style.json", "roles": ["style"]}
+        documents[f"{SOUTH}/style.json"] = copy.deepcopy(STYLE)
+
+        with pytest.raises(InvalidDocumentError, match=r"style.json"):
+            plan_catalog(documents, golden_documentation())
+
+    @pytest.mark.parametrize("style", [[1, 2], "text", None, {"bad": float("nan")}])
+    def test_a_style_that_is_not_a_json_object_is_refused(self, style: object) -> None:
+        documents = _styled()
+        documents[STYLE_KEY] = style
+
+        with pytest.raises(InvalidDocumentError, match=re.escape(STYLE_KEY)):
+            plan_catalog(documents, golden_documentation())
+
+    def test_a_prior_style_that_the_new_documents_hold_is_a_put(self) -> None:
+        plan = plan_catalog(_styled(), golden_documentation(), prior_managed_keys=[STYLE_KEY])
+
+        assert STYLE_KEY in _puts(plan)
+        assert _deletes(plan) == []
+
+    def test_a_prior_style_that_no_asset_names_is_deleted(self) -> None:
+        assert _deletes(_plan(prior_managed_keys=[STYLE_KEY])) == [STYLE_KEY]
+
+    def test_a_prior_style_that_an_asset_names_without_its_content_is_refused(self) -> None:
+        documents = _styled()
+        del documents[STYLE_KEY]
+
+        with pytest.raises(InvalidKeyError, match=re.escape(repr(STYLE_KEY))):
+            plan_catalog(documents, golden_documentation(), prior_managed_keys=[STYLE_KEY])
+
+
+def test_a_style_asset_without_an_href_is_refused_as_a_bad_asset() -> None:
+    documents = _styled()
+    del documents["boundaries/collection.json"]["assets"]["style"]["href"]
+
+    with pytest.raises(InvalidDocumentError, match=r"boundaries/collection.json"):
+        plan_catalog(documents, golden_documentation())

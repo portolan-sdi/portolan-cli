@@ -42,7 +42,11 @@ What the planner does
 What the planner never does
 ---------------------------
 - It never reads storage and never reads asset bytes. It writes only catalog
-  JSON and the documentation files. An asset passes through unchanged, so a
+  JSON and the documentation files, with one narrow exception. A style file
+  that the caller gives in ``documents`` is written too. That is a ``.json``
+  key that an asset with the role ``style`` of a collection in ``documents``
+  names. It gets the media type ``application/vnd.mapbox.style+json``
+  (formats.md) and stays out of the structural links. An asset passes through unchanged, so a
   directory asset such as a Zarr store keeps the ``file:size`` the caller gave
   and gets no ``file:checksum``.
 - It deletes only keys from ``prior_managed_keys``. Each prior key that is not
@@ -127,6 +131,7 @@ __all__ = [
 _DOCUMENTATION = {"AGENTS.md": "agents", "README.md": "describedby"}
 _MARKDOWN = "text/markdown"
 _KINDS = {"catalog.json": "catalog", "collection.json": "collection"}
+_STYLE = "application/vnd.mapbox.style+json"
 
 
 class CatalogWriteError(ValueError):
@@ -198,7 +203,8 @@ def plan_catalog(
         documents: STAC catalogs, collections, and items, keyed by
             root-relative path (``catalog.json``,
             ``boundaries/collection.json``, ``boundaries/item-1/item-1.json``).
-            The planner copies them and does not change them.
+            The planner copies them and does not change them. A ``.json`` key
+            that a ``style`` asset of a collection names holds a MapLibre style.
         documentation: Markdown text keyed by the path of a ``README.md`` or
             ``AGENTS.md``. Each file belongs to the catalog or collection in
             its directory. Every catalog and collection needs both.
@@ -233,7 +239,8 @@ def plan_catalog(
             description, lacks its README.md or AGENTS.md, or is not inside
             the tree. A collection holds another collection: core.md, "Nested
             Catalogs, Flat Collections", says "A collection MUST NOT contain a
-            child collection" (PORTO-CORE-004, PORTO-CORE-018).
+            child collection" (PORTO-CORE-004, PORTO-CORE-018). A style is not
+            a JSON object.
         MissingOwnerError: A documentation file has no owner.
     """
     documentation = documentation or {}
@@ -246,17 +253,26 @@ def plan_catalog(
     base = _check_base(base_url) if base_url is not None else None
     # One trailing slash is allowed. Any other empty segment is an error.
     prefix = _check_key(key_prefix.removesuffix("/")) if key_prefix else ""
-    copies = {_check_key(key): _copy(key, doc, version) for key, doc in documents.items()}
+    style_keys = _style_keys(documents)
+    styles = {_check_key(k): _json_copy(k, doc) for k, doc in documents.items() if k in style_keys}
+    for key, style in styles.items():
+        if not isinstance(style, dict):
+            raise InvalidDocumentError(f"{key} must be a style, which is a JSON object")
+    copies = {
+        _check_key(key): _copy(key, doc, version)
+        for key, doc in documents.items()
+        if key not in style_keys
+    }
     for key in documentation:
         _check_documentation(_check_key(key), copies)
     if "catalog.json" not in copies:
         raise InvalidDocumentError("the tree has no root catalog.json")
     assets = {path.casefold() for key, doc in copies.items() for path in _asset_paths(key, doc)}
-    written = copies.keys() | documentation.keys()
+    written = copies.keys() | styles.keys() | documentation.keys()
     # A prior key that the plan puts again is no delete, so only its form is checked.
     prior = {_check_key(k) if k in written else _check_prior(k, assets) for k in prior_managed_keys}
     deleted = prior - written
-    _check_case(copies.keys() | documentation.keys() | deleted)
+    _check_case(written | deleted)
 
     dropped = {key: _strip(key, doc, drop_self=base is not None) for key, doc in copies.items()}
     try:
@@ -283,13 +299,17 @@ def plan_catalog(
         doc["links"] = [*links[key], *doc["links"]]
         text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
         content[key] = (text.encode(), _media_type(key))
+    for key, style in styles.items():
+        content[key] = ((json.dumps(style, indent=2, ensure_ascii=False) + "\n").encode(), _STYLE)
     for key, text in documentation.items():
         content[key] = (text.encode(), _MARKDOWN)
 
     def full(key: str) -> str:
         return f"{prefix}/{key}" if prefix else key
 
-    puts = [PutOperation(full(k), *content[k]) for k in sorted(content, key=_order)]
+    # A style links to no catalog object, so every style comes first.
+    order = sorted(content, key=lambda k: (k not in styles, _order(k)))
+    puts = [PutOperation(full(k), *content[k]) for k in order]
     deletes = [DeleteOperation(full(k)) for k in sorted(deleted, key=_order)]
     return WritePlan(operations=(*puts, *deletes), managed_keys=tuple(sorted(content)))
 
@@ -446,13 +466,38 @@ def _kind(key: str) -> str:
     return _KINDS.get(PurePosixPath(key).name, "item")
 
 
+def _style_keys(documents: Mapping[str, object]) -> set[str]:
+    """The ``.json`` keys of ``documents`` that a ``style`` asset of a collection names."""
+    named: set[str] = set()
+    for key, doc in documents.items():
+        assets = doc.get("assets") if isinstance(doc, dict) else None
+        if PurePosixPath(key).name != "collection.json" or not isinstance(assets, dict):
+            continue
+        for asset in assets.values():
+            roles = asset.get("roles") if isinstance(asset, dict) else None
+            href = asset.get("href") if isinstance(asset, dict) else None
+            if isinstance(roles, list) and "style" in roles and isinstance(href, str):
+                path = resolve_local_href(PurePosixPath(key), href)
+                if path is not None:
+                    named.add(path.as_posix())
+    return {
+        key
+        for key in named & documents.keys()
+        if key.endswith(".json") and PurePosixPath(key).name not in _KINDS
+    }
+
+
+def _json_copy(key: str, document: object) -> Any:
+    try:
+        return json.loads(json.dumps(document, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise InvalidDocumentError(f"{key} is not valid JSON: {exc}") from exc
+
+
 def _copy(key: str, document: object, version: str) -> dict[str, Any]:
     if not key.endswith(".json"):
         raise InvalidKeyError(f"a STAC document key must end in .json: {key!r}")
-    try:
-        doc: Any = json.loads(json.dumps(document, allow_nan=False))
-    except (TypeError, ValueError) as exc:
-        raise InvalidDocumentError(f"{key} is not valid JSON: {exc}") from exc
+    doc = _json_copy(key, document)
     kind = _kind(key)
     expected = {"catalog": "Catalog", "collection": "Collection", "item": "Feature"}[kind]
     if not isinstance(doc, dict) or doc.get("type") != expected or "stac_version" not in doc:

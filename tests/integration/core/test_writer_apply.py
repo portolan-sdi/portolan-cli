@@ -251,3 +251,22 @@ def test_the_validator_accepts_the_written_catalog(tmp_path: Path) -> None:
     assert sorted(f["rule_id"] for f in report["findings"]) == sorted(
         f.rule_id for f in in_process.findings
     )
+
+
+def test_a_written_style_resolves_and_the_validator_accepts_the_catalog(tmp_path: Path) -> None:
+    documents = golden_documents()
+    documents["boundaries/collection.json"]["assets"]["style"] = {
+        "href": "./styles/default.json",
+        "type": "application/vnd.mapbox.style+json",
+        "roles": ["style", "default"],
+        "title": "Default style",
+    }
+    style = {"version": 8, "name": "Boundaries", "sources": {}, "layers": []}
+    documents["boundaries/styles/default.json"] = style
+
+    apply_plan(plan_catalog(documents, golden_documentation()), LocalSink(tmp_path))
+
+    report = validate(tmp_path, options=ValidationOptions(data=False))
+    written = json.loads((tmp_path / "boundaries" / "styles" / "default.json").read_bytes())
+    assert written == style
+    assert [(f.rule_id, f.path) for f in report.errors] == []
