@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from rashid_core import _href as rashid_href
@@ -834,7 +835,7 @@ class TestAbsoluteAssetHrefs:
     def test_an_item_asset_named_by_an_encoded_absolute_href_is_protected(self) -> None:
         documents = golden_documents()
         key = f"{SOUTH}/a b@c.json"
-        href = f"{BASE}/{rashid_href.quote(key, safe='/@')}"
+        href = f"{BASE}/{quote(key, safe='/@')}"
         documents[f"{SOUTH}/Estación Sur.json"]["assets"]["extra"] = {"href": href}
 
         with pytest.raises(InvalidKeyError, match=re.escape(repr(key))):
