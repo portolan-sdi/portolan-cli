@@ -189,7 +189,7 @@ def test_rendered_objects_resolve_through_reexports(tmp_path: Path) -> None:
 
 def test_real_reference_page_resolves_every_object() -> None:
     rendered = rendered_objects(REPO_ROOT)
-    assert sum(len(names) for names in rendered.values()) == 98
+    assert sum(len(names) for names in rendered.values()) == 100
     assert "Catalog" in rendered["portolan_cli/catalog.py"]
 
 

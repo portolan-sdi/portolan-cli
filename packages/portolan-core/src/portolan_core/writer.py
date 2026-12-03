@@ -100,8 +100,9 @@ class DeleteOperation:
 class WritePlan:
     """The operations that write a catalog, in the order to apply them.
 
-    ``managed_keys`` holds the sorted root-relative keys of the puts, without
-    ``key_prefix``. Store it, and pass it as ``prior_managed_keys`` to the next plan.
+    Attributes:
+        operations: The puts, then the deletes, in the order to apply them.
+        managed_keys: The sorted root-relative put keys. Pass them as ``prior_managed_keys`` to the next plan.
     """
 
     operations: tuple[PutOperation | DeleteOperation, ...]
@@ -218,8 +219,8 @@ def plan_catalog(
 
     # A style links to no catalog object, so every style comes first.
     order = sorted(content, key=lambda k: (k not in styles, _order(k)))
-    puts = [PutOperation(full(k), *content[k]) for k in order]
-    deletes = [DeleteOperation(full(k)) for k in sorted(deleted, key=_order)]
+    puts = [PutOperation(_full(k), *content[k]) for k in order]
+    deletes = [DeleteOperation(_full(k)) for k in sorted(deleted, key=_order)]
     return WritePlan(operations=(*puts, *deletes), managed_keys=tuple(sorted(content)))
 
 
@@ -239,9 +240,6 @@ def apply_plan(plan: WritePlan, sink: Sink) -> None:
 
 async def apply_plan_async(plan: WritePlan, sink: AsyncSink) -> None:
     """Await each operation of ``plan`` on ``sink`` in plan order, one at a time.
-
-    The order is the order of :func:`apply_plan`. So a reader that starts at
-    the root never meets a link to an object that is not written yet.
 
     Args:
         plan: The plan from :func:`plan_catalog`.
@@ -316,20 +314,14 @@ class LocalSink:
 
 
 class ObstoreSink:
-    """A sink that writes to an obstore store: S3, GCS, Azure, local, or memory.
-
-    It has the methods of :class:`Sink` and of :class:`AsyncSink`, so it
-    works with :func:`apply_plan` and with :func:`apply_plan_async`.
-    """
+    """A :class:`Sink` and :class:`AsyncSink` over an obstore store: S3, GCS, Azure, local, or memory."""
 
     def __init__(self, store: ObjectStore, attributes: Mapping[str, str] | None = None) -> None:
         """Write to ``store``. A store prefix applies before the plan's keys.
 
         Args:
             store: The obstore store.
-            attributes: Object attributes for each put, such as
-                ``{"Cache-Control": "max-age=60"}``. The media type of the
-                operation sets ``Content-Type``. A ``LocalStore`` gets none.
+            attributes: Object attributes for each put, such as ``{"Cache-Control": "max-age=60"}``. A ``LocalStore`` gets none.
         """
         self.store = store
         self.attributes = dict(attributes or {})
@@ -423,8 +415,7 @@ def _replace(dir_fd: int | None, path: str, content: bytes) -> None:
     except FileNotFoundError:
         old = None
     keep = old is not None and stat.S_ISREG(old.st_mode)
-    # The temporary file opens with the mode of the file it replaces, so
-    # its content is never readable by more accounts than the final file.
+    # Security: the temp file takes the old file's mode, so no wider account can read it.
     # A new file gets 0o666 minus the umask, as open() gives.
     mode = stat.S_IMODE(old.st_mode) if old is not None and keep else 0o666
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)

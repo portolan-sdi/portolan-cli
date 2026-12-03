@@ -32,21 +32,9 @@ def carry_link_fields(
     *,
     resolve: Callable[[str], Hashable | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return each made link with the other fields of its matching input link.
+    """Return each made link with the other fields of the input link with its rel and target.
 
-    An input link matches a made link when both have the same rel and their
-    hrefs resolve to the same target. A stale target gives no fields. The made
-    ``rel``, ``href``, and ``type`` win. A non-empty input ``title`` wins. An
-    empty or non-string input title is dropped.
-
-    Args:
-        document: The root-relative POSIX path of the object that holds the links.
-        made: The links that the writer or the links fixer makes.
-        existing: The input links. A link that is not a dict with a string rel
-            and href is skipped.
-        resolve: Gives the target of an href, or None for no target. The
-            default resolves a relative href against ``document`` and gives
-            None for an absolute href.
+    ``resolve`` gives an href's target, by default a relative href against ``document``.
     """
     from rashid_core.api import resolve_local_href
 

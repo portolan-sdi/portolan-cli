@@ -313,13 +313,9 @@ def test_an_unsafe_key_is_always_refused(catalog: Input, key: str, place: str) -
 def test_spec_version_names_the_profile_of_each_document_without_one(
     catalog: Input, version: str
 ) -> None:
-    """core.md, Conformance and Versioning: "Every catalog and collection MUST
-    declare the versioned Portolan schema URI ... in its `stac_extensions`
-    array."
+    """A document without a profile gets the one of ``spec_version`` (core.md, Conformance and Versioning).
 
-    A document that declares none gets the profile of ``spec_version``. The
-    same input and version give the same plan.
-    """
+    The same input and version give the same plan."""
     documents, documentation = catalog
     for node in documents.values():
         node.pop("stac_extensions", None)
@@ -334,13 +330,9 @@ def test_spec_version_names_the_profile_of_each_document_without_one(
 
 @given(catalog=catalogs(), slash=st.booleans())
 def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, slash: bool) -> None:
-    """core.md, Links: "STAC requires that a `self` link be absolute."
+    """Each document gets one absolute ``self`` link: the base and its percent-encoded key (core.md, Links).
 
-    Each document gets exactly one ``self`` link. Its href is the base and
-    the root-relative key of the document, with each character outside pchar
-    percent-encoded. A trailing slash on the base
-    changes nothing.
-    """
+    A trailing slash on the base changes nothing."""
     documents, documentation = catalog
     base = "https://data.example.org/c"
     plan = writer.plan_catalog(documents, documentation, base_url=base + "/" * slash)
@@ -353,12 +345,9 @@ def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, sla
 
 @given(catalog=catalogs())
 def test_each_style_is_put_first_with_the_style_media_type(catalog: Input) -> None:
-    """formats.md, PMTiles: "the style is a MapLibre GL style file ... in a
-    `styles/` subdirectory, with media type `application/vnd.mapbox.style+json`".
+    """Each style goes first, with the MapLibre style media type and its input value (formats.md, PMTiles).
 
-    A style links to no catalog object, so the planner puts each style before
-    every catalog object. Its JSON value is the input value.
-    """
+    A style links to no catalog object."""
     documents, documentation = catalog
     parsed = _parsed(writer.plan_catalog(documents, documentation))
     styles = [key for key in documents if key.endswith("default.json")]
