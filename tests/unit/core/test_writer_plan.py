@@ -813,7 +813,12 @@ class TestAbsoluteAssetHrefs:
             )
 
     @pytest.mark.parametrize(
-        "href", [f"{BASE}/{STYLE_KEY}", f"HTTPS://EXAMPLE.org/demo/{STYLE_KEY}?v=2#x"]
+        "href",
+        [
+            f"{BASE}/{STYLE_KEY}",
+            f"HTTPS://EXAMPLE.org/demo/{STYLE_KEY}?v=2#x",
+            f"https://example.org:443/demo/{STYLE_KEY}",
+        ],
     )
     def test_a_style_named_by_an_absolute_href_with_content_is_a_put(self, href: str) -> None:
         plan = plan_catalog(
@@ -844,6 +849,8 @@ class TestAbsoluteAssetHrefs:
             (f"https://example.org/other/{STYLE_KEY}", BASE),
             (f"https://example.org/demo-2/{STYLE_KEY}", BASE),
             (f"https://cdn.example.org/demo/{STYLE_KEY}", BASE),
+            (f"https://example.org:8443/demo/{STYLE_KEY}", BASE),
+            (f"http://example.org/demo/{STYLE_KEY}", BASE),
             (f"{BASE}/../{STYLE_KEY}", BASE),
         ],
     )

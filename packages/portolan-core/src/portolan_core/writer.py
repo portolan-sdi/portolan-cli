@@ -613,17 +613,20 @@ def _asset_key(key: str, href: str, base: str | None) -> PurePosixPath | None:
     if base is not None and is_absolute_href(href):
         try:
             parts, root = urlsplit(href), urlsplit(base)
+            same = _origin(parts) == _origin(root)
         except ValueError:
             return None
-        same = (parts.scheme.lower(), parts.netloc.lower()) == (
-            root.scheme.lower(),
-            root.netloc.lower(),
-        )
         if not same or not parts.path.startswith(root.path + "/"):
             return None
         # The self link encodes each name, so the path decodes from the root.
         return resolve_local_href("catalog.json", parts.path[len(root.path) + 1 :])
     return resolve_local_href(PurePosixPath(key), href)
+
+
+def _origin(parts: SplitResult) -> tuple[str, str | None, int | None]:
+    """The scheme, host, and port of a URL, with the default port of http and https filled in."""
+    scheme = parts.scheme.lower()
+    return scheme, parts.hostname, parts.port or {"http": 80, "https": 443}.get(scheme)
 
 
 def _kind(key: str) -> str:
