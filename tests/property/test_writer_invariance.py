@@ -15,12 +15,13 @@ import json
 import random
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import quote
 
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from rashid_core.api import bundled_profile_versions, profile_uri
+from rashid_core.api import bundled_profile_versions, profile_uri, resolve_local_href
 
 from portolan_core import writer
 from tests.integration.core.test_writer_apply import _tree
@@ -37,16 +38,29 @@ TITLE = st.text(
     max_size=12,
 ).filter(str.strip)
 
+# RFC 3986 pchar, a space, and non-ASCII letters whose casefold is the same letter.
+PCHAR = "abcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@"
+NAME = (
+    st.text(alphabet=PCHAR + " éñü", min_size=1, max_size=8)
+    .map(lambda s: "c" + s)
+    .filter(lambda name: name[1] != ":")
+)
+# What quote must keep literal in a path, besides the unreserved characters.
+SUB_DELIMS = "/!$&'()*+,;=:@"
+AUTH_REFS = st.lists(st.sampled_from(["s3", "oidc", "key"]), min_size=1, max_size=2, unique=True)
+
 OTHER_LINKS = st.builds(
-    lambda rel, slug, title: {
+    lambda rel, slug, title, refs: {
         "rel": rel,
         "href": f"https://example.org/{slug}",
         "type": "text/html",
         "title": title,
+        **({"auth:refs": refs} if refs else {}),
     },
     st.sampled_from(["via", "license", "related"]),
     SLUG,
     TITLE,
+    st.one_of(st.none(), AUTH_REFS),
 )
 
 # Rashid reads an item by its type, so an item id may be a container file stem.
@@ -109,17 +123,17 @@ ITEM_NAMED_CATALOG: Input = (
 def catalogs(draw: st.DrawFn) -> Input:
     """A root catalog, an optional theme catalog, and 1 to 3 collections of 0 to 3 items."""
     documents: Documents = {"catalog.json": _container("Catalog", "root", draw(TITLE))}
-    theme = draw(st.one_of(st.none(), SLUG))
+    theme = draw(st.one_of(st.none(), NAME))
     if theme is not None:
         documents[f"{theme}/catalog.json"] = _container("Catalog", theme, draw(TITLE))
-    for name in draw(st.lists(SLUG, min_size=1, max_size=3, unique=True)):
+    for name in draw(st.lists(NAME, min_size=1, max_size=3, unique=True)):
         if name == theme:
             continue
         directory = f"{theme}/{name}" if theme and draw(st.booleans()) else name
         documents[f"{directory}/collection.json"] = _container("Collection", directory, draw(TITLE))
         if draw(st.booleans()):
             # formats.md: a collection names its MapLibre style with a style asset.
-            documents[f"{directory}/collection.json"]["assets"]["style"] = STYLE_ASSET
+            documents[f"{directory}/collection.json"]["assets"]["style"] = dict(STYLE_ASSET)
             documents[f"{directory}/styles/default.json"] = {"version": 8, "layers": []}
         for item_id in draw(st.lists(ITEM_ID, max_size=3, unique=True)):
             title = draw(st.one_of(st.none(), TITLE))
@@ -129,6 +143,11 @@ def catalogs(draw: st.DrawFn) -> Input:
         if key.endswith("default.json"):
             continue
         node["links"] = draw(st.lists(OTHER_LINKS, max_size=3))
+        if key != "catalog.json" and draw(st.booleans()):
+            # A made link keeps the extra fields of an input link to the same target.
+            depth = key.count("/") - (node["type"] == "Feature")
+            extra = {"title": draw(TITLE), "auth:refs": draw(AUTH_REFS)}
+            node["links"].append({"rel": "root", "href": "../" * depth + "catalog.json", **extra})
     documentation = {
         f"{key.rsplit('/', 1)[0] + '/' if '/' in key else ''}{name}": f"# {name}\n"
         for key, node in documents.items()
@@ -136,6 +155,34 @@ def catalogs(draw: st.DrawFn) -> Input:
         for name in ("README.md", "AGENTS.md")
     }
     return documents, documentation
+
+
+BASE = "https://data.example.org/pub"
+
+
+class Publication(NamedTuple):
+    """A catalog with the key prefix and the base URL that publish it."""
+
+    documents: Documents
+    documentation: dict[str, str]
+    key_prefix: str
+    base_url: str | None
+
+
+@st.composite
+def publications(draw: st.DrawFn) -> Publication:
+    """A catalog, an optional key prefix, and an optional base URL with absolute asset hrefs."""
+    documents, documentation = draw(catalogs())
+    tops = sorted({key.split("/")[0] for key in documents if "/" in key})
+    # A prefix can have the name of a collection directory.
+    prefix = draw(st.sampled_from(["", "pub/demo", *tops]))
+    base = draw(st.sampled_from([None, BASE]))
+    for key, node in documents.items():
+        for asset in node.get("assets", {}).values():
+            target = resolve_local_href(key, asset["href"])
+            if base is not None and target is not None and draw(st.booleans()):
+                asset["href"] = f"{base}/{quote(target.as_posix(), safe=SUB_DELIMS)}"
+    return Publication(documents, documentation, prefix, base)
 
 
 def _shuffled(value: Any, rng: random.Random) -> Any:
@@ -293,7 +340,8 @@ def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, sla
     """core.md, Links: "STAC requires that a `self` link be absolute."
 
     Each document gets exactly one ``self`` link. Its href is the base and
-    the root-relative key of the document. A trailing slash on the base
+    the root-relative key of the document, with each character outside pchar
+    percent-encoded. A trailing slash on the base
     changes nothing.
     """
     documents, documentation = catalog
@@ -302,7 +350,7 @@ def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, sla
     for key, _media_type, body in _parsed(plan):
         if key.endswith(".json") and not key.endswith("default.json"):
             self_links = [link["href"] for link in body["links"] if link["rel"] == "self"]
-            assert self_links == [f"{base}/{key}"]
+            assert self_links == [f"{base}/{quote(key, safe=SUB_DELIMS)}"]
     assert plan == writer.plan_catalog(documents, documentation, base_url=base)
 
 
