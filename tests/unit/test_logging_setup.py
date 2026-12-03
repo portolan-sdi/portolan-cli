@@ -11,6 +11,7 @@ import subprocess
 import sys
 import warnings
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -262,7 +263,8 @@ class TestCredentialsStayOutOfTheLog:
         assert "basemaps.cartocdn.com/light_all/8/135/95.png" in err
         assert self.SECRET not in err
         record = json.loads(file_text)
-        assert re.search(r"basemaps\.cartocdn\.com/", record["msg"])
+        url = urlsplit(re.search(r"https?://\S+", record["msg"]).group())
+        assert url.hostname == "a.basemaps.cartocdn.com"
         assert "OSError" in record["exc"]
         assert self.SECRET not in file_text
 
