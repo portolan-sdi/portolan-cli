@@ -58,7 +58,8 @@ def carry_link_fields(
 
     An input link matches a made link when both have the same rel and their
     hrefs resolve to the same file. A stale target gives no fields. The made
-    ``rel``, ``href``, and ``type`` win. A non-empty input ``title`` wins.
+    ``rel``, ``href``, and ``type`` win. A non-empty input ``title`` wins. An
+    empty or non-string input title is dropped.
 
     Args:
         document: The root-relative POSIX path of the object that holds the links.
@@ -81,8 +82,13 @@ def carry_link_fields(
         target = resolve_local_href(document, link["href"])
         old = index.get((link["rel"], target), {}) if target is not None else {}
         title = old.get("title")
-        kept = {"title": title} if isinstance(title, str) and title.strip() else {}
-        merged.append({**old, **link, **kept})
+        if isinstance(title, str) and title.strip():
+            merged.append({**old, **link, "title": title})
+        else:
+            fields = {**old, **link}
+            if "title" not in link:
+                fields.pop("title", None)
+            merged.append(fields)
     return merged
 
 

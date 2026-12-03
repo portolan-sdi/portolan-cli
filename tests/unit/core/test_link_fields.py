@@ -100,3 +100,12 @@ def test_the_first_matching_input_link_wins_and_malformed_links_are_skipped() ->
     merged = carry_link_fields(DOC, [_made("child", "./a/catalog.json")], existing)
 
     assert merged[0]["x"] == 1
+
+
+@pytest.mark.parametrize("title", [None, "", " ", 3])
+def test_an_empty_or_non_string_input_title_is_dropped(title: object) -> None:
+    existing = [{"rel": "root", "href": "../catalog.json", "title": title, "x": 1}]
+
+    merged = carry_link_fields(DOC, [_made("root", "../catalog.json")], existing)
+
+    assert merged == [{**_made("root", "../catalog.json"), "x": 1}]
