@@ -313,6 +313,21 @@ class TestValidateRemoteUrl:
         with pytest.raises(InputValidationError, match="missing host/bucket"):
             validate_remote_url("gs://")
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://alice:secret@[bad/x",
+            "https://alice:secret@h.example/../x",
+            "https://alice:secret@h.example/a\x00b",
+            "https://h.example/../x?token=secret",
+        ],
+    )
+    def test_an_error_shows_no_credential_of_the_url(self, url: str) -> None:
+        with pytest.raises(InputValidationError) as raised:
+            validate_remote_url(url)
+
+        assert "secret" not in str(raised.value)
+
     def test_handles_urlparse_value_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test handling of ValueError from urlparse (rare edge case)."""
         from urllib import parse as urllib_parse

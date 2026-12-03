@@ -29,6 +29,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 
+from portolan_cli.utils import redact_credentials
+
 # ASCII control characters sit below the space character.
 _FIRST_PRINTABLE = 0x20
 
@@ -262,11 +264,13 @@ def validate_remote_url(url: str) -> str:
     """
     if not url:
         raise InputValidationError("Remote URL cannot be empty")
+    # An error message shows the URL without its user, password, or credential parameters.
+    shown = redact_credentials(url)
 
     try:
         parsed = urlparse(url)
     except ValueError as e:
-        raise InputValidationError(f"Malformed URL: {url}") from e
+        raise InputValidationError(f"Malformed URL: {shown}") from e
 
     # Validate scheme
     allowed_schemes = {"s3", "gs", "az", "http", "https"}
@@ -279,18 +283,18 @@ def validate_remote_url(url: str) -> str:
     # Validate that host/bucket/container is present
     if not parsed.netloc:
         raise InputValidationError(
-            f"URL missing host/bucket/container: {url}. "
+            f"URL missing host/bucket/container: {shown}. "
             "URLs must include a destination (e.g., s3://bucket/path, https://host/path)"
         )
 
     # Reject path traversals in URL path
     if ".." in parsed.path:
-        raise InputValidationError(f"Path traversal in URL not allowed: {url}")
+        raise InputValidationError(f"Path traversal in URL not allowed: {shown}")
 
     # Reject control characters in any URL component
     for component in [parsed.netloc, parsed.path, parsed.query, parsed.fragment]:
         if component and any(ord(c) < _FIRST_PRINTABLE for c in component):
-            raise InputValidationError(f"Control characters not allowed in URL: {url}")
+            raise InputValidationError(f"Control characters not allowed in URL: {shown}")
 
     return url
 
