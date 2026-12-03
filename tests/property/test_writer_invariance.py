@@ -265,3 +265,21 @@ def test_spec_version_names_the_profile_of_each_document_without_one(
     assert plan == writer.plan_catalog(
         copy.deepcopy(documents), documentation, spec_version=version
     )
+
+
+@given(catalog=catalogs(), slash=st.booleans())
+def test_base_url_gives_each_document_one_absolute_self_link(catalog: Input, slash: bool) -> None:
+    """core.md, Links: "STAC requires that a `self` link be absolute."
+
+    Each document gets exactly one ``self`` link. Its href is the base and
+    the root-relative key of the document. A trailing slash on the base
+    changes nothing.
+    """
+    documents, documentation = catalog
+    base = "https://data.example.org/c"
+    plan = writer.plan_catalog(documents, documentation, base_url=base + "/" * slash)
+    for key, _media_type, body in _parsed(plan):
+        if key.endswith(".json"):
+            selfs = [link["href"] for link in body["links"] if link["rel"] == "self"]
+            assert selfs == [f"{base}/{key}"]
+    assert plan == writer.plan_catalog(documents, documentation, base_url=base)

@@ -581,3 +581,72 @@ def test_managed_keys_pass_back_when_an_asset_names_a_put_key() -> None:
     second = plan_catalog(documents, golden_documentation(), prior_managed_keys=first.managed_keys)
 
     assert second == first
+
+
+BASE = "https://data.example.org/catalogs/demo"
+
+
+class TestBaseUrl:
+    def test_each_document_gets_an_absolute_self_link_first(self) -> None:
+        plan = _plan(base_url=BASE)
+
+        assert _links_of(plan, "catalog.json")[0] == {
+            "rel": "self",
+            "href": f"{BASE}/catalog.json",
+            "type": "application/json",
+        }
+        assert _links_of(plan, f"{SOUTH}/Estación Sur.json")[0] == {
+            "rel": "self",
+            "href": f"{BASE}/environment/air-quality/Estaci%C3%B3n%20Sur/Estaci%C3%B3n%20Sur.json",
+            "type": "application/geo+json",
+        }
+
+    def test_one_trailing_slash_of_the_base_is_dropped(self) -> None:
+        assert _plan(base_url=f"{BASE}/") == _plan(base_url=BASE)
+
+    def test_the_self_link_ignores_the_key_prefix(self) -> None:
+        plan = _plan(base_url=BASE, key_prefix="other/prefix")
+
+        content = _puts(plan)["other/prefix/boundaries/collection.json"].content
+        assert json.loads(content)["links"][0]["href"] == f"{BASE}/boundaries/collection.json"
+
+    @pytest.mark.parametrize(
+        "href", ["./catalog.json", "https://old.example.org/catalog.json", "catalog.json"]
+    )
+    def test_an_input_self_link_is_replaced(self, href: str) -> None:
+        documents = golden_documents()
+        documents["catalog.json"]["links"].append({"rel": "self", "href": href, "x": 1})
+
+        links = _links_of(
+            plan_catalog(documents, golden_documentation(), base_url=BASE), "catalog.json"
+        )
+
+        assert [link for link in links if link["rel"] == "self"] == [
+            {"rel": "self", "href": f"{BASE}/catalog.json", "type": "application/json"}
+        ]
+
+    def test_without_a_base_an_input_self_link_passes_through(self) -> None:
+        documents = golden_documents()
+        own = {"rel": "self", "href": "./catalog.json", "type": "application/json"}
+        documents["catalog.json"]["links"].append(own)
+
+        links = _links_of(plan_catalog(documents, golden_documentation()), "catalog.json")
+
+        assert links[-1] == own
+
+    @pytest.mark.parametrize(
+        "base",
+        [
+            "catalogs/demo",
+            "/catalogs/demo",
+            "//data.example.org/x",
+            "C:/catalogs",
+            "https://data.example.org/x?v=1",
+            "https://data.example.org/x#top",
+            "https://data.example.org/x?",
+            "",
+        ],
+    )
+    def test_a_relative_base_or_one_with_a_query_or_fragment_is_refused(self, base: str) -> None:
+        with pytest.raises(CatalogWriteError, match=re.escape(repr(base))):
+            _plan(base_url=base)

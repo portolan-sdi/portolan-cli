@@ -34,8 +34,10 @@ What the planner does
 - It adds a Portolan profile URI to a catalog or collection that declares
   none. The URI names ``spec_version``, or else the newest profile that rashid
   bundles.
-- It writes no ``self`` link. STAC requires a ``self`` link to be absolute,
-  and the planner does not know the published URL.
+- It writes a ``self`` link only when the caller gives ``base_url``. STAC
+  requires a ``self`` link to be absolute, and only the caller knows the
+  published URL. Without ``base_url``, an input ``self`` link passes through
+  unchanged.
 
 What the planner never does
 ---------------------------
@@ -84,6 +86,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -187,6 +190,7 @@ def plan_catalog(
     prior_managed_keys: Iterable[str] = (),
     key_prefix: str = "",
     spec_version: str | None = None,
+    base_url: str | None = None,
 ) -> WritePlan:
     """Plan the writes that publish a catalog.
 
@@ -205,6 +209,11 @@ def plan_catalog(
         spec_version: The Portolan profile version, such as ``v0.3.0``, for a
             catalog or collection that declares no profile. ``None`` gives the
             newest version that rashid bundles.
+        base_url: The published URL of the catalog root directory, such as
+            ``https://data.example.org/catalogs/demo``. Each document then gets
+            an absolute ``self`` link, and every input ``self`` link goes. The
+            URL does not depend on ``key_prefix``. ``None`` leaves each input
+            ``self`` link as it is.
 
     A translated root counts as a language root only when the root catalog
     links it with a relative ``alternate`` link of type ``application/json``.
@@ -213,6 +222,7 @@ def plan_catalog(
 
     Raises:
         CatalogWriteError: ``spec_version`` is not a version that rashid bundles.
+            ``base_url`` has no scheme or host, or has a query or a fragment.
         InvalidKeyError: A key or the prefix is absolute, holds ``..``, a
             backslash, a hidden directory, or an empty segment. A key starts
             with a drive such as ``C:``, on any host. Two keys or two directories of
@@ -233,6 +243,7 @@ def plan_catalog(
             f"spec_version is not a profile version that rashid bundles: {spec_version!r}"
             f" (bundled: {', '.join(bundled_profile_versions())})"
         )
+    base = _check_base(base_url) if base_url is not None else None
     # One trailing slash is allowed. Any other empty segment is an error.
     prefix = _check_key(key_prefix.removesuffix("/")) if key_prefix else ""
     copies = {_check_key(key): _copy(key, doc, version) for key, doc in documents.items()}
@@ -247,7 +258,7 @@ def plan_catalog(
     deleted = prior - written
     _check_case(copies.keys() | documentation.keys() | deleted)
 
-    dropped = {key: _strip(key, doc) for key, doc in copies.items()}
+    dropped = {key: _strip(key, doc, drop_self=base is not None) for key, doc in copies.items()}
     try:
         graph = CatalogGraph.from_documents(Path(), copies)
     except ValueError as exc:
@@ -260,7 +271,10 @@ def plan_catalog(
                 " contain a child collection (core.md, Nested Catalogs, Flat Collections)"
             )
     links = {
-        node.path.as_posix(): _links(graph, node, documentation, dropped[node.path.as_posix()])
+        node.path.as_posix(): [
+            *_self_link(base, graph, node),
+            *_links(graph, node, documentation, dropped[node.path.as_posix()]),
+        ]
         for node in graph.iter()
     }
 
@@ -268,10 +282,7 @@ def plan_catalog(
     for key, doc in copies.items():
         doc["links"] = [*links[key], *doc["links"]]
         text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-        content[key] = (
-            text.encode(),
-            "application/geo+json" if _kind(key) == "item" else "application/json",
-        )
+        content[key] = (text.encode(), _media_type(key))
     for key, text in documentation.items():
         content[key] = (text.encode(), _MARKDOWN)
 
@@ -480,11 +491,10 @@ def _check_documentation(key: str, documents: Mapping[str, dict[str, Any]]) -> N
         raise MissingOwnerError(f"{key} has no catalog.json or collection.json beside it")
 
 
-def _strip(key: str, doc: dict[str, Any]) -> list[dict[str, Any]]:
-    """Drop the links the planner makes, and return the dropped links.
+def _strip(key: str, doc: dict[str, Any], *, drop_self: bool) -> list[dict[str, Any]]:
+    """Drop the links the planner makes, and return them without the ``self`` links.
 
-    The planner makes the local structural links and the links to the managed
-    README.md and AGENTS.md. Every other link stays, in its input order.
+    Every other link stays, in its input order.
     """
     path = PurePosixPath(key)
     owned = (
@@ -496,6 +506,8 @@ def _strip(key: str, doc: dict[str, Any]) -> list[dict[str, Any]]:
     kept = []
     for link in doc["links"]:
         rel, href = link["rel"], link["href"]
+        if drop_self and rel == "self":
+            continue
         if (rel in owned and resolve_local_href(path, href) == owned[rel]) or (
             rel in STRUCTURAL_RELS and not is_absolute_href(href)
         ):
@@ -533,6 +545,31 @@ def _links(
             raise InvalidDocumentError(f"{sidecar} is missing for {key}")
         links.append({"rel": rel, "href": f"./{name}", "type": _MARKDOWN})
     return carry_link_fields(node.path, links, dropped)
+
+
+def _check_base(base_url: str) -> str:
+    """Return ``base_url`` without one trailing slash, or refuse a URL that is not absolute."""
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        parts = None
+    if parts is None or not parts.scheme or not parts.netloc or "?" in base_url or "#" in base_url:
+        raise CatalogWriteError(
+            f"base_url must be an absolute URL with a host and no query or fragment: {base_url!r}"
+        )
+    return base_url.removesuffix("/")
+
+
+def _self_link(base: str | None, graph: CatalogGraph, node: Node) -> list[dict[str, Any]]:
+    """The absolute ``self`` link of ``node``. The graph path encodes each name once."""
+    if base is None:
+        return []
+    href = f"{base}/{graph.href_path(node)}"
+    return [{"rel": "self", "href": href, "type": _media_type(node.path.as_posix())}]
+
+
+def _media_type(key: str) -> str:
+    return "application/geo+json" if _kind(key) == "item" else "application/json"
 
 
 def _title(node: Node) -> str:

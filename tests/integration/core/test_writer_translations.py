@@ -128,3 +128,21 @@ def test_the_validator_accepts_the_translated_catalog(tmp_path: Path) -> None:
     report = validate(tmp_path, options=ValidationOptions(data=False))
 
     assert [(f.rule_id, f.path, f.message) for f in report.errors] == []
+
+
+def test_base_url_gives_each_language_tree_its_published_self_link(tmp_path: Path) -> None:
+    plan = plan_catalog(_documents(), _documentation(), base_url="https://data.example.org/cat")
+    puts = {op.key: op.content for op in plan.operations if isinstance(op, PutOperation)}
+    apply_plan(plan, LocalSink(tmp_path))
+
+    report = validate(tmp_path, options=ValidationOptions(data=False))
+
+    assert _structural(puts["en/catalog.json"])[0] == (
+        "self",
+        "https://data.example.org/cat/en/catalog.json",
+    )
+    assert _structural(puts["en/boundaries/collection.json"])[0] == (
+        "self",
+        "https://data.example.org/cat/en/boundaries/collection.json",
+    )
+    assert [(f.rule_id, f.path, f.message) for f in report.errors] == []
