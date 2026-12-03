@@ -87,7 +87,7 @@ For other storage, write a class with the `put` and `delete` methods of the
 ## Write from an event loop
 
 A web service that runs in an event loop must not block it. `apply_plan_async`
-awaits each operation in plan order:
+awaits each operation in plan order. In a service, await it in your handler:
 
 ```python
 --8<-- "examples/python-writer/write_catalog.py:async"
@@ -107,8 +107,9 @@ collection:
 --8<-- "examples/python-writer/write_catalog.py:update"
 ```
 
-Each prior key that the new plan leaves out becomes a delete. Asset files stay
-in place, so remove those yourself. `managed_keys` holds no `key_prefix`, so a
+Each prior key that the new plan leaves out becomes a delete. That includes a
+style file from an earlier plan. Other asset files stay in place, so remove
+those yourself. `managed_keys` holds no `key_prefix`, so a
 plan with a prefix takes them as they are. `LocalSink` also removes each
 folder that a delete leaves empty.
 

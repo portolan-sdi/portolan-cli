@@ -108,8 +108,15 @@ sink = ObstoreSink(store, attributes={"Cache-Control": "max-age=60"})
 apply_plan(plan, sink)
 # --8<-- [end:store]
 
+
 # --8<-- [start:async]
-asyncio.run(apply_plan_async(plan, sink))
+async def publish() -> None:
+    """Write the plan without a block of the event loop."""
+    await apply_plan_async(plan, sink)
+
+
+# A web service awaits publish() in its own event loop. A script starts one.
+asyncio.run(publish())
 # --8<-- [end:async]
 
 # --8<-- [start:update]
