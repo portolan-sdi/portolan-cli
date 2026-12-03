@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from rashid_core.api import bundled_profile_versions, profile_uri
 
@@ -48,6 +48,9 @@ OTHER_LINKS = st.builds(
     SLUG,
     TITLE,
 )
+
+# Rashid reads an item by its type, so an item id may be a container file stem.
+ITEM_ID = st.one_of(st.sampled_from(["catalog", "collection"]), SLUG)
 
 STYLE_ASSET = {"href": "./styles/default.json", "roles": ["style", "default"]}
 
@@ -91,6 +94,17 @@ def _item(item_id: str, title: str | None) -> dict[str, Any]:
     }
 
 
+# The shrunk failure: an item with the id "catalog" in collection c0.
+ITEM_NAMED_CATALOG: Input = (
+    {
+        "catalog.json": _container("Catalog", "root", "Root"),
+        "c0/collection.json": _container("Collection", "c0", "Zero"),
+        "c0/catalog/catalog.json": _item("catalog", None),
+    },
+    {f"{d}{n}": f"# {n}\n" for d in ("", "c0/") for n in ("README.md", "AGENTS.md")},
+)
+
+
 @st.composite
 def catalogs(draw: st.DrawFn) -> Input:
     """A root catalog, an optional theme catalog, and 1 to 3 collections of 0 to 3 items."""
@@ -107,7 +121,7 @@ def catalogs(draw: st.DrawFn) -> Input:
             # formats.md: a collection names its MapLibre style with a style asset.
             documents[f"{directory}/collection.json"]["assets"]["style"] = STYLE_ASSET
             documents[f"{directory}/styles/default.json"] = {"version": 8, "layers": []}
-        for item_id in draw(st.lists(SLUG, max_size=3, unique=True)):
+        for item_id in draw(st.lists(ITEM_ID, max_size=3, unique=True)):
             title = draw(st.one_of(st.none(), TITLE))
             documents[f"{directory}/{item_id}/{item_id}.json"] = _item(item_id, title)
     # Links the planner does not make pass through in their input order.
@@ -117,8 +131,8 @@ def catalogs(draw: st.DrawFn) -> Input:
         node["links"] = draw(st.lists(OTHER_LINKS, max_size=3))
     documentation = {
         f"{key.rsplit('/', 1)[0] + '/' if '/' in key else ''}{name}": f"# {name}\n"
-        for key in documents
-        if key.endswith(("catalog.json", "collection.json"))
+        for key, node in documents.items()
+        if node.get("type") in ("Catalog", "Collection")
         for name in ("README.md", "AGENTS.md")
     }
     return documents, documentation
@@ -251,6 +265,7 @@ def test_an_unsafe_key_is_always_refused(catalog: Input, key: str, place: str) -
 
 
 @given(catalog=catalogs(), version=st.sampled_from(bundled_profile_versions()))
+@example(catalog=ITEM_NAMED_CATALOG, version=bundled_profile_versions()[0])
 def test_spec_version_names_the_profile_of_each_document_without_one(
     catalog: Input, version: str
 ) -> None:
@@ -262,13 +277,11 @@ def test_spec_version_names_the_profile_of_each_document_without_one(
     same input and version give the same plan.
     """
     documents, documentation = catalog
-    for key, node in documents.items():
-        if not key.endswith(("catalog.json", "collection.json")):
-            continue
-        del node["stac_extensions"]
+    for node in documents.values():
+        node.pop("stac_extensions", None)
     plan = writer.plan_catalog(documents, documentation, spec_version=version)
-    for key, _media_type, body in _parsed(plan):
-        if key.endswith(("catalog.json", "collection.json")):
+    for _key, _media_type, body in _parsed(plan):
+        if isinstance(body, dict) and body.get("type") in ("Catalog", "Collection"):
             assert body["stac_extensions"] == [profile_uri(version)]
     assert plan == writer.plan_catalog(
         copy.deepcopy(documents), documentation, spec_version=version
