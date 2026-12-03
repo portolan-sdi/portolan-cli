@@ -9,13 +9,15 @@ import re
 import stat
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import obstore
 import pytest
 from obstore.store import LocalStore, MemoryStore
 from rashid_core.api import ValidationOptions, validate
 
+from portolan_core import writer
 from portolan_core.writer import (
     DeleteOperation,
     LocalSink,
@@ -35,7 +37,6 @@ from tests.support.core_catalog import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
 pytestmark = pytest.mark.integration
 
@@ -376,6 +377,14 @@ def test_obstore_sink_async_delete_checks_that_a_404_removed_the_object(
     asyncio.run(ObstoreSink(store).delete_async("never/written.json"))
 
 
+# The sinks prune empty directories only where rmdir takes a directory descriptor.
+prunes = pytest.mark.skipif(
+    os.rmdir not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"),
+    reason="no rmdir with dir_fd or no O_NOFOLLOW, so the sinks keep empty directories",
+)
+
+
+@prunes
 def test_local_sink_removes_empty_directories_up_to_the_root(tmp_path: Path) -> None:
     root = tmp_path / "root"
     apply_plan(_plan(), LocalSink(root))
@@ -396,6 +405,7 @@ def test_local_sink_removes_empty_directories_up_to_the_root(tmp_path: Path) -> 
     ]
 
 
+@prunes
 def test_obstore_sink_removes_empty_directories_of_a_local_store(tmp_path: Path) -> None:
     store = LocalStore(tmp_path)
     plan = _plan()
@@ -412,3 +422,59 @@ def test_obstore_sink_removes_empty_directories_of_a_local_store(tmp_path: Path)
     assert after_sync == expected
     assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == expected
     assert tmp_path.is_dir()
+
+
+def _outside(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "empty").mkdir(parents=True)
+    return root, outside
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_obstore_sink_prunes_no_directory_behind_a_symlink(tmp_path: Path, mode: str) -> None:
+    root, outside = _outside(tmp_path)
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    sink = ObstoreSink(LocalStore(root))
+
+    if mode == "sync":
+        sink.delete("link/empty/missing.json")
+    else:
+        asyncio.run(sink.delete_async("link/empty/missing.json"))
+
+    assert (outside / "empty").is_dir()
+
+
+def test_local_sink_prunes_no_directory_when_a_parent_turns_into_a_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, outside = _outside(tmp_path)
+    (root / "link" / "empty").mkdir(parents=True)
+    target = root / "link" / "empty" / "item.json"
+    target.write_text("{}")
+    unlink = Path.unlink
+
+    def unlink_then_swap(path: Path, *args: Any, **kwargs: Any) -> None:
+        unlink(path, *args, **kwargs)
+        if path == target.resolve():
+            (root / "link").rename(root / "old-link")
+            (root / "link").symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(Path, "unlink", unlink_then_swap)
+    LocalSink(root).delete("link/empty/item.json")
+
+    assert (outside / "empty").is_dir()
+
+
+def test_a_host_without_dir_fd_keeps_the_empty_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(writer, "_CAN_PRUNE", False)
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "item.json").write_text("{}")
+
+    LocalSink(tmp_path).delete("a/b/item.json")
+
+    assert (tmp_path / "a" / "b").is_dir()
+    assert not (tmp_path / "a" / "b" / "item.json").exists()

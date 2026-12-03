@@ -112,8 +112,9 @@ collection:
 Each prior key that the new plan leaves out becomes a delete. That includes a
 style file from an earlier plan. Other asset files stay in place, so remove
 those yourself. `managed_keys` holds no `key_prefix`, so a
-plan with a prefix takes them as they are. `LocalSink` also removes each
-folder that a delete leaves empty.
+plan with a prefix takes them as they are. On Linux and macOS, `LocalSink`
+also removes each folder that a delete leaves empty. It never follows a
+symlink to do this. On Windows, the empty folders stay.
 
 On Source Cooperative, use the repository as the bucket. Put the account in
 the endpoint, such as `https://data.source.coop/my-account`. With the account as

@@ -17,7 +17,9 @@ The ``Sink`` protocol has two methods, ``put(key, content, media_type)`` and
 ``AsyncSink`` protocol has ``put_async`` and ``delete_async`` with the same
 arguments. ``ObstoreSink`` has all four methods. ``LocalSink``, and an
 ``ObstoreSink`` over a ``LocalStore`` with a prefix, remove each directory that
-a delete leaves empty, up to the root.
+a delete leaves empty, up to the root. They never follow a symlink for this.
+A host without ``dir_fd`` support for ``rmdir``, such as Windows, keeps the
+directories.
 
 What the planner does
 ---------------------
@@ -140,6 +142,11 @@ _DOCUMENTATION = {"AGENTS.md": "agents", "README.md": "describedby"}
 _MARKDOWN = "text/markdown"
 _KINDS = {"catalog.json": "catalog", "collection.json": "collection"}
 _STYLE = "application/vnd.mapbox.style+json"
+_CAN_PRUNE = (
+    {os.open, os.rmdir} <= os.supports_dir_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
 
 
 class CatalogWriteError(ValueError):
@@ -410,10 +417,13 @@ class LocalSink:
             raise
 
     def delete(self, key: str) -> None:
-        """Remove the file, then each parent directory that is empty, up to the root."""
+        """Remove the file, then each parent directory that is empty, up to the root.
+
+        A directory behind a symlink stays. Windows keeps every directory.
+        """
         path = self._path(key)
         path.unlink(missing_ok=True)
-        _remove_empty_parents(path, self.root)
+        _remove_empty_parents(self.root, path.relative_to(self.root).parent.parts)
 
 
 class ObstoreSink:
@@ -503,24 +513,44 @@ class ObstoreSink:
         # A store without a prefix has no catalog root, so a cleanup could climb to ``/``.
 
         if isinstance(self.store, LocalStore) and self.store.prefix is not None:
-            root = Path(self.store.prefix)
-            _remove_empty_parents(root / key, root)
+            _remove_empty_parents(Path(self.store.prefix), PurePosixPath(key).parent.parts)
 
 
 def _still_there(key: str, error: BaseException) -> str:
     return f"delete of {key!r} got a 404, but the object stays: {error}"
 
 
-def _remove_empty_parents(path: Path, root: Path) -> None:
-    """Remove each empty directory above ``path``, up to ``root`` and without it."""
-    for parent in path.parents:
-        if parent == root or not parent.is_relative_to(root):
-            return
-        try:
-            parent.rmdir()
-        except OSError:
-            # The directory is not empty, or is missing, or is not a directory.
-            return
+def _remove_empty_parents(root: Path, parts: tuple[str, ...]) -> None:
+    """Remove the empty directories ``parts`` below ``root``, bottom-up, never ``root``.
+
+    Each one opens from its parent descriptor without a symlink, so no rmdir leaves ``root``.
+    """
+    # shortcut: no pruning without dir_fd and O_NOFOLLOW, as on Windows, add a walk there on demand.
+    if not _CAN_PRUNE:
+        return
+    try:
+        fds = [os.open(root, os.O_RDONLY | os.O_DIRECTORY)]
+    except OSError:
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        for name in parts:
+            if name in ("", ".", ".."):
+                break
+            try:
+                fds.append(os.open(name, flags, dir_fd=fds[-1]))
+            except OSError:
+                # A symlink, a missing name, or a file ends the walk.
+                break
+        for depth in range(len(fds) - 1, 0, -1):
+            try:
+                os.rmdir(parts[depth - 1], dir_fd=fds[depth - 1])
+            except OSError:
+                # The directory is not empty, or another process changed it.
+                return
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def _check_key(key: str) -> str:
