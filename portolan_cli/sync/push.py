@@ -1022,7 +1022,11 @@ async def _back_up(
                 # A 404 for the bucket can leave the copy in place (Source
                 # Cooperative answers a bulk delete on an account with 404).
                 gone = isinstance(e, FileNotFoundError) or _is_not_found(e)
-                if not (gone and not await _key_exists(store, f"{base}/{key}")):
+                try:
+                    stays = not gone or await _key_exists(store, f"{base}/{key}")
+                except Exception:  # A failed HEAD cannot show that the copy is gone.
+                    stays = True
+                if stays:
                     tell(report, "warn", f"Failed to delete the backup of {key}: {e}")
         raise
     return {key: backup for key, backup in zip(keys, copies, strict=True) if backup}

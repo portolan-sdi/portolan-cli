@@ -832,6 +832,51 @@ class TestRollbackRestoresOverwrittenKeys:
         assert "Failed to delete the backup of catalog/test/a.parquet" in capsys.readouterr().err
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("head_error", ["403", "network"])
+    async def test_interrupted_backup_survives_a_failed_head_after_the_delete(
+        self,
+        head_error: str,
+        print_report: Report,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A failed HEAD keeps the cleanup loop going, and the interrupt still leaves."""
+        from obstore.exceptions import PermissionDeniedError
+
+        from portolan_cli.sync.push import _back_up
+
+        keys = ["catalog/test/a.parquet", "catalog/test/b.parquet"]
+        store = MemoryStore()
+        for key in keys:
+            obs.put(store, key, b"old")
+        deleted: list[str] = []
+        interrupt = asyncio.CancelledError("the original interrupt")
+
+        async def copy_then_stop(_store: Any, _src: str, dst: str, **_kwargs: Any) -> None:
+            obs.put(store, dst, b"old")
+            raise interrupt
+
+        async def bucket_not_found(_store: Any, key: str) -> None:
+            deleted.append(key)
+            raise FileNotFoundError("NoSuchBucket")
+
+        async def head_fails(*_args: Any, **_kwargs: Any) -> None:
+            if head_error == "403":
+                raise PermissionDeniedError("403 Forbidden")
+            raise ConnectionError("network down")
+
+        monkeypatch.setattr(obs, "copy_async", copy_then_stop)
+        monkeypatch.setattr(obs, "delete_async", bucket_not_found)
+        monkeypatch.setattr(obs, "head_async", head_fails)
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await _back_up(store, dict.fromkeys(keys, 3), "catalog", 4, report=print_report)
+
+        assert exc_info.value is interrupt
+        assert [d.split("/push-backup/")[1].split("/", 1)[1] for d in deleted] == keys
+        err = capsys.readouterr().err
+        assert all(f"Failed to delete the backup of {key}" in err for key in keys)
+
+    @pytest.mark.unit
     async def test_backup_key_sits_under_the_push_prefix(self) -> None:
         """The backup is <prefix>/.portolan/push-backup/<token>/<key>, with the old bytes."""
         import re
