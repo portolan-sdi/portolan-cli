@@ -35,7 +35,7 @@ same `rel` and target, such as `auth:refs` or a hand-written `title`.
   `"https://data.example.org/city"`. Each document then gets an absolute
   `self` link. Without it, the planner writes no `self` link, and a `self` link
   in your input stays as it is.
-  An absolute asset `href` under this URL names the key after it, so the
+  An absolute asset `href` under this URL maps to the key after it, so the
   planner never deletes that key.
 - `key_prefix` puts a prefix, such as `"catalogs/city"`, in front of each key.
   It does not change the `self` links.
@@ -119,7 +119,7 @@ symlink to do this. On Windows, the empty folders stay.
 On Source Cooperative, use the repository as the bucket. Put the account in
 the endpoint, such as `https://data.source.coop/my-account`. With the account as
 the bucket, puts succeed but deletes fail with `NoSuchBucket`. `ObstoreSink`
-then raises an `OSError` that names the key and says that the object stays.
+then raises an `OSError` with the key in its message, which says that the object stays.
 
 ## Build STAC documents from data
 

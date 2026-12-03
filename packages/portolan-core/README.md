@@ -10,8 +10,8 @@ See the [source repository and documentation](https://github.com/portolan-sdi/po
 
 ## Migration from portolan_cli
 
-These modules moved from `portolan-cli` to `portolan-core`.
-The old import paths do not work. Change each import to the new path.
+These modules moved from `portolan-cli` to `portolan-core`, and the old import paths do not work.
+Change each import to the new path in the table.
 
 | Old import path | New import path |
 |-----------------|-----------------|
