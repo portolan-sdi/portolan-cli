@@ -320,6 +320,8 @@ class TestValidateRemoteUrl:
             "https://alice:secret@h.example/../x",
             "https://alice:secret@h.example/a\x00b",
             "https://h.example/../x?token=secret",
+            "https://alice:secret word@h.example/../x",
+            "https://alice:secret word@[bad/x",
         ],
     )
     def test_an_error_shows_no_credential_of_the_url(self, url: str) -> None:
