@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import obstore
@@ -70,7 +72,10 @@ class Remotes:
 
     runs: list[Remote] = field(default_factory=list)
     fail_key: str | None = None
+    fail_backup_delete: bool = False
     refuse_network: bool = False
+    # A seed push of the catalog factory runs with the faults off.
+    armed: bool = True
 
     @property
     def current(self) -> Remote:
@@ -92,7 +97,7 @@ def remotes(monkeypatch: pytest.MonkeyPatch) -> Remotes:
         if remotes.refuse_network:
             raise AssertionError(f"a dry run must not write {key}")
         remotes.current.puts.append(key)
-        if key == remotes.fail_key:
+        if remotes.armed and key == remotes.fail_key:
             raise ConnectionError(f"injected failure for {key}")
 
     def put(store: Any, key: str, *args: Any, **kwargs: Any) -> Any:
@@ -103,9 +108,17 @@ def remotes(monkeypatch: pytest.MonkeyPatch) -> Remotes:
         record(key)
         return await real_put_async(store, key, *args, **kwargs)
 
+    real_delete_async = obstore.delete_async
+
+    async def delete_async(store: Any, key: str, *args: Any, **kwargs: Any) -> Any:
+        if remotes.armed and remotes.fail_backup_delete and "/push-backup/" in key:
+            raise ConnectionError(f"injected delete failure for {key}")
+        return await real_delete_async(store, key, *args, **kwargs)
+
     monkeypatch.setattr("portolan_cli.sync.push.setup_store", setup_store)
     monkeypatch.setattr(obstore, "put", put)
     monkeypatch.setattr(obstore, "put_async", put_async)
+    monkeypatch.setattr(obstore, "delete_async", delete_async)
     return remotes
 
 
@@ -368,3 +381,96 @@ def test_push_all_collections_returned_failure(
     ]
     for remote in remotes.runs:
         assert "catalog/catalog.json" not in remote.stored()
+
+
+@pytest.fixture
+def pushed_points_catalog(
+    points_catalog: Callable[[Path], None],
+    run_cli: RunCli,
+    valid_lines_geojson: Path,
+    remotes: Remotes,
+) -> Callable[[Path], None]:
+    """Push `points`, then add a second `points` version, so the next push backs up keys."""
+
+    def build(root: Path) -> None:
+        points_catalog(root)
+        remotes.armed = False
+        assert run_push(root, DESTINATION, report=silent).success
+        remotes.armed = True
+        source = root / "points" / "points.geojson"
+        collection = json.loads(source.read_text())
+        collection["features"] = collection["features"][:-1]
+        source.write_text(json.dumps(collection))
+        run_cli("add", "--portolan-dir", str(root), str(source))
+        (root / "lines").mkdir()
+        shutil.copy(valid_lines_geojson, root / "lines" / "lines.geojson")
+        run_cli("add", "--portolan-dir", str(root), str(root / "lines" / "lines.geojson"))
+
+    return build
+
+
+def _remote_current_version(remote: Remote, collection: str) -> str:
+    data = json.loads(
+        bytes(obstore.get(remote.store, f"catalog/{collection}/versions.json").bytes())
+    )
+    return str(data["current_version"])
+
+
+def _local_current_version(root: Path, collection: str) -> str:
+    return str(json.loads((root / collection / "versions.json").read_text())["current_version"])
+
+
+def test_push_one_collection_landed_then_failed_its_cleanup(
+    run_cli: VerifyingRunCli,
+    capsys: pytest.CaptureFixture[str],
+    pushed_points_catalog: Callable[[Path], None],
+    remotes: Remotes,
+    tmp_path: Path,
+) -> None:
+    """A push that lands and then keeps a backup fails, and its data says that it landed."""
+    remotes.fail_backup_delete = True
+    root = tmp_path / "catalog"
+    envelope, _ = _returned_failure(
+        run_cli,
+        capsys,
+        pushed_points_catalog,
+        root,
+        [DESTINATION, "--collection", "points"],
+        lambda root: run_push(root, DESTINATION, collection="points", report=silent),
+    )
+    assert envelope["data"] == {"landed": True, "files_uploaded": 8, "versions_pushed": 1}
+    assert any("injected delete failure" in e["message"] for e in envelope["errors"])
+    for remote in remotes.runs:
+        assert _remote_current_version(remote, "points") == _local_current_version(root, "points")
+
+
+def test_push_all_collections_landed_then_failed_its_cleanup(
+    run_cli: VerifyingRunCli,
+    capsys: pytest.CaptureFixture[str],
+    pushed_points_catalog: Callable[[Path], None],
+    remotes: Remotes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One collection lands and keeps a backup, one fails before it lands."""
+    # The collection errors name the backup directory, so both runs use one token.
+    token = SimpleNamespace(uuid4=lambda: uuid.UUID(int=0))
+    monkeypatch.setattr("portolan_cli.sync.push.uuid", token)
+    remotes.fail_backup_delete = True
+    remotes.fail_key = "catalog/lines/lines.parquet"
+    root = tmp_path / "catalog"
+    envelope, _ = _returned_failure(
+        run_cli,
+        capsys,
+        pushed_points_catalog,
+        root,
+        [DESTINATION],
+        lambda root: run_push(root, DESTINATION, report=silent),
+    )
+    data = envelope["data"]
+    assert (data["successful_collections"], data["failed_collections"]) == (0, 2)
+    assert data["landed_collections"] == 1
+    assert (data["total_files_uploaded"], data["total_versions_pushed"]) == (5, 1)
+    for remote in remotes.runs:
+        assert _remote_current_version(remote, "points") == _local_current_version(root, "points")
+        assert "catalog/lines/versions.json" not in remote.stored()
