@@ -413,17 +413,22 @@ class LocalSink:
         """Remove the file, then each parent directory that is empty, up to the root.
 
         A directory behind a symlink stays. Windows keeps every directory.
+
+        Raises:
+            OSError: A directory of the key cannot open, or turned into a symlink.
         """
         path = self._path(key)
         if not _SAFE_WALK:
             path.unlink(missing_ok=True)
             return
         parts = path.parent.relative_to(self.root).parts
-        fds = _open_dirs(self.root, parts)
         try:
-            if len(fds) == len(parts) + 1:
-                with suppress(FileNotFoundError):
-                    os.unlink(path.name, dir_fd=fds[-1])
+            fds = _open_dirs(self.root, parts, strict=True)
+        except FileNotFoundError:
+            return
+        try:
+            with suppress(FileNotFoundError):
+                os.unlink(path.name, dir_fd=fds[-1])
             # A symlink in the key resolves to other directories, and those stay.
             if parts == PurePosixPath(key).parent.parts:
                 _prune(fds, parts)
@@ -558,12 +563,15 @@ def _replace(dir_fd: int | None, path: str, content: bytes) -> None:
         raise
 
 
-def _open_dirs(root: Path, parts: Sequence[str], *, create: bool = False) -> list[int]:
+def _open_dirs(
+    root: Path, parts: Sequence[str], *, create: bool = False, strict: bool = False
+) -> list[int]:
     """Open ``root``, then each of ``parts`` from its parent, never through a symlink.
 
-    The walk stops at the first failure. With ``create``, it makes each missing directory and raises.
+    The walk stops at the first failure, or raises it with ``strict`` or ``create``.
     """
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # shortcut: without O_PATH, as on macOS, each directory needs read permission, use O_SEARCH there.
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     fds: list[int] = []
     try:
         fds.append(os.open(root, flags))
@@ -575,7 +583,7 @@ def _open_dirs(root: Path, parts: Sequence[str], *, create: bool = False) -> lis
                     os.mkdir(name, dir_fd=fds[-1])
             fds.append(os.open(name, flags, dir_fd=fds[-1]))
     except OSError:
-        if create:
+        if create or strict:
             _close(fds)
             raise
     return fds

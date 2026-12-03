@@ -489,11 +489,12 @@ def test_local_sink_touches_no_file_outside_when_a_parent_turns_into_a_symlink(
 
     monkeypatch.setattr(LocalSink, "_path", resolve_then_swap)
     sink = LocalSink(root)
-    if operation == "put":
-        with pytest.raises(OSError, match=r"symbolic link|Not a directory"):
-            sink.put("link/empty/item.json", b"inside", "application/json")
-    else:
-        sink.delete("link/empty/item.json")
+    act = {
+        "put": lambda: sink.put("link/empty/item.json", b"inside", "application/json"),
+        "delete": lambda: sink.delete("link/empty/item.json"),
+    }[operation]
+    with pytest.raises(OSError, match=r"symbolic link|Not a directory"):
+        act()
 
     assert (outside / "empty" / "item.json").read_text() == "outside"
     assert [p.name for p in (outside / "empty").iterdir()] == ["item.json"]
@@ -522,3 +523,40 @@ def test_a_host_without_dir_fd_keeps_the_empty_directories(
 
     assert (tmp_path / "a" / "b").is_dir()
     assert not (tmp_path / "a" / "b" / "item.json").exists()
+
+
+search_only = pytest.mark.skipif(
+    not hasattr(os, "O_PATH") or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs O_PATH and an account that directory permissions bind",
+)
+
+
+@prunes
+@search_only
+def test_local_sink_writes_and_deletes_in_a_directory_without_read_permission(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a").chmod(0o300)
+    try:
+        LocalSink(tmp_path).put("a/b/item.json", b"{}", "application/json")
+        assert (tmp_path / "a" / "b" / "item.json").read_bytes() == b"{}"
+        LocalSink(tmp_path).delete("a/b/item.json")
+        assert not (tmp_path / "a").exists()
+    finally:
+        if (tmp_path / "a").exists():
+            (tmp_path / "a").chmod(0o700)
+
+
+@prunes
+@search_only
+def test_local_sink_delete_raises_when_a_parent_cannot_be_searched(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "item.json").write_text("{}")
+    (tmp_path / "a").chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            LocalSink(tmp_path).delete("a/item.json")
+    finally:
+        (tmp_path / "a").chmod(0o700)
+    assert (tmp_path / "a" / "item.json").exists()
