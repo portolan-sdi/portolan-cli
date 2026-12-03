@@ -180,9 +180,8 @@ The planner checks all input before it makes an operation. A failure raises
 
 - `CatalogWriteError`: rashid bundles no profile for `spec_version`. Or
   `base_url` lacks a host, or holds a user, a query, or a fragment.
-- `InvalidKeyError`: a key or the prefix is unsafe, such as an absolute path,
-  a path with `..` or a backslash, or a path with a drive such as `C:` on any
-  host. Keys or directories differ only by case. A prior key is
+- `InvalidKeyError`: a key or the prefix is absolute, or it holds `..` or a
+  backslash. A key with a drive such as `C:` fails on any host. Keys or directories differ only by case. A prior key is
   outside the writer files, or it is an asset.
 - `InvalidDocumentError`: the type of a document differs from its file name.
   Its links or assets are malformed, or it has no title or description. It has no `README.md` or `AGENTS.md`, or it is outside the
