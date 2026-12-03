@@ -121,7 +121,7 @@ the endpoint, such as `https://data.source.coop/my-account`. With the account as
 the bucket, puts succeed but deletes fail with `NoSuchBucket`. `ObstoreSink`
 then raises an `OSError` with the key in its message, which says that the object stays.
 
-## What the planner does
+## Planner rules
 
 The names in `portolan_core.writer.__all__` are the supported interface.
 `PutOperation`, `DeleteOperation`, and `WritePlan` are frozen dataclasses of
@@ -137,24 +137,22 @@ The planner changes your documents as follows:
   host, stays.
 - It sets the `collection` field of each item, as STAC 1.1.0 requires.
 - It adds an `agents` link to `./AGENTS.md` and a `describedby` link to
-  `./README.md` on each catalog and collection. If your link has the same rel
-  and file, the planner keeps its other fields, such as `title` and `hreflang`.
-  All other links stay after these links.
-- It adds the newest Portolan profile URI to a catalog or collection that
-  declares no profile.
-- It writes no `self` link. STAC requires an absolute `self` link, and the
-  planner does not know the URL where you publish.
+  `./README.md` on each catalog and collection.
+- A link that it makes keeps the other fields of your link with the same rel
+  and target, such as `auth:refs` and `hreflang`. A non-empty title of your
+  link wins. All other links stay after the links that the planner makes.
+- It adds a Portolan profile URI to a catalog or collection that declares
+  none. The URI comes from `spec_version`, or from the newest profile that
+  rashid bundles.
 
-The planner does not do these things:
+The planner reads no storage and no asset file. Each asset stays as you supply
+it. A Zarr store keeps your `file:size` and gets no `file:checksum`.
 
-- It does not read storage or asset files. It writes only the catalog JSON and
-  the Markdown files. Each asset stays as you supply it, so a directory asset,
-  such as a Zarr store, keeps your `file:size` and gets no `file:checksum`.
-- It deletes only keys from `prior_managed_keys`. A prior key must name a
-  `.json` file, a `README.md`, or an `AGENTS.md`. It must not be a
-  `versions.json` or the `href` of an asset in the new plan. The planner cannot
-  tell an item from a data file that has no links, so give only keys that an
-  earlier plan put.
+The planner deletes only keys from `prior_managed_keys`. Each prior key is a
+`.json` file, a `README.md`, or an `AGENTS.md`. A `versions.json` and the
+`href` of an asset in the new plan stay. The planner has no way to tell an item
+from a data file without links, so give only the `managed_keys` of an earlier
+plan.
 
 Keys are POSIX paths from the catalog root. The planner puts `key_prefix` in
 front of each put key and each delete key. Give `prior_managed_keys` without
@@ -167,27 +165,29 @@ missing object. The deletes come last.
 The same input gives the same operations, byte for byte. The JSON keeps the
 key order of your documents.
 
-The planner refuses two keys, or two directories of keys, that differ only by
-case. On a case-insensitive store, such as Windows or the default macOS file
-system, these keys name the same file. The planner applies this rule on all
-hosts, so a plan does not change with the host that makes it.
+The planner refuses keys or directories that differ only by case. A
+case-insensitive store, such as Windows or macOS by default, stores them as
+one file. The planner applies this rule on all hosts, so a plan does not
+change with the host that makes it.
 
 A translated root is a language root only when the root catalog links it with
-a relative `alternate` link of type `application/json`. Rashid does not follow
-an absolute `alternate` link, so the planner gives that tree the links of an
-ordinary subdirectory.
+a relative `alternate` link of type `application/json`. The rashid validator
+does not follow an absolute `alternate` link, so the planner gives that tree
+the links of an ordinary subdirectory.
 
-The planner checks all input before it makes an operation. A failure raises a
-subclass of `CatalogWriteError`:
+The planner checks all input before it makes an operation. A failure raises
+`CatalogWriteError` or one of its subclasses:
 
-- `InvalidKeyError`: a key or the prefix is absolute, holds `..`, a backslash,
-  a hidden directory, or an empty segment, or starts with a drive such as `C:`
-  on any host. Two keys or two directories differ only by case. A prior key is
-  not a catalog file, is a `versions.json`, or is an asset.
-- `InvalidDocumentError`: a document is not the STAC object that its file name
-  shows, has links or assets of the wrong shape, has no title or description,
-  has no `README.md` or `AGENTS.md`, or is outside the tree. A collection holds
-  another collection, which the spec forbids (PORTO-CORE-004, PORTO-CORE-018).
+- `CatalogWriteError`: rashid bundles no profile for `spec_version`. Or
+  `base_url` lacks a host, or holds a user, a query, or a fragment.
+- `InvalidKeyError`: a key or the prefix is unsafe, such as an absolute path,
+  a path with `..` or a backslash, or a path with a drive such as `C:` on any
+  host. Keys or directories differ only by case. A prior key is
+  outside the writer files, or it is an asset.
+- `InvalidDocumentError`: the type of a document differs from its file name.
+  Its links or assets are malformed, or it has no title or description. It has no `README.md` or `AGENTS.md`, or it is outside the
+  tree. A collection holds another collection (PORTO-CORE-004,
+  PORTO-CORE-018).
 - `MissingOwnerError`: a `README.md` or `AGENTS.md` has no catalog or
   collection in its folder.
 
