@@ -790,3 +790,71 @@ class TestStyleCollisions:
 
         with pytest.raises(InvalidDocumentError, match=re.escape(item)):
             plan_catalog(documents, golden_documentation())
+
+
+BASE = "https://example.org/demo"
+
+
+class TestAbsoluteAssetHrefs:
+    """An asset href under ``base_url`` names the key that the self link encodes."""
+
+    def _absolute_style(self, href: str = f"{BASE}/{STYLE_KEY}") -> dict[str, Any]:
+        documents = _styled()
+        documents["boundaries/collection.json"]["assets"]["style"]["href"] = href
+        return documents
+
+    def test_a_prior_style_named_by_an_absolute_href_without_content_is_refused(self) -> None:
+        documents = self._absolute_style()
+        del documents[STYLE_KEY]
+
+        with pytest.raises(InvalidKeyError, match=re.escape(repr(STYLE_KEY))):
+            plan_catalog(
+                documents, golden_documentation(), base_url=BASE, prior_managed_keys=[STYLE_KEY]
+            )
+
+    @pytest.mark.parametrize(
+        "href", [f"{BASE}/{STYLE_KEY}", f"HTTPS://EXAMPLE.org/demo/{STYLE_KEY}?v=2#x"]
+    )
+    def test_a_style_named_by_an_absolute_href_with_content_is_a_put(self, href: str) -> None:
+        plan = plan_catalog(
+            self._absolute_style(href),
+            golden_documentation(),
+            base_url=BASE + "/",
+            prior_managed_keys=[STYLE_KEY],
+        )
+
+        assert _puts(plan)[STYLE_KEY].media_type == "application/vnd.mapbox.style+json"
+        assert _deletes(plan) == []
+
+    def test_an_item_asset_named_by_an_encoded_absolute_href_is_protected(self) -> None:
+        documents = golden_documents()
+        key = f"{SOUTH}/a b@c.json"
+        href = f"{BASE}/{rashid_href.quote(key, safe='/@')}"
+        documents[f"{SOUTH}/Estación Sur.json"]["assets"]["extra"] = {"href": href}
+
+        with pytest.raises(InvalidKeyError, match=re.escape(repr(key))):
+            plan_catalog(
+                documents, golden_documentation(), base_url=BASE, prior_managed_keys=[key]
+            )
+
+    @pytest.mark.parametrize(
+        ("href", "base"),
+        [
+            (f"{BASE}/{STYLE_KEY}", None),
+            (f"https://example.org/other/{STYLE_KEY}", BASE),
+            (f"https://example.org/demo-2/{STYLE_KEY}", BASE),
+            (f"https://cdn.example.org/demo/{STYLE_KEY}", BASE),
+            (f"{BASE}/../{STYLE_KEY}", BASE),
+        ],
+    )
+    def test_an_absolute_href_outside_the_base_protects_nothing(
+        self, href: str, base: str | None
+    ) -> None:
+        documents = self._absolute_style(href)
+        del documents[STYLE_KEY]
+
+        plan = plan_catalog(
+            documents, golden_documentation(), base_url=base, prior_managed_keys=[STYLE_KEY]
+        )
+
+        assert _deletes(plan) == [STYLE_KEY]

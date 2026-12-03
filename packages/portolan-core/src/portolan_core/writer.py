@@ -57,8 +57,9 @@ What the planner never does
 - It deletes only keys from ``prior_managed_keys``. Each prior key that is not
   a new put key becomes a delete. A prior key must name a ``.json`` file, a
   ``README.md``, or an ``AGENTS.md``. It must not be a ``versions.json``, and no
-  asset href of the new documents may resolve to it. These checks skip a prior
-  key that the new plan puts again. The planner cannot know
+  asset href of the new documents may resolve to it. With ``base_url``, an
+  absolute asset href under it names the key after it. These checks skip a
+  prior key that the new plan puts again. The planner cannot know
   whether another ``.json`` key is an item or a data file that nothing links,
   so the caller must list only keys that a previous plan put. The
   ``managed_keys`` of that plan are those keys.
@@ -235,7 +236,8 @@ def plan_catalog(
         base_url: The published URL of the catalog root directory, such as
             ``https://data.example.org/catalogs/demo``. Each document then gets
             an absolute ``self`` link, and every input ``self`` link goes. The
-            URL does not depend on ``key_prefix``. ``None`` leaves each input
+            URL does not depend on ``key_prefix``. An absolute asset href under
+            this URL names the key after it. ``None`` leaves each input
             ``self`` link as it is.
 
     A translated root counts as a language root only when the root catalog
@@ -272,7 +274,7 @@ def plan_catalog(
     base = _check_base(base_url) if base_url is not None else None
     # One trailing slash is allowed. Any other empty segment is an error.
     prefix = _check_key(key_prefix.removesuffix("/")) if key_prefix else ""
-    style_keys = _style_keys(documents)
+    style_keys = _style_keys(documents, base)
     styles = {_check_key(k): _copy_style(k, doc) for k, doc in documents.items() if k in style_keys}
     copies = {
         _check_key(key): _copy(key, doc, version)
@@ -283,7 +285,9 @@ def plan_catalog(
         _check_documentation(_check_key(key), copies)
     if "catalog.json" not in copies:
         raise InvalidDocumentError("the tree has no root catalog.json")
-    assets = {path.casefold() for key, doc in copies.items() for path in _asset_paths(key, doc)}
+    assets = {
+        path.casefold() for key, doc in copies.items() for path in _asset_paths(key, doc, base)
+    }
     written = copies.keys() | styles.keys() | documentation.keys()
     # A prior key that the plan puts again is no delete, so only its form is checked.
     prior = {_check_key(k) if k in written else _check_prior(k, assets) for k in prior_managed_keys}
@@ -568,18 +572,35 @@ def _check_prior(key: str, assets: set[str]) -> str:
     return key
 
 
-def _asset_paths(key: str, doc: dict[str, Any]) -> list[str]:
+def _asset_paths(key: str, doc: dict[str, Any], base: str | None) -> list[str]:
     """The root-relative paths that the local asset hrefs of ``doc`` name."""
-    assets = doc.get("assets", {}).values()
-    paths = (resolve_local_href(PurePosixPath(key), asset["href"]) for asset in assets)
+    paths = (_asset_key(key, asset["href"], base) for asset in doc.get("assets", {}).values())
     return [path.as_posix() for path in paths if path is not None]
+
+
+def _asset_key(key: str, href: str, base: str | None) -> PurePosixPath | None:
+    """The root-relative path of a relative href, or of an absolute href under ``base``."""
+    if base is not None and is_absolute_href(href):
+        try:
+            parts, root = urlsplit(href), urlsplit(base)
+        except ValueError:
+            return None
+        same = (parts.scheme.lower(), parts.netloc.lower()) == (
+            root.scheme.lower(),
+            root.netloc.lower(),
+        )
+        if not same or not parts.path.startswith(root.path + "/"):
+            return None
+        # The self link encodes each name, so the path decodes from the root.
+        return resolve_local_href("catalog.json", parts.path[len(root.path) + 1 :])
+    return resolve_local_href(PurePosixPath(key), href)
 
 
 def _kind(key: str) -> str:
     return _KINDS.get(PurePosixPath(key).name, "item")
 
 
-def _style_keys(documents: Mapping[str, object]) -> set[str]:
+def _style_keys(documents: Mapping[str, object], base: str | None) -> set[str]:
     """The ``.json`` keys of ``documents`` that a ``style`` asset of a collection names."""
     named: set[str] = set()
     for key, doc in documents.items():
@@ -590,7 +611,7 @@ def _style_keys(documents: Mapping[str, object]) -> set[str]:
             roles = asset.get("roles") if isinstance(asset, dict) else None
             href = asset.get("href") if isinstance(asset, dict) else None
             if isinstance(roles, list) and "style" in roles and isinstance(href, str):
-                path = resolve_local_href(PurePosixPath(key), href)
+                path = _asset_key(key, href, base)
                 if path is not None:
                     named.add(path.as_posix())
     return {
