@@ -493,11 +493,10 @@ class ObstoreSink:
         return {**self.attributes, "Content-Type": media_type}
 
     def _tidy(self, key: str) -> None:
-        """Remove the empty directories that a delete leaves in a ``LocalStore`` with a prefix.
-
-        A store without a prefix has no catalog root, so the cleanup could climb to ``/``.
-        """
+        """Remove the empty directories that a delete leaves in a ``LocalStore`` with a prefix."""
         from obstore.store import LocalStore
+
+        # A store without a prefix has no catalog root, so a cleanup could climb to ``/``.
 
         if isinstance(self.store, LocalStore) and self.store.prefix is not None:
             root = Path(self.store.prefix)
@@ -662,10 +661,7 @@ def _check_documentation(key: str, documents: Mapping[str, dict[str, Any]]) -> N
 
 
 def _strip(key: str, doc: dict[str, Any], *, drop_self: bool) -> list[dict[str, Any]]:
-    """Drop the links the planner makes, and return them without the ``self`` links.
-
-    Every other link stays, in its input order.
-    """
+    """Drop the links the planner makes, and return them without the ``self`` links."""
     path = PurePosixPath(key)
     owned = (
         {}
