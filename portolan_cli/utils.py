@@ -157,15 +157,15 @@ _CREDENTIAL_VALUE = re.compile(
 # second form is a path with a query and no host. A requests error quotes the
 # request in that form: "Max retries exceeded with url: /wfs?api_key=...".
 _URL_IN_TEXT = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
 )
 
 
 # The userinfo of a URL: the text between "://" and the first "@" before the path.
 _USERINFO = re.compile(r"(://)[^/@\s]*@")
-# A URL with userinfo, with the quote before it. A quote can stand in userinfo,
-# but the quote that opens the URL closes it.
-_QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#@<>]*)@")
+# A URL with userinfo, with the quote before it. A scheme has at most 64
+# characters, so a long run of letters costs linear time.
+_QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
 
 
 def redact_credentials(text: str) -> str:
@@ -191,7 +191,8 @@ def redact_credentials(text: str) -> str:
 def _drop_userinfo(match: re.Match[str]) -> str:
     """Return the match with no userinfo, unless the quote before the URL ends it first."""
     quote, scheme, userinfo = match.groups()
-    if quote and quote in userinfo:
+    # A quote closes the URL only in text with no ":". Else it can be part of a password.
+    if quote and quote in userinfo and ":" not in userinfo:
         return match.group()
     return quote + scheme
 

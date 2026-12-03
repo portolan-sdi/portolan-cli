@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from portolan_cli.extract.common.urls import (
@@ -158,6 +160,11 @@ class TestRedactCredentials:
             ("GET https://alice:hun`ter2@h.example/x failed", "GET https://h.example/x failed"),
             ('url="https://alice:hun\'ter2@h.example/x"', 'url="https://h.example/x"'),
             ("'https://alice:hun\"ter2@h.example/x'", "'https://h.example/x'"),
+            ("'https://alice:hun'ter2@h.example/x'", "'https://h.example/x'"),
+            ('"https://alice:hun"ter2@h.example/x"', '"https://h.example/x"'),
+            ("Failed 'https://al'ice:pw@h.example/x'", "Failed 'https://h.example/x'"),
+            ("1https://alice:pw@h.example/x", "1https://h.example/x"),
+            ("x" * 70 + "https://alice:pw@h.example/x", "x" * 70 + "https://h.example/x"),
         ],
     )
     def test_userinfo_with_a_quote_loses_its_credential(self, text: str, clean: str) -> None:
@@ -177,3 +184,21 @@ class TestRedactCredentials:
     def test_quoted_url_before_an_address_is_unchanged(self, text: str) -> None:
         """A quote that closes a quoted URL ends it, so a later @ is not its userinfo."""
         assert redact_credentials(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" * 50_000,
+        "a://" + "x" * 50_000,
+        "1a" * 25_000,
+        "'a://x:" + "'" * 50_000,
+        "a://b" * 10_000,
+    ],
+    ids=["letters", "one-scheme", "digit-letter", "quotes", "many-schemes"],
+)
+def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
+    """A scheme scan has a bounded length, so no input makes the regexes quadratic."""
+    start = time.perf_counter()
+    redact_credentials(text)
+    assert time.perf_counter() - start < 0.5
