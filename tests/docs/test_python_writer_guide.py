@@ -93,12 +93,14 @@ def test_the_guide_snippets_run_in_order(
     ]
     store_keys = sorted(m["path"] for batch in obstore.list(namespace["store"]) for m in batch)
     assert store_keys == sorted(op.key for op in namespace["plan"].operations)
-    assert sorted(p.name for p in (tmp_path / "city-catalog").iterdir()) == [
+    root = tmp_path / "city-catalog"
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) == [
         "AGENTS.md",
         "README.md",
         "catalog.json",
     ]
-    assert not (tmp_path / "city-catalog" / "parks").exists()
+    # A host without dir_fd, such as Windows, keeps the empty directory by design.
+    assert (root / "parks").exists() is not writer._SAFE_WALK
     stored = obstore.get(namespace["store"], "catalog.json").attributes
     assert stored == {"Cache-Control": "max-age=60", "Content-Type": "application/json"}
 

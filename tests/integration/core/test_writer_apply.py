@@ -378,10 +378,9 @@ def test_obstore_sink_async_delete_checks_that_a_404_removed_the_object(
     asyncio.run(ObstoreSink(store).delete_async("never/written.json"))
 
 
-# The sinks prune empty directories only where rmdir takes a directory descriptor.
+# The sinks prune empty directories only behind the gate that the writer uses.
 prunes = pytest.mark.skipif(
-    os.rmdir not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"),
-    reason="no rmdir with dir_fd or no O_NOFOLLOW, so the sinks keep empty directories",
+    not writer._SAFE_WALK, reason="no safe walk with dir_fd, so the sinks keep empty directories"
 )
 
 
