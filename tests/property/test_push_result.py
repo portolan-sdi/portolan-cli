@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from portolan_cli.sync.push import (
     PushResult,
-    UploadMetrics,
     VerifyReport,
+    _new_push_stats,
     _push_all_process_result,
 )
 
@@ -78,20 +76,7 @@ def test_the_catalog_wide_totals_count_successes_and_landed_failures(
     outcomes: list[tuple[PushResult | None, str | Exception | None]],
 ) -> None:
     """The totals add each success that is not a dry run, and each failure that landed."""
-    # The stats that push_all_collections starts from.
-    stats: dict[str, Any] = {
-        "successful": 0,
-        "failed": 0,
-        "landed": 0,
-        "total_files": 0,
-        "total_versions": 0,
-        "total_would_push_files": 0,
-        "total_would_push_versions": 0,
-        "metrics": UploadMetrics(),
-        "errors": {},
-        "exceptions": {},
-        "verify": VerifyReport(),
-    }
+    stats = _new_push_stats(VerifyReport())
     for index, (result, error) in enumerate(outcomes):
         _push_all_process_result(f"c{index}", result, error, index + 1, len(outcomes), stats)
 

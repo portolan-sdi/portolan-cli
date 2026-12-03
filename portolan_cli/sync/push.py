@@ -3118,6 +3118,23 @@ def discover_collections(catalog_root: Path, *, report: Report | None = None) ->
     return sorted(collections)
 
 
+def _new_push_stats(verify: VerifyReport | None) -> dict[str, Any]:
+    """The empty totals that ``_push_all_process_result`` adds each collection to."""
+    return {
+        "successful": 0,
+        "failed": 0,
+        "landed": 0,
+        "total_files": 0,
+        "total_versions": 0,
+        "total_would_push_files": 0,
+        "total_would_push_versions": 0,
+        "metrics": UploadMetrics(),
+        "errors": {},
+        "exceptions": {},
+        "verify": verify,
+    }
+
+
 def _push_all_process_result(
     coll: str,
     result: PushResult | None,
@@ -3569,21 +3586,8 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
             keys = [_target_key(catalog_root, prefix, p) for p in local if p.exists()]
             root_etags = await _root_etags(store, prefix, keys, report=report)
 
-    # Track aggregate stats in a dict for helper function access
-    stats: dict[str, Any] = {
-        "successful": 0,
-        "failed": 0,
-        "landed": 0,
-        "total_files": 0,
-        "total_versions": 0,
-        "total_would_push_files": 0,
-        "total_would_push_versions": 0,
-        "metrics": UploadMetrics(),
-        "errors": {},
-        "exceptions": {},
-        # A dry run sends no HEAD, so it has no verify counts.
-        "verify": VerifyReport() if verify and not dry_run else None,
-    }
+    # A dry run sends no HEAD, so it has no verify counts.
+    stats = _new_push_stats(VerifyReport() if verify and not dry_run else None)
 
     max_concurrent = (
         concurrency if concurrency is not None else min(total, get_default_concurrency())
