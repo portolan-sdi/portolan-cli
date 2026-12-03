@@ -163,6 +163,7 @@ class TestRedactCredentials:
             ("'https://alice:hun'ter2@h.example/x'", "'https://h.example/x'"),
             ('"https://alice:hun"ter2@h.example/x"', '"https://h.example/x"'),
             ("Failed 'https://al'ice:pw@h.example/x'", "Failed 'https://h.example/x'"),
+            ("'https://alice:12'34@h.example/x'", "'https://h.example/x'"),
             ("1https://alice:pw@h.example/x", "1https://h.example/x"),
             ("x" * 70 + "https://alice:pw@h.example/x", "x" * 70 + "https://h.example/x"),
         ],
@@ -178,6 +179,8 @@ class TestRedactCredentials:
             "'https://h.example','bob@example.com'",
             '"https://h.example",bob@example.com',
             "`https://h.example`,bob@example.com",
+            "'https://h.example:443',bob@example.com",
+            "'https://h.example:','bob@example.com'",
             "fetch https://h.example failed, mail ops@example.com",
         ],
     )
@@ -189,16 +192,19 @@ class TestRedactCredentials:
 @pytest.mark.parametrize(
     "text",
     [
-        "a" * 50_000,
-        "a://" + "x" * 50_000,
-        "1a" * 25_000,
-        "'a://x:" + "'" * 50_000,
-        "a://b" * 10_000,
+        "a" * 200_000,
+        "a://" + "x" * 200_000,
+        "1a" * 100_000,
+        "'a://x:" + "'" * 200_000,
+        "a://b" * 40_000,
     ],
     ids=["letters", "one-scheme", "digit-letter", "quotes", "many-schemes"],
 )
 def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
-    """A scheme scan has a bounded length, so no input makes the regexes quadratic."""
+    """A scheme scan has a bounded length, so no input makes the regexes quadratic.
+
+    A quadratic scan of these inputs takes more than 30 seconds, so the bound leaves a wide margin.
+    """
     start = time.perf_counter()
     redact_credentials(text)
-    assert time.perf_counter() - start < 0.5
+    assert time.perf_counter() - start < 5
