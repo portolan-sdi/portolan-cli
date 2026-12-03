@@ -30,6 +30,7 @@ from tests.property.test_writer_invariance import (
     Documents,
     Publication,
     _container,
+    assume_keys_fit_this_host,
     catalogs,
     publications,
 )
@@ -184,6 +185,7 @@ def test_a_replan_on_a_local_folder_gives_the_tree_of_the_new_catalog_alone(
     if _stale_assets(plan_a, fresh, b):
         return
     plan_b = _plan(b, plan_a.managed_keys)
+    assume_keys_fit_this_host(plan_a, plan_b, fresh)
     with tempfile.TemporaryDirectory() as tmp:
         both, alone = Path(tmp, "both"), Path(tmp, "alone")
         writer.apply_plan(plan_a, writer.LocalSink(both))
@@ -222,6 +224,7 @@ def test_the_links_fixer_changes_no_file_that_the_writer_wrote(
     Without ``base_url``, because the fixer drops each ``self`` link by design.
     """
     plan = writer.plan_catalog(*catalog)
+    assume_keys_fit_this_host(plan)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         writer.apply_plan(plan, writer.LocalSink(root))

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
 import tempfile
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any, NamedTuple
 from urllib.parse import quote
 
 import pytest
-from hypothesis import example, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 from rashid_core.api import bundled_profile_versions, profile_uri, resolve_local_href
 
@@ -64,6 +65,29 @@ OTHER_LINKS = st.builds(
 )
 
 # Rashid reads an item by its type, so an item id may be a container file stem.
+_WINDOWS_DEVICES = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"{d}{n}" for d in ("com", "lpt") for n in range(10)),
+}
+
+
+def fits_a_windows_folder(key: str) -> bool:
+    """NTFS refuses these characters, a device name, and a name that ends in a dot or a space."""
+    return not any(
+        set(part) & set('<>:"|?*') or part[-1] in ". " or part.split(".")[0] in _WINDOWS_DEVICES
+        for part in key.split("/")
+    )
+
+
+def assume_keys_fit_this_host(*plans: writer.WritePlan) -> None:
+    """Leave out an example that a local folder on Windows cannot hold."""
+    if os.name == "nt":
+        assume(all(fits_a_windows_folder(op.key) for plan in plans for op in plan.operations))
+
+
 ITEM_ID = st.one_of(st.sampled_from(["catalog", "collection"]), SLUG)
 
 STYLE_ASSET = {"href": "./styles/default.json", "roles": ["style", "default"]}
@@ -254,6 +278,7 @@ def test_apply_twice_changes_no_byte_and_a_replan_is_a_fixed_point(catalog: Inpu
     unchanged. A plan made from the written tree is the plan that wrote it.
     """
     plan = writer.plan_catalog(*catalog)
+    assume_keys_fit_this_host(plan)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         writer.apply_plan(plan, writer.LocalSink(root))
