@@ -8,6 +8,7 @@ script writes, and check that each name the guide shows exists.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
 import re
@@ -80,6 +81,7 @@ def test_the_guide_snippets_run_in_order(
     monkeypatch.chdir(tmp_path)
 
     namespace = _run(SECTIONS)
+    asyncio.run(namespace["publish"]())
 
     assert capsys.readouterr().out.splitlines() == [
         "put parks/AGENTS.md",

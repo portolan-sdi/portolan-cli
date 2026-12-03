@@ -12,8 +12,9 @@ each section runs after the ones before it.
 
 from __future__ import annotations
 
-# --8<-- [start:plan]
 import asyncio
+
+# --8<-- [start:plan]
 from pathlib import Path
 
 from obstore.store import MemoryStore
@@ -111,13 +112,14 @@ apply_plan(plan, sink)
 
 # --8<-- [start:async]
 async def publish() -> None:
-    """Write the plan without a block of the event loop."""
+    """Write the plan without a block of the event loop. A web service awaits this."""
     await apply_plan_async(plan, sink)
 
 
-# A web service awaits publish() in its own event loop. A script starts one.
-asyncio.run(publish())
 # --8<-- [end:async]
+
+# This script has no event loop of its own, so it starts one.
+asyncio.run(publish())
 
 # --8<-- [start:update]
 previous_keys = plan.managed_keys  # store these with your catalog
