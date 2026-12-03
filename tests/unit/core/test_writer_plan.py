@@ -150,7 +150,8 @@ class TestPlainData:
             operations=tuple(
                 PutOperation(**op) if "content" in op else DeleteOperation(**op)
                 for op in data["operations"]
-            )
+            ),
+            managed_keys=data["managed_keys"],
         )
 
         assert rebuilt == plan
@@ -513,3 +514,34 @@ class TestCarriedLinkFields:
         )
 
         assert links[1] == {"rel": "parent", "href": "../catalog.json", "type": "application/json"}
+
+
+class TestManagedKeys:
+    def test_managed_keys_are_the_sorted_root_relative_put_keys(self) -> None:
+        plan = _plan(key_prefix="catalogs/demo", prior_managed_keys=["old/collection.json"])
+
+        assert plan.managed_keys == tuple(sorted(golden_files()))
+
+    def test_two_plans_round_trip_when_a_collection_directory_equals_the_prefix(self) -> None:
+        """A valid key can start with the prefix, so the planner never refuses one."""
+        documents = golden_documents()
+        documents["roads/collection.json"] = documents.pop("boundaries/collection.json")
+        documents["catalog.json"]["links"] = []
+        documentation = {
+            key.replace("boundaries/", "roads/"): text
+            for key, text in golden_documentation().items()
+        }
+        first = plan_catalog(documents, documentation, key_prefix="roads")
+        del documents["roads/collection.json"]
+        smaller = {k: v for k, v in documentation.items() if not k.startswith("roads/")}
+
+        second = plan_catalog(
+            documents, smaller, key_prefix="roads", prior_managed_keys=first.managed_keys
+        )
+
+        assert "roads/collection.json" in first.managed_keys
+        assert _deletes(second) == [
+            "roads/roads/AGENTS.md",
+            "roads/roads/README.md",
+            "roads/roads/collection.json",
+        ]

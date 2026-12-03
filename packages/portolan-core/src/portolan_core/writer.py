@@ -47,11 +47,14 @@ What the planner never does
   ``README.md``, or an ``AGENTS.md``. It must not be a ``versions.json``, and no
   asset href of the new documents may resolve to it. The planner cannot know
   whether another ``.json`` key is an item or a data file that nothing links,
-  so the caller must list only keys that a previous plan put.
+  so the caller must list only keys that a previous plan put. The
+  ``managed_keys`` of that plan are those keys.
 
 Keys are root-relative POSIX paths. ``key_prefix`` goes in front of every put
 key and every delete key. ``prior_managed_keys`` are root-relative and carry no
-prefix, the same form as the keys the caller passes in.
+prefix, the same form as the keys the caller passes in. The planner does not
+refuse a prior key that starts with the prefix, because a collection directory
+can have the name of the prefix.
 
 Order: the puts come first. A put comes after the puts of every object it
 links down to, so a reader that starts at the root never meets a link to an
@@ -154,9 +157,14 @@ class DeleteOperation:
 
 @dataclass(frozen=True)
 class WritePlan:
-    """The operations that write a catalog, in the order to apply them."""
+    """The operations that write a catalog, in the order to apply them.
+
+    ``managed_keys`` holds the sorted root-relative keys of the puts, without
+    ``key_prefix``. Store it, and pass it as ``prior_managed_keys`` to the next plan.
+    """
 
     operations: tuple[PutOperation | DeleteOperation, ...]
+    managed_keys: tuple[str, ...] = ()
 
 
 class Sink(Protocol):
@@ -186,8 +194,8 @@ def plan_catalog(
         documentation: Markdown text keyed by the path of a ``README.md`` or
             ``AGENTS.md``. Each file belongs to the catalog or collection in
             its directory. Every catalog and collection needs both.
-        prior_managed_keys: Root-relative keys this writer put before. Each one
-            that the new plan does not put becomes a delete.
+        prior_managed_keys: The ``managed_keys`` of the previous plan. Each
+            key that the new plan does not put becomes a delete.
         key_prefix: A prefix such as ``catalogs/demo`` for every put and
             delete key.
 
@@ -256,7 +264,7 @@ def plan_catalog(
 
     puts = [PutOperation(full(k), *content[k]) for k in sorted(content, key=_order)]
     deletes = [DeleteOperation(full(k)) for k in sorted(deleted, key=_order)]
-    return WritePlan(operations=(*puts, *deletes))
+    return WritePlan(operations=(*puts, *deletes), managed_keys=tuple(sorted(content)))
 
 
 def apply_plan(plan: WritePlan, sink: Sink) -> None:
