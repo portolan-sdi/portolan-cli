@@ -671,7 +671,9 @@ def _asset_key(key: str, href: str, base: str | None) -> PurePosixPath | None:
         if not same or not parts.path.startswith(root.path + "/"):
             return None
         # The self link encodes each name, so the path decodes from the root.
-        return resolve_local_href("catalog.json", parts.path[len(root.path) + 1 :])
+        rest = parts.path[len(root.path) + 1 :]
+        # The "./" keeps a colon in the first segment from reading as a scheme.
+        return resolve_local_href("catalog.json", rest if rest.startswith("/") else f"./{rest}")
     return resolve_local_href(PurePosixPath(key), href)
 
 

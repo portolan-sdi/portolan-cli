@@ -832,6 +832,24 @@ class TestAbsoluteAssetHrefs:
         assert _puts(plan)[STYLE_KEY].media_type == "application/vnd.mapbox.style+json"
         assert _deletes(plan) == []
 
+    def test_an_absolute_href_whose_first_segment_holds_a_colon_names_its_key(self) -> None:
+        """A colon in the first segment of the path after the base is no scheme."""
+        documents = _styled()
+        collection = documents.pop("boundaries/collection.json")
+        collection["id"] = "c0:"
+        collection["assets"]["style"]["href"] = f"{BASE}/c0:/styles/default.json"
+        documents["c0:/collection.json"] = collection
+        documents["c0:/styles/default.json"] = documents.pop(STYLE_KEY)
+        documentation = {
+            k.replace("boundaries/", "c0:/"): v for k, v in golden_documentation().items()
+        }
+
+        plan = plan_catalog(documents, documentation, base_url=BASE)
+
+        assert _puts(plan)["c0:/styles/default.json"].media_type == (
+            "application/vnd.mapbox.style+json"
+        )
+
     def test_an_item_asset_named_by_an_encoded_absolute_href_is_protected(self) -> None:
         documents = golden_documents()
         key = f"{SOUTH}/a b@c.json"
