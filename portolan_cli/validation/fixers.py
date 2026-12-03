@@ -46,7 +46,8 @@ import json
 import logging
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from functools import partial
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol
 
 from rashid_core.api import (
@@ -202,17 +203,26 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
             if isinstance(title, str) and title:
                 link["title"] = title
         made.append(link)
-    rebuilt = carry_link_fields(node.path, made, existing)
+    rebuilt = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
     rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
     return rebuilt
+
+
+def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
+    """The node that a structural href of ``node`` names, also through the published base."""
+    target = graph.resolve_structural_link(node, href)[1]
+    return target.path if target is not None else None
 
 
 def _fix_links(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Drop self links, backfill and repoint the structural block, relativize hrefs."""
     results: list[FixResult] = []
     graph = _graph(root)
-    for node in graph.iter("catalog", "collection", "item"):
-        rebuilt = _rebuild_links(node, graph)
+    # The root self link names the published base, so every match runs before a write drops it.
+    plans = [
+        (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
+    ]
+    for node, rebuilt in plans:
         if rebuilt == links_of(node) and isinstance(node.data.get("links"), list):
             continue
         node.data["links"] = rebuilt

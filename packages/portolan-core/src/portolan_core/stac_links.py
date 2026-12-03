@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Hashable, Iterable, Iterator
     from pathlib import Path
 
 
@@ -53,11 +53,13 @@ def carry_link_fields(
     document: str | PurePosixPath,
     made: Iterable[dict[str, Any]],
     existing: Iterable[object],
+    *,
+    resolve: Callable[[str], Hashable | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Return each made link with the other fields of its matching input link.
 
     An input link matches a made link when both have the same rel and their
-    hrefs resolve to the same file. A stale target gives no fields. The made
+    hrefs resolve to the same target. A stale target gives no fields. The made
     ``rel``, ``href``, and ``type`` win. A non-empty input ``title`` wins. An
     empty or non-string input title is dropped.
 
@@ -66,20 +68,27 @@ def carry_link_fields(
         made: The links that the writer or the links fixer makes.
         existing: The input links. A link that is not a dict with a string rel
             and href is skipped.
+        resolve: Gives the target of an href, or None for no target. The
+            default resolves a relative href against ``document`` and gives
+            None for an absolute href.
     """
     from rashid_core.api import resolve_local_href
 
-    index: dict[tuple[str, PurePosixPath], dict[str, Any]] = {}
+    def local(href: str) -> Hashable | None:
+        return resolve_local_href(document, href)
+
+    target_of = resolve or local
+    index: dict[tuple[str, Hashable], dict[str, Any]] = {}
     for link in existing:
         if not isinstance(link, dict):
             continue
         rel, href = link.get("rel"), link.get("href")
-        target = resolve_local_href(document, href) if isinstance(href, str) else None
+        target = target_of(href) if isinstance(href, str) else None
         if isinstance(rel, str) and target is not None:
             index.setdefault((rel, target), link)
     merged = []
     for link in made:
-        target = resolve_local_href(document, link["href"])
+        target = target_of(link["href"])
         old = index.get((link["rel"], target), {}) if target is not None else {}
         title = old.get("title")
         if isinstance(title, str) and title.strip():

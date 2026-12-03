@@ -109,3 +109,23 @@ def test_an_empty_or_non_string_input_title_is_dropped(title: object) -> None:
     merged = carry_link_fields(DOC, [_made("root", "../catalog.json")], existing)
 
     assert merged == [{**_made("root", "../catalog.json"), "x": 1}]
+
+
+def test_a_given_resolver_matches_an_absolute_href() -> None:
+    """The links fixer resolves an absolute href through the published base."""
+    base = "https://example.org/demo/"
+    existing = [{"rel": "root", "href": base + "catalog.json", "title": "Home"}]
+
+    def resolve(href: str) -> str | None:
+        return (
+            href.removeprefix(base)
+            if href.startswith(base)
+            else {"../catalog.json": "catalog.json"}.get(href)
+        )
+
+    merged = carry_link_fields(DOC, [_made("root", "../catalog.json")], existing, resolve=resolve)
+
+    assert merged == [_made("root", "../catalog.json", title="Home")]
+    assert carry_link_fields(DOC, [_made("root", "../catalog.json")], existing) == [
+        _made("root", "../catalog.json")
+    ]

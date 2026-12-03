@@ -603,6 +603,35 @@ class TestLinksFixer:
         links = _read_json(collection / "collection.json")["links"]
         assert links[1] == {"rel": "parent", "href": "../catalog.json", "type": "application/json"}
 
+    @pytest.mark.parametrize(
+        ("href", "carried"),
+        [
+            ("https://example.org/demo/catalog.json", True),
+            ("https://example.org/demo/old/catalog.json", False),
+            ("https://other.example/demo/catalog.json", False),
+        ],
+    )
+    def test_an_absolute_ancestor_link_under_the_published_base_keeps_its_fields(
+        self, tmp_path: Path, href: str, *, carried: bool
+    ) -> None:
+        """The root self link names the published base, so an absolute link under it matches."""
+        collection = _tiny_catalog(tmp_path)
+        catalog = _read_json(tmp_path / "catalog.json")
+        catalog["links"] = [{"rel": "self", "href": "https://example.org/demo/catalog.json"}]
+        _write_json(tmp_path / "catalog.json", catalog)
+        data = _read_json(collection / "collection.json")
+        extra = {"title": "Published home", "auth:refs": ["oidc"]}
+        data["links"] = [{"rel": rel, "href": href, **extra} for rel in ("root", "parent")]
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(collection / "collection.json")["links"]
+        made = {"href": "../catalog.json", "type": "application/json"}
+        assert links == [
+            {"rel": rel, **(extra if carried else {}), **made} for rel in ("root", "parent")
+        ]
+
     def test_non_structural_links_survive(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)
         data = _read_json(collection / "collection.json")
