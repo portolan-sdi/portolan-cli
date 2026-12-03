@@ -145,7 +145,7 @@ def catalogs(draw: st.DrawFn) -> Input:
         node["links"] = draw(st.lists(OTHER_LINKS, max_size=3))
         if key != "catalog.json" and draw(st.booleans()):
             # A made link keeps the extra fields of an input link to the same target.
-            depth = key.count("/") - (node["type"] == "Feature")
+            depth = key.count("/")
             extra = {"title": draw(TITLE), "auth:refs": draw(AUTH_REFS)}
             node["links"].append({"rel": "root", "href": "../" * depth + "catalog.json", **extra})
     documentation = {

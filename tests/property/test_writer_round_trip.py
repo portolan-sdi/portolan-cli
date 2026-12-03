@@ -235,7 +235,7 @@ def test_the_links_fixer_changes_no_file_that_the_writer_wrote(
 def test_each_structural_href_resolves_to_a_put_key(pub: Publication) -> None:
     """Each relative link that the writer makes resolves to a put key.
 
-    An href to a target of pchar-only segments holds no percent escape.
+    A pchar-only target gives no percent escape. A made root link keeps the input fields.
     """
     plan = _plan(pub)
     managed = set(plan.managed_keys)
@@ -245,7 +245,13 @@ def test_each_structural_href_resolves_to_a_put_key(pub: Publication) -> None:
         key = op.key.removeprefix(f"{pub.key_prefix}/") if pub.key_prefix else op.key
         if not key.endswith(".json") or key.endswith("default.json"):
             continue
-        for link in json.loads(op.content)["links"]:
+        links = json.loads(op.content)["links"]
+        given = [link for link in pub.documents[key]["links"] if link["rel"] == "root"]
+        if given:
+            # The made root link keeps the title and auth:refs of the input root link.
+            root = [link for link in links if link["rel"] == "root"]
+            assert root == [{**given[0], "href": root[0]["href"], "type": "application/json"}]
+        for link in links:
             if link["rel"] not in rels or is_absolute_href(link["href"]):
                 continue
             target = resolve_local_href(key, link["href"])
