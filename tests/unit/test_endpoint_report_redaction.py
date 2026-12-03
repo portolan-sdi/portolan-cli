@@ -20,6 +20,8 @@ pytestmark = pytest.mark.unit
         "https://alice:hunter2'x@s3.example.test?token=private",
         "https://alice:hunter2@s3.example.test?token=x'private",
         "http://alice:hunter2@[s3.example.test?token=x'private",
+        "https://alice:hunter2`x@s3.example.test",
+        "https://alice:hunter2<x@s3.example.test",
     ],
 )
 def test_the_endpoint_line_holds_no_credential(url: str, monkeypatch: pytest.MonkeyPatch) -> None:

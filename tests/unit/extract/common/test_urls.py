@@ -155,6 +155,7 @@ class TestRedactCredentials:
         [
             ("GET https://alice:hun'ter2@h.example/x failed", "GET https://h.example/x failed"),
             ('GET https://alice:hun"ter2@h.example/x failed', "GET https://h.example/x failed"),
+            ("GET https://alice:hun`ter2@h.example/x failed", "GET https://h.example/x failed"),
             ('url="https://alice:hun\'ter2@h.example/x"', 'url="https://h.example/x"'),
             ("'https://alice:hun\"ter2@h.example/x'", "'https://h.example/x'"),
         ],
@@ -169,6 +170,7 @@ class TestRedactCredentials:
             "'https://h.example/x' failed for bob@example.com",
             "'https://h.example','bob@example.com'",
             '"https://h.example",bob@example.com',
+            "`https://h.example`,bob@example.com",
             "fetch https://h.example failed, mail ops@example.com",
         ],
     )

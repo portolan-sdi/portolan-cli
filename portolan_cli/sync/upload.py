@@ -756,11 +756,12 @@ def _resolve_s3_region(
 
 def _redact_endpoint(endpoint: str) -> str:
     """Return the endpoint with no credential and no query. An endpoint with no scheme gets one."""
-    from portolan_cli.utils import redact_credentials
+    from portolan_cli.utils import redact_credentials, sanitize_url
 
-    # An endpoint needs no query, and a quote can split a query value in free text.
+    # An endpoint needs no query. The rest is one URL, so the parse takes it whole.
     has_scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", endpoint) is not None
-    clean = redact_credentials((endpoint if has_scheme else f"http://{endpoint}").partition("?")[0])
+    url = (endpoint if has_scheme else f"http://{endpoint}").partition("?")[0]
+    clean = redact_credentials(sanitize_url(url))
     return clean if has_scheme else clean.removeprefix("http://")
 
 
