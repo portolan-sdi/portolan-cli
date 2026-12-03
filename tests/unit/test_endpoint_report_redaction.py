@@ -18,6 +18,7 @@ pytestmark = pytest.mark.unit
         "alice:hunter2@s3.example.test?token=private",
         "alice:hunter2@s3.example.test?token=private&next=https://example.test",
         "https://alice:hunter2'x@s3.example.test?token=private",
+        "https://alice:hunter2@s3.example.test?token=x'private",
     ],
 )
 def test_the_endpoint_line_holds_no_credential(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -45,6 +46,7 @@ def test_the_endpoint_line_holds_no_credential(url: str, monkeypatch: pytest.Mon
         "http://alice:hunter2@minio.example.test:9000",
         "alice:hunter2@minio.example.test:9000?next=https://example.test",
         "http://alice:hunter2'x@minio.example.test:9000",
+        "http://alice:hunter2@minio.example.test:9000?token=x'hunter2",
     ],
 )
 def test_the_insecure_endpoint_error_holds_no_credential(endpoint: str) -> None:

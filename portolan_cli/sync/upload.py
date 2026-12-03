@@ -756,10 +756,11 @@ def _resolve_s3_region(
 
 def _redact_endpoint(endpoint: str) -> str:
     """Return the endpoint with no credential. An endpoint with no scheme gets one for the parse."""
-    from portolan_cli.utils import redact_credentials
+    from portolan_cli.utils import redact_credentials, sanitize_url
 
+    # The value is one URL, so parse it whole. In free text, a quote ends a URL.
     has_scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", endpoint) is not None
-    clean = redact_credentials(endpoint if has_scheme else f"http://{endpoint}")
+    clean = redact_credentials(sanitize_url(endpoint if has_scheme else f"http://{endpoint}"))
     return clean if has_scheme else clean.removeprefix("http://")
 
 

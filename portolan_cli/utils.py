@@ -184,7 +184,7 @@ def redact_credentials(text: str) -> str:
         The text with each URL sanitized.
     """
     text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
-    text = _URL_IN_TEXT.sub(lambda match: _sanitize_url(match.group()), text)
+    text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
@@ -196,7 +196,7 @@ def _drop_userinfo(match: re.Match[str]) -> str:
     return quote + scheme
 
 
-def _sanitize_url(text: str) -> str:
+def sanitize_url(text: str) -> str:
     """Return the URL in ``text`` with no userinfo and no credential parameter.
 
     Punctuation at the end of ``text`` ends the sentence, not the URL.
