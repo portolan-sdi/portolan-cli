@@ -271,7 +271,8 @@ def plan_catalog(
             the tree. A collection holds another collection: core.md, "Nested
             Catalogs, Flat Collections", says "A collection MUST NOT contain a
             child collection" (PORTO-CORE-004, PORTO-CORE-018). A style is not
-            a JSON object, or is a STAC object.
+            a JSON object, or is a STAC object. A document of type ``Feature``
+            is an item under any name, as rashid reads it.
         MissingOwnerError: A documentation file has no owner.
     """
     documentation = documentation or {}
@@ -328,7 +329,7 @@ def plan_catalog(
     for key, doc in copies.items():
         doc["links"] = [*links[key], *doc["links"]]
         text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-        content[key] = (text.encode(), _media_type(key))
+        content[key] = (text.encode(), _media_type(_kind(key, doc)))
     for key, style in styles.items():
         content[key] = ((json.dumps(style, indent=2, ensure_ascii=False) + "\n").encode(), _STYLE)
     for key, text in documentation.items():
@@ -680,7 +681,10 @@ def _origin(parts: SplitResult) -> tuple[str, str | None, int | None]:
     return scheme, parts.hostname, parts.port or {"http": 80, "https": 443}.get(scheme)
 
 
-def _kind(key: str) -> str:
+def _kind(key: str, doc: object) -> str:
+    # Rashid reads the type, so an item may have the id catalog or collection.
+    if isinstance(doc, dict) and doc.get("type") == "Feature":
+        return "item"
     return _KINDS.get(PurePosixPath(key).name, "item")
 
 
@@ -729,7 +733,7 @@ def _copy(key: str, document: object, version: str) -> dict[str, Any]:
     if PurePosixPath(key).name.casefold() == "versions.json":
         raise InvalidKeyError(f"a STAC document must not be a versions.json: {key!r}")
     doc = _json_copy(key, document)
-    kind = _kind(key)
+    kind = _kind(key, doc)
     expected = {"catalog": "Catalog", "collection": "Collection", "item": "Feature"}[kind]
     if not isinstance(doc, dict) or doc.get("type") != expected or "stac_version" not in doc:
         raise InvalidDocumentError(f"{key} must be a STAC {kind} with type {expected!r}")
@@ -763,7 +767,8 @@ def _check_documentation(key: str, documents: Mapping[str, dict[str, Any]]) -> N
     path = PurePosixPath(key)
     if path.name not in _DOCUMENTATION:
         raise InvalidKeyError(f"documentation must be README.md or AGENTS.md: {key!r}")
-    if not any((path.parent / name).as_posix() in documents for name in _KINDS):
+    owners = ((path.parent / name).as_posix() for name in _KINDS)
+    if not any(_kind(k, documents[k]) != "item" for k in owners if k in documents):
         raise MissingOwnerError(f"{key} has no catalog.json or collection.json beside it")
 
 
@@ -772,7 +777,7 @@ def _strip(key: str, doc: dict[str, Any], *, drop_self: bool) -> list[dict[str, 
     path = PurePosixPath(key)
     owned = (
         {}
-        if _kind(key) == "item"
+        if _kind(key, doc) == "item"
         else {rel: path.parent / name for name, rel in _DOCUMENTATION.items()}
     )
     dropped: list[dict[str, Any]] = []
@@ -860,11 +865,11 @@ def _self_link(base: str | None, graph: CatalogGraph, node: Node) -> list[dict[s
     if base is None:
         return []
     href = f"{base}/{graph.href_path(node)}"
-    return [{"rel": "self", "href": href, "type": _media_type(node.path.as_posix())}]
+    return [{"rel": "self", "href": href, "type": _media_type(node.kind)}]
 
 
-def _media_type(key: str) -> str:
-    return "application/geo+json" if _kind(key) == "item" else "application/json"
+def _media_type(kind: str) -> str:
+    return "application/geo+json" if kind == "item" else "application/json"
 
 
 def _title(node: Node) -> str:

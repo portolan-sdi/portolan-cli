@@ -864,3 +864,39 @@ class TestAbsoluteAssetHrefs:
         )
 
         assert _deletes(plan) == [STYLE_KEY]
+
+
+class TestItemNamedLikeAContainer:
+    """Rashid reads the type of a document, so an item may have the id ``catalog`` or ``collection``."""
+
+    @pytest.mark.parametrize("item_id", ["catalog", "collection"])
+    def test_an_item_with_a_container_name_is_an_item(self, item_id: str) -> None:
+        documents = golden_documents()
+        key = f"boundaries/{item_id}/{item_id}.json"
+        documents[key] = copy.deepcopy(documents[f"{SOUTH}/Estación Sur.json"])
+        documents[key]["id"] = item_id
+
+        puts = _puts(plan_catalog(documents, golden_documentation()))
+
+        item = json.loads(puts[key].content)
+        assert puts[key].media_type == "application/geo+json"
+        assert item["collection"] == "boundaries"
+        assert [(link["rel"], link["href"]) for link in item["links"]] == [
+            ("root", "../../catalog.json"),
+            ("parent", "../collection.json"),
+            ("collection", "../collection.json"),
+        ]
+        collection = json.loads(puts["boundaries/collection.json"].content)
+        assert {"rel": "item", "href": f"./{item_id}/{item_id}.json"} in [
+            {"rel": link["rel"], "href": link["href"]} for link in collection["links"]
+        ]
+
+    def test_an_item_does_not_own_documentation(self) -> None:
+        documents = golden_documents()
+        documents["boundaries/catalog/catalog.json"] = copy.deepcopy(
+            documents[f"{SOUTH}/Estación Sur.json"]
+        )
+        documentation = {**golden_documentation(), "boundaries/catalog/README.md": "# x\n"}
+
+        with pytest.raises(MissingOwnerError):
+            plan_catalog(documents, documentation)
