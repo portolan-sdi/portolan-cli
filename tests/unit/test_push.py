@@ -772,6 +772,21 @@ class TestRollbackRestoresOverwrittenKeys:
         assert leftover
         assert all(any(k in e and "NoSuchBucket" in e for e in result.errors) for k in leftover)
         assert _stored_bytes(remote, "catalog/test/data/data.parquet") == b"bytes of 1.2.0"
+        assert result.landed is True
+        assert result.to_dict() == {
+            "landed": True,
+            "files_uploaded": result.files_uploaded,
+            "versions_pushed": 1,
+        }
+        assert result.files_uploaded > 0
+
+    @pytest.mark.unit
+    def test_failed_result_that_did_not_land_has_empty_data(self) -> None:
+        from portolan_cli.sync.push import PushResult
+
+        result = PushResult(success=False, files_uploaded=3, versions_pushed=1, errors=["x"])
+
+        assert result.to_dict() == {}
 
     @pytest.mark.unit
     def test_push_all_uploads_the_root_when_a_landed_push_keeps_a_backup(

@@ -184,11 +184,18 @@ class PushResult:
         """Return the JSON data of ``portolan push --collection``.
 
         A failed push reports its errors in the envelope ``errors``, so its
-        data holds only the ``--verify`` counts. The counts stay on the
-        attributes of the result.
+        data holds only the ``--verify`` counts. A failed push that landed
+        also holds ``landed`` and its counts, because its version is live.
         """
         if not self.success:
-            return verify_data(self.verify)
+            if not self.landed:
+                return verify_data(self.verify)
+            return {
+                "landed": True,
+                "files_uploaded": self.files_uploaded,
+                "versions_pushed": self.versions_pushed,
+                **verify_data(self.verify),
+            }
         return {
             "files_uploaded": self.files_uploaded,
             "versions_pushed": self.versions_pushed,
