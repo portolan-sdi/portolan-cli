@@ -168,9 +168,6 @@ _USERINFO = re.compile(r"(://)[^/@\s]*@")
 _QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
 
 
-_HOST_PORT = re.compile(r"[^:]*(?::[0-9]*)?")
-
-
 def redact_credentials(text: str) -> str:
     """Return ``text`` with no credential in any URL that it quotes.
 
@@ -194,9 +191,8 @@ def redact_credentials(text: str) -> str:
 def _drop_userinfo(match: re.Match[str]) -> str:
     """Return the match with no userinfo, unless the quote before the URL ends it first."""
     quote, scheme, userinfo = match.groups()
-    head, _, rest = userinfo.partition(quote or "\0")
-    # The quote closes a host and port, then a separator follows. Else it is part of a password.
-    if rest and _HOST_PORT.fullmatch(head) and not rest[0].isalnum() and ":" not in rest:
+    # A quote closes the URL only in text with no ":". Else it can be part of a password.
+    if quote and quote in userinfo and ":" not in userinfo:
         return match.group()
     return quote + scheme
 

@@ -164,6 +164,9 @@ class TestRedactCredentials:
             ('"https://alice:hun"ter2@h.example/x"', '"https://h.example/x"'),
             ("Failed 'https://al'ice:pw@h.example/x'", "Failed 'https://h.example/x'"),
             ("'https://alice:12'34@h.example/x'", "'https://h.example/x'"),
+            ("'https://alice:12',secret@h.example/x'", "'https://h.example/x'"),
+            # A host and port before a quote look like a user and password, so they go too.
+            ("'https://h.example:443',bob@example.com", "'https://example.com"),
             ("1https://alice:pw@h.example/x", "1https://h.example/x"),
             ("x" * 70 + "https://alice:pw@h.example/x", "x" * 70 + "https://h.example/x"),
         ],
@@ -179,8 +182,6 @@ class TestRedactCredentials:
             "'https://h.example','bob@example.com'",
             '"https://h.example",bob@example.com',
             "`https://h.example`,bob@example.com",
-            "'https://h.example:443',bob@example.com",
-            "'https://h.example:','bob@example.com'",
             "fetch https://h.example failed, mail ops@example.com",
         ],
     )
