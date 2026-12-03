@@ -838,9 +838,7 @@ class TestAbsoluteAssetHrefs:
         documents[f"{SOUTH}/Estación Sur.json"]["assets"]["extra"] = {"href": href}
 
         with pytest.raises(InvalidKeyError, match=re.escape(repr(key))):
-            plan_catalog(
-                documents, golden_documentation(), base_url=BASE, prior_managed_keys=[key]
-            )
+            plan_catalog(documents, golden_documentation(), base_url=BASE, prior_managed_keys=[key])
 
     @pytest.mark.parametrize(
         ("href", "base"),
