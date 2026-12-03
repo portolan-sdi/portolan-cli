@@ -149,3 +149,29 @@ class TestRedactCredentials:
         redacted = redact_credentials(text)
 
         assert redacted == "Server said: http://[bad/x?token=*** failed"
+
+    @pytest.mark.parametrize(
+        ("text", "clean"),
+        [
+            ("GET https://alice:hun'ter2@h.example/x failed", "GET https://h.example/x failed"),
+            ('GET https://alice:hun"ter2@h.example/x failed', "GET https://h.example/x failed"),
+            ('url="https://alice:hun\'ter2@h.example/x"', 'url="https://h.example/x"'),
+            ("'https://alice:hun\"ter2@h.example/x'", "'https://h.example/x'"),
+        ],
+    )
+    def test_userinfo_with_a_quote_loses_its_credential(self, text: str, clean: str) -> None:
+        """A quote ends a URL in free text, but the userinfo before the @ still goes."""
+        assert redact_credentials(text) == clean
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "'https://h.example/x' failed for bob@example.com",
+            "'https://h.example','bob@example.com'",
+            '"https://h.example",bob@example.com',
+            "fetch https://h.example failed, mail ops@example.com",
+        ],
+    )
+    def test_quoted_url_before_an_address_is_unchanged(self, text: str) -> None:
+        """A quote that closes a quoted URL ends it, so a later @ is not its userinfo."""
+        assert redact_credentials(text) == text
