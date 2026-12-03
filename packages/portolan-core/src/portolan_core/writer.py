@@ -228,7 +228,8 @@ def plan_catalog(
 
     Raises:
         CatalogWriteError: ``spec_version`` is not a version that rashid bundles.
-            ``base_url`` has no scheme or host, or has a query or a fragment.
+            ``base_url`` has no scheme or host, or has a user, a query, or a
+            fragment.
         InvalidKeyError: A key or the prefix is absolute, holds ``..``, a
             backslash, a hidden directory, or an empty segment. A key starts
             with a drive such as ``C:``, on any host. Two keys or two directories of
@@ -598,9 +599,17 @@ def _check_base(base_url: str) -> str:
         parts = urlsplit(base_url)
     except ValueError:
         parts = None
-    if parts is None or not parts.scheme or not parts.netloc or "?" in base_url or "#" in base_url:
+    # A user name or password in a published self link would leak a credential.
+    if (
+        parts is None
+        or not parts.scheme
+        or not parts.hostname
+        or "@" in parts.netloc
+        or any(mark in base_url for mark in "?#")
+    ):
         raise CatalogWriteError(
-            f"base_url must be an absolute URL with a host and no query or fragment: {base_url!r}"
+            "base_url must be an absolute URL with a host, and no user, query, or"
+            f" fragment: {base_url!r}"
         )
     return base_url.removesuffix("/")
 

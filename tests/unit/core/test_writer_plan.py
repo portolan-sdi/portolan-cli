@@ -645,6 +645,9 @@ class TestBaseUrl:
             "https://data.example.org/x#top",
             "https://data.example.org/x?",
             "",
+            "https://user@/catalog",
+            "https://:443/catalog",
+            "https://user:secret@data.example.org/catalog",
         ],
     )
     def test_a_relative_base_or_one_with_a_query_or_fragment_is_refused(self, base: str) -> None:
