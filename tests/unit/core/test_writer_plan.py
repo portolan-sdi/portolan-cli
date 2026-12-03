@@ -651,8 +651,23 @@ class TestBaseUrl:
         ],
     )
     def test_a_relative_base_or_one_with_a_query_or_fragment_is_refused(self, base: str) -> None:
-        with pytest.raises(CatalogWriteError, match=re.escape(repr(base))):
+        with pytest.raises(CatalogWriteError, match="base_url must be an absolute URL"):
             _plan(base_url=base)
+
+    @pytest.mark.parametrize(
+        ("base", "shown"),
+        [
+            ("https://user:secret@data.example.org/c", "'https://data.example.org/c'"),
+            ("https://data.example.org/c?token=secret#x", "'https://data.example.org/c'"),
+            ("catalogs/demo", "'catalogs/demo'"),
+        ],
+    )
+    def test_the_error_shows_no_user_query_or_fragment(self, base: str, shown: str) -> None:
+        with pytest.raises(CatalogWriteError) as raised:
+            _plan(base_url=base)
+
+        assert str(raised.value).endswith(shown)
+        assert "secret" not in str(raised.value)
 
 
 STYLE_KEY = "boundaries/styles/default.json"
@@ -736,3 +751,26 @@ def test_a_style_asset_without_an_href_is_refused_as_a_bad_asset() -> None:
 
     with pytest.raises(InvalidDocumentError, match=r"boundaries/collection.json"):
         plan_catalog(documents, golden_documentation())
+
+
+class TestStyleCollisions:
+    @pytest.mark.parametrize("name", ["versions.json", "Versions.json"])
+    def test_a_style_asset_that_names_a_versions_json_is_refused(self, name: str) -> None:
+        documents = _styled()
+        key = f"boundaries/{name}"
+        documents["boundaries/collection.json"]["assets"]["style"]["href"] = f"./{name}"
+        documents[key] = documents.pop(STYLE_KEY)
+
+        with pytest.raises(InvalidKeyError, match=re.escape(repr(key))):
+            plan_catalog(documents, golden_documentation())
+
+    def test_a_style_asset_that_names_a_stac_item_is_refused(self) -> None:
+        documents = golden_documents()
+        item = "environment/air-quality/station-north/station-north.json"
+        documents["environment/air-quality/collection.json"]["assets"]["style"] = {
+            "href": "./station-north/station-north.json",
+            "roles": ["style"],
+        }
+
+        with pytest.raises(InvalidDocumentError, match=re.escape(item)):
+            plan_catalog(documents, golden_documentation())

@@ -95,7 +95,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -251,14 +251,15 @@ def plan_catalog(
             backslash, a hidden directory, or an empty segment. A key starts
             with a drive such as ``C:``, on any host. Two keys or two directories of
             the plan differ only by case. A prior key names a file that the
-            writer does not manage, a ``versions.json``, or an asset.
+            writer does not manage, a ``versions.json``, or an asset. A style
+            is a ``versions.json``.
         InvalidDocumentError: A document is not the STAC object its file name
             says, has links or assets of the wrong shape, lacks a title or
             description, lacks its README.md or AGENTS.md, or is not inside
             the tree. A collection holds another collection: core.md, "Nested
             Catalogs, Flat Collections", says "A collection MUST NOT contain a
             child collection" (PORTO-CORE-004, PORTO-CORE-018). A style is not
-            a JSON object.
+            a JSON object, or is a STAC object.
         MissingOwnerError: A documentation file has no owner.
     """
     documentation = documentation or {}
@@ -272,10 +273,7 @@ def plan_catalog(
     # One trailing slash is allowed. Any other empty segment is an error.
     prefix = _check_key(key_prefix.removesuffix("/")) if key_prefix else ""
     style_keys = _style_keys(documents)
-    styles = {_check_key(k): _json_copy(k, doc) for k, doc in documents.items() if k in style_keys}
-    for key, style in styles.items():
-        if not isinstance(style, dict):
-            raise InvalidDocumentError(f"{key} must be a style, which is a JSON object")
+    styles = {_check_key(k): _copy_style(k, doc) for k, doc in documents.items() if k in style_keys}
     copies = {
         _check_key(key): _copy(key, doc, version)
         for key, doc in documents.items()
@@ -600,6 +598,17 @@ def _style_keys(documents: Mapping[str, object]) -> set[str]:
     }
 
 
+def _copy_style(key: str, document: object) -> dict[str, Any]:
+    if PurePosixPath(key).name.casefold() == "versions.json":
+        raise InvalidKeyError(f"a style must not be a versions.json: {key!r}")
+    style = _json_copy(key, document)
+    if not isinstance(style, dict):
+        raise InvalidDocumentError(f"{key} must be a style, which is a JSON object")
+    if "stac_version" in style:
+        raise InvalidDocumentError(f"{key} is a STAC object, so it cannot be a style")
+    return style
+
+
 def _json_copy(key: str, document: object) -> Any:
     try:
         return json.loads(json.dumps(document, allow_nan=False))
@@ -719,11 +728,18 @@ def _check_base(base_url: str) -> str:
         or "@" in parts.netloc
         or any(mark in base_url for mark in "?#")
     ):
+        # The message leaves out the user, query, and fragment, which can hold a secret.
+        shown = base_url if parts is None else _bare(parts)
         raise CatalogWriteError(
             "base_url must be an absolute URL with a host, and no user, query, or"
-            f" fragment: {base_url!r}"
+            f" fragment: {shown!r}"
         )
     return base_url.removesuffix("/")
+
+
+def _bare(parts: SplitResult) -> str:
+    netloc = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def _self_link(base: str | None, graph: CatalogGraph, node: Node) -> list[dict[str, Any]]:
