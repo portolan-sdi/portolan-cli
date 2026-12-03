@@ -464,3 +464,52 @@ class TestRashidKeyRules:
 
         with pytest.raises(InvalidKeyError, match=r"Station-North.json"):
             plan_catalog(documents, golden_documentation())
+
+
+class TestCarriedLinkFields:
+    """A made link keeps the other fields of the input link with its rel and target."""
+
+    def test_a_structural_link_keeps_auth_refs_and_its_title(self) -> None:
+        documents = golden_documents()
+        documents["catalog.json"]["links"] = [
+            {
+                "rel": "child",
+                "href": "boundaries/collection.json",
+                "auth:refs": ["oidc"],
+                "title": "Boundaries by hand",
+            }
+        ]
+        documents["boundaries/collection.json"]["links"].append(
+            {"rel": "root", "href": "../catalog.json", "auth:refs": ["oidc"]}
+        )
+
+        plan = plan_catalog(documents, golden_documentation())
+
+        [child] = [link for link in _links_of(plan, "catalog.json") if "boundaries" in link["href"]]
+        assert child == {
+            "rel": "child",
+            "href": "./boundaries/collection.json",
+            "auth:refs": ["oidc"],
+            "title": "Boundaries by hand",
+            "type": "application/json",
+        }
+        root = _links_of(plan, "boundaries/collection.json")[0]
+        assert root == {
+            "rel": "root",
+            "href": "../catalog.json",
+            "auth:refs": ["oidc"],
+            "type": "application/json",
+        }
+
+    def test_a_parent_link_to_a_stale_target_gives_no_fields(self) -> None:
+        documents = golden_documents()
+        documents["environment/air-quality/collection.json"]["links"] = [
+            {"rel": "parent", "href": "../../catalog.json", "auth:refs": ["oidc"]}
+        ]
+
+        links = _links_of(
+            plan_catalog(documents, golden_documentation()),
+            "environment/air-quality/collection.json",
+        )
+
+        assert links[1] == {"rel": "parent", "href": "../catalog.json", "type": "application/json"}

@@ -25,9 +25,12 @@ What the planner does
 - It sets the ``collection`` field of each item, as STAC 1.1.0 requires with
   a ``collection`` link.
 - It adds an ``agents`` link to ``./AGENTS.md`` and a ``describedby`` link to
-  ``./README.md`` on each catalog and collection. An input link with the same
-  rel to the same file gives its other fields, such as ``title`` and
-  ``hreflang``. Every other link passes through after these.
+  ``./README.md`` on each catalog and collection. Every other link passes
+  through after these.
+- A made link keeps the other fields of an input link with the same rel and
+  the same target, such as ``auth:refs`` and ``hreflang``. The made ``rel``,
+  ``href``, and ``type`` win. A non-empty input ``title`` wins over the
+  derived title. An input link to another target gives no fields.
 - It adds the newest Portolan profile URI that rashid bundles to a catalog or
   collection that declares none.
 - It writes no ``self`` link. STAC requires a ``self`` link to be absolute,
@@ -88,6 +91,8 @@ from rashid_core.api import (
     profile_version,
     resolve_local_href,
 )
+
+from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -218,7 +223,7 @@ def plan_catalog(
     deleted = prior - copies.keys() - documentation.keys()
     _check_case(copies.keys() | documentation.keys() | deleted)
 
-    sidecars = {key: _strip(key, doc) for key, doc in copies.items()}
+    dropped = {key: _strip(key, doc) for key, doc in copies.items()}
     try:
         graph = CatalogGraph.from_documents(Path(), copies)
     except ValueError as exc:
@@ -231,7 +236,7 @@ def plan_catalog(
                 " contain a child collection (core.md, Nested Catalogs, Flat Collections)"
             )
     links = {
-        node.path.as_posix(): _links(graph, node, documentation, sidecars[node.path.as_posix()])
+        node.path.as_posix(): _links(graph, node, documentation, dropped[node.path.as_posix()])
         for node in graph.iter()
     }
 
@@ -451,8 +456,8 @@ def _check_documentation(key: str, documents: Mapping[str, dict[str, Any]]) -> N
         raise MissingOwnerError(f"{key} has no catalog.json or collection.json beside it")
 
 
-def _strip(key: str, doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Drop the links the planner makes, and return the dropped sidecar links by rel.
+def _strip(key: str, doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Drop the links the planner makes, and return the dropped links.
 
     The planner makes the local structural links and the links to the managed
     README.md and AGENTS.md. Every other link stays, in its input order.
@@ -463,23 +468,25 @@ def _strip(key: str, doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if _kind(key) == "item"
         else {rel: path.parent / name for name, rel in _DOCUMENTATION.items()}
     )
-    sidecars: dict[str, dict[str, Any]] = {}
+    dropped: list[dict[str, Any]] = []
     kept = []
     for link in doc["links"]:
         rel, href = link["rel"], link["href"]
-        if rel in owned and resolve_local_href(path, href) == owned[rel]:
-            sidecars.setdefault(rel, link)
-        elif rel not in STRUCTURAL_RELS or is_absolute_href(href):
+        if (rel in owned and resolve_local_href(path, href) == owned[rel]) or (
+            rel in STRUCTURAL_RELS and not is_absolute_href(href)
+        ):
+            dropped.append(link)
+        else:
             kept.append(link)
     doc["links"] = kept
-    return sidecars
+    return dropped
 
 
 def _links(
     graph: CatalogGraph,
     node: Node,
     documentation: Mapping[str, str],
-    sidecars: Mapping[str, dict[str, Any]],
+    dropped: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     key = node.path.as_posix()
     links: list[dict[str, Any]] = []
@@ -495,15 +502,13 @@ def _links(
     if node.kind == "item":
         if "collection" not in {link["rel"] for link in links}:
             raise InvalidDocumentError(f"{key} is an item outside every collection")
-        return links
+        return carry_link_fields(node.path, links, dropped)
     for name, rel in _DOCUMENTATION.items():
         sidecar = (node.path.parent / name).as_posix()
         if sidecar not in documentation:
             raise InvalidDocumentError(f"{sidecar} is missing for {key}")
-        made = {"rel": rel, "href": f"./{name}", "type": _MARKDOWN}
-        # An input link to the same file keeps fields such as title and hreflang.
-        links.append({**sidecars.get(rel, {}), **made})
-    return links
+        links.append({"rel": rel, "href": f"./{name}", "type": _MARKDOWN})
+    return carry_link_fields(node.path, links, dropped)
 
 
 def _title(node: Node) -> str:

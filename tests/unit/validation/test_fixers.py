@@ -575,6 +575,34 @@ class TestLinksFixer:
         assert child["title"] == "Hand-written title"
         assert child["href"] == "./roads/collection.json"
 
+    def test_a_root_link_keeps_auth_refs(self, tmp_path: Path) -> None:
+        collection = _tiny_catalog(tmp_path)
+        data = _read_json(collection / "collection.json")
+        data["links"] = [{"rel": "root", "href": "../catalog.json", "auth:refs": ["oidc"]}]
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(collection / "collection.json")["links"]
+        assert links[0] == {
+            "rel": "root",
+            "href": "../catalog.json",
+            "auth:refs": ["oidc"],
+            "type": "application/json",
+        }
+
+    def test_a_parent_link_to_a_stale_target_gives_no_fields(self, tmp_path: Path) -> None:
+        """A structural link matches by rel and target, so a stale parent carries nothing."""
+        collection = _tiny_catalog(tmp_path)
+        data = _read_json(collection / "collection.json")
+        data["links"] = [{"rel": "parent", "href": "../old/catalog.json", "title": "Old"}]
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(collection / "collection.json")["links"]
+        assert links[1] == {"rel": "parent", "href": "../catalog.json", "type": "application/json"}
+
     def test_non_structural_links_survive(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)
         data = _read_json(collection / "collection.json")

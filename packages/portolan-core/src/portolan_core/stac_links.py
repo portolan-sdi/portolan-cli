@@ -17,15 +17,18 @@ Two walks live here:
   ``published_files`` uses it to find the files that push publishes and
   clone downloads, so the two commands agree on one set.
 
-The module imports only the standard library. A read module can call it
-without the CLI or the geospatial stack.
+``carry_link_fields`` holds the one rule for the fields that a remade
+structural link keeps. The writer and the links fixer both call it.
+
+The module imports only the standard library at the top. A read module can
+call it without the CLI or the geospatial stack.
 """
 
 from __future__ import annotations
 
 import json
 import posixpath
-from pathlib import PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -44,6 +47,43 @@ _LINK_RANK = {"root": 0, "parent": 1, "collection": 2, "child": 3, "item": 3}
 def in_link_order(links: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """``links`` in the order the links fixer writes. The sort is stable."""
     return sorted(links, key=lambda link: _LINK_RANK.get(str(link.get("rel")), len(_LINK_RANK)))
+
+
+def carry_link_fields(
+    document: str | PurePosixPath,
+    made: Iterable[dict[str, Any]],
+    existing: Iterable[object],
+) -> list[dict[str, Any]]:
+    """Return each made link with the other fields of its matching input link.
+
+    An input link matches a made link when both have the same rel and their
+    hrefs resolve to the same file. A stale target gives no fields. The made
+    ``rel``, ``href``, and ``type`` win. A non-empty input ``title`` wins.
+
+    Args:
+        document: The root-relative POSIX path of the object that holds the links.
+        made: The links that the writer or the links fixer makes.
+        existing: The input links. A link that is not a dict with a string rel
+            and href is skipped.
+    """
+    from rashid_core.api import resolve_local_href
+
+    index: dict[tuple[str, PurePosixPath], dict[str, Any]] = {}
+    for link in existing:
+        if not isinstance(link, dict):
+            continue
+        rel, href = link.get("rel"), link.get("href")
+        target = resolve_local_href(document, href) if isinstance(href, str) else None
+        if isinstance(rel, str) and target is not None:
+            index.setdefault((rel, target), link)
+    merged = []
+    for link in made:
+        target = resolve_local_href(document, link["href"])
+        old = index.get((link["rel"], target), {}) if target is not None else {}
+        title = old.get("title")
+        kept = {"title": title} if isinstance(title, str) and title.strip() else {}
+        merged.append({**old, **link, **kept})
+    return merged
 
 
 # The links that walk the catalog tree. Every other relative link of a STAC
