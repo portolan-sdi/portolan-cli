@@ -79,6 +79,31 @@ def test_local_sink_writes_the_golden_catalog(tmp_path: Path) -> None:
     assert _tree(tmp_path) == golden_files()
 
 
+def test_pystac_loads_an_item_in_a_partition_directory(tmp_path: Path) -> None:
+    import copy
+
+    import pystac
+
+    documents = golden_documents()
+    north = "environment/air-quality/station-north/station-north.json"
+    item = copy.deepcopy(documents[north])
+    item["id"] = "quadkey_prefix=00"
+    key = "environment/air-quality/quadkey_prefix=00/quadkey_prefix=00.json"
+    documents[key] = item
+
+    apply_plan(plan_catalog(documents, golden_documentation()), LocalSink(tmp_path))
+
+    collection = json.loads((tmp_path / "environment/air-quality/collection.json").read_text())
+    hrefs = [link["href"] for link in collection["links"] if link["rel"] == "item"]
+    assert "./quadkey_prefix=00/quadkey_prefix=00.json" in hrefs
+    # pystac reads a local href as literal text, so it loads only an href with no escape.
+    loaded = pystac.Collection.from_file(str(tmp_path / "environment/air-quality/collection.json"))
+    (link,) = [link for link in loaded.get_item_links() if "quadkey_prefix" in link.href]
+    target = link.resolve_stac_object().target
+    assert isinstance(target, pystac.Item)
+    assert target.id == "quadkey_prefix=00"
+
+
 def test_local_sink_deletes_prior_managed_keys(tmp_path: Path) -> None:
     stale = tmp_path / "removed" / "collection.json"
     stale.parent.mkdir()

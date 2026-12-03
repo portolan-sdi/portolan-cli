@@ -14,7 +14,7 @@ authors = [
     { name = "Nissim Lebovits", email = "nlebovits@pm.me" },
 ]
 dependencies = [
-    "rashid-core>=0.5.1,<0.6.0", # The validator core without its data extra. 0.5.1 is the floor because it is the first release with CatalogGraph.from_documents, which the writer uses (#1133)
+    "rashid-core>=0.5.2,<0.6.0", # The validator core without its data extra. 0.5.2 is the floor because it keeps `=` literal in a structural href, so pystac reads a partition directory. 0.5.1 is the first release with CatalogGraph.from_documents, which the writer uses (#1133)
     "pyyaml>=6.0", # config and run_state read .portolan/config.yaml and metadata.yaml. Same floor as portolan-cli
     "obstore>=0.12.1", # The ObstoreSink of the writer. rashid-core already installs obstore, so an optional extra would make the install no smaller. Same floor as portolan-cli
 ]

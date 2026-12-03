@@ -3814,7 +3814,7 @@ requires-dist = [
     { name = "pytest-timeout", marker = "extra == 'dev'", specifier = ">=2.3.1" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "rashid", specifier = ">=0.5.1,<0.6.0" },
+    { name = "rashid", specifier = ">=0.5.2,<0.6.0" },
     { name = "rasterio", specifier = ">=1.3.0" },
     { name = "requests", specifier = ">=2.33.0" },
     { name = "rich", specifier = ">=13.0.0" },
@@ -3861,7 +3861,7 @@ dependencies = [
 requires-dist = [
     { name = "obstore", specifier = ">=0.12.1" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "rashid-core", specifier = ">=0.5.1,<0.6.0" },
+    { name = "rashid-core", specifier = ">=0.5.2,<0.6.0" },
 ]
 
 [[package]]
@@ -4838,19 +4838,19 @@ wheels = [
 
 [[package]]
 name = "rashid"
-version = "0.5.1"
+version = "0.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "rashid-core", extra = ["data"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ed/b3/d0ccce1a2ccf5554c47af2ad6c6f546269776ad9e08da3b5ebaf15a24e9a/rashid-0.5.1.tar.gz", hash = "sha256:f3fbd3a23a84dbcecfffce81768b2078c547ffe784d3d672d913c3c409f5325e", size = 4928, upload-time = "2026-11-26T17:35:12.609Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d3/46/1b50f2d0f8a931bce908ef1d1336ed66877f359eb3cab96f1cbd598576f6/rashid-0.5.2.tar.gz", hash = "sha256:d831683abd5110a0761e6d4f80ee2baf00157bf7f2e2d1849b6d0849f4dce3a8", size = 4930, upload-time = "2026-12-03T09:33:27.404Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/65/11/c8cb95d2ba6cf01e92cc735c2eac2344c78e27748dada89ce47c99c5bdf8/rashid-0.5.1-py3-none-any.whl", hash = "sha256:e6daf8510856d25541134fd917feb5e873f2f2979ad101bde79eef3c52b40e2f", size = 5455, upload-time = "2026-11-26T17:35:11.09Z" },
+    { url = "https://files.pythonhosted.org/packages/cb/11/259ce1c86d28def69d9aaff6610e983102408d90f00970542169756fb19d/rashid-0.5.2-py3-none-any.whl", hash = "sha256:1ea7dbd8da017f5a92786fdb3c32fc46e0e0c2d2829b900e06567f3c14c1c5df", size = 5454, upload-time = "2026-12-03T09:33:26.36Z" },
 ]
 
 [[package]]
 name = "rashid-core"
-version = "0.5.1"
+version = "0.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -4862,9 +4862,9 @@ dependencies = [
     { name = "referencing" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/54/29/9bd3a94b789365a0fe3781e8cd53b788b7e3ad8836f44e7b0b907de34779/rashid_core-0.5.1.tar.gz", hash = "sha256:eea78fe39e745d954577eb0492c72a9eb3e3c37494a3003457067bb3e30e180f", size = 967508, upload-time = "2026-11-26T17:35:04.89Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/ad/4eeab95e7cfecde758a79758cbbaf4deba13e9b35aeb91ea8d615307d7e9/rashid_core-0.5.2.tar.gz", hash = "sha256:338e81a5adae2c3195d51ac680d57844f96afe92fba6549e80111b188ffdf516", size = 968186, upload-time = "2026-12-03T09:33:19.601Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/5c/c6b64d5b5d350d6242e760f91f3f86b68e083447177deb5019f084f47f44/rashid_core-0.5.1-py3-none-any.whl", hash = "sha256:5945cc43c41cc2b50b3ac5d229ee1bb80f3a11807e7be3d4b117c2cd2c842680", size = 311102, upload-time = "2026-11-26T17:35:03.469Z" },
+    { url = "https://files.pythonhosted.org/packages/49/5b/c75fd79cdaf0931caf8c6117c4cf86e6a9daabc6bf8a96f3c10216d2c990/rashid_core-0.5.2-py3-none-any.whl", hash = "sha256:7b44ba3d151aaa1b93b86c6763763ba0f5b6bdc01ca0e1c183e024e3d0f8d708", size = 311180, upload-time = "2026-12-03T09:33:18.023Z" },
 ]
 
 [package.optional-dependencies]
