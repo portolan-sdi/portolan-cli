@@ -16,6 +16,8 @@ pytestmark = pytest.mark.unit
     [
         "https://alice:hunter2@s3.example.test?token=private",
         "alice:hunter2@s3.example.test?token=private",
+        "alice:hunter2@s3.example.test?token=private&next=https://example.test",
+        "https://alice:hunter2'x@s3.example.test?token=private",
     ],
 )
 def test_the_endpoint_line_holds_no_credential(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -38,7 +40,12 @@ def test_the_endpoint_line_holds_no_credential(url: str, monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize(
     "endpoint",
-    ["alice:hunter2@minio.example.test:9000", "http://alice:hunter2@minio.example.test:9000"],
+    [
+        "alice:hunter2@minio.example.test:9000",
+        "http://alice:hunter2@minio.example.test:9000",
+        "alice:hunter2@minio.example.test:9000?next=https://example.test",
+        "http://alice:hunter2'x@minio.example.test:9000",
+    ],
 )
 def test_the_insecure_endpoint_error_holds_no_credential(endpoint: str) -> None:
     """The message, the context, and the endpoint attribute of the error hold no password."""
@@ -59,4 +66,4 @@ def test_the_insecure_endpoint_error_holds_no_credential(endpoint: str) -> None:
     for text in (str(error), repr(error.to_dict()), error.endpoint):
         assert "hunter2" not in text
         assert "alice" not in text
-    assert error.endpoint == "minio.example.test:9000"
+    assert error.endpoint.startswith("minio.example.test:9000")
