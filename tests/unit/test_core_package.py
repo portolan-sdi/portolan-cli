@@ -6,7 +6,9 @@ imported click and most of the geospatial stack.
 
 from __future__ import annotations
 
+import importlib
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -62,3 +64,16 @@ def test_the_versions_agree() -> None:
     ]
 
     assert [core["project"]["version"], *pins] == [root["project"]["version"]] * 2
+
+
+def test_the_migration_table_matches_the_import_paths() -> None:
+    """Each new path in the core README imports, and each old path does not."""
+    readme = (REPO_ROOT / "packages/portolan-core/README.md").read_text(encoding="utf-8")
+    rows = re.findall(
+        r"^\| `(portolan_cli[\w.]*)` \| `(portolan_core[\w.]*)` \|$", readme, re.MULTILINE
+    )
+    assert len(rows) == 22
+    for old, new in rows:
+        importlib.import_module(new)
+        with pytest.raises(ImportError):
+            importlib.import_module(old)

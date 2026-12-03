@@ -12,6 +12,10 @@ allow. `create_collection` gives the same error with the reason (#928)
 - `add` now fails on a CRS that Portolan cannot read or transform.
 `transform_bbox_to_wgs84` raises
 `CRSTransformError` (PRTLN-CNV012) in these cases (#928)
+- 22 modules move from `portolan_cli` to the new `portolan-core` package,
+and the old import paths no longer work. See the
+[migration table](https://github.com/portolan-sdi/portolan-cli/blob/main/packages/portolan-core/README.md#migration-from-portolan_cli)
+for each new path (#1133)
 
 ### Feat
 

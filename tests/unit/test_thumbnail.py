@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -2240,7 +2241,9 @@ class TestHungTileServer:
             assert len(asked) == asked_in_first
             warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
             assert len(warnings) == 1, warnings
-            assert re.search(r"basemaps\.cartocdn\.com/", warnings[0])
+            match = re.search(r"https?://\S+", warnings[0])
+            assert match
+            assert (urlsplit(match[0]).hostname or "").endswith(".basemaps.cartocdn.com")
             assert self._KEY not in warnings[0]
 
             # A new run asks again.
