@@ -252,7 +252,7 @@ def plan_catalog(
             with a drive such as ``C:``, on any host. Two keys or two directories of
             the plan differ only by case. A prior key names a file that the
             writer does not manage, a ``versions.json``, or an asset. A style
-            is a ``versions.json``.
+            or a STAC document is a ``versions.json``.
         InvalidDocumentError: A document is not the STAC object its file name
             says, has links or assets of the wrong shape, lacks a title or
             description, lacks its README.md or AGENTS.md, or is not inside
@@ -621,6 +621,8 @@ def _json_copy(key: str, document: object) -> Any:
 def _copy(key: str, document: object, version: str) -> dict[str, Any]:
     if not key.endswith(".json"):
         raise InvalidKeyError(f"a STAC document key must end in .json: {key!r}")
+    if PurePosixPath(key).name.casefold() == "versions.json":
+        raise InvalidKeyError(f"a STAC document must not be a versions.json: {key!r}")
     doc = _json_copy(key, document)
     kind = _kind(key)
     expected = {"catalog": "Catalog", "collection": "Collection", "item": "Feature"}[kind]

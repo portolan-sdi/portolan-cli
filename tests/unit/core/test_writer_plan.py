@@ -316,6 +316,18 @@ class TestReviewFixes:
         with pytest.raises(InvalidKeyError, match=re.escape(repr(key))):
             _plan(prior_managed_keys=[key])
 
+    @pytest.mark.parametrize("name", ["versions.json", "Versions.json"])
+    @pytest.mark.parametrize("prior", [True, False])
+    def test_a_stac_document_under_a_versions_json_key_is_refused(
+        self, name: str, *, prior: bool
+    ) -> None:
+        key = f"boundaries/{name}"
+        documents = golden_documents()
+        documents[key] = copy.deepcopy(documents[f"{SOUTH}/Estación Sur.json"])
+
+        with pytest.raises(InvalidKeyError, match=re.escape(repr(key))):
+            plan_catalog(documents, golden_documentation(), prior_managed_keys=[key] * prior)
+
     def test_absolute_structural_links_stay_in_place(self) -> None:
         documents = golden_documents()
         external = {
