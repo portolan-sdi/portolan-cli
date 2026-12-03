@@ -9,7 +9,6 @@ import re
 import stat
 import subprocess
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import obstore
@@ -37,6 +36,7 @@ from tests.support.core_catalog import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
 pytestmark = pytest.mark.integration
 
@@ -170,9 +170,10 @@ def test_local_sink_never_creates_a_temporary_copy_wider_than_a_private_file(
     modes: list[int] = []
     real_open = os.open
 
-    def spy(path: str | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
-        modes.append(mode)
-        return real_open(path, flags, mode)
+    def spy(path: str | os.PathLike[str], flags: int, mode: int = 0o777, **kwargs: Any) -> int:
+        if flags & os.O_CREAT:
+            modes.append(mode)
+        return real_open(path, flags, mode, **kwargs)
 
     monkeypatch.setattr(os, "open", spy)
     LocalSink(tmp_path).put("catalog.json", b"{ }", "application/json")
@@ -446,31 +447,74 @@ def test_obstore_sink_prunes_no_directory_behind_a_symlink(tmp_path: Path, mode:
     assert (outside / "empty").is_dir()
 
 
+def _swap_link(root: Path, outside: Path) -> None:
+    (root / "link").rename(root / "old-link")
+    (root / "link").symlink_to(outside, target_is_directory=True)
+
+
+@prunes
 def test_local_sink_prunes_no_directory_when_a_parent_turns_into_a_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, outside = _outside(tmp_path)
     (root / "link" / "empty").mkdir(parents=True)
-    target = root / "link" / "empty" / "item.json"
-    target.write_text("{}")
-    unlink = Path.unlink
+    (root / "link" / "empty" / "item.json").write_text("{}")
+    unlink = os.unlink
 
-    def unlink_then_swap(path: Path, *args: Any, **kwargs: Any) -> None:
+    def unlink_then_swap(path: Any, *args: Any, **kwargs: Any) -> None:
         unlink(path, *args, **kwargs)
-        if path == target.resolve():
-            (root / "link").rename(root / "old-link")
-            (root / "link").symlink_to(outside, target_is_directory=True)
+        if os.fspath(path).endswith("item.json"):
+            _swap_link(root, outside)
 
-    monkeypatch.setattr(Path, "unlink", unlink_then_swap)
+    monkeypatch.setattr(os, "unlink", unlink_then_swap)
     LocalSink(root).delete("link/empty/item.json")
 
     assert (outside / "empty").is_dir()
 
 
+@prunes
+@pytest.mark.parametrize("operation", ["put", "delete"])
+def test_local_sink_touches_no_file_outside_when_a_parent_turns_into_a_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    root, outside = _outside(tmp_path)
+    (root / "link" / "empty").mkdir(parents=True)
+    (outside / "empty" / "item.json").write_text("outside")
+    resolve = LocalSink._path
+
+    def resolve_then_swap(sink: LocalSink, key: str) -> Path:
+        path = resolve(sink, key)
+        _swap_link(root, outside)
+        return path
+
+    monkeypatch.setattr(LocalSink, "_path", resolve_then_swap)
+    sink = LocalSink(root)
+    if operation == "put":
+        with pytest.raises(OSError, match=r"symbolic link|Not a directory"):
+            sink.put("link/empty/item.json", b"inside", "application/json")
+    else:
+        sink.delete("link/empty/item.json")
+
+    assert (outside / "empty" / "item.json").read_text() == "outside"
+    assert [p.name for p in (outside / "empty").iterdir()] == ["item.json"]
+
+
+@prunes
+def test_local_sink_keeps_the_directory_behind_a_symlink_inside_the_root(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    (tmp_path / "real" / "item.json").write_text("{}")
+
+    LocalSink(tmp_path).delete("link/item.json")
+
+    assert not (tmp_path / "real" / "item.json").exists()
+    assert (tmp_path / "real").is_dir()
+
+
 def test_a_host_without_dir_fd_keeps_the_empty_directories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(writer, "_CAN_PRUNE", False)
+    monkeypatch.setattr(writer, "_SAFE_WALK", False)
     (tmp_path / "a" / "b").mkdir(parents=True)
     (tmp_path / "a" / "b" / "item.json").write_text("{}")
 

@@ -18,8 +18,9 @@ The ``Sink`` protocol has two methods, ``put(key, content, media_type)`` and
 arguments. ``ObstoreSink`` has all four methods. ``LocalSink``, and an
 ``ObstoreSink`` over a ``LocalStore`` with a prefix, remove each directory that
 a delete leaves empty, up to the root. They never follow a symlink for this.
-A host without ``dir_fd`` support for ``rmdir``, such as Windows, keeps the
-directories.
+``LocalSink`` also puts and deletes through directory descriptors, so a
+directory that turns into a symlink stops the operation. A host without
+``dir_fd`` support, such as Windows, walks paths and keeps empty directories.
 
 What the planner does
 ---------------------
@@ -95,6 +96,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Protocol
@@ -116,7 +118,7 @@ from rashid_core.api import (
 from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
     from obstore.store import ObjectStore
 
@@ -142,8 +144,9 @@ _DOCUMENTATION = {"AGENTS.md": "agents", "README.md": "describedby"}
 _MARKDOWN = "text/markdown"
 _KINDS = {"catalog.json": "catalog", "collection.json": "collection"}
 _STYLE = "application/vnd.mapbox.style+json"
-_CAN_PRUNE = (
-    {os.open, os.rmdir} <= os.supports_dir_fd
+# shortcut: without dir_fd and O_NOFOLLOW, as on Windows, the sinks walk paths, add a safe walk there on demand.
+_SAFE_WALK = (
+    {os.open, os.mkdir, os.rmdir, os.unlink, os.stat, os.chmod, os.rename} <= os.supports_dir_fd
     and hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
 )
@@ -389,32 +392,22 @@ class LocalSink:
         return parent / path.name
 
     def put(self, key: str, content: bytes, media_type: str) -> None:  # noqa: ARG002 - a file has no media type
-        """Write the file atomically, so a reader never sees half of it."""
+        """Write the file atomically, so a reader never sees half of it.
+
+        Raises:
+            OSError: A directory of the key turned into a symlink after the key check.
+        """
         path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # A short fixed-length name, so a long key name still fits the limit.
-        tmp = path.with_name(f".tmp-{os.urandom(6).hex()}")
+        if not _SAFE_WALK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _replace(None, str(path), content)
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        fds = _open_dirs(self.root, path.parent.relative_to(self.root).parts, create=True)
         try:
-            old = path.lstat()
-        except FileNotFoundError:
-            old = None
-        keep = old is not None and stat.S_ISREG(old.st_mode)
-        # The temporary file opens with the mode of the file it replaces, so
-        # its content is never readable by more accounts than the final file.
-        # A new file gets 0o666 minus the umask, as open() gives.
-        mode = stat.S_IMODE(old.st_mode) if old is not None and keep else 0o666
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(tmp, flags, mode)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
-            if keep:
-                # The umask can clear bits of the old mode. Put them back.
-                tmp.chmod(mode)
-            tmp.replace(path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+            _replace(fds[-1], path.name, content)
+        finally:
+            _close(fds)
 
     def delete(self, key: str) -> None:
         """Remove the file, then each parent directory that is empty, up to the root.
@@ -422,8 +415,20 @@ class LocalSink:
         A directory behind a symlink stays. Windows keeps every directory.
         """
         path = self._path(key)
-        path.unlink(missing_ok=True)
-        _remove_empty_parents(self.root, path.relative_to(self.root).parent.parts)
+        if not _SAFE_WALK:
+            path.unlink(missing_ok=True)
+            return
+        parts = path.parent.relative_to(self.root).parts
+        fds = _open_dirs(self.root, parts)
+        try:
+            if len(fds) == len(parts) + 1:
+                with suppress(FileNotFoundError):
+                    os.unlink(path.name, dir_fd=fds[-1])
+            # A symlink in the key resolves to other directories, and those stay.
+            if parts == PurePosixPath(key).parent.parts:
+                _prune(fds, parts)
+        finally:
+            _close(fds)
 
 
 class ObstoreSink:
@@ -512,45 +517,83 @@ class ObstoreSink:
 
         # A store without a prefix has no catalog root, so a cleanup could climb to ``/``.
 
-        if isinstance(self.store, LocalStore) and self.store.prefix is not None:
-            _remove_empty_parents(Path(self.store.prefix), PurePosixPath(key).parent.parts)
+        if _SAFE_WALK and isinstance(self.store, LocalStore) and self.store.prefix is not None:
+            parts = PurePosixPath(key).parent.parts
+            fds = _open_dirs(Path(self.store.prefix), parts)
+            try:
+                _prune(fds, parts)
+            finally:
+                _close(fds)
 
 
 def _still_there(key: str, error: BaseException) -> str:
     return f"delete of {key!r} got a 404, but the object stays: {error}"
 
 
-def _remove_empty_parents(root: Path, parts: tuple[str, ...]) -> None:
-    """Remove the empty directories ``parts`` below ``root``, bottom-up, never ``root``.
+def _replace(dir_fd: int | None, path: str, content: bytes) -> None:
+    """Write ``path`` through a temporary file beside it. ``dir_fd`` anchors a relative ``path``."""
+    # A short fixed-length name, so a long key name still fits the limit.
+    tmp = str(Path(path).with_name(f".tmp-{os.urandom(6).hex()}"))
+    try:
+        old = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        old = None
+    keep = old is not None and stat.S_ISREG(old.st_mode)
+    # The temporary file opens with the mode of the file it replaces, so
+    # its content is never readable by more accounts than the final file.
+    # A new file gets 0o666 minus the umask, as open() gives.
+    mode = stat.S_IMODE(old.st_mode) if old is not None and keep else 0o666
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, mode, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        if keep:
+            # The umask can clear bits of the old mode. Put them back.
+            os.chmod(tmp, mode, dir_fd=dir_fd)
+        os.replace(tmp, path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dir_fd)
+        raise
 
-    Each one opens from its parent descriptor without a symlink, so no rmdir leaves ``root``.
+
+def _open_dirs(root: Path, parts: Sequence[str], *, create: bool = False) -> list[int]:
+    """Open ``root``, then each of ``parts`` from its parent, never through a symlink.
+
+    The walk stops at the first failure. With ``create``, it makes each missing directory and raises.
     """
-    # shortcut: no pruning without dir_fd and O_NOFOLLOW, as on Windows, add a walk there on demand.
-    if not _CAN_PRUNE:
-        return
-    try:
-        fds = [os.open(root, os.O_RDONLY | os.O_DIRECTORY)]
-    except OSError:
-        return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fds: list[int] = []
     try:
+        fds.append(os.open(root, flags))
         for name in parts:
             if name in ("", ".", ".."):
                 break
-            try:
-                fds.append(os.open(name, flags, dir_fd=fds[-1]))
-            except OSError:
-                # A symlink, a missing name, or a file ends the walk.
-                break
-        for depth in range(len(fds) - 1, 0, -1):
-            try:
-                os.rmdir(parts[depth - 1], dir_fd=fds[depth - 1])
-            except OSError:
-                # The directory is not empty, or another process changed it.
-                return
-    finally:
-        for fd in fds:
-            os.close(fd)
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=fds[-1])
+            fds.append(os.open(name, flags, dir_fd=fds[-1]))
+    except OSError:
+        if create:
+            _close(fds)
+            raise
+    return fds
+
+
+def _prune(fds: list[int], parts: Sequence[str]) -> None:
+    """Remove each empty directory that ``fds`` opened, bottom-up, and never the root."""
+    for depth in range(len(fds) - 1, 0, -1):
+        try:
+            os.rmdir(parts[depth - 1], dir_fd=fds[depth - 1])
+        except OSError:
+            # The directory is not empty, or another process changed it.
+            return
+
+
+def _close(fds: list[int]) -> None:
+    for fd in fds:
+        os.close(fd)
 
 
 def _check_key(key: str) -> str:
