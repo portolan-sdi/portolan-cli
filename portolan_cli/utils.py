@@ -192,8 +192,8 @@ def _drop_userinfo(match: re.Match[str]) -> str:
     """Return the match with no userinfo, unless the quote before the URL ends it first."""
     quote, scheme, userinfo = match.groups()
     _, found, rest = userinfo.partition(quote) if quote else ("", "", "")
-    # The quote closes the URL when a separator follows it and no ":" marks a password.
-    if found and ":" not in userinfo and not rest[:1].isalnum():
+    # The quote closes the URL in a list, so a comma follows it, and no ":" marks a password.
+    if found and ":" not in userinfo and rest.startswith(","):
         return match.group()
     return quote + scheme
 
