@@ -191,8 +191,9 @@ def redact_credentials(text: str) -> str:
 def _drop_userinfo(match: re.Match[str]) -> str:
     """Return the match with no userinfo, unless the quote before the URL ends it first."""
     quote, scheme, userinfo = match.groups()
-    # A quote closes the URL only in text with no ":". Else it can be part of a password.
-    if quote and quote in userinfo and ":" not in userinfo:
+    _, found, rest = userinfo.partition(quote) if quote else ("", "", "")
+    # The quote closes the URL when a separator follows it and no ":" marks a password.
+    if found and ":" not in userinfo and not rest[:1].isalnum():
         return match.group()
     return quote + scheme
 
