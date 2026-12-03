@@ -370,7 +370,10 @@ Call these checks from `portolan_cli.testing` in your plugin tests.
 ## Catalog writer
 
 Import these names from `portolan_core.writer`. The `portolan-core` package
-installs them, and it does not need `portolan-cli`.
+installs them, and it does not need `portolan-cli`. Only `portolan_core.writer`
+is a supported API. Every other `portolan_core` module can change in any release.
+
+::: portolan_core.writer.AsyncSink
 
 ::: portolan_core.writer.CatalogWriteError
 
@@ -393,5 +396,7 @@ installs them, and it does not need `portolan-cli`.
 ::: portolan_core.writer.WritePlan
 
 ::: portolan_core.writer.apply_plan
+
+::: portolan_core.writer.apply_plan_async
 
 ::: portolan_core.writer.plan_catalog
