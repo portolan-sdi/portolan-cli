@@ -651,6 +651,7 @@ def test_late_success_of_a_timed_out_layer_writes_no_styles(
         _FixtureSource(fixtures_dir), "src", prepared, _options(raw=True, layer_filter=["lines"])
     )
     done = threading.Event()
+    written = threading.Event()
 
     class _LateSource(_CopySource):
         def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
@@ -659,6 +660,7 @@ def test_late_success_of_a_timed_out_layer_writes_no_styles(
                 time.sleep(2.0)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.prepared, dest)
+                written.set()
                 return 1
             return super().fetch(source, layer, dest)
 
@@ -671,11 +673,16 @@ def test_late_success_of_a_timed_out_layer_writes_no_styles(
     out = tmp_path / "out"
 
     run_layer_extraction(source, "src", out, _options(workers=2, layer_timeout=1.0, raw=True))
-    time.sleep(2.0)
+    assert written.wait(timeout=10.0)
+    # The late worker removes its tree after the write, so wait for that on a slow runner.
+    staging = out / ".portolan" / "staging"
+    deadline = time.monotonic() + 10.0
+    while staging.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 
     assert not done.is_set()
     assert source.styled == ["lines"]
-    assert not (out / ".portolan" / "staging").exists()
+    assert not staging.exists()
 
 
 class _SkippingSource(_FixtureSource):
