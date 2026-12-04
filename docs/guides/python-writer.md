@@ -96,7 +96,8 @@ awaits each operation in plan order. In a service, await it in your handler:
 ```
 
 `ObstoreSink` has the `put_async` and `delete_async` methods of the
-`AsyncSink` protocol. For other storage, write a class with these two methods.
+`AsyncSink` protocol. Each one runs the blocking obstore call in a worker
+thread. For other storage, write a class with these two methods.
 
 ## Remove files from an earlier publish
 

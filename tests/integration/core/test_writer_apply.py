@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 from typing import TYPE_CHECKING, Any
 
 import obstore
@@ -35,7 +36,7 @@ from tests.support.core_catalog import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -245,8 +246,17 @@ def test_obstore_sink_deletes_on_a_local_store_and_tolerates_a_missing_key(
     assert _tree(tmp_path) == golden_files()
 
 
+def _delete(sink: ObstoreSink, key: str) -> None:
+    sink.delete(key)
+
+
+def _delete_async(sink: ObstoreSink, key: str) -> None:
+    asyncio.run(sink.delete_async(key))
+
+
+@pytest.mark.parametrize("delete", [_delete, _delete_async], ids=["sync", "async"])
 def test_obstore_sink_raises_when_a_404_leaves_the_object_in_place(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, delete: Callable[[ObstoreSink, str], None]
 ) -> None:
     # The Source Cooperative proxy answers a bulk delete on an account with
     # 404 NoSuchBucket. obstore reports that 404 as FileNotFoundError.
@@ -260,9 +270,9 @@ def test_obstore_sink_raises_when_a_404_leaves_the_object_in_place(
 
     message = "delete of 'parks/collection.json' got a 404, but the object stays: NoSuchBucket"
     with pytest.raises(OSError, match=re.escape(message)) as raised:
-        ObstoreSink(store).delete("parks/collection.json")
+        delete(ObstoreSink(store), "parks/collection.json")
     assert type(raised.value) is OSError
-    ObstoreSink(store).delete("never/written.json")
+    delete(ObstoreSink(store), "never/written.json")
 
 
 def test_the_validator_accepts_the_written_catalog(tmp_path: Path) -> None:
@@ -341,6 +351,41 @@ def test_obstore_sink_async_writes_the_golden_catalog_with_its_attributes() -> N
     assert result.attributes == {"Cache-Control": "no-cache", "Content-Type": "application/json"}
 
 
+def test_obstore_sink_async_calls_the_sync_api_off_the_event_loop_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore()
+    obstore.put(store, "removed/collection.json", b"{}")  # test setup
+    plan = _plan(prior_managed_keys=["removed/collection.json"])
+    threads: list[tuple[str, int]] = []
+    real_put, real_delete = obstore.put, obstore.delete
+
+    def put(*args: Any, **kwargs: Any) -> Any:
+        threads.append(("put", threading.get_ident()))
+        return real_put(*args, **kwargs)
+
+    def delete(*args: Any, **kwargs: Any) -> Any:
+        threads.append(("delete", threading.get_ident()))
+        return real_delete(*args, **kwargs)
+
+    async def no_future(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("ObstoreSink awaited an obstore future")
+
+    monkeypatch.setattr(obstore, "put", put)
+    monkeypatch.setattr(obstore, "delete", delete)
+    for name in ("put_async", "delete_async", "head_async"):
+        monkeypatch.setattr(obstore, name, no_future)
+
+    asyncio.run(apply_plan_async(plan, ObstoreSink(store)))
+
+    assert [call for call, _ in threads] == [
+        "delete" if isinstance(op, DeleteOperation) else "put" for op in plan.operations
+    ]
+    assert threading.get_ident() not in {thread for _, thread in threads}
+    listed = sorted(meta["path"] for batch in obstore.list(store) for meta in batch)
+    assert listed == sorted(golden_files())
+
+
 def test_a_custom_async_sink_receives_the_operations_in_plan_order() -> None:
     calls: list[tuple[str, str]] = []
 
@@ -359,23 +404,6 @@ def test_a_custom_async_sink_receives_the_operations_in_plan_order() -> None:
         ("delete" if isinstance(op, DeleteOperation) else "put", op.key) for op in plan.operations
     ]
     assert calls[-1] == ("delete", "old/collection.json")
-
-
-def test_obstore_sink_async_delete_checks_that_a_404_removed_the_object(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store = MemoryStore()
-    obstore.put(store, "parks/collection.json", b"{}")  # test setup
-
-    async def bucket_not_found(*_args: object, **_kwargs: object) -> None:
-        raise FileNotFoundError("NoSuchBucket")
-
-    monkeypatch.setattr(obstore, "delete_async", bucket_not_found)
-    message = "delete of 'parks/collection.json' got a 404, but the object stays: NoSuchBucket"
-
-    with pytest.raises(OSError, match=re.escape(message)):
-        asyncio.run(ObstoreSink(store).delete_async("parks/collection.json"))
-    asyncio.run(ObstoreSink(store).delete_async("never/written.json"))
 
 
 # The sinks prune empty directories only behind the gate that the writer uses.
