@@ -335,9 +335,11 @@ class ObstoreSink:
 
     async def put_async(self, key: str, content: bytes, media_type: str) -> None:
         """Put the object with the attributes and its Content-Type, without a block."""
-        import obstore
+        import asyncio  # Lazy, so a caller that only plans never loads asyncio.
 
-        await obstore.put_async(self.store, key, content, attributes=self._attributes(media_type))
+        # An obstore future can abort Python at exit. A worker thread runs the sync put instead.
+        # https://github.com/PyO3/pyo3-async-runtimes/issues/93
+        await asyncio.to_thread(self.put, key, content, media_type)
 
     def delete(self, key: str) -> None:
         """Delete the object. A missing object is not an error.
@@ -366,18 +368,9 @@ class ObstoreSink:
         Raises:
             OSError: The store gave a 404, but the object stays.
         """
-        import obstore
+        import asyncio
 
-        try:
-            await obstore.delete_async(self.store, key)
-        except FileNotFoundError as exc:
-            try:
-                await obstore.head_async(self.store, key)
-            except FileNotFoundError:
-                pass
-            else:
-                raise OSError(_still_there(key, exc)) from exc
-        self._tidy(key)
+        await asyncio.to_thread(self.delete, key)
 
     def _attributes(self, media_type: str) -> dict[str, str]:
         from obstore.store import LocalStore
