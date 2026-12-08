@@ -18,6 +18,50 @@ permissions:
   contents: read
 
 jobs:
+  freshness:
+    name: Find Jobs That Passed on This Commit
+    # A scheduled run skips a commit-bound job that an earlier scheduled run passed on this commit.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      scenarios: ${{ steps.check.outputs.scenarios }}
+      slow: ${{ steps.check.outputs.slow }}
+      gate: ${{ steps.check.outputs.gate }}
+      e2e: ${{ steps.check.outputs.e2e }}
+    steps:
+      - name: List the jobs that passed on this commit
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # A failed API call leaves the list empty, so every job runs.
+          passed=""
+          if [ "$EVENT" = "schedule" ]; then
+            runs=$(gh api "repos/$REPO/actions/workflows/nightly.yml/runs?head_sha=$SHA&event=schedule&status=completed&per_page=100" \
+              --jq '.workflow_runs[].id') || runs=""
+            for run in $runs; do
+              passed+=$(gh api --paginate "repos/$REPO/actions/runs/$run/jobs?per_page=100" \
+                --jq '.jobs[] | select(.conclusion == "success") | .name') || true
+              passed+=$'\n'
+            done
+          fi
+          for pair in "scenarios=Perf Scenarios (wall time and peak RSS)" "slow=Slow Tests (Stress/Scale)" \
+            "gate=Gate Self-Test" "e2e=Iceberg E2E Tests (Full Suite)"; do
+            key=${pair%%=*}
+            name=${pair#*=}
+            if grep -qxF -- "$name" <<< "$passed"; then
+              echo "::notice::$name passed on $SHA in an earlier nightly, so this run skips it."
+              echo "$key=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "$key=true" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
   rashid-main:
     # Early warning: a rashid main rule change that would break `portolan check` at its next release.
     name: Conformance vs rashid main
@@ -58,6 +102,8 @@ jobs:
 
   scenarios:
     name: Perf Scenarios (wall time and peak RSS)
+    needs: freshness
+    if: ${{ !cancelled() && needs.freshness.outputs.scenarios != 'false' }}
     # Compares wall time and peak RSS with .benchmarks/scenarios.json.
     # tests/perf/bench.py holds the thresholds. A missing baseline fails the run.
     runs-on: ubuntu-latest
@@ -245,6 +291,8 @@ jobs:
 
   slow-tests:
     name: Slow Tests (Stress/Scale)
+    needs: freshness
+    if: ${{ !cancelled() && needs.freshness.outputs.slow != 'false' }}
     runs-on: ubuntu-latest
     # The two 1000-file tests in test_versioning_stress.py share one add with a 1800s cap.
     # 50m holds a full 30m scale test and the rest of the suite.
@@ -272,6 +320,7 @@ jobs:
         run: |
           uv run pytest tests/ \
             -m slow \
+            -n logical --dist loadscope \
             --timeout=300 \
             --durations=15 \
             -v
@@ -323,6 +372,8 @@ jobs:
 
   gate-selftest:
     name: Gate Self-Test
+    needs: freshness
+    if: ${{ !cancelled() && needs.freshness.outputs.gate != 'false' }}
     # Injects one known fault per quality gate into a copy of the tree and
     # fails when a gate stays green. See scripts/gate_selftest.py.
     runs-on: ubuntu-latest
@@ -353,6 +404,8 @@ jobs:
 
   iceberg-e2e-full:
     name: Iceberg E2E Tests (Full Suite)
+    needs: freshness
+    if: ${{ !cancelled() && needs.freshness.outputs.e2e != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -393,3 +446,70 @@ jobs:
       - name: Teardown
         if: always()
         run: docker compose -f tests/iceberg/e2e/docker-compose.yml down -v
+
+  report:
+    name: Track Nightly Failures
+    # A scheduled failure emails only the last editor of this file, so one issue tracks it.
+    needs: [freshness, rashid-main, scenarios, network-live, slow-tests, property-tests, gate-selftest, iceberg-e2e-full]
+    if: ${{ always() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Track nightly status as a single issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          # Trusted github context, via env not a ${{ }} splice into JS (zizmor).
+          RESULTS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const runUrl = process.env.RUN_URL;
+            const label = 'nightly-failure';
+            const title = 'Nightly CI is failing';
+            const failed = Object.entries(JSON.parse(process.env.RESULTS))
+              .filter(([, job]) => !['success', 'skipped'].includes(job.result))
+              .map(([name, job]) => `- \`${name}\`: ${job.result}`);
+
+            try {
+              await github.rest.issues.getLabel({owner, repo, name: label});
+            } catch {
+              await github.rest.issues.createLabel({
+                owner, repo, name: label, color: 'd73a4a',
+                description: 'Auto-managed: failing nightly jobs',
+              });
+            }
+
+            const {data: open} = await github.rest.issues.listForRepo({
+              owner, repo, state: 'open', labels: label,
+            });
+            const existing = open[0];
+
+            if (failed.length > 0) {
+              const body = [
+                'These nightly jobs did not pass:',
+                '',
+                ...failed,
+                '',
+                `Latest failing run: ${runUrl}`,
+                '',
+                '_Managed automatically. It closes when a scheduled nightly run passes._',
+              ].join('\n');
+              if (existing) {
+                await github.rest.issues.update({owner, repo, issue_number: existing.number, body});
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: existing.number,
+                  body: `Still failing: ${runUrl}`,
+                });
+              } else {
+                await github.rest.issues.create({owner, repo, title, labels: [label], body});
+              }
+            } else if (existing) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: existing.number,
+                body: `The nightly run passed, so this issue closes. ${runUrl}`,
+              });
+              await github.rest.issues.update({owner, repo, issue_number: existing.number, state: 'closed'});
+            }

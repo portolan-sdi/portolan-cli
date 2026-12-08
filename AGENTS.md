@@ -50,6 +50,10 @@ matching file, so this root keeps only always-relevant global facts. Update or
 add a rule when a convention changes, the code moves, or a new subsystem needs
 its own guidance.
 
+Before you change CI or cut a release, read
+[`.claude/rules/ci-and-release.md`](.claude/rules/ci-and-release.md). It holds
+the release steps and the PyPI trusted-publishing settings.
+
 ## Terminology (ENFORCED)
 
 **Use STAC terminology exclusively.** Do NOT use "dataset" — it's ambiguous and not part of the STAC spec.

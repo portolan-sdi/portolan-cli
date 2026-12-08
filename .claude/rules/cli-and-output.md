@@ -6,8 +6,8 @@ paths:
   - "packages/portolan-core/src/portolan_core/errors.py"
   - "portolan_cli/input_hardening.py"
   - "portolan_cli/add_progress.py"
-  - "portolan_cli/scan_progress.py"
-  - "portolan_cli/upload_progress.py"
+  - "portolan_cli/scan/progress.py"
+  - "portolan_cli/async_utils.py"
 ---
 
 # CLI surface, output, and the agent-native contract

@@ -76,8 +76,24 @@ commit pushed to `main` and creates the tag itself, it is not tag-triggered. See
    `portolan-cli`, each with `skip-existing`
 4. GitHub Release created with both sets of files
 
-The `wheel-smoke` CI job (`scripts/wheel_smoke.py`) installs the
-`portolan-core` wheel alone and writes a catalog with it.
+**PyPI trusted publishing.** Both PyPI projects, `portolan-core` and
+`portolan-cli`, trust one GitHub publisher:
+
+| Field | Value |
+|-------|-------|
+| Owner | `portolan-sdi` |
+| Repository | `portolan-cli` |
+| Workflow file | `release.yml` |
+| Environment | none (leave blank) |
+
+The release job has no `environment:` key, so the PyPI publisher must not name
+one. If you rename `release.yml` or add an environment, update both PyPI
+publishers first, or the upload fails with `invalid-publisher`. The 0.10.0
+provenance on PyPI records the same tuple.
+
+The `package` CI job runs `scripts/wheel_smoke.py`, which installs the
+`portolan-core` wheel alone and writes a catalog with it. The same job runs
+pip-audit and builds both packages.
 
 **Versioning policy:** the project is pre-1.0. `major_version_zero = true` in
 `[tool.commitizen]` holds the major number at zero, so a `BREAKING CHANGE:`
