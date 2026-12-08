@@ -25,7 +25,7 @@ Before you ask for review, a PR should clear this bar:
       coverage) is satisfied by the fast test suite.
 - [ ] **At least one adversarial review.** A human or agent has actively tried to
       break the change (edge cases, failure modes), not just skimmed it.
-- [ ] **CodeRabbit comments addressed.** The automated reviewer's findings are
+- [ ] **Greptile comments addressed.** The automated reviewer's findings are
       resolved or explicitly answered.
 - [ ] **Docs and ADRs updated.** User-facing behavior is documented; non-obvious
       decisions are recorded where they apply.
