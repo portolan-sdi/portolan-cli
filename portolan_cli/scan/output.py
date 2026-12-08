@@ -248,8 +248,10 @@ def generate_next_steps(result: ScanResult) -> list[str]:
     """Generate actionable next steps based on scan result."""
     if not result.ready:
         return [
-            "No geo-assets found. Check if files have supported extensions "
-            "(.geojson, .shp, .gpkg, .tif, .parquet)"
+            (
+                "No geo-assets found. Check if files have supported extensions "
+                "(.geojson, .shp, .gpkg, .tif, .parquet)"
+            )
         ]
 
     fixable = _count_by_fixability(result, Fixability.FIX_FLAG)

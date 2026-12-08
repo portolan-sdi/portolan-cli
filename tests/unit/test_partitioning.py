@@ -1053,8 +1053,10 @@ class TestPartitionFile:
 
         assert result.stdout == ""
         assert result.stderr.splitlines() == [
-            "geoparquet_io WARNING   Small partitions: Average of 500 rows per partition is"
-            " below recommended 10,000. Suboptimal but might be intentional for your use case."
+            (
+                "geoparquet_io WARNING   Small partitions: Average of 500 rows per partition is"
+                " below recommended 10,000. Suboptimal but might be intentional for your use case."
+            )
         ]
 
     @pytest.mark.integration
@@ -1071,8 +1073,10 @@ class TestPartitionFile:
             "\u2713 Created 2 partitions in out\n"
         )
         assert [re.sub(r"^\+\d+\.\d+s ", "", line) for line in result.stderr.splitlines()] == [
-            "WARNING geoparquet_io:   Small partitions: Average of 500 rows per partition is"
-            " below recommended 10,000. Suboptimal but might be intentional for your use case."
+            (
+                "WARNING geoparquet_io:   Small partitions: Average of 500 rows per partition is"
+                " below recommended 10,000. Suboptimal but might be intentional for your use case."
+            )
         ]
 
     @pytest.mark.integration

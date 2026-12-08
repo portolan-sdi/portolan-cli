@@ -73,7 +73,7 @@ def test_check_fix_prints_each_sidecar_notice(tmp_path: Path, mode: str, workers
     assert (notices if workers == "1" else sorted(notices)) == expected
     assert _notices(other) == []
     if mode != "json":
-        assert out.index(expected[-1] if workers == "1" else sorted(notices)[-1]) < out.index(
+        assert out.index(expected[-1] if workers == "1" else max(notices)) < out.index(
             "✓ Converted 3 file(s)"
         )
 

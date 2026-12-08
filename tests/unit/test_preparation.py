@@ -1066,8 +1066,10 @@ class TestRewriteOrKeep:
         assert self._kept(tmp_path, error) == [
             (
                 "warn",
-                "Kept roads.parquet as it is: geoparquet-io could not rewrite it "
-                "(Invalid Input Error: Skipping beyond end of binary data)",
+                (
+                    "Kept roads.parquet as it is: geoparquet-io could not rewrite it "
+                    "(Invalid Input Error: Skipping beyond end of binary data)"
+                ),
             )
         ]
 
@@ -1218,9 +1220,11 @@ class TestAnAddedCogCarriesItsStatistics:
         assert lines == [
             (
                 "warn",
-                "photo.tif has no band statistics in the file (PTL-DAT-009). "
-                "Portolan keeps it as it is, because its tiles use lossy compression "
-                "and a rewrite would re-encode them.",
+                (
+                    "photo.tif has no band statistics in the file (PTL-DAT-009). "
+                    "Portolan keeps it as it is, because its tiles use lossy compression "
+                    "and a rewrite would re-encode them."
+                ),
             )
         ]
 

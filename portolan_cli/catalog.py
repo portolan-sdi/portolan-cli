@@ -272,8 +272,10 @@ def _seed_root_metadata(
         # A human who wrote metadata.yaml before running init keeps it. Overwriting
         # would drop their contact, providers, and source fields.
         return [
-            f"Kept existing {metadata_file}; the --license value was not written. "
-            "Check that its 'license:' is set."
+            (
+                f"Kept existing {metadata_file}; the --license value was not written. "
+                "Check that its 'license:' is set."
+            )
         ]
 
     from portolan_cli.metadata_yaml import generate_metadata_template

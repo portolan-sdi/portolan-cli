@@ -984,8 +984,10 @@ class TestRegisterStyleAssets:
         assert lines == [
             (
                 "info",
-                "Default style: styles/muted (chosen from 2 styles). To pick another, "
-                'move the "default" role to that style asset in collection.json.',
+                (
+                    "Default style: styles/muted (chosen from 2 styles). To pick another, "
+                    'move the "default" role to that style asset in collection.json.'
+                ),
             )
         ]
         captured = capsys.readouterr()

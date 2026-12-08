@@ -191,3 +191,19 @@ def test_generator_rejects_a_machine_specific_default() -> None:
     ctx = click.Context(leaky, info_name="leaky")
     with pytest.raises(ValueError, match="absolute path"):
         _command_options(ctx)
+
+
+def test_generator_shows_an_unset_flag_default_as_false() -> None:
+    """Click 8.5 stores an unset flag default as a sentinel, so the page reads the resolved value."""
+    import click
+
+    from scripts.generate_reference_docs import _command_options
+
+    @click.command()
+    @click.option("--force", is_flag=True)
+    def flagged() -> None:
+        """Hold one flag."""
+
+    rows = _command_options(click.Context(flagged, info_name="flagged"))
+    force_row = next(row for row in rows if row.startswith("| `--force`"))
+    assert force_row.endswith("| `False` |")
