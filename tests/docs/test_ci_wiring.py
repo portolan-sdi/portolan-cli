@@ -694,7 +694,7 @@ def _ci_success_status(results: str, tmp_path: Path) -> int:
         pytest.skip("bash is not installed")
     (step,) = _jobs("ci.yml")["ci-success"]["steps"]
     script = tmp_path / "gate.sh"
-    script.write_text(str(step["run"]), encoding="utf-8")
+    script.write_text(str(step["run"]), encoding="utf-8", newline="\n")
     env = {**os.environ, "RESULTS": results}
     return subprocess.run([bash, "-e", str(script)], env=env, check=False).returncode
 
@@ -782,7 +782,7 @@ def test_a_failed_nightly_opens_a_tracking_issue() -> None:
         s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/github-script@")
     ]
 
-    assert set(job["needs"]) == set(jobs) - {"report", "freshness"}
+    assert set(job["needs"]) == set(jobs) - {"report"}
     assert job["if"] == "${{ always() && github.event_name == 'schedule' }}"
     assert job["permissions"] == {"issues": "write"}
     assert step["env"]["RESULTS"] == "${{ toJSON(needs) }}"

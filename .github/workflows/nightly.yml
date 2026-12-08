@@ -450,7 +450,7 @@ jobs:
   report:
     name: Track Nightly Failures
     # A scheduled failure emails only the last editor of this file, so one issue tracks it.
-    needs: [rashid-main, scenarios, network-live, slow-tests, property-tests, gate-selftest, iceberg-e2e-full]
+    needs: [freshness, rashid-main, scenarios, network-live, slow-tests, property-tests, gate-selftest, iceberg-e2e-full]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
