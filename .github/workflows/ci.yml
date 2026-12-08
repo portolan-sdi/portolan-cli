@@ -434,7 +434,9 @@ jobs:
       - name: Check coverage of the changed lines
         run: |
           git fetch --no-tags origin "$BASE_REF"
-          reports=(coverage/*/coverage.xml)
+          # A lone artifact lands in coverage/ itself, and several land one folder each.
+          reports=()
+          while IFS= read -r report; do reports+=("$report"); done < <(find coverage -name coverage.xml | sort)
           echo "diff-cover reads ${#reports[@]} reports"
           status=0
           uvx "diff-cover==${DIFF_COVER_VERSION}" "${reports[@]}" \

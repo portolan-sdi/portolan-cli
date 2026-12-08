@@ -213,8 +213,45 @@ def test_diff_cover_reads_the_two_linux_reports() -> None:
         {"pattern": COVERAGE_PATTERN, "path": "coverage"}
     ]
     assert [name for name in names if not fnmatch.fnmatchcase(name, COVERAGE_PATTERN)] == []
-    assert "reports=(coverage/*/coverage.xml)" in run
     assert '"${reports[@]}"' in run
+
+
+def _found_reports(layout: list[str], tmp_path: Path) -> list[str]:
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed")
+    lines = _run_text(_jobs("ci.yml")["diff-cover"]).splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "reports=()")
+    end = next(i for i, line in enumerate(lines) if "find coverage" in line)
+    for path in layout:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("<coverage/>", encoding="utf-8")
+    script = tmp_path / "find.sh"
+    body = "\n".join([*lines[start : end + 1], 'printf "%s\\n" "${reports[@]}"', ""])
+    script.write_text(body, encoding="utf-8", newline="\n")
+    out = subprocess.run(
+        [bash, str(script)], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout
+    return out.split()
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        ["coverage/coverage.xml"],
+        ["coverage/coverage-ubuntu-latest-3.11/coverage.xml"],
+        [
+            "coverage/coverage-iceberg-ubuntu-latest-3.11/coverage.xml",
+            "coverage/coverage-ubuntu-latest-3.11/coverage.xml",
+        ],
+    ],
+)
+def test_diff_cover_finds_every_downloaded_report(layout: list[str], tmp_path: Path) -> None:
+    """download-artifact puts a lone match in coverage/ and several in one folder each."""
+    assert _found_reports(layout, tmp_path) == layout
 
 
 def test_coverage_reports_name_files_relative_to_the_checkout() -> None:
