@@ -36,10 +36,11 @@ def _eager_commit(first_import: str, value: str | None = None) -> int:
         check=True,
         env=env,
     )
-    match = re.search(r"option 'arena_eager_commit': (-?\d+)", result.stderr)
-    if match is None:
+    # CPython 3.13 links its own mimalloc, which prints first. PyArrow's prints last.
+    values = re.findall(r"option 'arena_eager_commit': (-?\d+)", result.stderr)
+    if not values:
         pytest.skip("this PyArrow build does not use mimalloc")
-    return int(match.group(1))
+    return int(values[-1])
 
 
 def test_pyarrow_alone_commits_arenas_eagerly() -> None:

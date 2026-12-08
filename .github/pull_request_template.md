@@ -46,5 +46,5 @@ See [what a finished PR looks like](https://github.com/portolan-sdi/portolan-cli
 - [ ] `uv run prek run --all-files` is green locally; all required CI checks pass
 - [ ] Changed lines are covered (`codecov/patch`)
 - [ ] At least one adversarial review (actively tried to break it)
-- [ ] CodeRabbit comments addressed
+- [ ] Greptile comments addressed
 - [ ] Docs updated and, for non-obvious decisions, an ADR added
