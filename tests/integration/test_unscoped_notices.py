@@ -66,8 +66,10 @@ def test_stac_geoparquet_warns_about_a_corrupted_index_under_quiet(mirrored: Pat
     )
 
     assert [line for line in result.stderr.splitlines() if line.startswith(CORRUPTED)] == [
-        f"{CORRUPTED}Expecting property name enclosed in double quotes: line 1 column 2 "
-        f"(char 1). File: {mirrored / 'versions.json'}. Fix manually or delete to reinitialize."
+        (
+            f"{CORRUPTED}Expecting property name enclosed in double quotes: line 1 column 2 "
+            f"(char 1). File: {mirrored / 'versions.json'}. Fix manually or delete to reinitialize."
+        )
     ]
 
 
@@ -78,6 +80,8 @@ def test_rm_warns_about_a_corrupted_index_under_quiet(mirrored: Path) -> None:
     )
 
     assert [line for line in result.stderr.splitlines() if line.startswith(CORRUPTED)] == [
-        f"{CORRUPTED}Expecting property name enclosed in double quotes: line 1 column 2 "
-        f"(char 1). File: {mirrored / 'versions.json'}. Fix manually or delete to reinitialize."
+        (
+            f"{CORRUPTED}Expecting property name enclosed in double quotes: line 1 column 2 "
+            f"(char 1). File: {mirrored / 'versions.json'}. Fix manually or delete to reinitialize."
+        )
     ]

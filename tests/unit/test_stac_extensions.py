@@ -1078,7 +1078,7 @@ class TestTableExtensionAggregation:
         aggregated = aggregate_table_metadata(metadata_list)
 
         # Union should be computed from items 0 and 2 only
-        assert aggregated.bbox == (0, 0, 10, 10)
+        assert aggregated.bbox == (0.0, 0.0, 10.0, 10.0)
         # But row count should include all items
         assert aggregated.feature_count == 450
 

@@ -106,8 +106,10 @@ class TestFilterRefs:
 
         assert len(kept) == 4
         assert [record.getMessage() for record in caplog.records] == [
-            "Layer pattern 'teren' matches no layer. Layers at the source include: "
-            "cadastru_data:terenuri, cadastru_data:UAT1, cadastru_data:cladiri"
+            (
+                "Layer pattern 'teren' matches no layer. Layers at the source include: "
+                "cadastru_data:terenuri, cadastru_data:UAT1, cadastru_data:cladiri"
+            )
         ]
 
     def test_id_pattern_that_matches_an_id_does_not_warn(

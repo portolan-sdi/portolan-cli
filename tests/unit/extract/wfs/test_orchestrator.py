@@ -711,6 +711,8 @@ def test_failed_version_negotiation_logs_no_key(caplog: pytest.LogCaptureFixture
 
     assert version == "1.1.0"
     assert caplog.messages == [
-        "Version negotiation failed, using 1.1.0: "
-        "Could not connect to WFS service: https://h.example/geoserver/wfs"
+        (
+            "Version negotiation failed, using 1.1.0: "
+            "Could not connect to WFS service: https://h.example/geoserver/wfs"
+        )
     ]

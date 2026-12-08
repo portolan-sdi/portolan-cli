@@ -1322,8 +1322,10 @@ def test_fetch_warns_when_gpio_lacks_output_crs(
             tmp_path / "out.parquet", ExtractionOptions(vector=VectorSettings(sort="none"))
         )
     assert caplog.messages == [
-        "Installed geoparquet-io does not support output CRS selection. "
-        "Output uses WGS84 (EPSG:4326), not 'native'."
+        (
+            "Installed geoparquet-io does not support output CRS selection. "
+            "Output uses WGS84 (EPSG:4326), not 'native'."
+        )
     ]
 
 
