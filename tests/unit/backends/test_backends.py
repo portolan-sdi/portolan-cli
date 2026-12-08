@@ -28,8 +28,8 @@ class TestVersioningBackendProtocol:
     @pytest.mark.unit
     def test_protocol_is_runtime_checkable(self) -> None:
         """VersioningBackend has @runtime_checkable decorator for isinstance checks."""
-        # Protocol must be runtime_checkable for isinstance to work
-        assert hasattr(VersioningBackend, "__protocol_attrs__")
+        # The flag that @runtime_checkable sets on every supported Python.
+        assert getattr(VersioningBackend, "_is_runtime_protocol", False) is True
 
     @pytest.mark.unit
     def test_non_compliant_class_fails_isinstance(self) -> None:
