@@ -19,7 +19,9 @@ UPSTREAM_URL = "https://raw.githubusercontent.com/portolan-sdi/portolan-skills/m
 # The excerpt leaves the upstream README, so its relative links must point back there.
 _INLINE_LINK = re.compile(r"(\]\(\s*<?)([^)\s>]+)")
 _REFERENCE_LINK = re.compile(r"^( {0,3}\[[^\]]+\]:\s*<?)([^\s>]+)")
-_FENCE = re.compile(r"^ {0,3}(```|~~~)")
+# A fence is 3 or more backticks or tildes. CommonMark closes it only with a run of the same
+# character that is at least as long and has no info string after it.
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 OUTPUT_PATH = Path(__file__).parent.parent / "portolan_cli" / "skills" / "INSTALL.md"
 
 
@@ -46,9 +48,12 @@ def absolutize_links(markdown: str) -> str:
     out: list[str] = []
     fence: str | None = None
     for line in markdown.split("\n"):
-        opener = _FENCE.match(line)
-        if opener and (fence is None or opener.group(1) == fence):
-            fence = None if fence else opener.group(1)
+        marker = _FENCE.match(line)
+        if fence is None and marker and not _is_backtick_info(marker):
+            fence = marker.group(1)
+            out.append(line)
+        elif fence is not None and marker and _closes(marker, fence):
+            fence = None
             out.append(line)
         elif fence is None:
             out.append(
@@ -57,6 +62,17 @@ def absolutize_links(markdown: str) -> str:
         else:
             out.append(line)
     return "\n".join(out)
+
+
+def _is_backtick_info(marker: re.Match[str]) -> bool:
+    """Return True when a backtick run has a backtick in its info string, so it opens no fence."""
+    return marker.group(1)[0] == "`" and "`" in marker.group(2)
+
+
+def _closes(marker: re.Match[str], fence: str) -> bool:
+    """Return True when the marker closes the open fence."""
+    run = marker.group(1)
+    return run[0] == fence[0] and len(run) >= len(fence) and not marker.group(2).strip()
 
 
 def _absolutize_match(match: re.Match[str]) -> str:

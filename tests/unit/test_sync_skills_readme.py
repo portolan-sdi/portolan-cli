@@ -8,6 +8,7 @@ from scripts.sync_skills_readme import (
     OUTPUT_PATH,
     UPSTREAM_REPO,
     absolutize_link,
+    absolutize_links,
     extract_installation_section,
 )
 
@@ -74,6 +75,26 @@ def test_extract_rewrites_links_to_headings_outside_the_excerpt() -> None:
 def test_extract_keeps_code_fences_unchanged() -> None:
     """A link inside a code fence is example text, so the sync keeps it."""
     assert "Keep [this](#quickstart) as written." in extract_installation_section(README)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "block",
+    [
+        "````markdown\n```bash\nKeep [this](#quickstart) as written.\n```\n````",
+        "~~~~\n~~~\nKeep [this](#quickstart) as written.\n~~~~",
+        "```\nKeep [this](#quickstart) as written.\n```python\n```",
+    ],
+    ids=["nested-backticks", "shorter-tilde-run", "info-string-is-no-close"],
+)
+def test_absolutize_links_keeps_nested_fence_content(block: str) -> None:
+    """Only a closing run as long as the opener, with no info string, ends the fence."""
+    markdown = f"{block}\n\nSee [the quickstart](#quickstart)."
+
+    result = absolutize_links(markdown)
+
+    assert result.startswith(block)
+    assert result.endswith(f"See [the quickstart]({UPSTREAM_REPO}#quickstart).")
 
 
 @pytest.mark.unit
