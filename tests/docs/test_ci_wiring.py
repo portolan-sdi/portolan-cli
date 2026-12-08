@@ -456,10 +456,21 @@ def test_release_checks_the_versions_before_the_tag() -> None:
 
 
 def test_ci_runs_the_wheel_smoke() -> None:
-    job = _jobs("ci.yml")["wheel-smoke"]
+    job = _jobs("ci.yml")["package"]
 
     assert "python scripts/wheel_smoke.py" in _run_text(job)
     assert job["steps"][0]["with"]["persist-credentials"] is False
+
+
+def test_one_package_job_audits_builds_and_smokes() -> None:
+    """The audit, the build, and the wheel smoke share one runner and one setup."""
+    jobs = _jobs("ci.yml")
+    run = _run_text(jobs["package"])
+
+    assert {"security", "build", "wheel-smoke"} & set(jobs) == set()
+    assert "uv run pip-audit" in run
+    assert "--require-hashes" in run
+    assert "python scripts/pip_audit_ignores.py" in run
 
 
 def _builds(job: dict[str, Any]) -> list[tuple[str, str]]:
@@ -479,7 +490,7 @@ def test_release_builds_into_the_ignored_dist_folder() -> None:
 
 def test_the_build_job_builds_as_the_release_does() -> None:
     """The build job checks the sdists of the same commands that the release runs."""
-    build = _jobs("ci.yml")["build"]
+    build = _jobs("ci.yml")["package"]
 
     assert _builds(build) == _builds(_jobs("release.yml")["release"])
     assert "dist/*/*.tar.gz" in _run_text(build)

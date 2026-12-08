@@ -91,8 +91,9 @@ one. If you rename `release.yml` or add an environment, update both PyPI
 publishers first, or the upload fails with `invalid-publisher`. The 0.10.0
 provenance on PyPI records the same tuple.
 
-The `wheel-smoke` CI job (`scripts/wheel_smoke.py`) installs the
-`portolan-core` wheel alone and writes a catalog with it.
+The `package` CI job runs `scripts/wheel_smoke.py`, which installs the
+`portolan-core` wheel alone and writes a catalog with it. The same job runs
+pip-audit and builds both packages.
 
 **Versioning policy:** the project is pre-1.0. `major_version_zero = true` in
 `[tool.commitizen]` holds the major number at zero, so a `BREAKING CHANGE:`

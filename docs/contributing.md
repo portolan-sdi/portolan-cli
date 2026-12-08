@@ -112,8 +112,10 @@ job. That single job covers:
 - **actionlint** / **zizmor** — GitHub Actions workflow linting + supply-chain audit
 
 Alongside `quality`, CI runs the **test matrix** (Python 3.11–3.13 × Linux/macOS/
-Windows), **pip-audit** (dependency CVEs, ignores tracked in `.pip-audit-ignores`
-with expiry dates), the **docs build**, and the **package build**.
+Windows), the **docs build**, and one **package** job. That job runs
+**pip-audit** (dependency CVEs, ignores tracked in `.pip-audit-ignores` with
+expiry dates), builds both packages, and installs the `portolan-core` wheel
+alone.
 
 Each pull request also runs the perf gates. **Perf counter gates** run each
 scenario in `tests/perf` at two sizes and compare how each work counter grows
