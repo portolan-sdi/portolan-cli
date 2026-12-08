@@ -415,12 +415,11 @@ def _pre_validate_geometry(path: Path) -> None:
                         path=path.stem,
                         reason="No features have geometry.",
                     )
-            elif data.get("type") == "Feature":
-                if data.get("geometry") is None:
-                    raise NoGeometryError(
-                        path=path.stem,
-                        reason="Feature has no geometry.",
-                    )
+            elif data.get("type") == "Feature" and data.get("geometry") is None:
+                raise NoGeometryError(
+                    path=path.stem,
+                    reason="Feature has no geometry.",
+                )
         except json.JSONDecodeError as err:
             raise ValueError(f"Invalid JSON in '{path}': {err}") from err
         return

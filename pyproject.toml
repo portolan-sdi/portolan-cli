@@ -30,12 +30,12 @@ dependencies = [
     "defusedxml>=0.7.1", # Safe XML parsing (XXE protection) for CSW/ISO 19139 metadata
     "duckdb>=1.5.6,<2.0.1", # Floor skips 1.5.5, which segfaults in ST_Read_Meta on malformed input (duckdb/duckdb-spatial#860)
     "geopandas>=1.0.0", # Reads GeoParquet for the thumbnail floor, which every collection needs (Issue #683). 1.0 adds GeoDataFrame.from_arrow, which the thumbnail reads with
-    "geoparquet-io>=1.7.0", # Keeps schema metadata keys on write (gpio#1280) and drops whole-table DuckDB round-trips in sort, bbox and repair (gpio#1285)
+    "geoparquet-io>=1.7.0,<1.8", # Keeps schema metadata keys on write (gpio#1280) and drops whole-table DuckDB round-trips in sort, bbox and repair (gpio#1285). 1.8.0 aborts the process in add_bbox on a zero-row table (https://github.com/geoparquet/geoparquet-io/issues/1489)
     "httpx>=0.27.0", # HTTP client for ArcGIS REST API discovery
     "matplotlib>=3.8.0", # Renders the deterministic thumbnail floor. Core, not optional: PTL-VIZ-001 is an ERROR, so a default install must be able to produce a conformant catalog (#518 Track 1, #683)
     "obstore>=0.12.1", # Cloud object storage; 0.12.1 preserves version in get/head metadata (obstore#807). SHA-256 HEAD support remains blocked (#982)
     "python-dotenv>=1.0.0", # Load .env files for credentials (Issue #356)
-    "numpy>=1.24.0", # Array ops (transitive via rasterio, but we import directly for thumbnails)
+    "numpy>=1.24.0,<2.5", # Array ops (transitive via rasterio, but we import directly for thumbnails). 2.5 stubs use 3.12 syntax, and mypy checks for python_version 3.11
     "pyarrow>=12.0.0,<27.0.0",
     "pyproj>=3.0.0", # CRS transformations (transitive via rasterio, but we import directly)
     "pystac>=1.10.0", # STAC catalog/collection/item creation
@@ -417,6 +417,8 @@ max-nested-blocks = 5
 max-bool-expr = 5
 
 [tool.ruff.format]
+# Ruff 0.17 formats Markdown code blocks and breaks the `--8<--` snippet lines.
+exclude = ["*.md"]
 quote-style = "double"
 indent-style = "space"
 docstring-code-format = true

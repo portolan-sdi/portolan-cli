@@ -1182,8 +1182,10 @@ def test_a_catalog_only_key_in_a_collection_config_warns(
     assert [(r.levelname, r.getMessage()) for r in records] == [
         (
             "WARNING",
-            f"{config_file.resolve()}: 'thumbnails.enabled' applies to the whole catalog, "
-            "so no reader sees it here. Move it to the catalog config.yaml.",
+            (
+                f"{config_file.resolve()}: 'thumbnails.enabled' applies to the whole catalog, "
+                "so no reader sees it here. Move it to the catalog config.yaml."
+            ),
         )
     ]
     assert (catalog / "imagery" / "scene" / "scene.json").is_file()

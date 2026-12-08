@@ -107,7 +107,7 @@ class TestComputeTileGrid:
         tile = tiles[0]
         assert tile.x == 0
         assert tile.y == 0
-        assert tile.bbox == (0, 0, 100, 100)
+        assert tile.bbox == (0.0, 0.0, 100.0, 100.0)
         assert tile.width_px == 10
         assert tile.height_px == 10
 
@@ -141,10 +141,10 @@ class TestComputeTileGrid:
         assert len(tiles) == 2
 
         # First tile: (0,0) to (100,100)
-        assert tiles[0].bbox == (0, 0, 100, 100)
+        assert tiles[0].bbox == (0.0, 0.0, 100.0, 100.0)
 
         # Second tile: (100,0) to (200,100)
-        assert tiles[1].bbox == (100, 0, 200, 100)
+        assert tiles[1].bbox == (100.0, 0.0, 200.0, 100.0)
 
     @pytest.mark.unit
     def test_edge_tile_clipping(self) -> None:
@@ -155,11 +155,11 @@ class TestComputeTileGrid:
         assert len(tiles) == 2
 
         # First tile: full size
-        assert tiles[0].bbox == (0, 0, 100, 100)
+        assert tiles[0].bbox == (0.0, 0.0, 100.0, 100.0)
         assert tiles[0].width_px == 100
 
         # Edge tile: clipped
-        assert tiles[1].bbox == (100, 0, 150, 100)
+        assert tiles[1].bbox == (100.0, 0.0, 150.0, 100.0)
         assert tiles[1].width_px == 50  # Only 50 pixels wide
 
     @pytest.mark.unit
@@ -171,11 +171,11 @@ class TestComputeTileGrid:
         assert len(tiles) == 2
 
         # First tile: full size
-        assert tiles[0].bbox == (0, 0, 100, 100)
+        assert tiles[0].bbox == (0.0, 0.0, 100.0, 100.0)
         assert tiles[0].height_px == 100
 
         # Bottom tile: clipped
-        assert tiles[1].bbox == (0, 100, 100, 150)
+        assert tiles[1].bbox == (0.0, 100.0, 100.0, 150.0)
         assert tiles[1].height_px == 50
 
     @pytest.mark.unit
@@ -186,8 +186,8 @@ class TestComputeTileGrid:
 
         assert len(tiles) == 2
 
-        assert tiles[0].bbox == (-100, -50, 0, 50)
-        assert tiles[1].bbox == (0, -50, 100, 50)
+        assert tiles[0].bbox == (-100.0, -50.0, 0.0, 50.0)
+        assert tiles[1].bbox == (0.0, -50.0, 100.0, 50.0)
 
     @pytest.mark.unit
     def test_non_integer_pixel_size(self) -> None:

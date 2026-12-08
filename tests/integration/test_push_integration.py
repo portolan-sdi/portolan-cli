@@ -1541,7 +1541,7 @@ def _write_collection(root: Path, coll: str, version: str, files: dict[str, byte
     for name, data in files.items():
         (coll_dir / name).write_bytes(data)
     versions_path = coll_dir / "versions.json"
-    history = (
+    history: dict[str, Any] = (
         json.loads(versions_path.read_text())
         if versions_path.exists()
         else {"spec_version": "1.0.0", "versions": []}

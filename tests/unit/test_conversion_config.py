@@ -797,8 +797,10 @@ class TestValidateCogSettings:
         warnings = validate_cog_settings(CogSettings(compression="PACKBITS", predictor=2))
 
         assert warnings == [
-            "Predictor=2 is ignored for compression 'PACKBITS'. "
-            "A predictor applies only to: DEFLATE, LZMA, LZW, ZSTD."
+            (
+                "Predictor=2 is ignored for compression 'PACKBITS'. "
+                "A predictor applies only to: DEFLATE, LZMA, LZW, ZSTD."
+            )
         ]
 
     @pytest.mark.unit

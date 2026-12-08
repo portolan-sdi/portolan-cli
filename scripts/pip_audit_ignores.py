@@ -7,7 +7,7 @@ Security: an expired entry is dropped and a malformed line raises, so the audit 
 from __future__ import annotations
 
 import argparse
-import datetime
+import datetime as dt
 import json
 import sys
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ class IgnoreEntry:
     """One accepted vulnerability: its id, expiry date, and human reason."""
 
     vuln_id: str
-    expires: datetime.date
+    expires: dt.date
     reason: str
 
 
@@ -43,7 +43,7 @@ def parse_entries(path: Path) -> list[IgnoreEntry]:
             )
         vuln_id, expires_str, reason = parts
         try:
-            expires = datetime.date.fromisoformat(expires_str)
+            expires = dt.date.fromisoformat(expires_str)
         except ValueError as exc:
             raise IgnoreFileError(
                 f"{path.name} line {lineno}: expiry must be YYYY-MM-DD, got: {expires_str!r}"
@@ -52,7 +52,7 @@ def parse_entries(path: Path) -> list[IgnoreEntry]:
     return entries
 
 
-def active_ignores(path: Path, today: datetime.date) -> list[str]:
+def active_ignores(path: Path, today: dt.date) -> list[str]:
     """Return the vulnerability IDs that are still within their expiry window.
 
     Expiry is inclusive: an entry remains active on its expiry date.
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        today = datetime.datetime.now(datetime.UTC).date()
+        today = dt.datetime.now(dt.UTC).date()
         if args.json:
             active = [e for e in parse_entries(args.path) if today <= e.expires]
             payload = [

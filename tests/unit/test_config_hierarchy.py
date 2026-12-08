@@ -474,9 +474,11 @@ class TestLoadMergedConfig:
             load_merged_config(path=catalog_root / "roads", catalog_root=catalog_root)
 
         assert [r.getMessage() for r in caplog.records] == [
-            f"{config_file.resolve()}: 'collections.roads.thumbnails.enabled' applies to "
-            "the whole catalog, so no reader sees it here. Move it to the catalog "
-            "config.yaml."
+            (
+                f"{config_file.resolve()}: 'collections.roads.thumbnails.enabled' applies to "
+                "the whole catalog, so no reader sees it here. Move it to the catalog "
+                "config.yaml."
+            )
         ]
 
 
