@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import datetime
+import datetime as dt
 from pathlib import Path
 
 import pytest
@@ -14,7 +14,7 @@ from scripts.pip_audit_ignores import (
     parse_entries,
 )
 
-TODAY = datetime.date(2026, 7, 8)
+TODAY = dt.date(2026, 7, 8)
 
 
 def _write(tmp_path: Path, text: str) -> Path:

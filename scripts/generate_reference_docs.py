@@ -175,30 +175,37 @@ def _option_type(option: click.Option) -> str:
     return type_name
 
 
+def _default(ctx: click.Context, option: click.Option) -> object:
+    """Return the declared default. Click 8.5 stores an unset flag default as a sentinel."""
+    return option.get_default(ctx, call=False)
+
+
 def _reject_opaque_default(ctx: click.Context, option: click.Option) -> None:
     """Stop the generator when a default would differ between two machines."""
-    if option.default is None:
+    default = _default(ctx, option)
+    if default is None:
         return
-    if _OPAQUE_DEFAULT.search(str(option.default)):
+    if _OPAQUE_DEFAULT.search(str(default)):
         message = (
-            f"{ctx.command_path} {option.opts}: the default {option.default!r} names a "
+            f"{ctx.command_path} {option.opts}: the default {default!r} names a "
             "memory address or an absolute path. Give the option a stable default, "
             "or mark it hidden."
         )
         raise ValueError(message)
 
 
-def _option_row(option: click.Option) -> str:
+def _option_row(ctx: click.Context, option: click.Option) -> str:
     """Return one Markdown table row for an option."""
     names = ", ".join(f"`{opt}`" for opt in option.opts)
     if option.secondary_opts:
         names += " / " + ", ".join(f"`{opt}`" for opt in option.secondary_opts)
 
     description = _cell(option.help) if option.help else "N/A"
-    if option.default is None:
+    value = _default(ctx, option)
+    if value is None:
         default = "_required" if option.required else "None"
     else:
-        default = f"`{_cell(str(option.default))}`"
+        default = f"`{_cell(str(value))}`"
     return f"| {names} | {_option_type(option)} | {description} | {default} |"
 
 
@@ -220,7 +227,7 @@ def _command_options(ctx: click.Context) -> list[str]:
         "",
         "| Name | Type | Description | Default |",
         "| ---- | ---- | ----------- | ------- |",
-        *[_option_row(option) for option in options],
+        *[_option_row(ctx, option) for option in options],
         "",
     ]
 
@@ -400,15 +407,23 @@ def _configuration_reference() -> str:
     sorts = r" \| ".join(sorted(VALID_SORT_METHODS))
     rows = "\n".join(
         [
-            f"| `spatial_index` | {indexes} | `{defaults.spatial_index}` |"
-            " Spatial index column to add. |",
-            f"| `resolution` | auto \\| integer | `{defaults.resolution}` |"
-            " Index resolution. `auto` uses the geoparquet-io defaults. |",
+            (
+                f"| `spatial_index` | {indexes} | `{defaults.spatial_index}` |"
+                " Spatial index column to add. |"
+            ),
+            (
+                f"| `resolution` | auto \\| integer | `{defaults.resolution}` |"
+                " Index resolution. `auto` uses the geoparquet-io defaults. |"
+            ),
             f"| `sort` | {sorts} | `{defaults.sort}` | Row ordering method. |",
-            f"| `add_bbox` | true \\| false | `{str(defaults.add_bbox).lower()}` |"
-            " Add a bbox covering column. |",
-            f"| `partition` | true \\| false | `{str(defaults.partition).lower()}` |"
-            " Produce hive-partitioned output. Requires a spatial index. |",
+            (
+                f"| `add_bbox` | true \\| false | `{str(defaults.add_bbox).lower()}` |"
+                " Add a bbox covering column. |"
+            ),
+            (
+                f"| `partition` | true \\| false | `{str(defaults.partition).lower()}` |"
+                " Produce hive-partitioned output. Requires a spatial index. |"
+            ),
         ]
     )
     return f"""# Configuration Reference

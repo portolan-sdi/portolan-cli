@@ -319,8 +319,10 @@ class TestWarnIfSourceNewer:
                 [
                     (
                         "warn",
-                        "Source file 'source.shp' is newer than converted output. "
-                        "Use --reconvert to re-convert from source.",
+                        (
+                            "Source file 'source.shp' is newer than converted output. "
+                            "Use --reconvert to re-convert from source."
+                        ),
                     )
                 ],
             ),

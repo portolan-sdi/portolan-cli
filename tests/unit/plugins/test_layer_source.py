@@ -791,21 +791,27 @@ def test_catalog_messages_reach_the_callback(fixtures_dir: Path, tmp_path: Path)
     assert messages == [
         (
             "warn",
-            "Derived catalog id 'out' from the directory name. It looks like a tooling "
-            "artifact, not the name of the data. Pass --id to set the catalog identity.",
+            (
+                "Derived catalog id 'out' from the directory name. It looks like a tooling "
+                "artifact, not the name of the data. Pass --id to set the catalog identity."
+            ),
         ),
         ("warn", "Derived catalog title 'Out' from directory name"),
         ("info", "Seeded metadata.yaml from fixtures"),
         (
             "warn",
-            "No producer provider: the source publishes no author and no attribution. "
-            f"Add a provider with the producer role to {seeded}. Until then, "
-            "check reports PTL-PRV-001.",
+            (
+                "No producer provider: the source publishes no author and no attribution. "
+                f"Add a provider with the producer role to {seeded}. Until then, "
+                "check reports PTL-PRV-001."
+            ),
         ),
         (
             "warn",
-            f"No host provider: set contact.name and contact.email in {host}, then run "
-            "'portolan add --force <collection>'. Until then, check reports PTL-PRV-002.",
+            (
+                f"No host provider: set contact.name and contact.email in {host}, then run "
+                "'portolan add --force <collection>'. Until then, check reports PTL-PRV-002."
+            ),
         ),
         # The add reports its rewrites, as `portolan add` prints them.
         ("info", "Rewriting points.parquet (1.5KB): it carries no bbox covering column"),

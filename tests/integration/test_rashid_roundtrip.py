@@ -412,8 +412,10 @@ class TestWorkflowNotice:
             if result["file_path"].endswith("extra.parquet")
         ]
         assert skips == [
-            "Cannot auto-fix orphan: register in collection.json/item.json "
-            "(e.g., via 'portolan add'), or delete the file"
+            (
+                "Cannot auto-fix orphan: register in collection.json/item.json "
+                "(e.g., via 'portolan add'), or delete the file"
+            )
         ]
 
         after = json.loads(_invoke(catalog, "--json").output)["data"]

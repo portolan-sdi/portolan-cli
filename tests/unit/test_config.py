@@ -2238,7 +2238,7 @@ class TestYamlLoader:
 
     @pytest.mark.unit
     def test_both_loaders_build_the_same_dates_merges_and_anchors(self) -> None:
-        import datetime
+        import datetime as dt
 
         import yaml
 
@@ -2254,8 +2254,8 @@ class TestYamlLoader:
         libyaml = yaml.load(text, Loader=yaml.CSafeLoader)  # a safe loader
 
         assert python == libyaml
-        assert libyaml["day"] == datetime.date(2024, 1, 2)
-        assert libyaml["stamp"].utcoffset() == datetime.timedelta(hours=2)
+        assert libyaml["day"] == dt.date(2024, 1, 2)
+        assert libyaml["stamp"].utcoffset() == dt.timedelta(hours=2)
         assert libyaml["child"] == {"a": 1, "b": ["z"]}
         assert libyaml["multi"] == {"a": 1, "b": ["x", "y"], "c": 3}
         assert libyaml["alias"] == {"a": 1, "b": ["x", "y"]}

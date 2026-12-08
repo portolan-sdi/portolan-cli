@@ -424,8 +424,10 @@ class TestParseCircleSymbol:
         assert layer["paint"]["circle-color"] == "#888888"
         assert layer["paint"]["circle-radius"] == 8
         assert warnings == [
-            "Picture marker symbol (esriPMS) not fully supported; "
-            "falling back to circle. URL: https://example.com/icon.png"
+            (
+                "Picture marker symbol (esriPMS) not fully supported; "
+                "falling back to circle. URL: https://example.com/icon.png"
+            )
         ]
 
     def test_picture_marker_without_url_reports_unknown(self) -> None:
@@ -434,8 +436,10 @@ class TestParseCircleSymbol:
         _parse_circle_symbol({"type": "esriPMS"}, "pms", "src", warnings)
 
         assert warnings == [
-            "Picture marker symbol (esriPMS) not fully supported; "
-            "falling back to circle. URL: unknown"
+            (
+                "Picture marker symbol (esriPMS) not fully supported; "
+                "falling back to circle. URL: unknown"
+            )
         ]
 
     def test_picture_marker_without_warning_sink(self) -> None:
