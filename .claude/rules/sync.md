@@ -1,11 +1,6 @@
 ---
 paths:
-  - "portolan_cli/push.py"
-  - "portolan_cli/pull.py"
-  - "portolan_cli/sync.py"
-  - "portolan_cli/upload.py"
-  - "portolan_cli/upload_progress.py"
-  - "portolan_cli/download.py"
+  - "portolan_cli/sync/**/*.py"
   - "portolan_cli/async_utils.py"
 ---
 
