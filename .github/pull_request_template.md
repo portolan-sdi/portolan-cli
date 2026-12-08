@@ -14,7 +14,7 @@
 
 ## Why
 
-<!-- Reference the issue (#N). Required by CI. -->
+<!-- Reference the issue (#N) when one exists. -->
 
 ## Verification
 
@@ -22,7 +22,6 @@
 
 <!-- ste-ok: PERFECT_TENSE GERUND a maintainer wrote this line by hand -->
 - [ ] I have read and complied with the [contributing guide](https://github.com/portolan-sdi/portolan-ops/blob/main/policies/CONTRIBUTING.md) and [AI policy](https://github.com/portolan-sdi/portolan-ops/blob/main/policies/AI_POLICY.md).
-- [ ] This change does not alter behavior (docs, chore, or CI only).
 
 ## Implementation notes
 
