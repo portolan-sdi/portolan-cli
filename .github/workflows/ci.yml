@@ -12,10 +12,10 @@ on:
 permissions:
   contents: read
 
-# Cancel superseded runs on the same ref (a new push to a PR obsoletes the old).
+# A new push to a pull request cancels its old run. Each push to main keeps its own group.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # One uv version for every job. Renovate raises it after the 7-day delay.
 env:
@@ -121,27 +121,25 @@ jobs:
 
   test:
     name: Test (Python ${{ matrix.python-version }} / ${{ matrix.os }})
+    needs: quality
     runs-on: ${{ matrix.os }}
+    # Windows 3.13 takes up to 28 minutes.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Anchor cells run the full suite on every event. The other cells run the unit lane on
-        # pull requests and the full suite on push to main.
+        # Pull requests run ubuntu 3.11 (coverage), ubuntu 3.13, and windows 3.13.
+        # Push to main and dispatch add macos 3.13.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        python-version: ['3.13']
         include:
-          - {os: ubuntu-latest, python-version: '3.11', suite: full}
-          - {os: ubuntu-latest, python-version: '3.13', suite: full}
-          - {os: windows-latest, python-version: '3.13', suite: full}
-          - {os: macos-latest, python-version: '3.13', suite: full}
-          - {os: ubuntu-latest, python-version: '3.12', suite: unit}
-          - {os: windows-latest, python-version: '3.11', suite: unit}
-          - {os: windows-latest, python-version: '3.12', suite: unit}
-          - {os: macos-latest, python-version: '3.11', suite: unit}
-          - {os: macos-latest, python-version: '3.12', suite: unit}
+          - {os: ubuntu-latest, python-version: '3.11'}
     env:
       # Prevent obstore from attempting EC2 metadata service calls
       # GitHub Actions runners aren't EC2 instances, so IMDS requests fail
       AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -176,12 +174,17 @@ jobs:
           retry_wait_seconds: 15
           command: uv sync --all-extras
 
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
       - name: Run tests (unit + integration, no network, no iceberg)
         # `-n logical` starts 4 workers where `-n auto` started 2. Only ubuntu 3.11 measures
         # coverage. HYPOTHESIS_PROFILE=ci is the reduced profile, and tests/perf runs in perf-gates.
         env:
           HYPOTHESIS_PROFILE: ci
-          MATRIX_SUITE: ${{ matrix.suite }}
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_PYTHON: ${{ matrix.python-version }}
         shell: bash
@@ -190,12 +193,8 @@ jobs:
           if [ "$MATRIX_OS" = "ubuntu-latest" ] && [ "$MATRIX_PYTHON" = "3.11" ]; then
             coverage=(--cov=portolan_cli --cov=portolan_core --cov-report=xml)
           fi
-          marker="not network and not slow and not benchmark"
-          if [ "$MATRIX_SUITE" = "unit" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            marker="unit and not network and not slow and not benchmark"
-          fi
           uv run pytest tests/ --ignore=tests/iceberg/ --ignore=tests/perf/ --tb=short \
-            -m "$marker" \
+            -m "not network and not slow and not benchmark" \
             -n logical --dist loadscope \
             --durations=25 --durations-min=1.0 \
             "${coverage[@]}"
@@ -220,6 +219,7 @@ jobs:
 
   perf-gates:
     name: Perf Counter Gates
+    needs: quality
     # Counters do not depend on machine load, so one Linux cell gates them at n and 2n.
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -256,6 +256,7 @@ jobs:
 
   codspeed:
     name: CodSpeed Benchmarks
+    needs: quality
     # CodSpeed counts instructions, so a CPU regression shows on a shared runner.
     # ubuntu-24.04: on a newer image the action builds valgrind, and PyArrow hits an illegal instruction.
     runs-on: ubuntu-24.04
@@ -303,16 +304,18 @@ jobs:
     # The example plugin uses the public plugin API alone. A change to
     # portolan_cli.api or portolan_cli.hookspecs that breaks a plugin fails here.
     name: Example Plugin (Python ${{ matrix.python-version }} / ${{ matrix.os }})
+    needs: quality
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, python-version: '3.11'}
-          - {os: windows-latest, python-version: '3.13'}
+        # Pull requests run ubuntu 3.11. Push to main and dispatch add windows 3.13.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python-version":"3.11"}]' || '[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"windows-latest","python-version":"3.13"}]') }}
     env:
       AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,16 +342,22 @@ jobs:
           retry_wait_seconds: 15
           command: uv sync --all-extras
 
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
       # Install into the project venv: `uv run --with` built its overlay on the system Python.
       - name: Install the example plugin
-        run: uv pip install ./tests/plugins/portolan_example
+        run: uv pip install --python .venv ./tests/plugins/portolan_example
 
       - name: Run the example plugin tests
         run: uv run --no-sync pytest tests/plugins -m plugin --tb=short
 
   iceberg-test:
     name: Iceberg Unit & Integration Tests (Python ${{ matrix.python-version }} / ${{ matrix.os }})
-    needs: changes
+    needs: [changes, quality]
     # A core Python change can break the backend, so it runs these tests too.
     if: needs.changes.outputs.iceberg == 'true' || needs.changes.outputs.python == 'true' || github.event_name == 'push'
     runs-on: ${{ matrix.os }}
@@ -356,10 +365,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ['3.11', '3.12', '3.13']
+        # Pull requests run ubuntu 3.11 (coverage) and ubuntu 3.13. Push to main adds macos 3.13.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+        python-version: ['3.13']
+        include:
+          - {os: ubuntu-latest, python-version: '3.11'}
     env:
       AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -385,6 +399,12 @@ jobs:
           max_attempts: 3
           retry_wait_seconds: 15
           command: uv sync --extra iceberg --extra dev
+
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
 
       - name: Run unit and integration tests
         # Only the ubuntu-latest 3.11 cell measures coverage.
@@ -464,14 +484,18 @@ jobs:
 
   iceberg-e2e:
     name: Iceberg E2E Tests (Python ${{ matrix.python-version }})
-    needs: changes
+    needs: [changes, quality]
     if: needs.changes.outputs.iceberg == 'true' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12', '3.13']
+        # Pull requests run 3.11. Push to main and dispatch add 3.13.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.13"]') }}
+    env:
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -497,6 +521,12 @@ jobs:
           max_attempts: 3
           retry_wait_seconds: 15
           command: uv sync --extra iceberg --extra dev --extra e2e
+
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
 
       - name: Start Docker services
         run: docker compose -f tests/iceberg/e2e/docker-compose.yml up -d --wait
@@ -666,18 +696,19 @@ jobs:
     steps:
       - name: Verify all required jobs succeeded
         env:
-          # Trusted github context (success|failure|skipped|cancelled), passed
-          # through env rather than spliced into the script body (zizmor).
+          # Trusted github context, passed through env rather than spliced into the script (zizmor).
           RESULTS: ${{ join(needs.*.result, ',') }}
         run: |
           echo "Dependency results: $RESULTS"
-          # A skipped job (e.g. iceberg on a non-iceberg PR) is fine; a failed or
-          # cancelled one is not.
+          # Only success and skipped pass. A cell that lost its runner reports abandoned.
           IFS=','
           for r in $RESULTS; do
-            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
-              echo "::error::A required CI job did not succeed (result: $r)"
-              exit 1
-            fi
+            case "$r" in
+              success|skipped) ;;
+              *)
+                echo "::error::A required CI job did not succeed (result: $r)"
+                exit 1
+                ;;
+            esac
           done
           echo "All required jobs passed (or were legitimately skipped)."

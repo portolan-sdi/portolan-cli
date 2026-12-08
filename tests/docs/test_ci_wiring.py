@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import itertools
+import json
 import os
 import re
 import sys
@@ -90,15 +92,39 @@ COVERAGE_PYTHON = "3.11"
 COVERAGE_CONDITION = f"matrix.os == '{COVERAGE_OS}' && matrix.python-version == '{COVERAGE_PYTHON}'"
 
 
-def _cells(job: dict[str, Any]) -> list[dict[str, str]]:
-    """Return the matrix cells of ``job`` as ``os`` and ``python-version`` pairs."""
-    matrix = job["strategy"]["matrix"]
-    if "include" in matrix:
-        return [{"os": c["os"], "python-version": c["python-version"]} for c in matrix["include"]]
+EVENT_CHOICE = re.compile(
+    r"\$\{\{ fromJSON\(github\.event_name == 'pull_request' && '(?P<pr>[^']+)' \|\| '(?P<other>[^']+)'\) \}\}"
+)
+
+
+def _resolve(value: Any, event: str) -> Any:
+    """Evaluate the one matrix expression this repo uses: a list chosen by event."""
+    if not isinstance(value, str):
+        return value
+    match = EVENT_CHOICE.fullmatch(value)
+    assert match, value
+    return json.loads(match["pr" if event == "pull_request" else "other"])
+
+
+def _cells(job: dict[str, Any], event: str = "pull_request") -> list[dict[str, str]]:
+    """Return the matrix cells of ``job`` for ``event``, expanded as GitHub expands them."""
+    matrix = {key: _resolve(value, event) for key, value in job["strategy"]["matrix"].items()}
+    include = matrix.pop("include", [])
+    assert "exclude" not in matrix
+    keys = list(matrix)
+    cells = [dict(zip(keys, combo, strict=True)) for combo in itertools.product(*matrix.values())]
+    if not keys:
+        cells = []
+    original = list(cells)
+    for extra in include:
+        # GitHub adds an include entry to each original cell it does not overwrite, else appends it.
+        fits = [c for c in original if all(c[k] == v for k, v in extra.items() if k in keys)]
+        for cell in fits:
+            cell.update(extra)
+        if not fits:
+            cells.append(dict(extra))
     return [
-        {"os": os_name, "python-version": python}
-        for os_name in matrix["os"]
-        for python in matrix["python-version"]
+        {"os": c.get("os", "ubuntu-latest"), "python-version": c["python-version"]} for c in cells
     ]
 
 
@@ -561,3 +587,203 @@ def test_the_gate_catches_its_fault(name: str, tmp_path: Path) -> None:
     result = selftest.run_fault(fault, REPO_ROOT, tmp_path)
 
     assert (result.status, result.detail) == ("CAUGHT", "")
+
+
+def _cell_set(job: str, event: str) -> set[tuple[str, str]]:
+    return {(c["os"], c["python-version"]) for c in _cells(_jobs("ci.yml")[job], event)}
+
+
+@pytest.mark.parametrize(
+    ("job", "pull_request", "push"),
+    [
+        (
+            "test",
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13"), ("windows-latest", "3.13")},
+            {
+                ("ubuntu-latest", "3.11"),
+                ("ubuntu-latest", "3.13"),
+                ("windows-latest", "3.13"),
+                ("macos-latest", "3.13"),
+            },
+        ),
+        (
+            "iceberg-test",
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13")},
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13"), ("macos-latest", "3.13")},
+        ),
+        (
+            "iceberg-e2e",
+            {("ubuntu-latest", "3.11")},
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13")},
+        ),
+        (
+            "plugin-test",
+            {("ubuntu-latest", "3.11")},
+            {("ubuntu-latest", "3.11"), ("windows-latest", "3.13")},
+        ),
+    ],
+)
+def test_the_matrix_cells_per_event(
+    job: str, pull_request: set[tuple[str, str]], push: set[tuple[str, str]]
+) -> None:
+    """Pull requests run the small set. Push to main and dispatch add the rest."""
+    assert _cell_set(job, "pull_request") == pull_request
+    assert _cell_set(job, "push") == push
+    assert _cell_set(job, "workflow_dispatch") == push
+    assert len(_cells(_jobs("ci.yml")[job], "push")) == len(push)
+
+
+MATRIX_JOBS = ["test", "iceberg-test", "iceberg-e2e", "plugin-test"]
+
+
+@pytest.mark.parametrize("job", MATRIX_JOBS)
+def test_each_matrix_cell_runs_its_own_python(job: str) -> None:
+    """``.python-version`` pins one version, so each cell must override it and prove it."""
+    spec = _jobs("ci.yml")[job]
+    steps = spec["steps"]
+    names = [str(step.get("name", "")) for step in steps]
+    check = names.index("Check the interpreter matches the cell")
+    run = str(steps[check]["run"])
+
+    assert spec["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
+    assert check > names.index("Install dependencies")
+    assert steps[check]["env"] == {"EXPECTED": "${{ matrix.python-version }}"}
+    assert run.startswith("uv run --no-sync python -c ")
+    assert 'os.environ["EXPECTED"]' in run
+    assert "sys.version_info[:2]" in run
+
+
+def test_the_interpreter_check_fails_on_another_version(tmp_path: Path) -> None:
+    """The check exits non-zero when the venv holds another minor version."""
+    import shlex
+    import subprocess
+
+    step = next(
+        s
+        for s in _jobs("ci.yml")["test"]["steps"]
+        if s.get("name") == "Check the interpreter matches the cell"
+    )
+    code = shlex.split(str(step["run"]))[-1]
+    here = f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+    def run(expected: str) -> int:
+        env = {**os.environ, "EXPECTED": expected}
+        return subprocess.run([sys.executable, "-c", code], env=env, check=False).returncode
+
+    assert run(here) == 0
+    assert run("2.7") != 0
+
+
+HEAVY_JOBS = ["test", "iceberg-test", "iceberg-e2e", "codspeed", "perf-gates", "plugin-test"]
+
+
+@pytest.mark.parametrize("job", HEAVY_JOBS)
+def test_heavy_jobs_wait_for_the_quality_gate(job: str) -> None:
+    """A lint-red push does not fan out the test matrix."""
+    needs = _jobs("ci.yml")[job]["needs"]
+
+    assert "quality" in ([needs] if isinstance(needs, str) else needs)
+
+
+def _ci_success_status(results: str, tmp_path: Path) -> int:
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed")
+    (step,) = _jobs("ci.yml")["ci-success"]["steps"]
+    script = tmp_path / "gate.sh"
+    script.write_text(str(step["run"]), encoding="utf-8")
+    env = {**os.environ, "RESULTS": results}
+    return subprocess.run([bash, "-e", str(script)], env=env, check=False).returncode
+
+
+@pytest.mark.parametrize(
+    ("results", "passes"),
+    [
+        ("success,success,skipped", True),
+        ("skipped", True),
+        ("success,abandoned,success", False),
+        ("success,failure", False),
+        ("cancelled,success", False),
+    ],
+)
+def test_ci_success_passes_only_success_and_skipped(
+    results: str, passes: bool, tmp_path: Path
+) -> None:
+    """A cell that lost its runner reports ``abandoned``, which must fail the gate."""
+    assert (_ci_success_status(results, tmp_path) == 0) is passes
+
+
+def test_main_runs_are_never_cancelled() -> None:
+    """A pull request cancels its superseded run. Each push to main keeps its verdict."""
+    data = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+
+    assert data["concurrency"] == {
+        "group": "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+
+
+def test_a_hung_test_fails_after_five_minutes() -> None:
+    """The thread method dumps every stack and ends the worker, so xdist reports the test."""
+    config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    options = config["tool"]["pytest"]["ini_options"]
+
+    assert options["timeout"] == 300
+    assert options["timeout_method"] == "thread"
+    assert _jobs("ci.yml")["test"]["timeout-minutes"] == 30
+
+
+# The nightly jobs bound to the commit, and the freshness output that gates each one.
+COMMIT_BOUND = {
+    "scenarios": "scenarios",
+    "slow-tests": "slow",
+    "gate-selftest": "gate",
+    "iceberg-e2e-full": "e2e",
+}
+
+
+@pytest.mark.parametrize(("job", "output"), sorted(COMMIT_BOUND.items()))
+def test_a_scheduled_nightly_skips_a_job_that_passed_on_the_commit(job: str, output: str) -> None:
+    jobs = _jobs("nightly.yml")
+    freshness = jobs["freshness"]
+    run = _run_text(freshness)
+
+    assert jobs[job]["needs"] == "freshness"
+    assert jobs[job]["if"].endswith(f"needs.freshness.outputs.{output} != 'false' }}}}")
+    assert jobs[job]["if"].startswith("${{ !cancelled()")
+    assert freshness["outputs"][output] == f"${{{{ steps.check.outputs.{output} }}}}"
+    assert f'"{output}={jobs[job]["name"]}"' in run
+
+
+def test_freshness_skips_only_on_schedule() -> None:
+    freshness = _jobs("nightly.yml")["freshness"]
+    run = _run_text(freshness)
+
+    assert freshness["permissions"] == {"actions": "read"}
+    assert 'if [ "$EVENT" = "schedule" ]; then' in run
+    assert "status=completed" in run
+    assert 'select(.conclusion == "success")' in run
+
+
+def test_the_slow_tests_run_in_parallel() -> None:
+    run = _run_text(_jobs("nightly.yml")["slow-tests"])
+
+    assert "-n logical --dist loadscope" in run
+
+
+def test_a_failed_nightly_opens_a_tracking_issue() -> None:
+    """A scheduled failure emails only the last editor, so an issue carries it."""
+    jobs = _jobs("nightly.yml")
+    job = jobs["report"]
+    (step,) = [
+        s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/github-script@")
+    ]
+
+    assert set(job["needs"]) == set(jobs) - {"report", "freshness"}
+    assert job["if"] == "${{ always() && github.event_name == 'schedule' }}"
+    assert job["permissions"] == {"issues": "write"}
+    assert step["env"]["RESULTS"] == "${{ toJSON(needs) }}"
+    assert "nightly-failure" in step["with"]["script"]

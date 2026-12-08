@@ -175,6 +175,9 @@ python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
 addopts = "--tb=short"
+# A hung test fails after 5 minutes with every stack dumped. The thread method also works on Windows.
+timeout = 300
+timeout_method = "thread"
 # An unknown marker fails collection. pytest 9.0.3 ignores --strict-markers in
 # addopts: https://github.com/pytest-dev/pytest/issues/14442
 strict_markers = true
