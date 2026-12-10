@@ -1,7 +1,6 @@
 """Two writers on the stack: different collections both land, and a reader never sees nothing.
 
-Marked ``e2e_slow``, so the nightly runs them. Each thread builds its own
-backend, because a DuckDB connection serves one thread.
+The nightly runs them. Each thread builds its own backend, as a DuckDB connection serves one.
 """
 
 from __future__ import annotations

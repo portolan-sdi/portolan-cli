@@ -1,11 +1,6 @@
 """Prune on the stack: the catalog forgets the versions, and only unreachable files go.
 
-DuckDB's writes are merge-on-read: a truncate writes a deletion vector and
-keeps the old data file, so the current snapshot still reaches the data
-files of older versions. Prune removes the version records, the tags, the
-tagged snapshots, and the untagged delete snapshots before the oldest kept
-version. Then it deletes the files that no remaining snapshot reaches. A
-file the current snapshot still reaches, through a deletion vector, stays.
+Writes are merge-on-read, so a file the current snapshot reaches through a deletion vector stays.
 """
 
 from __future__ import annotations
@@ -28,7 +23,8 @@ pytestmark = pytest.mark.e2e
 
 
 def _three_versions(tmp_path: Path, collection: str) -> IcebergBackend:
-    for rows in (1, 2, 3):
+    backend = publish_rows(tmp_path, collection, 1, message="1")
+    for rows in (2, 3):
         backend = publish_rows(tmp_path, collection, rows, message=f"{rows}")
     return backend
 
@@ -88,9 +84,8 @@ def test_prune_forgets_the_versions_and_keeps_the_current_rows(
     assert [v.version for v in backend.list_versions("prune")] == ["1.2.0"]
     # The rows of the kept version still read, so no live file was deleted.
     assert iceberg_stack.row_count("prune") == 3
-    # Under merge-on-read the kept snapshot still lists every older data file
-    # and deletion vector (seen 2026-11-04 on DuckDB 1.5.6), so nothing is
-    # unreachable and nothing is deleted. Whatever is deleted must be unreachable.
+    # Under merge-on-read the kept snapshot lists every older data file and deletion vector.
+    # Nothing is unreachable then, and whatever prune deleted must be unreachable.
     kept_files = _reachable(iceberg_stack, "prune", [newest])
     objects_after = set(iceberg_stack.objects("prune"))
     deleted = objects_before - objects_after

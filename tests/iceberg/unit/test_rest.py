@@ -1,8 +1,5 @@
-"""The Iceberg REST catalog client.
+"""The Iceberg REST client: table metadata, version properties and tags, rollback, and expiry.
 
-DuckDB writes the data. The client does what DuckDB cannot: read the table
-metadata document, and commit the metadata-only updates that record a
-version (properties and tags), roll back ``main``, and expire snapshots.
 Every test runs against an in-process fake server on ``httpx.MockTransport``.
 """
 
@@ -230,7 +227,7 @@ def test_a_missing_table_raises_no_such_table() -> None:
     server = FakeServer()
     server.namespaces.add("ns")
 
-    with pytest.raises(NoSuchTableError, match="ns.missing"):
+    with pytest.raises(NoSuchTableError, match=r"ns\.missing"):
         _client(server).load_table("ns", "missing")
 
 
@@ -300,7 +297,7 @@ def test_a_409_on_commit_is_a_conflict() -> None:
     server.add_table("ns", "t", {})
     server.commit_status = 409
 
-    with pytest.raises(CommitConflictError, match="ns.t"):
+    with pytest.raises(CommitConflictError, match=r"ns\.t"):
         _client(server).commit_table("ns", "t", requirements=[], updates=[])
 
 

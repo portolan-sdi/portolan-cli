@@ -1,9 +1,6 @@
 """The STAC fields of a collection come from the ``loadTable`` document.
 
-``generate_collection_metadata`` reads the table metadata a REST catalog
-returns, plus the row count the backend queried, and returns the
-``table:*`` and ``iceberg:*`` fields of the STAC Iceberg extension v1.1.0.
-No pyiceberg object is involved, so the tests build the document by hand.
+The tests build the document by hand and pass the row count the backend would query.
 """
 
 from __future__ import annotations
@@ -33,7 +30,7 @@ def _storage(*, endpoint: str | None = "s3.example.org", use_ssl: bool = True) -
         region="us-east-1",
         url_style="path" if endpoint else "vhost",
         key_id="k",
-        secret="s",  # noqa: S106  # a test value
+        secret="s",  # a test value
         session_token=None,
     )
 
@@ -265,7 +262,7 @@ def test_the_published_location_is_the_https_form() -> None:
 
 
 def test_a_local_location_is_omitted() -> None:
-    """#939: a file path names the machine that ran the command."""
+    """A file path names the machine that ran the command."""
     loaded = _loaded(location="file:///tmp/c/.portolan/warehouse/t/metadata/v1.metadata.json")
 
     assert "iceberg:metadata_location" not in _generate(loaded)

@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import sys
 import types
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.lazy_exports import lazy_exports
 
-# A library user who sets no handler sees no Portolan records (issue #991).
+# PyArrow 26 mimalloc commits huge pages eagerly; set before pyarrow loads (tests/unit/test_arrow_allocator.py).
+os.environ.setdefault("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+
 logging.getLogger(__name__).addHandler(logging.NullHandler())
+# geoparquet-io installs its own INFO stream handler when no logger has one.
+logging.getLogger("geoparquet_io").addHandler(logging.NullHandler())
 
 if TYPE_CHECKING:
     from portolan_cli.catalog import Catalog, CatalogExistsError
@@ -25,9 +30,7 @@ __all__ = [
     "detect_format",
 ]
 
-# Python runs this file before any submodule. An eager import here makes
-# `import portolan_cli.stac` load cli.py, Click, and the geospatial stack
-# (issue #944). Each export loads from its module on first access instead.
+# Lazy: an eager import loads cli.py, Click and the geospatial stack for every submodule.
 _EXPORTS = {
     "Catalog": "portolan_cli.catalog",
     "CatalogExistsError": "portolan_cli.catalog",
@@ -40,14 +43,7 @@ __getattr__, __dir__ = lazy_exports(__name__, _EXPORTS, __all__, globals())
 
 
 class _Package(types.ModuleType):
-    """The package module, with ``cli`` bound to the Click group.
-
-    The export ``cli`` and the submodule ``portolan_cli.cli`` share one name.
-    When the submodule loads, the import system binds the module object to
-    that name, and ``__getattr__`` does not run again. ``from portolan_cli
-    import cli`` then returns the module. This property always returns the
-    group, and the setter drops the module object the import system assigns.
-    """
+    """The package module, with ``cli`` bound to the Click group."""
 
     @property
     def cli(self) -> Any:

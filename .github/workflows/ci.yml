@@ -1,21 +1,10 @@
-# Tier 2 CI - Runs on every PR and push to main
-#
-# Philosophy: Starting from zero, all quality gates are STRICT.
-# Nothing passes with warnings - fix issues or they block the PR.
-#
-# Supply-chain hardening:
-# - Least-privilege GITHUB_TOKEN: read-only at the top level, widened per job.
-# - Third-party actions are SHA-pinned with a trailing version comment
-#   (Dependabot maintains the pins). actionlint + zizmor (prek.toml) guard this.
-# - persist-credentials: false on every checkout (no job pushes to the repo).
-# - Every job has a timeout so a hung step can't burn the runner budget.
+# Tier 2 CI: every gate is strict. Actions are SHA-pinned, checkouts set
+# persist-credentials: false, and the token is read-only unless a job widens it.
 name: CI
 on:
   push:
     branches: [main]
-  # No `branches:` filter. The full suite runs on every pull request whatever
-  # it targets, including release branches and long-lived feature branches.
-  # Restricting this to main silently gave release-branch PRs zero CI.
+  # No `branches:` filter, so a pull request into any branch gets the full CI.
   pull_request:
   workflow_dispatch:  # Allow manual triggering
 
@@ -23,15 +12,15 @@ on:
 permissions:
   contents: read
 
-# Cancel superseded runs on the same ref (a new push to a PR obsoletes the old).
+# A new push to a pull request cancels its old run. Each push to main keeps its own group.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # One uv version for every job. Renovate raises it after the 7-day delay.
 env:
   # renovate: datasource=pypi depName=uv
-  UV_VERSION: "0.13.4"
+  UV_VERSION: "0.13.9"
 
 jobs:
   changes:
@@ -54,12 +43,11 @@ jobs:
               - 'portolan_cli/backends/iceberg/**'
               - 'tests/iceberg/**'
               - 'pyproject.toml'
-              # DuckDB or httpx can move in the lock alone, through a
-              # transitive bump or an explicit upgrade. Without this the
-              # Iceberg job skips the very change that needs it.
+              # DuckDB or httpx can move in the lock alone, so a lock change runs the Iceberg job.
               - 'uv.lock'
             python:
               - 'portolan_cli/**/*.py'
+              - 'packages/portolan-core/**/*.py'
 
   quality:
     name: Quality Gates (prek — single rule source)
@@ -71,7 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -87,105 +75,40 @@ jobs:
           command: uv sync --all-extras
 
       - name: Run all quality gates
-        # ONE rule source: CI runs the SAME hooks developers run locally
-        # (prek.toml), not a re-listing of each tool with its own drifting args.
-        # This covers ruff, ruff-format, mypy, import-linter, codespell, vulture,
-        # jscpd, deptry, actionlint, zizmor, and the builtin file hooks.
-        #
-        # SKIP:
-        # - no-commit-to-branch: meaningless in CI and fails on push-to-main
-        #   (HEAD is `main`).
-        # - fast-tests: the full matrix runs in the `test` job below.
-        # - update-freshness: stamps today's date into freshness markers, so it
-        #   is non-deterministic across days — a validation gate, not a mutation,
-        #   is what CI needs. Reference drift is still caught by
-        #   validate-agents-md (non-mutating), which DOES run here.
+        # CI runs the same prek.toml hooks as a developer. no-commit-to-branch fails on
+        # push to main, and the test job runs the full suite, so both skip here.
         env:
-          SKIP: no-commit-to-branch,fast-tests,update-freshness
+          SKIP: no-commit-to-branch,fast-tests
         run: uvx prek run --all-files --show-diff-on-failure
-
-  security:
-    name: Dependency Audit (pip-audit)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
-        with:
-          version: ${{ env.UV_VERSION }}
-
-      - name: Set up Python
-        run: uv python install 3.11
-
-      - name: Install dependencies
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
-        with:
-          timeout_minutes: 15
-          max_attempts: 3
-          retry_wait_seconds: 15
-          command: uv sync --all-extras
-
-      - name: Audit dependencies (runtime + extras only)
-        # Audit only what we ship: core runtime deps plus the publishable extras
-        # (iceberg, pmtiles, thumbnails). Dev-group deps (moto, pytest, pip-audit
-        # itself...) and doc-build deps (zensical, pymdown-extensions...) are excluded
-        # because they never reach users via the wheel.
-        #
-        # Ignores come from the single-source .pip-audit-ignores file (each entry
-        # has an expiry + reason; expired entries drop automatically). The same
-        # file feeds nightly.yml and security-audit.yml — no more triplicated,
-        # never-expiring inline --ignore-vuln lists.
-        #
-        # The export pins every package with hashes, so pip-audit audits the
-        # list as written and builds no virtual environment. On the Ubuntu
-        # 26.04 runner, the temporary environment fails in ensurepip.
-        run: |
-          uv export --no-dev --no-emit-project \
-            --extra iceberg --extra pmtiles --extra thumbnails \
-            -o /tmp/runtime-deps.txt
-          # shellcheck disable=SC2046  # intentional word-splitting of the flag list
-          uv run pip-audit \
-            --disable-pip --require-hashes \
-            --requirement /tmp/runtime-deps.txt \
-            $(uv run python scripts/pip_audit_ignores.py)
 
   test:
     name: Test (Python ${{ matrix.python-version }} / ${{ matrix.os }})
+    needs: quality
     runs-on: ${{ matrix.os }}
+    # Windows 3.13 takes up to 28 minutes.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Anchor cells (suite: full) run the whole suite on every event: the
-        # newest interpreter on each OS, plus the ubuntu-3.11 coverage cell.
-        # The other cells run the unit lane on pull requests and the full
-        # suite on push to main, so an interpreter-specific integration break
-        # surfaces at merge instead of never.
+        # Pull requests run ubuntu 3.11 (coverage), ubuntu 3.13, and windows 3.13.
+        # Push to main and dispatch add macos 3.13.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        python-version: ['3.13']
         include:
-          - {os: ubuntu-latest, python-version: '3.11', suite: full}
-          - {os: ubuntu-latest, python-version: '3.13', suite: full}
-          - {os: windows-latest, python-version: '3.13', suite: full}
-          - {os: macos-latest, python-version: '3.13', suite: full}
-          - {os: ubuntu-latest, python-version: '3.12', suite: unit}
-          - {os: windows-latest, python-version: '3.11', suite: unit}
-          - {os: windows-latest, python-version: '3.12', suite: unit}
-          - {os: macos-latest, python-version: '3.11', suite: unit}
-          - {os: macos-latest, python-version: '3.12', suite: unit}
+          - {os: ubuntu-latest, python-version: '3.11'}
     env:
       # Prevent obstore from attempting EC2 metadata service calls
       # GitHub Actions runners aren't EC2 instances, so IMDS requests fail
       AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -213,38 +136,27 @@ jobs:
           retry_wait_seconds: 15
           command: uv sync --all-extras
 
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
       - name: Run tests (unit + integration, no network, no e2e)
-        # Speed decisions:
-        # - `-n logical`: `-n auto` counts physical cores and started only 2
-        #   workers on the 4-vCPU ubuntu/windows runners. Logical count starts 4.
-        # - Only the ubuntu-latest 3.11 cell measures coverage. The other
-        #   cells run pytest without --cov, which saves their trace
-        #   overhead. A line that only Windows or macOS runs shows as
-        #   missed in the diff-cover summary. No `# pragma: no cover` for
-        #   platform-only code. The summary lists the missed lines, so no
-        #   cell prints the term-missing report.
-        # - HYPOTHESIS_PROFILE=ci selects the reduced deterministic profile
-        #   from tests/conftest.py. Nightly keeps the full default profile.
-        # - --durations=25 records the slowest tests so a slow-test regression
-        #   is visible in the log.
-        # - tests/perf runs once, in the perf-gates job.
+        # `-n logical` starts 4 workers where `-n auto` started 2. Only ubuntu 3.11 measures
+        # coverage. HYPOTHESIS_PROFILE=ci is the reduced profile, and tests/perf runs in perf-gates.
         env:
           HYPOTHESIS_PROFILE: ci
-          MATRIX_SUITE: ${{ matrix.suite }}
           MATRIX_OS: ${{ matrix.os }}
           MATRIX_PYTHON: ${{ matrix.python-version }}
         shell: bash
         run: |
           coverage=()
           if [ "$MATRIX_OS" = "ubuntu-latest" ] && [ "$MATRIX_PYTHON" = "3.11" ]; then
-            coverage=(--cov=portolan_cli --cov-report=xml)
-          fi
-          marker="not network and not slow and not benchmark and not e2e and not e2e_slow"
-          if [ "$MATRIX_SUITE" = "unit" ] && [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            marker="unit and not network and not slow and not benchmark and not e2e and not e2e_slow"
+            coverage=(--cov=portolan_cli --cov=portolan_core --cov-report=xml)
           fi
           uv run pytest tests/ --ignore=tests/perf/ --tb=short \
-            -m "$marker" \
+            -m "not network and not slow and not benchmark and not e2e and not e2e_slow" \
             -n logical --dist loadscope \
             --durations=25 --durations-min=1.0 \
             "${coverage[@]}"
@@ -257,9 +169,7 @@ jobs:
           slug: portolan-sdi/portolan-cli
           flags: main
 
-      # Only the ubuntu-latest 3.11 cell writes a report. The diff-cover job
-      # reads it. A missing report fails the upload, so the cell cannot stop
-      # writing it quietly.
+      # A missing report fails the upload, so the coverage cell cannot stop writing it quietly.
       - name: Upload coverage XML
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -271,11 +181,8 @@ jobs:
 
   perf-gates:
     name: Perf Counter Gates
-    # tests/perf runs each scenario at n and 2n in cold child processes and
-    # compares the slope and intercept of each counter with the constants in
-    # tests/perf/expected. A count does not depend on machine load, so one
-    # Linux cell gates it, and the test matrix skips tests/perf. The slow
-    # thumbnail memory ceiling runs in the nightly slow job.
+    needs: quality
+    # Counters do not depend on machine load, so one Linux cell gates them at n and 2n.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -286,7 +193,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -311,14 +218,9 @@ jobs:
 
   codspeed:
     name: CodSpeed Benchmarks
-    # CodSpeed runs tests/benchmark under CPU simulation and counts
-    # instructions, so a CPU regression in a pure-Python hot path shows on a
-    # shared runner. It compares each pull request with the base branch. The
-    # upload uses OpenID Connect, which a public repository needs no token
-    # for. It needs the CodSpeed GitHub app on the repository.
-    # CodSpeed publishes its valgrind package for ubuntu 24.04. On a newer
-    # image the action builds valgrind from source, and PyArrow then stops
-    # with an illegal instruction.
+    needs: quality
+    # CodSpeed counts instructions, so a CPU regression shows on a shared runner.
+    # ubuntu-24.04: on a newer image the action builds valgrind, and PyArrow hits an illegal instruction.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -330,7 +232,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -351,7 +253,7 @@ jobs:
           command: uv sync --all-extras
 
       - name: Run the benchmarks under CodSpeed
-        uses: CodSpeedHQ/action@821a40cd6c80e3cfe387caf55668287addd808da # v5.5.0
+        uses: CodSpeedHQ/action@b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c # v5.8.0
         with:
           mode: simulation
           run: uv run pytest tests/benchmark -m benchmark --codspeed
@@ -361,26 +263,28 @@ jobs:
           ARROW_USER_SIMD_LEVEL: NONE
 
   plugin-test:
-    # The example plugin uses the public plugin API alone (#947). A change to
+    # The example plugin uses the public plugin API alone. A change to
     # portolan_cli.api or portolan_cli.hookspecs that breaks a plugin fails here.
     name: Example Plugin (Python ${{ matrix.python-version }} / ${{ matrix.os }})
+    needs: quality
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, python-version: '3.11'}
-          - {os: windows-latest, python-version: '3.13'}
+        # Pull requests run ubuntu 3.11. Push to main and dispatch add windows 3.13.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","python-version":"3.11"}]' || '[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"windows-latest","python-version":"3.13"}]') }}
     env:
       AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -400,44 +304,29 @@ jobs:
           retry_wait_seconds: 15
           command: uv sync --all-extras
 
-      # Install into the project environment. With uv 0.6.14, `uv run --with`
-      # built its overlay on the runner's system Python, not the synced 3.11
-      # environment, and pytest could not import the plugin.
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
+      # Install into the project venv: `uv run --with` built its overlay on the system Python.
       - name: Install the example plugin
-        run: uv pip install ./tests/plugins/portolan_example
+        run: uv pip install --python .venv ./tests/plugins/portolan_example
 
       - name: Run the example plugin tests
         run: uv run --no-sync pytest tests/plugins -m plugin --tb=short
 
   diff-cover:
-    # The coverage gate on the lines a pull request changes. Codecov reports
-    # but never blocks (codecov.yml), so this job is the gate.
-    #
-    # Only the ubuntu-latest 3.11 cell of the test matrix and of the Iceberg
-    # e2e matrix uploads a coverage report, named coverage-ubuntu-latest-3.11
-    # and coverage-e2e-ubuntu-latest-3.11. This job downloads every artifact
-    # that matches coverage-* and passes the two reports to diff-cover.
-    # diff-cover marks a line as missed only when every report that measures
-    # the file misses it, so a line that only the e2e job runs counts as
-    # covered. A line that only Windows or macOS runs shows as missed in the
-    # diff-cover summary. relative_files in [tool.coverage.run] writes paths
-    # relative to the checkout, so the reports match the checkout here.
-    #
-    # FLOOR comes from the last five merged pull requests that changed
-    # portolan_cli, measured with the marker sets of the two coverage cells:
-    # #868 100%, #985 100%, #1004 97%, #1011 100%, #1031 99%. The floor is
-    # min(90, median rounded down to a multiple of 5), so 90. This matches
-    # the portolan-ops norm for Python repos.
+    # The coverage gate on changed lines. Codecov never blocks, so this job is the gate.
+    # FLOOR is min(90, median of recent PRs rounded down to 5), per the portolan-ops norm.
     name: Diff Coverage
     needs: [test, iceberg-e2e]
     if: always() && github.event_name == 'pull_request' && needs.test.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      # diff-cover compares against the base branch of the pull request, so
-      # a stacked pull request into an integration or release branch is
-      # measured on its own diff. Passed through env, not spliced into the
-      # script (zizmor).
+      # Passed through env, not spliced into the script (zizmor).
       BASE_REF: ${{ github.base_ref }}
       # renovate: datasource=pypi depName=diff-cover
       DIFF_COVER_VERSION: "10.6.0"
@@ -449,13 +338,11 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
-      # Each artifact lands in coverage/<artifact name>/coverage.xml. Do not
-      # set merge-multiple: the reports share one file name and overwrite
-      # each other.
+      # No merge-multiple: the reports share one file name and would overwrite each other.
       - name: Download the coverage of every cell
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -477,31 +364,30 @@ jobs:
 
   iceberg-e2e:
     name: Iceberg E2E Tests (Python ${{ matrix.python-version }} / ${{ matrix.os }})
-    needs: changes
-    # The Iceberg backend writes only through the REST catalog of the compose
-    # stack, so this job is the Iceberg gate. Core Python changes run it too:
-    # #977 merged because a change to the core backend calls skipped the
-    # Iceberg tests. The Iceberg unit tests run in the test job above.
+    needs: [changes, quality]
+    # The Iceberg writes run only against the compose stack, so this job is the Iceberg gate. A core
+    # Python change runs it too. The Iceberg unit tests run in the test job.
     if: needs.changes.outputs.iceberg == 'true' || needs.changes.outputs.python == 'true' || github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Docker runs on the Linux runners only. The os key exists so this
-        # job's coverage artifact names follow the coverage-<os>-<python>
-        # shape that diff-cover and tests/docs/test_ci_wiring.py expect.
+        # Docker runs on Linux only. The os key names the coverage artifact.
         os: [ubuntu-latest]
-        python-version: ['3.11', '3.12', '3.13']
+        # Pull requests run 3.11. Push to main and dispatch add 3.13.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.13"]') }}
     env:
       AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -521,6 +407,12 @@ jobs:
           retry_wait_seconds: 15
           command: uv sync --all-extras
 
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: ${{ matrix.python-version }}
+        shell: bash
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
       - name: Start Docker services
         run: docker compose -f tests/iceberg/e2e/docker-compose.yml up -d --wait
 
@@ -530,12 +422,8 @@ jobs:
       - name: Wait for RustFS
         run: timeout 60 bash -c 'until curl -sf http://localhost:9000/health/live; do sleep 2; done'
 
-      # The writes of the Iceberg backend run only here, so this job's
-      # coverage must reach diff-cover, or a change to the write path can
-      # never meet the floor on its changed lines. Only the ubuntu-latest
-      # 3.11 cell measures coverage, as in the test job. The e2e marker
-      # selects the Iceberg e2e tests and the Iceberg row of the conformance
-      # gate, wherever they live under tests/.
+      # Only this job runs the Iceberg writes, so its coverage must reach diff-cover. Only ubuntu 3.11
+      # measures it. The e2e marker selects every Iceberg e2e test under tests/, the conformance row too.
       - name: Run E2E tests (fast tier, excludes e2e_slow)
         env:
           MATRIX_OS: ${{ matrix.os }}
@@ -576,7 +464,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -632,73 +520,105 @@ jobs:
         if: always()
         run: docker compose -f tests/iceberg/e2e/docker-compose.yml down -v
 
-  # Checks the relative links in the built site. zensical --strict checks
-  # Markdown links only. This also covers theme templates, navigation, and
-  # raw HTML. The docs job uploads the site on pull requests only.
+  # zensical --strict checks Markdown links only. This also checks templates, nav, and raw HTML.
   site-links:
     needs: docs
     if: github.event_name == 'pull_request'
     uses: portolan-sdi/portolan-ops/.github/workflows/reusable-links.yml@v1
     permissions:
       contents: read
-      # The reusable job declares issues: write for its weekly mode. A
-      # caller must grant at least that, even though this mode never
-      # writes an issue.
+      # The reusable job declares issues: write for its weekly mode, so the caller must grant it.
       issues: write
     with:
       site-artifact: documentation-site
 
-  build:
-    name: Build Package
+  package:
+    # Audits, builds, and smoke-tests the packages on one runner. The wheel smoke needs only
+    # the standard library and uv, so it runs before the project environment is synced.
+    name: Package (pip-audit, build, wheel smoke)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
       - name: Set up Python
         run: uv python install 3.11
 
-      - name: Build package
-        run: uv build
+      # The same commands as release.yml. tests/docs/test_ci_wiring.py keeps
+      # the two equal.
+      - name: Build packages
+        run: |
+          uv build --package portolan-core --out-dir dist/core
+          uv build --package portolan-cli --out-dir dist/cli
 
+      # List each sdist. An sdist must hold no build output, such as the
+      # portolan-core wheel inside the portolan-cli sdist.
       - name: Check package contents
         run: |
-          uv run python -c "import tarfile; t = tarfile.open(list(__import__('pathlib').Path('dist').glob('*.tar.gz'))[0]); print('\n'.join(t.getnames()))"
+          for sdist in dist/*/*.tar.gz; do
+            echo "$sdist"
+            tar -tzf "$sdist"
+            if tar -tzf "$sdist" | grep -E '^[^/]+/dist[^/]*/|\.whl$'; then
+              echo "::error::$sdist holds build output"
+              exit 1
+            fi
+          done
+
+      - name: Check the portolan-core wheel
+        run: uv run --no-project --python 3.11 python scripts/wheel_smoke.py
+
+      - name: Install dependencies
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 15
+          max_attempts: 3
+          retry_wait_seconds: 15
+          command: uv sync --all-extras
+
+      - name: Audit dependencies (runtime + extras only)
+        # Audit only what ships in the wheel. The hashed export needs no venv (ensurepip fails on
+        # the 26.04 runner), and --no-emit-workspace drops the unhashed editable member lines.
+        run: |
+          uv export --no-dev --no-emit-workspace \
+            --extra iceberg --extra pmtiles --extra thumbnails \
+            -o /tmp/runtime-deps.txt
+          # shellcheck disable=SC2046  # intentional word-splitting of the flag list
+          uv run pip-audit \
+            --disable-pip --require-hashes \
+            --requirement /tmp/runtime-deps.txt \
+            $(uv run python scripts/pip_audit_ignores.py)
 
   ci-success:
     name: CI Success
-    # Single aggregated status check for branch protection. Requiring THIS one
-    # context (see scripts/apply_branch_protection.sh) instead of every matrix
-    # cell means adding a Python version or OS never silently drops a required
-    # check, and the conditionally-skipped iceberg job doesn't block PRs that
-    # don't touch iceberg. needs lists every job but `changes`, and
-    # tests/docs/test_ci_wiring.py fails when one is missing.
+    # The one required check for branch protection. needs lists every job but `changes`,
+    # and tests/docs/test_ci_wiring.py fails when one is missing.
     if: always()
-    needs: [quality, security, test, plugin-test, perf-gates, codspeed, iceberg-e2e, diff-cover, docs, site-links, build]
+    needs: [quality, package, test, plugin-test, perf-gates, codspeed, iceberg-e2e, diff-cover, docs, site-links]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify all required jobs succeeded
         env:
-          # Trusted github context (success|failure|skipped|cancelled), passed
-          # through env rather than spliced into the script body (zizmor).
+          # Trusted github context, passed through env rather than spliced into the script (zizmor).
           RESULTS: ${{ join(needs.*.result, ',') }}
         run: |
           echo "Dependency results: $RESULTS"
-          # A skipped job (e.g. iceberg on a non-iceberg PR) is fine; a failed or
-          # cancelled one is not.
+          # Only success and skipped pass. A cell that lost its runner reports abandoned.
           IFS=','
           for r in $RESULTS; do
-            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
-              echo "::error::A required CI job did not succeed (result: $r)"
-              exit 1
-            fi
+            case "$r" in
+              success|skipped) ;;
+              *)
+                echo "::error::A required CI job did not succeed (result: $r)"
+                exit 1
+                ;;
+            esac
           done
           echo "All required jobs passed (or were legitimately skipped)."

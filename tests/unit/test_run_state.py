@@ -1,4 +1,4 @@
-"""Unit tests for RunState, the run-scoped memo and version stage (issue #995)."""
+"""Unit tests for RunState, the run-scoped memo and version stage."""
 
 from __future__ import annotations
 
@@ -11,15 +11,15 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import pytest
 
-from portolan_cli.constants import MTIME_TOLERANCE_SECONDS
-from portolan_cli.run_state import RunState, mtime_matches, stat_matches
-from portolan_cli.versions import Asset, read_versions
+from portolan_core.constants import MTIME_TOLERANCE_SECONDS
+from portolan_core.run_state import RunState, mtime_matches, stat_matches
+from portolan_core.versions import Asset, read_versions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from portolan_cli.versions import VersionsFile
+    from portolan_core.versions import VersionsFile
 
     Snapshot = Callable[[Path, dict[str, Asset]], None]
 
@@ -35,11 +35,7 @@ def _pin_mtime(path: Path) -> None:
 
 
 def _next_tick(path: Path) -> int:
-    """Move the mtime of ``path`` one file-system tick past the pinned base.
-
-    A tick is 1 ns where the file system keeps nanoseconds (ext4) and 100 ns
-    on NTFS. The step is the smallest one that the file system records.
-    """
+    """Move the mtime of ``path`` one file-system tick past the pinned base."""
     for step in (1, 100, 1_000, 1_000_000_000):
         os.utime(path, ns=(_BASE_NS + step, _BASE_NS + step))
         if path.stat().st_mtime_ns != _BASE_NS:
@@ -120,7 +116,7 @@ class TestChecksumMemo:
     def test_threads_that_hash_one_file_together_hash_it_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from portolan_cli import run_state
+        from portolan_core import run_state
 
         f = tmp_path / "a.bin"
         f.write_bytes(b"a")
@@ -351,13 +347,7 @@ class TestStage:
     def test_a_stage_during_a_projection_is_not_lost(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Another thread stages while versions() projects. The next call sees the stage.
-
-        The wrapper runs the stage call after the projection is built and
-        before versions() stores it, which is the order a second thread can
-        take.
-        """
-        from portolan_cli.run_state import StagedVersion
+        from portolan_core.run_state import StagedVersion
 
         coll, a, b = self._two_files(tmp_path)
         state = RunState.open(tmp_path)
@@ -427,7 +417,7 @@ class TestTrackedAssets:
         write_snapshot: Snapshot,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from portolan_cli import run_state
+        from portolan_core import run_state
 
         coll, a, b = TestStage._two_files(tmp_path)
         write_snapshot(coll, {"a.bin": a, "b.bin": b})
@@ -574,12 +564,7 @@ class TestConfigSeam:
     def test_threads_that_miss_one_directory_together_merge_it_once(
         self, catalog: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The workers of one collection share one merge of its config.
-
-        The ``--workers 4`` scale gate sees this race only when the threads
-        meet in it, so this test makes them meet.
-        """
-        from portolan_cli import config
+        from portolan_core import config
 
         (catalog / ".portolan" / "config.yaml").write_text("backend: root\n")
         coll = catalog / "c"

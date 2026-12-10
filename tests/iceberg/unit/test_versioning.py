@@ -1,9 +1,6 @@
 """The version record of a collection: one table property and one tag per version.
 
-A version ``1.2.0`` is the table property ``portolan.version.1.2.0``, whose
-value is the JSON record, and the tag ``v1.2.0`` on the snapshot that
-holds its rows. The helpers here read both from a ``loadTable`` metadata
-document and build the record a publish writes.
+The helpers read both from ``loadTable`` metadata and build the record a publish writes.
 """
 
 from __future__ import annotations
@@ -28,7 +25,7 @@ from portolan_cli.backends.iceberg.versioning import (
     version_payload,
     versions_from_metadata,
 )
-from portolan_cli.versions import Asset, SchemaInfo
+from portolan_core.versions import Asset, SchemaInfo
 
 if TYPE_CHECKING:
     from pathlib import Path

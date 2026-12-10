@@ -1,20 +1,6 @@
-"""A client for the parts of the Iceberg REST catalog that DuckDB does not cover.
+"""A REST client for the catalog commits DuckDB has no SQL for: properties, tags, rollback, expiry.
 
-DuckDB writes the data and commits the data snapshots. It has no statement
-for the metadata-only operations the backend needs: a table property and a
-tag that record a version, a ``main`` that moves back to an older snapshot,
-and snapshot expiry. Each one is one ``POST`` to the table with a list of
-``requirements`` and ``updates``, as the Iceberg REST specification defines
-``commitTable``. This client sends those, reads the table metadata document
-(``loadTable``), and manages namespaces for the tests.
-
-Retries follow the rule the extractors use (``retry_with_backoff`` with
-``is_transient_status``): a transport error, a timeout, 408, 429, or 5xx is
-retried; any other status ends at once. A commit is never retried, because
-a 5xx after a commit may mean the commit landed. The caller reloads the
-table and decides. A 401 drops the cached token and the request runs once
-more. An error message names the method, the path, the status, and the
-server's text. It never carries a header.
+Reads retry on transient errors. A commit never retries, and a 401 refreshes the token once.
 """
 
 from __future__ import annotations
@@ -80,14 +66,9 @@ def _server_text(response: httpx.Response) -> str:
 
 
 class RestCatalog:
-    """One REST catalog, reached with one credential.
+    """One REST catalog at ``base_url``, reached with the ``auth`` credential.
 
-    Args:
-        base_url: The catalog root, such as ``https://catalog.example.org``.
-        auth: The credential.
-        warehouse: The warehouse to name in ``GET /v1/config``, or None.
-        http: The HTTP client, replaceable in tests. The default has a 30 s timeout.
-        retry: The retry policy for reads. The default is three attempts.
+    ``warehouse`` goes to ``GET /v1/config``. Reads retry by ``retry``, three attempts by default.
     """
 
     def __init__(
@@ -258,17 +239,9 @@ class RestCatalog:
     def load_table(
         self, namespace: str, name: str, *, vended_credentials: bool = False
     ) -> LoadTableResult:
-        """Return the table's metadata location, metadata, and config.
+        """Return the metadata location, metadata and config of the table, or raise NoSuchTableError.
 
-        Args:
-            namespace: The namespace.
-            name: The table name.
-            vended_credentials: Ask the catalog for a storage credential
-                scoped to the table. The answer, when the catalog vends one,
-                is in ``config`` under the ``s3.*`` or ``gcs.*`` keys.
-
-        Raises:
-            NoSuchTableError: The table does not exist.
+        ``vended_credentials`` asks for a table credential, in ``config`` under ``s3.*`` or ``gcs.*``.
         """
         path = self._table_path(namespace, name)
         headers = {VENDED_CREDENTIALS_HEADER: "vended-credentials"} if vended_credentials else None
@@ -283,15 +256,9 @@ class RestCatalog:
         requirements: list[dict[str, Any]],
         updates: list[dict[str, Any]],
     ) -> LoadTableResult:
-        """Commit metadata updates to the table, guarded by requirements.
+        """Commit metadata updates guarded by requirements, once and with no retry.
 
-        Sent once, never retried. A 5xx after a commit may mean the commit
-        landed, so the caller reloads the table before it decides.
-
-        Raises:
-            NoSuchTableError: The table does not exist.
-            CommitConflictError: A requirement failed (409).
-            RestCatalogError: Any other error status.
+        A 409 raises CommitConflictError. A commit may land despite a 5xx, so the caller reloads.
         """
         path = self._table_path(namespace, name)
         response = self._request(

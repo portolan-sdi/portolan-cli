@@ -1,31 +1,6 @@
-"""The Iceberg REST stack the e2e tests write to, and the helpers that inspect it.
+"""The Iceberg REST stack of the e2e tests, and the helpers that inspect it through DuckDB.
 
-Lane A is the docker-compose stack in ``tests/iceberg/e2e/docker-compose.yml``:
-the Apache REST fixture on port 8181 and RustFS on port 9000. It is
-deterministic and needs no secret, so it is the catalog of PR CI.
-
-Lane B is a hosted REST catalog. ``PORTOLAN_TEST_ICEBERG_LANE=hosted`` selects
-it, and the lane reads the variables the backend itself reads
-(``PORTOLAN_ICEBERG_URI`` and the others in ``docs/guides/iceberg.md``). The
-public repository holds no credential for it. A maintainer runs it with the
-key pair of a test catalog exported in the shell::
-
-    PORTOLAN_TEST_ICEBERG_LANE=hosted uv run pytest tests/ -m "e2e and not e2e_slow"
-
-Each hosted test namespace is ``portolan_ci_<unix time>_<hex>``. A run that
-stops before its teardown leaves its namespace behind, so the next run drops
-each such namespace older than ``SWEEP_AFTER_SECONDS``.
-
-This module holds no fixture. ``tests/conftest.py`` declares the fixtures
-and calls these functions, so a test in any directory gets the stack
-without a second copy of the compose lifecycle. Each test gets its own
-namespace, named by ``new_namespace``, and the fixture drops it with its
-tables afterwards.
-
-The helpers go through the product's own REST client
-(``portolan_cli.backends.iceberg.rest``) and through DuckDB's ``httpfs``, not
-through boto3, so the tests exercise the same S3 settings the backend uses
-and need no extra dependency.
+The compose stack is the PR CI catalog. ``PORTOLAN_TEST_ICEBERG_LANE=hosted`` selects a hosted one.
 """
 
 from __future__ import annotations
@@ -56,7 +31,7 @@ COMPOSE_FILE = Path(__file__).parent / "iceberg" / "e2e" / "docker-compose.yml"
 REST_URI = "http://localhost:8181"
 S3_HOST = "localhost:9000"
 S3_KEY = "rustfsadmin"
-S3_SECRET = "rustfsadmin"  # noqa: S105  # the fixture's published test credential
+S3_SECRET = "rustfsadmin"  # the fixture's published test credential
 WAREHOUSE_BUCKET = "warehouse"
 
 #: Set on the process by the stack fixture. The CLI harness keeps the
@@ -74,20 +49,9 @@ _HOSTED_NAMESPACE = re.compile(r"^portolan_ci_(\d+)_[0-9a-f]+$")
 
 @dataclass(frozen=True)
 class IcebergLane:
-    """One REST catalog and the object store behind it.
+    """One REST catalog and the S3 store behind it, with the key pair and the warehouse bucket.
 
-    Attributes:
-        name: ``docker`` for the compose stack, ``hosted`` for a hosted catalog.
-        uri: The REST catalog.
-        warehouse: The warehouse name for ``GET /v1/config``, or None.
-        s3_host: The S3 endpoint host, with an optional port and no scheme.
-        s3_use_ssl: Whether the S3 endpoint speaks HTTPS.
-        key: The S3 access key.
-        secret: The S3 secret key.
-        bucket: The bucket that holds the warehouse.
-        region: The S3 region.
-        client_id: The OAuth2 client id of the catalog, or None for no auth.
-        client_secret: The OAuth2 client secret of the catalog.
+    ``s3_host`` has no scheme, which ``s3_use_ssl`` carries. ``client_id`` is None for no auth.
     """
 
     name: str
@@ -115,8 +79,7 @@ class IcebergLane:
     def published_location(self, location: str) -> str:
         """Return the metadata location as ``collection.json`` publishes it.
 
-        An S3 endpoint over TLS serves the file over HTTPS, so the backend
-        writes the https form. The compose stack has no TLS.
+        An S3 endpoint over TLS gives the https form. The compose stack has no TLS.
         """
         if self.s3_use_ssl and location.startswith(self.bucket_url):
             return f"https://{self.s3_host}/{location.removeprefix('s3://')}"
@@ -194,11 +157,9 @@ def lane_is_hosted(env: Mapping[str, str]) -> bool:
 
 
 def new_namespace(lane: IcebergLane) -> str:
-    """Return a namespace name no other test uses.
+    """Return a namespace name that no other test uses: ``t`` and ten hex digits on the compose stack.
 
-    The compose stack gets ``t`` and ten hex digits. A hosted catalog gets
-    ``portolan_ci_<unix time>_<hex>``, so a later run can drop a namespace
-    that a stopped run left behind.
+    A hosted name is ``portolan_ci_<unix time>_<hex>``, so a later run can drop the leftovers.
     """
     if lane.name == "hosted":
         return f"portolan_ci_{int(time.time())}_{secrets.token_hex(5)}"
@@ -206,10 +167,9 @@ def new_namespace(lane: IcebergLane) -> str:
 
 
 def stack_environment(lane: IcebergLane, namespace: str) -> dict[str, str]:
-    """Return the variables that point the backend at ``lane`` and ``namespace``.
+    """Return the ``PORTOLAN_ICEBERG_*`` and S3 variables that point the backend at ``lane``.
 
-    The backend reads ``PORTOLAN_ICEBERG_*`` and the S3 conventions of
-    ``upload_file``. The sentinel tells the CLI harness to keep them.
+    The sentinel tells the CLI harness to keep them.
     """
     env = {
         "PORTOLAN_ICEBERG_URI": lane.uri,
@@ -231,12 +191,7 @@ def stack_environment(lane: IcebergLane, namespace: str) -> dict[str, str]:
 
 
 def require_docker() -> None:
-    """Skip the test when the docker binary is absent.
-
-    A machine without Docker raised FileNotFoundError from subprocess, which
-    reported each e2e test as an error. CI installs Docker, so the e2e jobs
-    still run these tests.
-    """
+    """Skip the test when the docker binary is absent."""
     if shutil.which("docker") is None:
         pytest.skip("the e2e tests need the docker binary on PATH")
 
@@ -246,7 +201,7 @@ def wait_for_service(url: str, timeout: int = 60) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            response = urllib.request.urlopen(url, timeout=5)  # noqa: S310  # fixed localhost URL
+            response = urllib.request.urlopen(url, timeout=5)  # fixed localhost URL
             if response.status < 400:
                 return
         except (urllib.error.URLError, OSError):
@@ -308,11 +263,7 @@ class RestAdmin:
         return [".".join(parts) for parts in response.json().get("namespaces", [])]
 
     def sweep(self, now: float | None = None) -> list[str]:
-        """Drop each hosted test namespace older than ``SWEEP_AFTER_SECONDS``.
-
-        Returns:
-            The namespaces dropped.
-        """
+        """Drop each hosted test namespace older than ``SWEEP_AFTER_SECONDS``, and return the names."""
         cutoff = (time.time() if now is None else now) - SWEEP_AFTER_SECONDS
         stale = [
             name
@@ -339,11 +290,9 @@ def _connection(lane: IcebergLane, *, iceberg: bool) -> duckdb.DuckDBPyConnectio
 
 
 def warehouse_objects(lane: IcebergLane, prefix: str) -> list[str]:
-    """Return the object keys under ``prefix`` in the lane's warehouse bucket.
+    """Return the object keys under ``prefix`` in the warehouse bucket of the lane.
 
-    DuckDB's ``httpfs`` lists them with the same S3 settings the backend
-    uses, so a test that finds a file here proves the warehouse is readable
-    the way DuckDB reads it.
+    DuckDB ``httpfs`` lists them with the S3 settings of the backend.
     """
     connection = _connection(lane, iceberg=False)
     try:
@@ -360,8 +309,7 @@ def scan_rows(
 ) -> list[tuple[Any, ...]]:
     """Run ``sql`` over the table read from its metadata file, as ``t``.
 
-    This is the reader path a user has: ``iceberg_scan`` over the metadata
-    location the collection publishes, with no catalog server.
+    This is the reader path of a user: ``iceberg_scan`` of the metadata file, with no server.
     """
     connection = _connection(lane, iceberg=True)
     try:

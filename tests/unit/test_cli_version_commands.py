@@ -1,15 +1,4 @@
-"""Unit tests for CLI version commands and backend-routing helpers.
-
-Covers:
-- ``portolan version current``
-- ``portolan version list``
-- ``portolan version rollback``, ``portolan version prune``, and
-  ``portolan version refresh``, which
-  ``portolan_cli.backends.iceberg.cli`` provides through entry points (#947),
-  with their iceberg backend guard
-- ``_check_backend_push_support`` — push routing
-- ``_try_backend_pull`` — pull routing
-"""
+"""Unit tests for CLI version commands and backend-routing helpers."""
 
 from __future__ import annotations
 
@@ -26,9 +15,7 @@ from portolan_cli.cli import cli
 if TYPE_CHECKING:
     from pathlib import Path
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 
 def _make_iceberg_catalog(tmp_path: Path) -> Path:
@@ -97,7 +84,7 @@ def _invoke_with_backend(
 ) -> Result:
     """Run the CLI with ARGS while the config gives SETTING and get_backend gives BACKEND."""
     with (
-        patch("portolan_cli.config.get_setting", return_value=setting),
+        patch("portolan_core.config.get_setting", return_value=setting),
         patch("portolan_cli.backends.get_backend", return_value=backend),
     ):
         return runner.invoke(cli, args)
@@ -108,9 +95,7 @@ def runner() -> CliRunner:
     return CliRunner()
 
 
-# ---------------------------------------------------------------------------
 # version current
-# ---------------------------------------------------------------------------
 
 
 class TestVersionCurrentCommand:
@@ -243,9 +228,7 @@ class TestVersionCurrentCommand:
         assert "2 asset" in result.output
 
 
-# ---------------------------------------------------------------------------
 # version list
-# ---------------------------------------------------------------------------
 
 
 class TestVersionListCommand:
@@ -358,9 +341,7 @@ class TestVersionListCommand:
         assert data["success"] is False
 
 
-# ---------------------------------------------------------------------------
 # version rollback
-# ---------------------------------------------------------------------------
 
 
 class TestVersionRollbackCommand:
@@ -476,7 +457,7 @@ def test_missing_iceberg_extra_reports_a_json_error(
     catalog_root = _make_iceberg_catalog(tmp_path)
 
     with (
-        patch("portolan_cli.config.get_setting", return_value="iceberg"),
+        patch("portolan_core.config.get_setting", return_value="iceberg"),
         patch("portolan_cli.backends.get_backend", side_effect=ValueError(_MISSING_EXTRA)),
     ):
         result = runner.invoke(
@@ -489,9 +470,7 @@ def test_missing_iceberg_extra_reports_a_json_error(
     ]
 
 
-# ---------------------------------------------------------------------------
 # version prune
-# ---------------------------------------------------------------------------
 
 
 class TestVersionPruneCommand:
@@ -616,9 +595,7 @@ class TestVersionPruneCommand:
         assert "prune failed badly" in result.output
 
 
-# ---------------------------------------------------------------------------
 # version refresh
-# ---------------------------------------------------------------------------
 
 
 _OLD = "https://s3.example.org/w/portolake/roads/metadata/00001-a.metadata.json"
@@ -645,7 +622,7 @@ def _refresh(
     settings = {"backend": "iceberg", "remote": remote}
     command = [*root_args, "version", "refresh", "roads", *args, "--catalog", str(catalog_root)]
     with (
-        patch("portolan_cli.config.get_setting", side_effect=lambda key, **_: settings.get(key)),
+        patch("portolan_core.config.get_setting", side_effect=lambda key, **_: settings.get(key)),
         patch("portolan_cli.backends.get_backend", return_value=backend),
     ):
         return CliRunner().invoke(cli, command), backend
@@ -711,9 +688,7 @@ class TestVersionRefreshCommand:
         assert "'portolan version refresh' requires the 'iceberg' backend" in result.output
 
 
-# ---------------------------------------------------------------------------
 # _check_backend_push_support
-# ---------------------------------------------------------------------------
 
 
 class TestCheckBackendPushSupport:
@@ -725,7 +700,7 @@ class TestCheckBackendPushSupport:
         catalog_root = _make_file_catalog(tmp_path)
 
         # No backend configured → _check_backend_push_support should return early
-        with patch("portolan_cli.config.get_setting", return_value=None):
+        with patch("portolan_core.config.get_setting", return_value=None):
             # We only care that it doesn't block; the actual push will fail without
             # a real remote — that's OK for this guard test
             result = runner.invoke(
@@ -749,7 +724,6 @@ class TestCheckBackendPushSupport:
 
     @pytest.mark.unit
     def test_push_prints_the_backend_message(self, runner: CliRunner, tmp_path: Path) -> None:
-        """push is blocked with the message the backend gives (#977)."""
         catalog_root = _make_file_catalog(tmp_path)
         (catalog_root / ".portolan" / "config.yaml").write_text("backend: custom\n")
 
@@ -788,9 +762,7 @@ class TestCheckBackendPushSupport:
         assert "not supported" not in result.output or "custom" not in result.output
 
 
-# ---------------------------------------------------------------------------
 # _try_backend_pull
-# ---------------------------------------------------------------------------
 
 
 class TestTryBackendPull:
@@ -803,7 +775,7 @@ class TestTryBackendPull:
 
         # The file pull is replaced, so the command never contacts GCS.
         with (
-            patch("portolan_cli.config.get_setting", return_value=None),
+            patch("portolan_core.config.get_setting", return_value=None),
             patch("portolan_cli.sync.pull.pull", side_effect=ValueError("stub remote")) as pull_fn,
         ):
             result = runner.invoke(
@@ -835,7 +807,7 @@ class TestTryBackendPull:
         mock_backend.pull.return_value = None
 
         with (
-            patch("portolan_cli.config.get_setting", return_value="custom"),
+            patch("portolan_core.config.get_setting", return_value="custom"),
             patch("portolan_cli.backends.get_backend", return_value=mock_backend),
             patch("portolan_cli.sync.pull.pull", side_effect=ValueError("stub remote")) as pull_fn,
         ):

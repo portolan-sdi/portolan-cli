@@ -1,36 +1,6 @@
-"""The DuckDB session that writes the Iceberg tables.
+"""The DuckDB session that writes the Iceberg tables: one connection, two secrets, one ATTACH.
 
-DuckDB is the writer. Its ``iceberg`` extension attaches a REST catalog,
-reads the data files through an S3 secret, and commits a snapshot per
-statement or per transaction. The session opens one connection on first
-use, loads ``httpfs``, ``iceberg``, and ``spatial``, creates the catalog
-secret and the storage secret, and attaches the catalog as ``lake``. Every
-secret value travels as a bound parameter, so no credential lands in SQL
-text that a log could carry.
-
-Verified 2026-11-04 on DuckDB 1.5.6 against the Apache REST fixture: a
-``CREATE SECRET`` accepts ``?`` parameters for both secret types; ``ATTACH
-'<warehouse>' AS lake (TYPE iceberg, ENDPOINT ..., SECRET ...)`` writes;
-``LOAD`` of an installed extension needs no network.
-
-Limits of DuckDB's Iceberg writer that the backend works around, each at
-its workaround in ``backend.py``:
-
-- Writes are merge-on-read only. ``DELETE`` and ``TRUNCATE`` write a
-  deletion vector and keep the old data file live
-  (duckdb/duckdb-iceberg#1659). Row counts come from a query, and prune
-  deletes the orphaned files itself.
-- No custom snapshot summary property (duckdb/duckdb-iceberg#1249). The
-  version record is a table property plus a tag, written over REST.
-- No ``set-snapshot-ref`` or ``remove-snapshots`` statement
-  (duckdb/duckdb-iceberg#1341, #1252). Rollback and prune go over REST.
-- A write needs a REST catalog (duckdb/duckdb-iceberg#668). There is no
-  local catalog; the compose stack in ``tests/iceberg/e2e`` is the local one.
-
-The minimum DuckDB is 1.5.6: the first release whose Iceberg writer sets
-``format-version`` and the typed geometry column this backend needs. The
-``pyproject.toml`` pin holds the version; this module refuses an older
-interpreter-level import, which a stale environment can produce.
+Each secret value is a bound parameter, so no credential lands in SQL text. DuckDB 1.5.6 is the floor.
 """
 
 from __future__ import annotations
@@ -97,9 +67,7 @@ def check_duckdb_version() -> None:
 def load_extensions(connection: Connection) -> None:
     """Load the extensions, installing one only when its load fails.
 
-    An installed extension loads from the cache with no network. The
-    install runs only on a failed load, so a machine with the cache never
-    reaches extensions.duckdb.org.
+    An installed extension loads from the cache, so a machine with the cache stays offline.
     """
     for name in EXTENSIONS:
         try:
@@ -120,10 +88,7 @@ def _catalog_secret(auth: TokenProvider) -> tuple[str, list[Any]] | None:
 def _warehouse_secret(settings: IcebergSettings) -> tuple[str, list[Any]] | None:
     """Return the S3 secret, or None when DuckDB must find the credential itself.
 
-    ``vended`` storage takes the credential from each ``loadTable`` answer,
-    which DuckDB's iceberg extension requests on its own. ``gcs`` is
-    reserved for a catalog whose data lives on Google Cloud Storage and
-    creates no secret yet. An S3 store with no key is a public warehouse.
+    ``vended`` takes it from ``loadTable``. ``gcs`` has none yet. Keyless S3 is a public warehouse.
     """
     storage = settings.storage
     if storage.kind != "s3" or storage.key_id is None or storage.secret is None:
@@ -143,6 +108,7 @@ def _warehouse_secret(settings: IcebergSettings) -> tuple[str, list[Any]] | None
     ]
 
 
+# DuckDB writes Iceberg only through a REST catalog: https://github.com/duckdb/duckdb-iceberg/issues/668
 def _attach(settings: IcebergSettings, with_secret: bool) -> str:
     credential = f"SECRET {CATALOG_CREDENTIAL}" if with_secret else "AUTHORIZATION_TYPE 'none'"
     warehouse = quote_literal(settings.warehouse or "")
@@ -155,9 +121,8 @@ def _attach(settings: IcebergSettings, with_secret: bool) -> str:
 def prepare_statements(
     settings: IcebergSettings, auth: TokenProvider
 ) -> list[tuple[str, list[Any] | None]]:
-    """Return the statements that make a fresh connection ready to write.
+    """Return the statements that ready a fresh connection to write, after the extensions load.
 
-    The extensions are not among them; :func:`load_extensions` runs first.
     Each secret value is a bound parameter, never SQL text.
     """
     statements: list[tuple[str, list[Any] | None]] = []
@@ -172,12 +137,9 @@ def prepare_statements(
 
 
 class Session:
-    """One DuckDB connection attached to one REST catalog.
+    """One DuckDB connection attached to one REST catalog, with ``auth`` as the credential.
 
-    Args:
-        settings: The backend settings.
-        auth: The catalog credential.
-        connect: Opens a connection. Replaced in tests.
+    ``connect`` opens the connection, and tests replace it.
     """
 
     def __init__(

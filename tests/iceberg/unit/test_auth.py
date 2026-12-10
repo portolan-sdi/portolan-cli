@@ -1,8 +1,6 @@
-"""Token providers for the Iceberg REST catalog.
+"""Token providers for the Iceberg REST catalog: none, a static bearer, or OAuth2 client credentials.
 
-Three modes: none (the e2e stack), a static bearer (a token an identity
-provider minted), and OAuth2 client credentials. Each one also tells the
-DuckDB session which ``CREATE SECRET (TYPE iceberg)`` options to write.
+Each one also gives the options of the DuckDB ``CREATE SECRET (TYPE iceberg)``.
 """
 
 from __future__ import annotations

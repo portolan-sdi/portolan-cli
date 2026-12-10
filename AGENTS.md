@@ -50,6 +50,10 @@ matching file, so this root keeps only always-relevant global facts. Update or
 add a rule when a convention changes, the code moves, or a new subsystem needs
 its own guidance.
 
+Before you change CI or cut a release, read
+[`.claude/rules/ci-and-release.md`](.claude/rules/ci-and-release.md). It holds
+the release steps and the PyPI trusted-publishing settings.
+
 ## Terminology (ENFORCED)
 
 **Use STAC terminology exclusively.** Do NOT use "dataset" — it's ambiguous and not part of the STAC spec.
@@ -75,9 +79,9 @@ AI agents will write most of the code. Human review does not scale to match AI o
 | **Roadmap** | [GitHub Issues](https://github.com/portolan-sdi/portolan-cli/issues?q=label%3Aroadmap%3Amvp%2Croadmap%3Anext%2Croadmap%3Afuture) |
 | Contributing guide | `docs/contributing.md` |
 | Architecture | `pyproject.toml` [tool.importlinter] + `.claude/rules/architecture.md` |
-| CI/CD | `.github/workflows/` and `prek.toml`, with rationale in comments |
+| CI/CD | `.github/workflows/` and `prek.toml` |
 | **Real-world test fixtures** | `tests/fixtures/realdata/README.md` |
-| Maintainer rationale | Module docstrings and comments at the enforcing site |
+| Maintainer rationale | Commit and PR bodies (`git log` for the file) |
 
 **Target Python version:** 3.11+
 
@@ -97,10 +101,12 @@ uv run python scripts/affected_tests.py --run -n 4  # Run tests this change can 
 uv run pytest --cov-report=html         # Coverage report
 uv run ruff check .                     # Lint
 uv run ruff format .                    # Format
-uv run mypy portolan_cli                # Type check
+uv run mypy portolan_cli packages/portolan-core/src  # Type check
 uv run deptry .                         # Check dependencies (unused, missing, transitive)
+uv run deptry packages/portolan-core \
+  --config packages/portolan-core/pyproject.toml  # Check portolan-core dependencies
 uv run vulture                          # Dead code
-uvx jscpd@5.2.1 portolan_cli tests \
+uvx jscpd@5.2.1 portolan_cli packages tests \
   --baseline .jscpd-baseline.json \
   --fail-on-new-clones 0            # Duplicate code
 
@@ -123,11 +129,13 @@ uv run pytest tests/docs/test_site_build.py  # Verify the built site
 
 ```
 portolan-cli/
-├── portolan_cli/          # Source code
+├── portolan_cli/          # Source code of the portolan-cli distribution
 │   └── backends/
 │       ├── json_file.py   # MVP file-based backend (always available)
 │       ├── protocol.py    # VersioningBackend protocol definition
 │       └── iceberg/       # Iceberg backend (DuckDB writer + REST catalog client)
+├── packages/portolan-core/  # The portolan-core distribution (uv workspace member)
+│   └── src/portolan_core/
 ├── tests/                 # Test suite
 │   ├── fixtures/          # Test data files
 │   ├── specs/             # Human-written test specifications
@@ -141,9 +149,16 @@ portolan-cli/
 └── .github/workflows/     # CI/CD pipelines
 ```
 
-`docs/` is public (Zensical). Docstrings and comments next to the code record
-the internal rationale. See `.claude/rules/documentation.md` for
-where to file things.
+The repo is a uv workspace with two distributions. The root `pyproject.toml` is
+`portolan-cli`, the Click shell and the geospatial stack, in `portolan_cli/`.
+`packages/portolan-core` is `portolan-core`, the library, in
+`packages/portolan-core/src/portolan_core/`. `portolan-cli` pins
+`portolan-core==` its own version, and one `cz bump` moves both. `portolan_core`
+must not import `portolan_cli`, Click, or the geospatial stack (import-linter
+contracts `core-no-cli` and `core-no-heavy`).
+
+`docs/` is public (Zensical). Commit and PR bodies record the rationale. See
+`.claude/rules/documentation.md` for where to file things.
 
 ## Synced brand files
 
@@ -157,19 +172,16 @@ let the sync run.
 - `docs/assets/images/portolan-logomark-fcfcfa.svg`
 - `docs/assets/images/portolan-logo-horizontal-light.svg`
 
-Comments in `mkdocs.yml` and `docs/assets/stylesheets/extra.css` record how
-the site applies them.
-
 ## Before Writing Code
 
 Always research before implementing:
 
 1. **Understand the request** — Ask clarifying questions if ambiguous
 2. **Search for patterns** — Check if similar functionality exists
-3. **Check utilities** — Review `portolan_cli/` first
+3. **Check utilities** — Review `portolan_cli/` and `packages/portolan-core/src/` first
 4. **Review existing tests** — Look at tests for the area you're modifying
-5. **Check the rationale** — Read the module docstrings and the relevant
-   `.claude/rules/*.md` to understand past decisions
+5. **Check the rationale** — Read `git log` for the file and the relevant
+   `.claude/rules/*.md`
 
 ## Testing
 
@@ -196,10 +208,9 @@ Always research before implementing:
 
 - **ALL** code must have type annotations (`mypy --strict`)
 - **ALL** new features require tests FIRST (TDD)
-- **ALL** non-obvious decisions are recorded where they apply (see `.claude/rules/documentation.md`)
+- **ALL** docstrings and comment blocks have at most 2 lines, with no history (issue numbers, dates, "used to"). `scripts/check_comments.py` enforces it
 - **NO** new dependencies without discussion
 
-<!-- freshness: last-verified: 2026-10-30 -->
 ## Design Principles
 
 | Principle | Meaning |
@@ -210,17 +221,14 @@ Always research before implementing:
 | **versions.json is truth** | Drives sync, validation, history |
 | **Plugin interface early** | Handlers follow consistent interface for future plugins |
 | **CLI wraps API** | All logic in library; CLI is thin Click layer |
-<!-- /freshness -->
 
 ## Known Issues
 
-Each upstream bug and accepted limit is recorded at its workaround, with the
-upstream issue URL where one exists. The record is a dependency pin comment in
-`pyproject.toml`, a comment or docstring at the workaround in `portolan_cli/`, a
-`skipif` reason, or an `xfail(strict=True)` reason. A strict `xfail` fails CI once
-upstream fixes the bug. List them with:
+Record each upstream bug and accepted limit at its workaround: a one-line
+comment with the upstream URL, or a strict `xfail` or `skipif` reason. A strict
+`xfail` fails CI once upstream fixes the bug. List them with:
 
 ```bash
 git grep -nE "xfail\(|skipif\(|upstream" -- \
-  pyproject.toml portolan_cli tests
+  pyproject.toml portolan_cli packages/portolan-core tests
 ```

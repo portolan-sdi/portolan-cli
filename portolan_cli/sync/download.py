@@ -1,62 +1,14 @@
-"""Download files from cloud object storage (S3, GCS, Azure).
-
-This module provides functionality to download files and directories from cloud
-object storage using the obstore library. It supports:
-
-- S3 (including S3-compatible endpoints like MinIO)
-- Google Cloud Storage (GCS)
-- Azure Blob Storage
-
-Credentials come from ``portolan_cli.sync.upload._setup_store_and_kwargs``, which
-this module calls. That module documents where it reads them.
-
-Basic Usage:
-    from portolan_cli.sync.download import download_file, download_directory
-    from portolan_cli.sync.upload import check_credentials
-
-    # Check credentials before download
-    valid, hint = check_credentials("s3://mybucket/path")
-    if not valid:
-        print(hint)
-
-Return:
-    # Download a single file
-    result = download_file(
-        source="s3://mybucket/data.parquet",
-        destination=Path("data.parquet"),
-    )
-
-    # Download a directory
-    result = download_directory(
-        source="s3://mybucket/dataset/",
-        destination=Path("output/"),
-        pattern="*.parquet",  # Optional filter
-    )
-
-Custom S3 Endpoints (MinIO, source.coop):
-    result = download_file(
-        source="s3://mybucket/data.parquet",
-        destination=Path("data.parquet"),
-        s3_endpoint="minio.example.com:9000",
-        s3_region="us-east-1",
-    )
-
-Note:
-    This module provides internal library functionality only. It does not
-    include a CLI command - that will be added as part of the sync command
-    (issue #16).
-
-    Credential checking and store setup are reused from upload.py to maintain
-    consistency and avoid duplication.
-"""
+"""Download files from cloud object storage (S3, GCS, Azure)."""
 
 from __future__ import annotations
 
 import fnmatch
+import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import obstore as obs
 from obstore.store import (
@@ -68,12 +20,22 @@ from obstore.store import (
     S3Store,
 )
 
-from portolan_cli.output import detail, error, info, success, warn
+from portolan_cli.sync.report import tell
 from portolan_cli.sync.upload import (
     _setup_store_and_kwargs,
     parse_object_store_url,
 )
-from portolan_cli.trace import submit
+from portolan_core.trace import submit
+
+if TYPE_CHECKING:
+    from portolan_cli.sync.report import Report
+
+_MAX_FILES_LISTED = 10
+
+# Transfer progress is a diagnostic. Each caller reports its own outcome from
+# the DownloadResult.
+logger = logging.getLogger(__name__)
+
 
 # Type alias for all supported object stores (same as upload.py)
 ObjectStore = S3Store | GCSStore | AzureStore | HTTPStore | LocalStore | MemoryStore
@@ -83,9 +45,7 @@ ObjectStore = S3Store | GCSStore | AzureStore | HTTPStore | LocalStore | MemoryS
 DownloadResultFuture = Future[tuple[Path, Exception | None, int]]
 
 
-# =============================================================================
 # Exceptions
-# =============================================================================
 
 
 class DownloadIntegrityError(Exception):
@@ -96,23 +56,12 @@ class PathTraversalError(ValueError):
     """Raised when a remote key contains path traversal attempt."""
 
 
-# =============================================================================
 # Data Classes
-# =============================================================================
 
 
 @dataclass
 class DownloadResult:
-    """Result of a download operation.
-
-    Attributes:
-        success: True if all files were downloaded successfully.
-        files_downloaded: Number of files successfully downloaded.
-        files_failed: Number of files that failed to download.
-        total_bytes: Total bytes downloaded (only successful files).
-        errors: List of (local_path, exception) tuples for failed downloads.
-                Uses Path type for consistency with UploadResult.
-    """
+    """Result of a download operation."""
 
     success: bool
     files_downloaded: int
@@ -121,24 +70,11 @@ class DownloadResult:
     errors: list[tuple[Path, Exception]] = field(default_factory=list)
 
 
-# =============================================================================
 # Security Validation
-# =============================================================================
 
 
 def _validate_local_path(local_path: Path, destination: Path) -> None:
-    """Validate that local path is within destination directory.
-
-    Protects against path traversal attacks where remote keys contain '..'
-    sequences that could escape the destination directory.
-
-    Args:
-        local_path: The computed local file path
-        destination: The intended destination directory
-
-    Raises:
-        PathTraversalError: If local_path escapes destination directory
-    """
+    """Validate that local path is within destination directory."""
     # Resolve both paths to absolute paths (resolves symlinks and ..)
     resolved_local = local_path.resolve()
     resolved_dest = destination.resolve()
@@ -152,22 +88,11 @@ def _validate_local_path(local_path: Path, destination: Path) -> None:
         ) from err
 
 
-# =============================================================================
 # Target Path Building
-# =============================================================================
 
 
 def _build_local_path(remote_key: str, prefix: str, destination: Path) -> Path:
-    """Build local file path preserving directory structure.
-
-    Args:
-        remote_key: Full remote object key (e.g., "data/subdir/file.parquet")
-        prefix: Prefix from source URL (e.g., "data/")
-        destination: Local destination directory
-
-    Returns:
-        Local file path preserving relative structure
-    """
+    """Build local file path preserving directory structure."""
     # Remove prefix from key to get relative path
     if prefix and remote_key.startswith(prefix):
         relative_path = remote_key[len(prefix) :].lstrip("/")
@@ -180,16 +105,7 @@ def _build_local_path(remote_key: str, prefix: str, destination: Path) -> Path:
 def _get_local_path_for_file(
     source_prefix: str, destination: Path, is_dir_destination: bool
 ) -> Path:
-    """Determine the local path for a single file download.
-
-    Args:
-        source_prefix: Prefix extracted from source URL
-        destination: Local destination path
-        is_dir_destination: True if destination is/should be a directory
-
-    Returns:
-        Local file path for the download
-    """
+    """Determine the local path for a single file download."""
     if is_dir_destination or destination.is_dir():
         # Destination is a directory, use filename from source
         filename = source_prefix.rsplit("/", 1)[-1] if "/" in source_prefix else source_prefix
@@ -198,9 +114,7 @@ def _get_local_path_for_file(
     return destination
 
 
-# =============================================================================
 # Download Functions
-# =============================================================================
 
 
 def _download_one_file(
@@ -208,33 +122,14 @@ def _download_one_file(
     remote_key: str,
     local_path: Path,
     file_size: int,
-    *,
-    verbose: bool = False,
 ) -> tuple[Path, Exception | None, int]:
-    """Download a single file and return result tuple for parallel processing.
-
-    Per-file output only shown in verbose mode when used in
-    batch operations. Errors are always shown.
-
-    Args:
-        store: Object store instance
-        remote_key: Remote object key to download
-        local_path: Local path to save the file
-        file_size: Expected file size in bytes
-        verbose: If True, show per-file download/success messages.
-
-    Returns:
-        Tuple of (local_path, error_or_none, bytes_downloaded)
-        Uses Path for consistency with UploadResult.
-    """
+    """Download a single file and return result tuple for parallel processing."""
     try:
         size_mb = file_size / (1024 * 1024)
         start_time = time.time()
 
         filename = local_path.name
-        # Per-file output only in verbose mode
-        if verbose:
-            info(f"Downloading {filename} ({size_mb:.2f} MB) <- {remote_key}")
+        logger.debug("Downloading %s (%.2f MB) <- %s", filename, size_mb, remote_key)
 
         # Ensure parent directory exists
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -262,16 +157,13 @@ def _download_one_file(
         elapsed = time.time() - start_time
         speed_mbps = size_mb / elapsed if elapsed > 0 else 0
 
-        # Per-file output only in verbose mode
-        if verbose:
-            success(f"{filename} ({speed_mbps:.2f} MB/s)")
+        logger.debug("Downloaded %s (%.2f MB/s)", filename, speed_mbps)
         return local_path, None, actual_size
     except Exception as e:
         # Clean up partial file if it exists (for any uncaught exceptions)
         if local_path.exists():
             local_path.unlink()
-        # Errors are always shown
-        error(f"{local_path.name}: {e}")
+        logger.warning("%s: %s", local_path.name, e)
         return local_path, e, 0
 
 
@@ -286,6 +178,7 @@ def download_file(
     s3_region: str | None = None,
     s3_use_ssl: bool | None = None,
     chunk_concurrency: int = 4,
+    report: Report | None = None,
 ) -> DownloadResult:
     """Download a single file from S3/GCS/Azure.
 
@@ -299,17 +192,13 @@ def download_file(
         s3_region: S3 region (default: auto-detected)
         s3_use_ssl: Whether to use HTTPS for S3 endpoint (default: True)
         chunk_concurrency: Max concurrent chunks per file (default: 4)
+        report: Receives each line of the download. Without it, the lines go to the log.
 
     Returns:
         DownloadResult with download statistics
 
     Raises:
         ValueError: If source or destination is empty/invalid
-
-    Example:
-        >>> result = download_file("s3://bucket/data.parquet", Path("data.parquet"))
-        >>> if result.success:
-        ...     print(f"Downloaded {result.files_downloaded} file(s)")
     """
     # Input validation
     if not source or not source.strip():
@@ -324,7 +213,7 @@ def download_file(
 
     # Overwrite protection
     if not overwrite and local_path.exists():
-        detail(f"Skipping existing file: {local_path}")
+        tell(report, "detail", f"Skipping existing file: {local_path}")
         return DownloadResult(
             success=True,
             files_downloaded=0,
@@ -334,7 +223,7 @@ def download_file(
         )
 
     if dry_run:
-        info(f"[DRY RUN] Would download: {prefix} -> {local_path}")
+        tell(report, "info", f"[DRY RUN] Would download: {prefix} -> {local_path}")
         return DownloadResult(
             success=True,
             files_downloaded=0,
@@ -343,8 +232,8 @@ def download_file(
             errors=[],
         )
 
-    store, kwargs = _setup_store_and_kwargs(
-        bucket_url, profile, chunk_concurrency, s3_endpoint, s3_region, s3_use_ssl
+    store, _kwargs = _setup_store_and_kwargs(
+        bucket_url, profile, chunk_concurrency, s3_endpoint, s3_region, s3_use_ssl, report=report
     )
 
     try:
@@ -358,7 +247,7 @@ def download_file(
         file_size = response.meta.get("size", 0)
         size_mb = file_size / (1024 * 1024) if file_size else 0
 
-        info(f"Downloading {local_path.name} ({size_mb:.2f} MB) <- {prefix}")
+        tell(report, "info", f"Downloading {local_path.name} ({size_mb:.2f} MB) <- {prefix}")
 
         # Stream download to file with cleanup on failure
         try:
@@ -382,7 +271,7 @@ def download_file(
         elapsed = time.time() - start_time
         speed_mbps = size_mb / elapsed if elapsed > 0 else 0
 
-        success(f"Download complete ({speed_mbps:.2f} MB/s)")
+        tell(report, "success", f"Download complete ({speed_mbps:.2f} MB/s)")
 
         return DownloadResult(
             success=True,
@@ -398,7 +287,7 @@ def download_file(
                 local_path.unlink()
         except OSError:
             pass  # Already deleted or permission issue
-        error(f"Download failed: {e}")
+        tell(report, "error", f"Download failed: {e}")
         return DownloadResult(
             success=False,
             files_downloaded=0,
@@ -411,16 +300,7 @@ def download_file(
 def _list_remote_files(
     store: ObjectStore, prefix: str, pattern: str | None = None
 ) -> list[dict[str, int | str]]:
-    """List files from remote prefix, optionally filtering by pattern.
-
-    Args:
-        store: Object store instance
-        prefix: Remote prefix to list
-        pattern: Optional glob pattern for filtering files (e.g., "*.parquet")
-
-    Returns:
-        List of file metadata dicts with 'path' and 'size' keys
-    """
+    """List files from remote prefix, optionally filtering by pattern."""
     files: list[dict[str, int | str]] = []
 
     for batch in obs.list(store, prefix=prefix):
@@ -439,17 +319,17 @@ def _list_remote_files(
     return files
 
 
-def _print_dry_run_directory(
+def _log_dry_run_directory(
     files: list[dict[str, int | str]], prefix: str, destination: Path, total_size_mb: float
 ) -> None:
-    """Print dry-run information for directory download."""
-    info(f"[DRY RUN] Would download {len(files)} file(s) ({total_size_mb:.2f} MB total)")
+    """Log dry-run information for directory download."""
+    logger.info("[DRY RUN] Would download %d file(s) (%.2f MB total)", len(files), total_size_mb)
     for f in files[:10]:
         remote_path = str(f["path"])
         local_path = _build_local_path(remote_path, prefix, destination)
-        detail(f"  {remote_path} -> {local_path}")
-    if len(files) > 10:
-        detail(f"  ... and {len(files) - 10} more file(s)")
+        logger.info("  %s -> %s", remote_path, local_path)
+    if len(files) > _MAX_FILES_LISTED:
+        logger.info("  ... and %d more file(s)", len(files) - _MAX_FILES_LISTED)
 
 
 def _execute_parallel_downloads(
@@ -460,26 +340,8 @@ def _execute_parallel_downloads(
     max_files: int,
     fail_fast: bool,
     overwrite: bool = True,
-    *,
-    verbose: bool = False,
 ) -> list[tuple[Path, Exception | None, int]]:
-    """Execute parallel downloads using ThreadPoolExecutor.
-
-    Per-file output controlled by verbose parameter.
-
-    Args:
-        store: Object store instance
-        files: List of file metadata to download
-        prefix: Source prefix for relative path calculation
-        destination: Local destination directory
-        max_files: Max concurrent file downloads
-        fail_fast: Stop on first error if True
-        overwrite: If False, skip existing files
-        verbose: If True, show per-file download messages.
-
-    Returns:
-        List of (local_path, error_or_none, bytes_downloaded) tuples
-    """
+    """Execute parallel downloads using ThreadPoolExecutor."""
     results: list[tuple[Path, Exception | None, int]] = []
 
     # Pre-filter files: validate paths and check for existing files
@@ -493,13 +355,13 @@ def _execute_parallel_downloads(
         try:
             _validate_local_path(local_path, destination)
         except PathTraversalError as e:
-            warn(f"Skipping {remote_key}: {e}")
+            logger.warning("Skipping %s: %s", remote_key, e)
             results.append((local_path, e, 0))
             continue
 
         # Overwrite protection
         if not overwrite and local_path.exists():
-            detail(f"Skipping existing: {local_path.name}")
+            logger.debug("Skipping existing: %s", local_path.name)
             continue
 
         files_to_download.append((remote_key, file_size, local_path))
@@ -523,7 +385,6 @@ def _execute_parallel_downloads(
                     remote_key,
                     local_path,
                     file_size,
-                    verbose=verbose,
                 )
                 pending[future] = remote_key
                 if len(pending) >= max_files:
@@ -552,7 +413,6 @@ def _execute_parallel_downloads(
                         remote_key,
                         local_path,
                         file_size,
-                        verbose=verbose,
                     )
                     pending[new_future] = remote_key
                 except StopIteration:
@@ -568,7 +428,6 @@ def _execute_parallel_downloads(
                     remote_key,
                     local_path,
                     file_size,
-                    verbose=verbose,
                 ): remote_key
                 for remote_key, file_size, local_path in files_to_download
             }
@@ -594,42 +453,8 @@ def download_directory(
     s3_endpoint: str | None = None,
     s3_region: str | None = None,
     s3_use_ssl: bool | None = None,
-    verbose: bool = False,
 ) -> DownloadResult:
-    """Download a directory from S3/GCS/Azure with parallel downloads.
-
-    Per-file output controlled by verbose parameter.
-    Progress is shown via summary messages at start/end.
-
-    Args:
-        source: Object store URL (e.g., s3://bucket/prefix/)
-        destination: Local directory path
-        pattern: Optional glob pattern for filtering files (e.g., "*.parquet")
-        profile: AWS profile name (for S3 only)
-        max_files: Max number of files to download in parallel (default: 4)
-        chunk_concurrency: Max concurrent chunks per file (default: 4)
-        fail_fast: If True, stop on first error; otherwise continue and report at end
-        dry_run: If True, show what would be downloaded without actually downloading
-        overwrite: If False, skip existing files (default: True)
-        s3_endpoint: Custom S3-compatible endpoint (e.g., "minio.example.com:9000")
-        s3_region: S3 region (default: auto-detected)
-        s3_use_ssl: Whether to use HTTPS for S3 endpoint (default: True)
-        verbose: If True, show per-file download messages.
-
-    Returns:
-        DownloadResult with download statistics
-
-    Raises:
-        ValueError: If destination is an existing file (not a directory)
-
-    Example:
-        >>> result = download_directory(
-        ...     "s3://bucket/dataset/",
-        ...     Path("output/"),
-        ...     pattern="*.parquet",
-        ... )
-        >>> print(f"Downloaded {result.files_downloaded} files")
-    """
+    """Download a directory from S3/GCS/Azure with parallel downloads."""
     # Input validation - destination must be a directory
     if destination.exists() and destination.is_file():
         raise ValueError(f"Destination must be a directory, not a file: {destination}")
@@ -640,9 +465,7 @@ def download_directory(
         bucket_url, profile, chunk_concurrency, s3_endpoint, s3_region, s3_use_ssl
     )
 
-    # Note: chunk_concurrency is stored in kwargs['max_concurrency'] but obstore.get
-    # doesn't support max_concurrency parameter. The kwargs are kept for potential
-    # future use with obstore enhancements.
+    # obstore.get takes no max_concurrency, so kwargs go unused.
     _ = kwargs  # Mark as intentionally unused for now
 
     # List remote files
@@ -650,7 +473,7 @@ def download_directory(
 
     # Early return for empty remote directory
     if not files:
-        detail(f"No files found at {source}")
+        logger.info("No files found at %s", source)
         return DownloadResult(
             success=True, files_downloaded=0, files_failed=0, total_bytes=0, errors=[]
         )
@@ -659,7 +482,7 @@ def download_directory(
     total_size_mb = total_size / (1024 * 1024)
 
     if dry_run:
-        _print_dry_run_directory(files, prefix, destination, total_size_mb)
+        _log_dry_run_directory(files, prefix, destination, total_size_mb)
         return DownloadResult(
             success=True, files_downloaded=0, files_failed=0, total_bytes=0, errors=[]
         )
@@ -667,13 +490,13 @@ def download_directory(
     # Ensure destination directory exists
     destination.mkdir(parents=True, exist_ok=True)
 
-    info(f"Found {len(files)} file(s) to download ({total_size_mb:.2f} MB total)")
+    logger.info("Found %d file(s) to download (%.2f MB total)", len(files), total_size_mb)
 
     # Ensure max_files is at least 1 to avoid ThreadPoolExecutor ValueError
     max_files = max(1, max_files)
 
     results = _execute_parallel_downloads(
-        store, files, prefix, destination, max_files, fail_fast, overwrite, verbose=verbose
+        store, files, prefix, destination, max_files, fail_fast, overwrite
     )
 
     # Calculate results
@@ -690,28 +513,11 @@ def download_directory(
     )
 
 
-# =============================================================================
-# HTTP HEAD for Remote File Sizes (Issue #501)
-# =============================================================================
+# HTTP HEAD for Remote File Sizes
 
 
 def get_remote_file_size(url: str, timeout: float = 30.0) -> int | None:
-    """Get file size from a remote URL via HTTP HEAD request.
-
-    Public API for synchronous callers. The async version
-    (get_remote_file_size_async) is used internally by pull operations.
-
-    Used to populate file:size for STAC assets that lack size information
-    (e.g., remote catalogs during pull/clone).
-
-    Args:
-        url: HTTP(S) URL to check.
-        timeout: Request timeout in seconds.
-
-    Returns:
-        File size in bytes, or None if the size cannot be determined
-        (e.g., server doesn't support HEAD, no Content-Length header).
-    """
+    """Get file size from a remote URL via HTTP HEAD request."""
     import httpx
 
     try:
@@ -725,15 +531,7 @@ def get_remote_file_size(url: str, timeout: float = 30.0) -> int | None:
 
 
 async def get_remote_file_size_async(url: str, timeout: float = 30.0) -> int | None:
-    """Async version of get_remote_file_size.
-
-    Args:
-        url: HTTP(S) URL to check.
-        timeout: Request timeout in seconds.
-
-    Returns:
-        File size in bytes, or None if the size cannot be determined.
-    """
+    """Async version of get_remote_file_size."""
     import httpx
 
     try:

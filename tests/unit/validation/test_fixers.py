@@ -1,10 +1,4 @@
-"""The fixer registry: the mechanical half of `portolan check --fix`.
-
-Each fixer is a whole-catalog sweep keyed by the name an AUTO row in
-``RULE_REMEDIATION`` names. These tests corrupt one aspect of a catalog, run the
-fixer that owns it, and assert the specific repair — plus the two completeness
-gates that keep the registry and the remediation table in agreement.
-"""
+"""The fixer registry: the mechanical half of `portolan check --fix`."""
 
 from __future__ import annotations
 
@@ -13,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from rashid.model import Finding, Severity
+from rashid_core import validate
+from rashid_core.api import Severity, ValidationOptions
+from rashid_core.model import Finding
 
 from portolan_cli.metadata.fix import FixAction, FixResult
 from portolan_cli.validation import fixers as fixers_module
@@ -74,12 +70,7 @@ def _tiny_catalog(root: Path, *, collection: str = "roads") -> Path:
 
 
 def _organizing_catalog(root: Path, *, collection: str = "roads") -> Path:
-    """A collection whose items sit under an organizing catalog (core.md:168-170).
-
-    ``roads/collection.json`` -> ``roads/US/catalog.json`` -> ``roads/US/US_AB.json``.
-    Returns the item's path. Links are written already correct, so any change the
-    fixer makes to the item's ``collection`` link is a regression.
-    """
+    """A collection whose items sit under an organizing catalog (core.md:168-170)."""
     collection_dir = _tiny_catalog(root, collection=collection)
     _write_json(
         collection_dir / "US" / "catalog.json",
@@ -161,6 +152,16 @@ class TestAutoFixerKeys:
 
     def test_unknown_rule_id_is_not_auto(self) -> None:
         assert auto_fixer_keys([_finding("PTL-ZZZ-999")]) == []
+
+    def test_an_info_finding_selects_no_fixer(self) -> None:
+        info = Finding(
+            rule_id="PTL-DAT-006",
+            severity=Severity.INFO,
+            message="too few rows to judge",
+            path="roads/roads.parquet",
+        )
+        assert auto_fixer_keys([info]) == []
+        assert auto_fixer_keys([info, _finding("PTL-DAT-006")]) == ["convert"]
 
 
 class TestApplyFixers:
@@ -445,13 +446,6 @@ class TestLinksFixer:
     def test_item_under_an_organizing_catalog_keeps_its_collection_link(
         self, tmp_path: Path
     ) -> None:
-        """A catalog may organize a collection's items (core.md:168-170).
-
-        The item's parent is then that catalog while its collection link points
-        past it to the enclosing collection. The rebuild used to emit no
-        ``collection`` pair for such an item and then drop the existing link as
-        an unexpected structural rel, stripping a link PORTO-CORE-035 requires.
-        """
         item_json = _organizing_catalog(tmp_path)
 
         FIXERS["links"](tmp_path, False)
@@ -475,14 +469,9 @@ class TestLinksFixer:
     def test_rebuild_survives_a_non_tuple_structural_rels(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """``STRUCTURAL_RELS`` is rashid's to shape; we only need membership.
+        from rashid_core.api import STRUCTURAL_RELS
 
-        Concatenating it with a tuple raised ``TypeError`` the moment upstream
-        exported anything but a tuple.
-        """
-        monkeypatch.setattr(
-            fixers_module, "STRUCTURAL_RELS", frozenset(fixers_module.STRUCTURAL_RELS)
-        )
+        monkeypatch.setattr(fixers_module, "STRUCTURAL_RELS", frozenset(STRUCTURAL_RELS))
         collection = _tiny_catalog(tmp_path)
         data = _read_json(collection / "collection.json")
         data["links"] = [
@@ -557,6 +546,63 @@ class TestLinksFixer:
         assert child["title"] == "Hand-written title"
         assert child["href"] == "./roads/collection.json"
 
+    def test_a_root_link_keeps_auth_refs(self, tmp_path: Path) -> None:
+        collection = _tiny_catalog(tmp_path)
+        data = _read_json(collection / "collection.json")
+        data["links"] = [{"rel": "root", "href": "../catalog.json", "auth:refs": ["oidc"]}]
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(collection / "collection.json")["links"]
+        assert links[0] == {
+            "rel": "root",
+            "href": "../catalog.json",
+            "auth:refs": ["oidc"],
+            "type": "application/json",
+        }
+
+    def test_a_parent_link_to_a_stale_target_gives_no_fields(self, tmp_path: Path) -> None:
+        """A structural link matches by rel and target, so a stale parent carries nothing."""
+        collection = _tiny_catalog(tmp_path)
+        data = _read_json(collection / "collection.json")
+        data["links"] = [{"rel": "parent", "href": "../old/catalog.json", "title": "Old"}]
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(collection / "collection.json")["links"]
+        assert links[1] == {"rel": "parent", "href": "../catalog.json", "type": "application/json"}
+
+    @pytest.mark.parametrize(
+        ("href", "carried"),
+        [
+            ("https://example.org/demo/catalog.json", True),
+            ("https://example.org/demo/old/catalog.json", False),
+            ("https://other.example/demo/catalog.json", False),
+        ],
+    )
+    def test_an_absolute_ancestor_link_under_the_published_base_keeps_its_fields(
+        self, tmp_path: Path, href: str, *, carried: bool
+    ) -> None:
+        """The root self link names the published base, so an absolute link under it matches."""
+        collection = _tiny_catalog(tmp_path)
+        catalog = _read_json(tmp_path / "catalog.json")
+        catalog["links"] = [{"rel": "self", "href": "https://example.org/demo/catalog.json"}]
+        _write_json(tmp_path / "catalog.json", catalog)
+        data = _read_json(collection / "collection.json")
+        extra = {"title": "Published home", "auth:refs": ["oidc"]}
+        data["links"] = [{"rel": rel, "href": href, **extra} for rel in ("root", "parent")]
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(collection / "collection.json")["links"]
+        made = {"href": "../catalog.json", "type": "application/json"}
+        assert links == [
+            {"rel": rel, **(extra if carried else {}), **made} for rel in ("root", "parent")
+        ]
+
     def test_non_structural_links_survive(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)
         data = _read_json(collection / "collection.json")
@@ -627,6 +673,64 @@ class TestLinksFixer:
         assert [r.file_path.name for r in results] == ["catalog.json", "collection.json"]
 
 
+def _add_translation(root: Path, tag: str = "ro") -> None:
+    """Make ``root/<tag>`` an alternate-language tree of the catalog at ``root``."""
+    _tiny_catalog(root / tag)
+    for path, href in (
+        (root / "catalog.json", f"./{tag}/catalog.json"),
+        (root / tag / "catalog.json", "../catalog.json"),
+    ):
+        data = _read_json(path)
+        data["links"] = [{"rel": "alternate", "href": href, "type": "application/json"}]
+        _write_json(path, data)
+
+
+def _link_and_file_findings_after_fix(root: Path) -> list[str]:
+    """Run ``check --fix``'s fixers, then list the PTL-LNK and PTL-FIL findings left."""
+    for collection_json in root.rglob("collection.json"):
+        (collection_json.parent / "README.md").write_text(
+            "# Roads\n\nLicense: CC-BY-4.0. Source: a test.\n", encoding="utf-8"
+        )
+    options = ValidationOptions(structural=False, extensions=False, data=False)
+    apply_fixers(root, validate(root, options=options).findings, dry_run=False)
+    return sorted(
+        f"{finding.rule_id} {finding.path}"
+        for finding in validate(root, options=options).findings
+        if finding.rule_id.startswith(("PTL-LNK", "PTL-FIL"))
+    )
+
+
+class TestLinksFixerAgreesWithRashid:
+    """The links fixer writes the links rashid expects, so a re-check finds none."""
+
+    def test_translated_catalog_has_no_link_findings(self, tmp_path: Path) -> None:
+        """Each language tree links to its own root, and no child crosses languages."""
+        _tiny_catalog(tmp_path)
+        _add_translation(tmp_path)
+
+        assert _link_and_file_findings_after_fix(tmp_path) == []
+
+    def test_non_ascii_name_with_a_space_has_no_link_findings(self, tmp_path: Path) -> None:
+        """A directory named ``été 2024`` gets the href ``./%C3%A9t%C3%A9%202024/...``."""
+        _tiny_catalog(tmp_path, collection="été 2024")
+
+        assert _link_and_file_findings_after_fix(tmp_path) == []
+        child = next(
+            link
+            for link in _read_json(tmp_path / "catalog.json")["links"]
+            if link["rel"] == "child"
+        )
+        assert child["href"] == "./%C3%A9t%C3%A9%202024/collection.json"
+
+    def test_unparseable_child_gets_no_child_link(self, tmp_path: Path) -> None:
+        """A ``catalog.json`` that is not JSON is not a child to link."""
+        _tiny_catalog(tmp_path)
+        (tmp_path / "misc").mkdir()
+        (tmp_path / "misc" / "catalog.json").write_text("invalid JSON", encoding="utf-8")
+
+        assert _link_and_file_findings_after_fix(tmp_path) == []
+
+
 class TestBboxFixer:
     """PTL-BBX-001: a collection extent is the union of what it contains."""
 
@@ -660,12 +764,6 @@ class TestBboxFixer:
         assert extent == [[0.0, -1.0, 3.0, 2.0]]
 
     def test_extent_covers_items_under_an_organizing_catalog(self, tmp_path: Path) -> None:
-        """A broken extent must recompute from items held through a catalog.
-
-        Walking direct children only found the organizing catalog, which carries
-        no extent of its own, so the union came back empty and the repair was
-        reported as skipped instead of recomputed.
-        """
         _organizing_catalog(tmp_path)
         collection_json = tmp_path / "roads" / "collection.json"
         data = _read_json(collection_json)
@@ -678,7 +776,6 @@ class TestBboxFixer:
         assert [r.action for r in results] == [FixAction.UPDATED]
 
     def test_an_antimeridian_extent_is_rebuilt_as_add_writes_it(self, tmp_path: Path) -> None:
-        """Issue #852: the envelope, then the two parts, as ``add`` writes them."""
         collection = self._collection_with_items(tmp_path, [200.0, -95.0, 300.0, 95.0])
         item = _read_json(collection / "b" / "b.json")
         item["bbox"] = [177.0, -20.0, -175.0, -15.0]
@@ -766,7 +863,6 @@ class TestAssetsFixer:
         assert results == []
 
     def test_unknown_extension_is_skipped_not_guessed(self, tmp_path: Path) -> None:
-        """`application/octet-stream` carries no information; do not write it (#682)."""
         collection = self._collection_with_asset(tmp_path, {"href": "./notes.qqq"})
 
         results = FIXERS["assets"](tmp_path, False)
@@ -989,7 +1085,7 @@ class TestPartitionFixer:
 
 class TestSchemaUriFixer:
     def test_schema_uri_is_stamped(self, tmp_path: Path) -> None:
-        from portolan_cli.constants import PORTOLAN_SCHEMA_URI
+        from portolan_core.constants import PORTOLAN_SCHEMA_URI
 
         _tiny_catalog(tmp_path)
 
@@ -1072,6 +1168,49 @@ class TestMarkdownLinkGapParity:
 
         assert [r.file_path for r in results] == [catalog_json]
 
+    @pytest.mark.parametrize(("fixer", "rel"), [("readme", "describedby"), ("agents", "agents")])
+    def test_one_conforming_link_is_enough(self, tmp_path: Path, fixer: str, rel: str) -> None:
+        """A second link under the rel, such as a data dictionary, is not a gap."""
+        catalog_json = self._scaffolded(tmp_path)
+        data = _read_json(catalog_json)
+        data["links"].append({"rel": rel, "href": "./dictionary.html", "type": "text/html"})
+        _write_json(catalog_json, data)
+        before = _snapshot(tmp_path)
+
+        assert FIXERS[fixer](tmp_path, False) == []
+        assert _snapshot(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        ("fixer", "rel", "href"),
+        [
+            ("readme", "describedby", "./READ%4DE.md"),
+            ("agents", "agents", "./AGENTS.md#usage"),
+            ("readme", "describedby", "../roads/README.md"),
+        ],
+    )
+    def test_an_href_rashid_resolves_to_the_sibling_is_not_a_gap(
+        self, tmp_path: Path, fixer: str, rel: str, href: str
+    ) -> None:
+        """Rashid decodes the href, drops its fragment and resolves it from the catalog root."""
+        self._scaffolded(tmp_path)
+        self._mutate_link(tmp_path / "roads" / "collection.json", rel, href=href)
+        before = _snapshot(tmp_path)
+
+        assert FIXERS[fixer](tmp_path, False) == []
+        assert _snapshot(tmp_path) == before
+
+    @pytest.mark.parametrize(("fixer", "rel"), [("readme", "describedby"), ("agents", "agents")])
+    def test_a_relative_catalog_root_works(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixer: str, rel: str
+    ) -> None:
+        catalog_json = self._scaffolded(tmp_path / "catalog")
+        self._mutate_link(catalog_json, rel, type="text/html")
+        monkeypatch.chdir(tmp_path)
+
+        results = FIXERS[fixer](Path("catalog"), True)
+
+        assert [r.file_path.name for r in results] == ["catalog.json"]
+
     def test_a_missing_file_is_detected(self, tmp_path: Path) -> None:
         self._scaffolded(tmp_path)
         (tmp_path / "README.md").unlink()
@@ -1107,23 +1246,14 @@ class TestConvertFixer:
         assert [r.action for r in results] == [FixAction.SKIPPED]
 
     def test_the_skip_names_the_pass_that_owns_conversion(self, tmp_path: Path) -> None:
-        """The skip names both commands that do repair a file.
-
-        `convert` is selected by PTL-DAT-003, which the geo-asset pass owns, and
-        by PTL-DAT-006 and PTL-DAT-007, which it does not: those two fire on a
-        file that is already cloud-native, so the geo-asset pass skips it. Since
-        #805 `add --force --reconvert` rewrites that file, so the message names
-        it rather than leaving the operator with no route.
-        """
+        """The skip names the geo-asset pass, which rewrites the files these findings name."""
         _tiny_catalog(tmp_path)
 
         results = FIXERS["convert"](tmp_path, False)
 
         assert results[0].message == (
             "Conversion runs in the geo-asset pass; re-run `portolan check --fix` "
-            "without --metadata. A GeoParquet that is already cloud-native but "
-            "unsorted or missing its bbox covering column is rewritten by "
-            "`portolan add --force --reconvert`"
+            "without --metadata"
         )
 
 
@@ -1337,11 +1467,6 @@ class TestItemMirrorCogPredicate:
         assert [r.action for r in results] == [FixAction.CREATED]
 
     def test_a_cog_under_an_organizing_catalog_requests_a_mirror(self, tmp_path: Path) -> None:
-        """PTL-MIR-001 scopes by ownership, not by directory depth.
-
-        A scene collection that groups its items under year catalogs still owes
-        a mirror. Probing direct children only saw the catalog, never the COG.
-        """
         collection = _tiny_catalog(tmp_path)
         _write_json(
             collection / "2024" / "catalog.json",
@@ -1414,6 +1539,19 @@ class TestPmtilesFixer:
             "./roads.pmtiles"
         ]
         assert [r.action for r in results] == [FixAction.UPDATED]
+
+    @pytest.mark.parametrize("href", ["./ROADS.PMTILES", "./roads.pmtiles?v=2"])
+    def test_the_fixer_repairs_every_asset_the_rule_flags(self, tmp_path: Path, href: str) -> None:
+        """PTL-VIZ-003 reads the href path in any case and without its query."""
+        collection = _tiny_catalog(tmp_path)
+        data = _read_json(collection / "collection.json")
+        data["assets"] = {"tiles": {"href": href}}
+        _write_json(collection / "collection.json", data)
+
+        FIXERS["pmtiles"](tmp_path, False)
+
+        fixed = _read_json(collection / "collection.json")
+        assert [link["href"] for link in fixed["links"] if link["rel"] == "pmtiles"] == [href]
 
     def test_a_collection_without_pmtiles_is_untouched(self, tmp_path: Path) -> None:
         _tiny_catalog(tmp_path)
@@ -1510,11 +1648,6 @@ class TestThumbnailFixer:
         assert asset["type"] == "text/csv"
 
     def test_dry_run_reports_only_what_the_real_run_would_do(self, tmp_path: Path) -> None:
-        """A tabular collection offers no thumbnail source, so neither run acts.
-
-        The dry-run branch used to skip the orchestrator's gates and promise a
-        thumbnail for every collection that lacked one.
-        """
         collection_dir = _tiny_catalog(tmp_path)
         (collection_dir / "rates.csv").write_text("a,b\n1,2\n", encoding="utf-8")
         data = _read_json(collection_dir / "collection.json")
@@ -1533,3 +1666,85 @@ class TestThumbnailFixer:
         assert [r.action for r in results] == [FixAction.UPDATED]
         assert _snapshot(tmp_path) == before
         assert collection_dir.exists()
+
+
+class TestMediaTypes:
+    """PTL-DAT-003: the declared media type follows the bytes of the asset."""
+
+    COG = "image/tiff; application=geotiff; profile=cloud-optimized"
+
+    def _asset(self, tmp_path: Path, name: str, content: bytes, declared: str) -> Path:
+        collection = _tiny_catalog(tmp_path)
+        (collection / name).write_bytes(content)
+        data = _read_json(collection / "collection.json")
+        data["assets"] = {"data": {"href": f"./{name}", "type": declared}}
+        _write_json(collection / "collection.json", data)
+        return collection / "collection.json"
+
+    @pytest.mark.parametrize(
+        ("name", "content", "expected"),
+        [
+            ("a.parquet", b"PAR1" + b"\0" * 8, "application/vnd.apache.parquet"),
+            ("a.pmtiles", b"PMTiles\x03", "application/vnd.pmtiles"),
+            ("a.png", b"\x89PNG\r\n\x1a\n", "image/png"),
+            ("a.jpg", b"\xff\xd8\xff\xe0", "image/jpeg"),
+            ("a.tif", b"II*\x00" + b"\0" * 8, "image/tiff; application=geotiff"),
+            ("a.tif", b"MM\x00*" + b"\0" * 8, "image/tiff; application=geotiff"),
+        ],
+    )
+    def test_the_bytes_decide_the_type(
+        self, tmp_path: Path, name: str, content: bytes, expected: str
+    ) -> None:
+        declared = "image/jpeg" if name == "a.png" else "image/png"
+        collection = self._asset(tmp_path, name, content, declared)
+
+        FIXERS["media_type"](tmp_path, False)
+
+        assert _read_json(collection)["assets"]["data"]["type"] == expected
+
+    def test_a_cog_gets_the_cog_profile(self, tmp_path: Path) -> None:
+        cog = Path(__file__).parents[2] / "fixtures" / "raster" / "valid" / "rgb.tif"
+        collection = self._asset(tmp_path, "a.tif", cog.read_bytes(), "image/png")
+
+        FIXERS["media_type"](tmp_path, False)
+
+        assert _read_json(collection)["assets"]["data"]["type"] == self.COG
+
+    @pytest.mark.parametrize(
+        ("name", "content", "declared"),
+        [
+            ("a.png", b"\x89PNG\r\n\x1a\n", "image/png; charset=binary"),
+            ("a.tif", b"II*\x00" + b"\0" * 8, "image/tiff; application=geotiff; profile=x"),
+            ("a.parquet", b"PAR1" + b"\0" * 8, "application/x-parquet; version=2"),
+        ],
+    )
+    def test_a_type_of_the_right_format_is_kept(
+        self, tmp_path: Path, name: str, content: bytes, declared: str
+    ) -> None:
+        self._asset(tmp_path, name, content, declared)
+        before = _snapshot(tmp_path)
+
+        assert FIXERS["media_type"](tmp_path, False) == []
+        assert _snapshot(tmp_path) == before
+
+    def test_an_unreadable_asset_is_skipped_with_a_reason(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        self._asset(tmp_path, "a.png", b"\x89PNG\r\n\x1a\n", "image/jpeg")
+        before = _snapshot(tmp_path)
+
+        real_open = Path.open
+
+        def denied(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self.name == "a.png":
+                raise PermissionError(13, "Permission denied", str(self))
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", denied)
+        with caplog.at_level("WARNING", logger="portolan_cli.validation.fixers"):
+            results = FIXERS["media_type"](tmp_path, False)
+        monkeypatch.undo()
+
+        assert results == []
+        assert _snapshot(tmp_path) == before
+        assert "Cannot read a.png to type it: [Errno 13] Permission denied" in caplog.text

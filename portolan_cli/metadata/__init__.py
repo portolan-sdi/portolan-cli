@@ -1,42 +1,4 @@
-"""Metadata extraction and validation for cloud-native geospatial formats.
-
-This module provides:
-
-Extraction functions:
-- extract_geoparquet_metadata(): Extract from GeoParquet
-- extract_cog_metadata(): Extract from COG
-- extract_tabular_metadata(): Extract from plain (geometry-less) Parquet
-
-Detection functions:
-- get_stored_metadata(): Read existing STAC item + versions.json
-- get_current_metadata(): Extract fresh metadata from file
-- is_stale(): MTIME check + heuristic fallback
-- detect_changes(): Return list of what changed
-- check_file_metadata(): Return MetadataCheckResult for single file
-- compute_schema_fingerprint(): Generate hash of file schema
-
-Validation functions:
-- check_directory_metadata(): Scan directory for metadata issues
-- validate_catalog_links(): Verify catalog links point to existing files
-- validate_collection_extent(): Verify collection bbox contains all items
-
-Update functions:
-- update_item_metadata(): Re-extract and update existing STAC item
-- prepare_missing_item(): Prepare a new STAC item for a file without metadata
-- update_versions_tracking(): Update source_mtime in versions.json
-
-Fix functions:
-- fix_metadata(): Apply fixes for all issues in a MetadataReport
-
-Check data structures:
-- MetadataStatus: Enum for file metadata states (MISSING, FRESH, STALE, BREAKING)
-- FileMetadataState: Holds current vs stored metadata for comparison
-- MetadataCheckResult: Per-file validation result with status and fix hints
-- MetadataReport: Aggregate report with counts and issue lists
-- StoredMetadata: Bridges STAC item and versions.json data
-
-Metadata includes: bbox, CRS, schema/bands, feature/pixel count.
-"""
+"""Metadata extraction and validation for cloud-native geospatial formats."""
 
 from __future__ import annotations
 
@@ -101,69 +63,53 @@ if TYPE_CHECKING:
         update_item_metadata,
         update_versions_tracking,
     )
-    from portolan_cli.metadata.validation import (
-        ValidationMessage,
-        ValidationResult,
-        check_directory_metadata,
-        validate_catalog_links,
-        validate_collection_extent,
-    )
 
 __all__ = [
-    # Extraction
-    "COGMetadata",
-    "FlatGeobufMetadata",
-    "GeoParquetMetadata",
-    "PMTilesMetadata",
-    "TabularMetadata",
-    "extract_cog_metadata",
-    "extract_flatgeobuf_metadata",
-    "extract_geoparquet_metadata",
-    "extract_pmtiles_metadata",
-    "RewriteFidelity",
-    "SpatialLayout",
-    "read_rewrite_fidelity",
-    "read_spatial_layout",
-    "extract_tabular_metadata",
     # Statistics
     "BandStatistics",
+    # Extraction
+    "COGMetadata",
     "ColumnStatistics",
-    "extract_band_statistics",
-    "extract_parquet_statistics",
-    # Detection
-    "StoredMetadata",
-    "check_file_metadata",
-    "compute_schema_fingerprint",
-    "detect_changes",
-    "get_current_metadata",
-    "get_stored_metadata",
-    "is_stale",
+    # Check models
+    "FileMetadataState",
     # Fix functions
     "FixAction",
     "FixReport",
     "FixResult",
-    "fix_metadata",
-    # Validation
-    "ValidationMessage",
-    "ValidationResult",
-    "check_directory_metadata",
-    "validate_catalog_links",
-    "validate_collection_extent",
-    # Update functions
-    "prepare_missing_item",
-    "update_item_metadata",
-    "update_versions_tracking",
-    # Check models
-    "FileMetadataState",
+    "FlatGeobufMetadata",
+    "GeoParquetMetadata",
     "MetadataCheckResult",
     "MetadataReport",
     "MetadataStatus",
+    "PMTilesMetadata",
+    "RewriteFidelity",
+    "SpatialLayout",
+    # Detection
+    "StoredMetadata",
+    "TabularMetadata",
+    "check_file_metadata",
+    "compute_schema_fingerprint",
+    "detect_changes",
+    "extract_band_statistics",
+    "extract_cog_metadata",
+    "extract_flatgeobuf_metadata",
+    "extract_geoparquet_metadata",
+    "extract_parquet_statistics",
+    "extract_pmtiles_metadata",
+    "extract_tabular_metadata",
+    "fix_metadata",
+    "get_current_metadata",
+    "get_stored_metadata",
+    "is_stale",
+    # Update functions
+    "prepare_missing_item",
+    "read_rewrite_fidelity",
+    "read_spatial_layout",
+    "update_item_metadata",
+    "update_versions_tracking",
 ]
 
-# Python runs this file before any submodule. An eager re-export here makes
-# `import portolan_cli.metadata.models` load rasterio, pyogrio, and pandas,
-# and `portolan --help` pays for them through `cli.py` (#994). Each export
-# loads from its module on first access instead.
+# Lazy exports keep `portolan --help` from importing rasterio, pyogrio, and pandas.
 _EXPORTS = {
     "COGMetadata": "portolan_cli.metadata.cog",
     "extract_cog_metadata": "portolan_cli.metadata.cog",
@@ -201,11 +147,6 @@ _EXPORTS = {
     "prepare_missing_item": "portolan_cli.metadata.update",
     "update_item_metadata": "portolan_cli.metadata.update",
     "update_versions_tracking": "portolan_cli.metadata.update",
-    "ValidationMessage": "portolan_cli.metadata.validation",
-    "ValidationResult": "portolan_cli.metadata.validation",
-    "check_directory_metadata": "portolan_cli.metadata.validation",
-    "validate_catalog_links": "portolan_cli.metadata.validation",
-    "validate_collection_extent": "portolan_cli.metadata.validation",
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, _EXPORTS, __all__, globals())

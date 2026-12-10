@@ -1,8 +1,5 @@
-"""``IcebergBackend.refresh``: rewrite the Iceberg fields after the catalog moved the metadata.
+"""``IcebergBackend.refresh`` rewrites the Iceberg fields after maintenance moves the metadata.
 
-A hosted catalog runs maintenance on its tables. The maintenance writes a new
-metadata file, so ``iceberg:metadata_location`` on ``collection.json`` names an
-older file. ``refresh`` reads the table again and merges the current fields.
 The table is on the fake lake.
 """
 

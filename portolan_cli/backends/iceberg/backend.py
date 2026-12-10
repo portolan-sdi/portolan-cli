@@ -1,34 +1,6 @@
 """``IcebergBackend``: a collection is one Iceberg table in a REST catalog.
 
-DuckDB writes the rows (``session.py``) and the REST client writes the
-version record (``rest.py``, ``versioning.py``). A publish is:
-
-1. Read the table. A missing table is created at format version 3 with the
-   column types DuckDB reports for the GeoParquet files, so a geometry
-   column lands typed with its CRS (``ddl.py``).
-2. Merge the asset set: the current version's assets, plus the new ones,
-   minus the removed ones. Every Parquet data asset of the merged set is
-   read, so the table always holds the whole collection and a re-add never
-   doubles rows.
-3. One DuckDB transaction: ``TRUNCATE`` (on an existing table) and
-   ``INSERT BY NAME`` from the files. DuckDB commits a delete snapshot and
-   an append snapshot, and ``main`` ends on the append.
-4. One REST commit: the table property ``portolan.version.<v>`` and the tag
-   ``v<v>`` on that snapshot, guarded by ``assert-ref-snapshot-id`` on
-   ``main``. A writer that landed in between fails the guard with a 409.
-
-Rollback moves ``main`` to the tagged snapshot over REST. Prune removes
-the tags, the records, and the snapshots over REST, then deletes the data
-files that no remaining snapshot reaches. DuckDB's writes are
-merge-on-read (duckdb/duckdb-iceberg#1659): a truncate writes a deletion
-vector and the kept snapshot still lists every older data file with it,
-so on a table only this backend wrote, prune finds nothing unreachable
-and reclaims no space. The catalog's own compaction does that. The
-deletion runs anyway, because a compacted table does leave files behind
-in the removed snapshots.
-
-A table the pyiceberg backend wrote is read-only (``versioning.py``).
-``hooks.iceberg_backend`` imports this module on first use.
+DuckDB writes the rows (``session.py``). The REST client writes the version record (``rest.py``).
 """
 
 from __future__ import annotations
@@ -113,6 +85,19 @@ class SchemaChangeError(ValueError):
     """A column changed type. History must survive, so the table is not recreated."""
 
 
+class GeometryCrsError(ValueError):
+    """The files give a geometry column no authority code, or more than one CRS."""
+
+
+def _print_line(level: str, message: str) -> None:
+    """Print one line of an upload or a download through the output functions."""
+    from portolan_cli.api import detail, error, info, success, warn
+
+    {"success": success, "info": info, "warn": warn, "error": error, "detail": detail}[level](
+        message
+    )
+
+
 def _merge_into_collection_json(
     path: Path,
     fields: dict[str, Any],
@@ -121,8 +106,7 @@ def _merge_into_collection_json(
 ) -> None:
     """Merge the Iceberg fields, extensions, and assets into ``collection.json``.
 
-    The merge keeps every other field in the file, including the ones an
-    enrichment hook wrote after Portolan saved the document (#947).
+    The merge keeps every other field, such as those an enrichment hook wrote after the save.
     """
     document: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     document.update(fields)
@@ -136,8 +120,7 @@ def _merge_into_collection_json(
 def _is_fetchable(href: str) -> bool:
     """Can a reader retrieve this href over the web?
 
-    rashid's PTL-AST-002 accepts a relative href or https, so an s3:// or
-    gs:// location fails the same rule a published catalog has to meet.
+    rashid's PTL-AST-002 accepts a relative or https href, so an s3:// or gs:// location fails.
     """
     from urllib.parse import urlparse
 
@@ -151,16 +134,9 @@ def _is_data_asset(key: str) -> bool:
 
 
 class IcebergBackend:
-    """One REST catalog, one namespace, one table per collection.
+    """One REST catalog, one namespace, one table per collection. Hrefs resolve on ``catalog_root``.
 
-    Args:
-        catalog_root: The Portolan catalog root. Asset hrefs resolve against it.
-        settings: The backend settings. Read from the environment when None.
-        http: The HTTP client for the catalog and the token endpoint, or None.
-        connect: Opens the DuckDB connection, or None for ``duckdb.connect``.
-
-    Construction reads the settings and nothing else. The first call that
-    needs the catalog opens the connections.
+    Construction reads the settings, from the environment when None. The first catalog call connects.
     """
 
     def __init__(
@@ -332,6 +308,63 @@ class IcebergBackend:
             (str(row[0]), str(row[1])) for row in self._session.execute(ddl.describe_sql(source))
         ]
 
+    def _table_columns(
+        self, collection: str, paths: list[str], partitioned: bool
+    ) -> tuple[list[tuple[str, str]], dict[str, str]]:
+        """Return the table columns of the files, and the casts that make the rows match them."""
+        if not paths:
+            return [], {}
+        described = self._describe(ddl.read_parquet_sql(paths, hive_partitioning=partitioned))
+        bare = [name for name, kind in described if kind == "GEOMETRY"]
+        crs = self._geometry_crs(collection, paths, bare) if bare else {}
+        columns: list[tuple[str, str]] = []
+        casts: dict[str, str] = {}
+        for name, kind in described:
+            target = ddl.iceberg_type(kind)
+            if name in crs:
+                target = f"GEOMETRY({ddl.quote_literal(crs[name])})"
+            if target != kind:
+                casts[name] = target
+            columns.append((name, target))
+        return columns, casts
+
+    def _geometry_crs(self, collection: str, paths: list[str], bare: list[str]) -> dict[str, str]:
+        """Return the CRS of each bare geometry column whose files give one other than OGC:CRS84.
+
+        DuckDB 1.5.6 reads no ``srid:`` or ``projjson:`` CRS, so the footers give it.
+        """
+        codes: dict[str, set[str]] = {name: set() for name in bare}
+        for path, column, logical_type in self._session.execute(ddl.geometry_crs_sql(paths)):
+            if column not in codes:
+                continue
+            crs = ddl.parquet_crs(logical_type)
+            try:
+                codes[column].add(ddl.authority_code(crs, self._footer(path, crs)))
+            except ValueError as exc:
+                raise GeometryCrsError(
+                    f"Cannot publish '{collection}': the geometry column {column} of {path} "
+                    f"has a CRS the table cannot carry ({exc}). Write the CRS inline in the "
+                    "file, for example with `gpio convert geoparquet`, then add the file again."
+                ) from exc
+        resolved: dict[str, str] = {}
+        for column, found in codes.items():
+            if len(found) > 1:
+                raise GeometryCrsError(
+                    f"Cannot publish '{collection}': the files give the geometry column "
+                    f"{column} more than one CRS: {', '.join(sorted(found))}"
+                )
+            if found and found != {"OGC:CRS84"}:
+                resolved[column] = found.pop()
+        return resolved
+
+    def _footer(self, path: str, crs: str | None) -> dict[str, str]:
+        """Return the footer value that a ``projjson:<key>`` CRS names, keyed by the key."""
+        if crs is None or not crs.startswith("projjson:"):
+            return {}
+        key = crs.removeprefix("projjson:")
+        row = self._session.fetch_one(ddl.footer_value_sql(path, key))
+        return {} if row is None else {key: str(row[0])}
+
     def _create_table(
         self, namespace: str, name: str, columns: list[tuple[str, str]], partition_keys: list[str]
     ) -> LoadTableResult:
@@ -382,7 +415,7 @@ class IcebergBackend:
         for statement in ddl.add_columns_sql(table, new):
             self._session.execute(statement)
 
-    def publish(
+    def publish(  # noqa: PLR0914 - one ordered sequence: assets, schema, rows, then the record
         self,
         collection: str,
         assets: dict[str, str],
@@ -418,11 +451,7 @@ class IcebergBackend:
             partition_keys = self._partition_keys(name)
 
         with span("iceberg.schema", assets=len(paths)):
-            columns: list[tuple[str, str]] = []
-            if paths:
-                columns = self._describe(
-                    ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys))
-                )
+            columns, casts = self._table_columns(collection, paths, bool(partition_keys))
             if loaded is None:
                 loaded = self._create_table(namespace, name, columns, partition_keys)
             elif columns:
@@ -437,7 +466,7 @@ class IcebergBackend:
                 expected_snapshots += 1
             if paths:
                 source = ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys))
-                self._session.execute(f"INSERT INTO {table} BY NAME SELECT * FROM {source}")  # noqa: S608
+                self._session.execute(ddl.insert_sql(table, source, casts))
                 expected_snapshots += 1
 
         with span("iceberg.record", version=next_version):
@@ -487,6 +516,7 @@ class IcebergBackend:
         versions = {v.version: v for v in versions_from_metadata(loaded.metadata)}
         if target is None or target_version not in versions:
             raise ValueError(f"Version {target_version} not found in collection: {collection}")
+        # DuckDB has no statement to move a ref: https://github.com/duckdb/duckdb-iceberg/issues/1252
         self._commit(
             namespace,
             name,
@@ -527,6 +557,7 @@ class IcebergBackend:
         updates.append(
             {"action": "remove-properties", "removals": [property_key(v.version) for v in victims]}
         )
+        # DuckDB 1.5.6 has no statement that expires snapshots: https://github.com/duckdb/duckdb-iceberg/pull/1341
         updates.append({"action": "remove-snapshots", "snapshot-ids": victim_ids})
         # Guarded on main: a writer that moved main since the read makes the
         # commit fail with a 409 instead of removing the snapshot it now needs.
@@ -554,13 +585,12 @@ class IcebergBackend:
         victim_ids: list[int],
         after: LoadTableResult,
     ) -> None:
-        """Delete the data and delete files only the removed snapshots reached.
+        """Delete the files only the removed snapshots reached, as the old metadata file lists them.
 
-        The old metadata file still lists the removed snapshots, so their
-        files are read from it. The files of every snapshot that remains,
-        with any status, are kept. A failed delete is logged and counted;
-        the versions are gone from the catalog either way.
+        A file of any remaining snapshot stays. A failed delete is logged, and the versions go anyway.
         """
+        # DuckDB writes merge-on-read, so the catalog's compaction frees the space of a table:
+        # https://github.com/duckdb/duckdb-iceberg/issues/1659
         storage = self._settings.storage
         if storage.kind != "s3" or storage.key_id is None:
             logger.info(
@@ -610,11 +640,7 @@ class IcebergBackend:
     ) -> None:
         """Merge the table's ``table:*`` and ``iceberg:*`` fields into ``collection.json``.
 
-        Args:
-            collection: The collection id.
-            collection_dir: The directory that holds ``collection.json``.
-            document: The in-memory ``pystac.Collection`` of the add, when
-                the caller has one, so it carries the same fields.
+        ``document`` is the in-memory ``pystac.Collection`` of the add, when there is one.
         """
         from portolan_cli.backends.iceberg.stac_generator import (
             STAC_ICEBERG_EXTENSION,
@@ -633,11 +659,8 @@ class IcebergBackend:
             prefix=self._catalog.prefix,
             row_count=row_count,
         )
-        # The table's current metadata.json, under its own key (#883). The
-        # role is "metadata" alone, because the GeoParquet file keeps the data
-        # role. The extension says to add the asset only when a reader can
-        # fetch the document, which PTL-AST-002 limits to a relative or https
-        # href, so an s3:// warehouse carries the connection fields alone.
+        # The metadata.json asset takes the "metadata" role only. GeoParquet keeps "data".
+        # PTL-AST-002 allows a relative or https href only, so an s3:// warehouse gets no asset.
         assets: dict[str, dict[str, Any]] = {}
         location = fields.get("iceberg:metadata_location")
         if location and _is_fetchable(str(location)):
@@ -663,17 +686,9 @@ class IcebergBackend:
         )
 
     def refresh(self, collection: str, *, remote: str | None = None) -> RefreshResult:
-        """Merge the current Iceberg fields into ``collection.json`` again.
+        """Write the current Iceberg fields into ``collection.json``, and upload it to ``remote``.
 
-        The maintenance of a hosted catalog writes a new metadata file, so
-        the ``iceberg:metadata_location`` that ``add`` wrote names an older
-        file. The older file still reads the version ``add`` published. This
-        method reads the table again and writes the current fields. With a
-        remote, it also uploads ``collection.json``.
-
-        Raises:
-            FileNotFoundError: The collection has no ``collection.json``, or
-                the catalog has no table for it.
+        Catalog maintenance moves the metadata file. Raises FileNotFoundError with no file or no table.
         """
         namespace, name = self._table(collection)
         path = self._catalog_root / name / "collection.json"
@@ -720,16 +735,22 @@ class IcebergBackend:
         item_json = catalog_root / collection_id / item_id / f"{item_id}.json"
         if item_json.exists():
             upload_file(
-                source=item_json, destination=f"{remote}/{collection_id}/{item_id}/{item_id}.json"
+                source=item_json,
+                destination=f"{remote}/{collection_id}/{item_id}/{item_id}.json",
+                report=_print_line,
             )
         collection_json = catalog_root / collection_id / "collection.json"
         if collection_json.exists():
             upload_file(
-                source=collection_json, destination=f"{remote}/{collection_id}/collection.json"
+                source=collection_json,
+                destination=f"{remote}/{collection_id}/collection.json",
+                report=_print_line,
             )
         catalog_json = catalog_root / "catalog.json"
         if catalog_json.exists():
-            upload_file(source=catalog_json, destination=f"{remote}/catalog.json")
+            upload_file(
+                source=catalog_json, destination=f"{remote}/catalog.json", report=_print_line
+            )
 
     # ------------------------------------------------------------------ pull and push
 
@@ -777,7 +798,9 @@ class IcebergBackend:
                 dest = _local_asset_path(local_root, asset.href)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with span("iceberg.download_file", href=asset.href):
-                    result = download_file(source=f"{remote_url}/{asset.href}", destination=dest)
+                    result = download_file(
+                        source=f"{remote_url}/{asset.href}", destination=dest, report=_print_line
+                    )
                 if result.success:
                     downloaded += result.files_downloaded
                 else:
@@ -821,14 +844,9 @@ class IcebergBackend:
 def _snapshots_to_remove(
     metadata: dict[str, Any], kept: set[str], victims: list[Version]
 ) -> list[int]:
-    """The snapshots prune removes, in the order the metadata lists them.
+    """The snapshots prune removes: the tags of removed versions, and older unreferenced ones.
 
-    The tagged snapshot of each removed version goes. So does every
-    unreferenced snapshot older than the oldest kept version: the delete
-    snapshot of a truncate, which DuckDB commits before the append, reaches
-    the data files of the version before it and would keep them alive. A
-    snapshot that any ref points at, a branch or a tag, stays unless it is
-    the tag of a removed version. ``main`` always stays.
+    Any other branch or tag, and ``main``, stays. The order is the order of the metadata.
     """
     referenced = {int(ref["snapshot-id"]) for ref in metadata.get("refs", {}).values()}
     victim_tags = {snapshot_id_of(metadata, v.version) for v in victims}
@@ -857,12 +875,7 @@ def _check_own_snapshots(
 ) -> None:
     """Raise when the snapshots since ``before`` are not the ones this publish made.
 
-    DuckDB commits with optimistic concurrency, so a writer that landed
-    before the transaction made it fail. A writer that lands between the
-    transaction and ``loadTable`` leaves ``main`` on its own snapshot, and
-    the tag would name the wrong rows. The chain from ``main`` back to the
-    snapshot before the write then holds more snapshots than the
-    transaction made.
+    A writer between the transaction and ``loadTable`` adds to the chain, and the tag would be wrong.
     """
     parents = {
         int(s["snapshot-id"]): s.get("parent-snapshot-id") for s in metadata.get("snapshots", [])
@@ -883,9 +896,7 @@ def _check_own_snapshots(
 def _split_url(url: str) -> tuple[str, str, list[str]] | None:
     """Return ``(scheme, bucket, key segments)`` of an object URL, or None when odd.
 
-    A segment that is empty, ``.``, ``..``, or a percent-encoded form of a
-    dot is odd: a store may collapse it, and the text would then name an
-    object outside what the text says.
+    An empty, ``.``, ``..``, or percent-encoded dot segment is odd, as a store may collapse it.
     """
     from urllib.parse import urlsplit
 
@@ -903,23 +914,12 @@ def _split_url(url: str) -> tuple[str, str, list[str]] | None:
 def _inside_table(
     urls: list[str], metadata: dict[str, Any], namespace: str, name: str
 ) -> list[str]:
-    """Keep only the URLs under the ``data/`` directory of the table.
+    """Keep the URLs in the table bucket under ``<location>/data/``, with no dot segment.
 
-    The file paths come from the manifests the catalog serves, and the
-    table location comes from the same document. The backend deletes with
-    the user's storage credential, so a damaged or hostile catalog must
-    not widen the deletion. The location has to end with
-    ``<namespace>/<name>``, the layout every catalog this backend targets
-    uses, and each URL has to sit in that bucket under ``<location>/data/``
-    with no dot segment. Anything else is skipped and logged.
-
-    The settings name no bucket or prefix, so there is no anchor the
-    catalog cannot change. What remains: a catalog that names another
-    bucket the credential can reach, with a ``<namespace>/<name>/data/``
-    directory in it, can make a prune delete files there. A configured
-    warehouse prefix would close that, and is a follow-up with the
-    ``config.yaml`` keys.
+    The location must end with ``<namespace>/<name>``, so a hostile catalog cannot widen a prune.
     """
+    # A catalog that names another reachable bucket with a <namespace>/<name>/data/ directory
+    # can still make a prune delete there. A configured warehouse prefix would close that.
     location = _split_url(str(metadata.get("location") or ""))
     if location is None or location[2][-2:] != [namespace, name]:
         logger.warning(
@@ -957,9 +957,7 @@ def _inside_table(
 def _local_asset_path(root: Path, href: str) -> Path:
     """Return ``root / href``, refusing an href that leaves ``root``.
 
-    The href comes from the version record in the catalog. An absolute
-    href, a ``..`` segment, or a symlink that leads out of the catalog
-    would read or write a file the catalog must not reach.
+    The catalog supplies the href, so an absolute href, a ``..`` segment, or an outward symlink fails.
     """
     candidate = (root / href).resolve()
     if PurePosixPath(href).is_absolute() or ".." in PurePosixPath(href).parts:

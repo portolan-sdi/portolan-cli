@@ -1,7 +1,4 @@
-"""Counter tests for the catalog-scale suspects of issue #995 in the Lane B modules.
-
-Each test names the suspect it holds and the pre-fix count that turns it red.
-"""
+"""Counter tests for catalog-scale costs."""
 
 from __future__ import annotations
 
@@ -10,11 +7,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from portolan_cli.versions import Asset, read_versions, write_versions
+from portolan_core.versions import Asset, read_versions, write_versions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,12 +44,12 @@ def tracked(
 
 
 class TestStatusHashesNothingWhenUnchanged:
-    """#995-1: detect_modified_files hashed every asset (10 here)."""
+    """1: detect_modified_files hashed every asset (10 here)."""
 
     def test_unchanged_collection(
         self, tmp_path: Path, tracked: Callable[[int], Path], counters: Callable[[str], int]
     ) -> None:
-        from portolan_cli.status import detect_modified_files
+        from portolan_core.status import detect_modified_files
 
         coll = tracked(10)
         assert detect_modified_files(coll, read_versions(coll / "versions.json")) == []
@@ -61,7 +58,7 @@ class TestStatusHashesNothingWhenUnchanged:
     def test_modified_file_is_still_found(
         self, tmp_path: Path, tracked: Callable[[int], Path]
     ) -> None:
-        from portolan_cli.status import detect_modified_files
+        from portolan_core.status import detect_modified_files
 
         coll = tracked(3)
         (coll / "f1.bin").write_bytes(b"changed!")
@@ -69,13 +66,13 @@ class TestStatusHashesNothingWhenUnchanged:
 
 
 class TestIsCurrentReadsVersionsOnce:
-    """#995-2: is_current read versions.json once per candidate file (10 here)."""
+    """2: is_current read versions.json once per candidate file (10 here)."""
 
     def test_shared_state(
         self, tmp_path: Path, tracked: Callable[[int], Path], counters: Callable[[str], int]
     ) -> None:
-        from portolan_cli.query import is_current
-        from portolan_cli.run_state import RunState
+        from portolan_core.query import is_current
+        from portolan_core.run_state import RunState
 
         coll = tracked(10)
         state = RunState.open(tmp_path)
@@ -88,7 +85,7 @@ class TestIsCurrentReadsVersionsOnce:
 
 
 class TestPublishReusesRecordedChecksums:
-    """#995-5: JsonFileBackend.publish hashed every asset it got (5 here)."""
+    """5: JsonFileBackend.publish hashed every asset it got (5 here)."""
 
     def test_unchanged_assets(
         self, tmp_path: Path, tracked: Callable[[int], Path], counters: Callable[[str], int]
@@ -128,7 +125,7 @@ class TestPublishReusesRecordedChecksums:
 
 
 class TestPullFastPath:
-    """#995-11: pull allowed 1 ms where the shared predicate allows 1 us or 2 s."""
+    """11: pull allowed 1 ms where the shared predicate allows 1 us or 2 s."""
 
     def test_whole_second_record_inside_two_seconds_is_not_hashed(
         self, tmp_path: Path, tracked: Callable[[int], Path], counters: Callable[[str], int]
@@ -150,7 +147,7 @@ class TestPullFastPath:
 
 
 class TestMetadataMtimePredicate:
-    """#995-11: metadata freshness compared mtimes with an exact ``!=``."""
+    """11: metadata freshness compared mtimes with an exact ``!=``."""
 
     def test_whole_second_record_inside_two_seconds_is_unchanged(self) -> None:
         from portolan_cli.metadata.models import FileMetadataState
@@ -239,7 +236,7 @@ def mirror_writes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
 
 class TestItemsParquetMirror:
-    """#995-6 and #995-7: the mirror rebuilt on every run and hashed twice or more."""
+    """The items.parquet mirror is not rebuilt or hashed more than needed."""
 
     def test_mirror_is_hashed_once_per_run(
         self, catalog: Path, counters: Callable[[str], int]
@@ -256,13 +253,6 @@ class TestItemsParquetMirror:
     def test_unchanged_rerun_writes_no_mirror(
         self, catalog: Path, mirror_writes: list[Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The second run with unchanged items writes no ``items.parquet``.
-
-        The private ``stac_geoparquet.arrow._to_parquet`` module is made
-        unimportable, as a stac-geoparquet that moves it would do. Before the
-        fix, the footer fingerprint needed that module, so the second run
-        rebuilt the file.
-        """
         from portolan_cli.stac_parquet import generate_parquet_mirrors
 
         monkeypatch.setitem(sys.modules, "stac_geoparquet.arrow._to_parquet", None)
@@ -323,6 +313,7 @@ class TestItemsParquetMirror:
         doc["links"].append({"rel": "item", "href": "./i9/i9.json"})
         (coll / "collection.json").write_text(json.dumps(doc))
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        ids = pq.read_table(coll / "items.parquet", columns=["id"]).column("id").to_pylist()
+        column = pq.read_table(coll / "items.parquet", columns=["id"]).column("id")
+        ids = cast("list[str]", column.to_pylist())
         # The mirror holds its rows in Hilbert order, not in link order.
         assert sorted(ids) == ["i0", "i1", "i9"]

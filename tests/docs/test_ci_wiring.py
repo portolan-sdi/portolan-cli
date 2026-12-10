@@ -1,20 +1,12 @@
-"""Check that every CI gate can block a merge or fail a nightly run (#1035).
-
-A gate that cannot go red is not a gate. On ``ff0c61b`` the ``plugin-test``
-job ran on every pull request but ``CI Success`` did not wait for it, the
-nightly benchmark compared each run with itself, and nothing ran diff-cover.
-These tests read the workflow files and the pytest configuration and fail
-when a job drops out of the aggregate check or a nightly gate stops failing.
-
-The last tests run the cheap faults of ``scripts/gate_selftest.py`` on a copy
-of the tree, so a gate that stops catching its fault fails a pull request and
-not only the nightly run.
-"""
+"""Check that every CI gate can block a merge or fail a nightly run."""
 
 from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import itertools
+import json
+import os
 import re
 import sys
 import tomllib
@@ -50,7 +42,8 @@ def _run_text(job: dict[str, Any]) -> str:
 
 def _load_selftest() -> ModuleType:
     spec = importlib.util.spec_from_file_location("gate_selftest", SELFTEST_SCRIPT)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["gate_selftest"] = module
     spec.loader.exec_module(module)
@@ -72,11 +65,7 @@ def test_every_job_feeds_ci_success() -> None:
 
 
 def test_iceberg_tests_run_when_core_python_changes() -> None:
-    """#977 merged because a core change skipped the Iceberg tests.
-
-    The Iceberg unit tests run in the test job, which takes every Python
-    change. The e2e job is the Iceberg gate and takes them too.
-    """
+    """The test job runs the Iceberg unit tests, and a core Python change runs the e2e job."""
     jobs = _jobs("ci.yml")
 
     assert "iceberg-test" not in jobs
@@ -93,12 +82,7 @@ def test_iceberg_tests_run_when_core_python_changes() -> None:
 
 
 def test_pytest_rejects_unknown_markers(pytestconfig: pytest.Config) -> None:
-    """A misspelled marker must fail collection, not move the test out of its lane.
-
-    The ini key and not ``--strict-markers`` in addopts: pytest 9.0.3 ignores
-    the flag there (pytest-dev/pytest#14442). The unknown-marker fault below
-    proves the behavior. This test pins the key.
-    """
+    """pytest 9.0.3 ignores --strict-markers in addopts: https://github.com/pytest-dev/pytest/issues/14442"""
     config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert config["tool"]["pytest"]["ini_options"]["strict_markers"] is True
@@ -111,24 +95,44 @@ COVERAGE_PYTHON = "3.11"
 COVERAGE_CONDITION = f"matrix.os == '{COVERAGE_OS}' && matrix.python-version == '{COVERAGE_PYTHON}'"
 
 
-def _cells(job: dict[str, Any]) -> list[dict[str, str]]:
-    """Return the matrix cells of ``job`` as ``os`` and ``python-version`` pairs."""
-    matrix = job["strategy"]["matrix"]
-    if "include" in matrix:
-        return [{"os": c["os"], "python-version": c["python-version"]} for c in matrix["include"]]
+EVENT_CHOICE = re.compile(
+    r"\$\{\{ fromJSON\(github\.event_name == 'pull_request' && '(?P<pr>[^']+)' \|\| '(?P<other>[^']+)'\) \}\}"
+)
+
+
+def _resolve(value: Any, event: str) -> Any:
+    """Evaluate the one matrix expression this repo uses: a list chosen by event."""
+    if not isinstance(value, str):
+        return value
+    match = EVENT_CHOICE.fullmatch(value)
+    assert match, value
+    return json.loads(match["pr" if event == "pull_request" else "other"])
+
+
+def _cells(job: dict[str, Any], event: str = "pull_request") -> list[dict[str, str]]:
+    """Return the matrix cells of ``job`` for ``event``, expanded as GitHub expands them."""
+    matrix = {key: _resolve(value, event) for key, value in job["strategy"]["matrix"].items()}
+    include = matrix.pop("include", [])
+    assert "exclude" not in matrix
+    keys = list(matrix)
+    cells = [dict(zip(keys, combo, strict=True)) for combo in itertools.product(*matrix.values())]
+    if not keys:
+        cells = []
+    original = list(cells)
+    for extra in include:
+        # GitHub adds an include entry to each original cell it does not overwrite, else appends it.
+        fits = [c for c in original if all(c[k] == v for k, v in extra.items() if k in keys)]
+        for cell in fits:
+            cell.update(extra)
+        if not fits:
+            cells.append(dict(extra))
     return [
-        {"os": os_name, "python-version": python}
-        for os_name in matrix["os"]
-        for python in matrix["python-version"]
+        {"os": c.get("os", "ubuntu-latest"), "python-version": c["python-version"]} for c in cells
     ]
 
 
 def coverage_artifacts(job: dict[str, Any]) -> list[str]:
-    """Return the coverage artifact names that ``job`` uploads.
-
-    The upload step runs on the ubuntu 3.11 cell only. The list holds the
-    name of that cell, and holds no name when the condition matches no cell.
-    """
+    """Return the coverage artifact names that ``job`` uploads, from the ubuntu 3.11 cell only."""
     uploads = [
         step
         for step in job["steps"]
@@ -156,20 +160,12 @@ def _pytest_step(job: dict[str, Any], prefix: str) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("job", "prefix", "flag"),
     [
-        ("test", "Run tests", "--cov=portolan_cli --cov-report=xml"),
+        ("test", "Run tests", "--cov=portolan_cli --cov=portolan_core --cov-report=xml"),
         ("iceberg-e2e", "Run E2E tests", "--cov=portolan_cli --cov-report=xml"),
     ],
 )
 def test_only_the_linux_cell_measures_coverage(job: str, prefix: str, flag: str) -> None:
-    """The ``coverage`` array is empty except on the ubuntu 3.11 cell, and pytest reads it.
-
-    The step opens with an empty array. Only the block under the ubuntu 3.11
-    condition fills it. The pytest call ends with the array and holds no
-    ``--cov`` flag of its own. A filled first line puts coverage on every
-    cell. A pytest call without the array puts coverage on no cell. An
-    earlier design used a ``cov_args`` variable and lost coverage on some
-    cells, so the pin checks the condition and not a variable name.
-    """
+    """Only the ubuntu 3.11 condition fills the ``coverage`` array, and pytest reads the array."""
     step = _pytest_step(_jobs("ci.yml")[job], prefix)
     run = str(step["run"])
     lines = [line.strip() for line in run.splitlines() if line.strip()]
@@ -179,7 +175,8 @@ def test_only_the_linux_cell_measures_coverage(job: str, prefix: str, flag: str)
         "coverage=()",
         f'if [ "$MATRIX_OS" = "{COVERAGE_OS}" ] && [ "$MATRIX_PYTHON" = "{COVERAGE_PYTHON}" ]; then',
     ]
-    assert lines[2].startswith("coverage=(") and lines[2].endswith(")")
+    assert lines[2].startswith("coverage=(")
+    assert lines[2].endswith(")")
     assert flag in lines[2]
     assert lines[3] == "fi"
     assert [line for line in lines if "coverage=" in line] == lines[0:1] + lines[2:3]
@@ -224,23 +221,13 @@ def test_diff_cover_reads_the_two_linux_reports() -> None:
 
 
 def test_coverage_reports_name_files_relative_to_the_checkout() -> None:
-    """The report names each file relative to the checkout.
-
-    The diff-cover job reads the report from the artifact store and joins
-    each file name with the checkout of its own runner. A relative name
-    matches that checkout. An absolute source path does not.
-    """
     config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert config["tool"]["coverage"]["run"]["relative_files"] is True
 
 
 def test_diff_cover_gates_the_changed_lines() -> None:
-    """diff-cover measures the diff of the pull request against its own base branch.
-
-    A stacked pull request into an integration or release branch is measured
-    on its own lines, not on every line its base branch adds to main.
-    """
+    """A stacked pull request is measured on its own lines, not on the lines its base adds."""
     jobs = _jobs("ci.yml")
     job = jobs["diff-cover"]
     run = _run_text(job)
@@ -264,29 +251,36 @@ def test_diff_cover_gates_the_changed_lines() -> None:
 
 
 def test_only_the_live_network_step_continues_on_error() -> None:
-    """A soft-fail step gates nothing. Live third-party servers are the one exception."""
-    jobs = _jobs("nightly.yml")
+    soft: list[tuple[str, str, str | None]] = []
+    soft_jobs: list[tuple[str, str]] = []
+    for workflow in sorted(WORKFLOWS.glob("*.yml")):
+        for name, job in _jobs(workflow.name).items():
+            if job.get("continue-on-error"):
+                soft_jobs.append((workflow.name, name))
+            soft.extend(
+                (workflow.name, name, step.get("name"))
+                for step in job.get("steps", [])
+                if step.get("continue-on-error")
+            )
 
-    soft = [
-        (name, step.get("name"))
-        for name, job in jobs.items()
-        for step in job.get("steps", [])
-        if step.get("continue-on-error")
-    ]
-    soft_jobs = [name for name, job in jobs.items() if job.get("continue-on-error")]
-
-    assert soft == [("network-live", "Run network tests against live services")]
+    assert soft == [("nightly.yml", "network-live", "Run network tests against live services")]
     assert soft_jobs == []
-    assert "dependency-check" not in jobs
+    assert "dependency-check" not in _jobs("nightly.yml")
+
+
+def test_security_audit_fails_when_pip_audit_cannot_run() -> None:
+    """The capture keeps stderr out of the JSON: a clean run writes to stderr."""
+    (step,) = [s for s in _jobs("security-audit.yml")["audit"]["steps"] if s.get("id") == "audit"]
+    capture = step["run"].split("AUDIT_OUTPUT=$(uv run pip-audit", 1)[1].split(")", 1)[0]
+    error_branch = step["run"].split("::error::pip-audit failed", 1)[1]
+
+    assert capture.rstrip().endswith("--format json")
+    assert "exit 1" in error_branch
 
 
 @pytest.mark.parametrize("workflow", ["ci.yml", "nightly.yml"])
 def test_every_step_that_pipes_into_tee_sets_pipefail(workflow: str) -> None:
-    """A step with no ``shell:`` runs ``bash -e``, so ``cmd | tee`` returns tee's status.
-
-    The nightly live-network step piped pytest into tee without pipefail. Its
-    outcome was success on every run, so the tracking issue never opened.
-    """
+    """A step with no ``shell:`` runs ``bash -e``, so ``cmd | tee`` returns the status of tee."""
     unsafe = [
         (name, step.get("name"))
         for name, job in _jobs(workflow).items()
@@ -310,11 +304,7 @@ def test_nightly_runs_every_property_test_unseeded() -> None:
 
 
 def test_the_property_selector_picks_decorated_tests_only() -> None:
-    """A file that names the decorator in a docstring is not a property test.
-
-    The first nightly run on this branch selected this module, because its
-    text holds the selector, and ran the whole module under the nightly profile.
-    """
+    """A file that names the decorator in a docstring is not a property test."""
     decorated = re.compile(r"^\s*@given\(", re.MULTILINE)
     selected = {
         path.relative_to(REPO_ROOT).as_posix()
@@ -327,15 +317,11 @@ def test_the_property_selector_picks_decorated_tests_only() -> None:
 
 
 def test_no_hypothesis_profile_keeps_a_deadline() -> None:
-    """A deadline measures machine load under xdist, not a property.
-
-    Five property tests failed in one of four full runs on a loaded machine
-    with DeadlineExceeded, and passed alone.
-    """
+    """A deadline measures machine load under xdist, not a property."""
     from hypothesis import settings
     from hypothesis.errors import InvalidArgument
 
-    import tests.conftest  # noqa: F401  (registers the profiles)
+    import tests.conftest  # noqa: F401 - registers the profiles
 
     default = settings.default
     assert default is not None
@@ -356,7 +342,6 @@ def test_nightly_runs_the_gate_selftest() -> None:
 
 
 def test_scenario_regressions_fail_the_nightly_run() -> None:
-    """The nightly job compares wall time and peak RSS with the committed baseline (#992)."""
     jobs = _jobs("nightly.yml")
     run = _run_text(jobs["scenarios"])
 
@@ -423,7 +408,7 @@ def test_the_counter_gates_run_once_per_pull_request() -> None:
 
 
 def test_codspeed_measures_the_benchmarks() -> None:
-    """CodSpeed replaces the wall-time compare of pytest-benchmark (#992)."""
+    """CodSpeed replaces the wall-time compare of pytest-benchmark."""
     job = _jobs("ci.yml")["codspeed"]
     (step,) = [s for s in job["steps"] if str(s.get("uses", "")).startswith("CodSpeedHQ/action@")]
 
@@ -437,12 +422,166 @@ def test_codspeed_measures_the_benchmarks() -> None:
     assert not [s for s in job["steps"] if s.get("continue-on-error")]
 
 
-# ---------------------------------------------------------------------------
+BUILD_PACKAGE = re.compile(r"uv build --package (\S+) --out-dir (\S+)")
+
+
+def test_release_publishes_portolan_core_before_portolan_cli() -> None:
+    """portolan-cli pins portolan-core exactly, so PyPI must hold portolan-core first."""
+    steps = _jobs("release.yml")["release"]["steps"]
+    out_dirs = {
+        package: out_dir
+        for step in steps
+        for package, out_dir in BUILD_PACKAGE.findall(str(step.get("run", "")))
+    }
+    published = [
+        step.get("with", {}).get("packages-dir", "dist/")
+        for step in steps
+        if str(step.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
+    ]
+
+    assert {"portolan-core", "portolan-cli"} <= out_dirs.keys()
+    assert out_dirs["portolan-core"] in published
+    assert out_dirs["portolan-cli"] in published
+    assert published.index(out_dirs["portolan-core"]) < published.index(out_dirs["portolan-cli"])
+
+
+def test_release_checks_the_versions_before_the_tag() -> None:
+    """A version mismatch must stop the release before it pushes a tag or publishes."""
+    steps = _jobs("release.yml")["release"]["steps"]
+    runs = [str(step.get("run", "")) for step in steps]
+    guard = next(
+        i for i, run in enumerate(runs) if "test_core_package.py::test_the_versions_agree" in run
+    )
+    tag = next(i for i, run in enumerate(runs) if 'git tag -a "$TAG"' in run)
+
+    assert guard < tag
+    assert "if" not in steps[guard]
+
+
+def test_ci_runs_the_wheel_smoke() -> None:
+    job = _jobs("ci.yml")["package"]
+
+    assert "python scripts/wheel_smoke.py" in _run_text(job)
+    assert job["steps"][0]["with"]["persist-credentials"] is False
+
+
+def test_one_package_job_audits_builds_and_smokes() -> None:
+    """The audit, the build, and the wheel smoke share one runner and one setup."""
+    jobs = _jobs("ci.yml")
+    run = _run_text(jobs["package"])
+
+    assert {"security", "build", "wheel-smoke"} & set(jobs) == set()
+    assert "uv run pip-audit" in run
+    assert "--require-hashes" in run
+    assert "python scripts/pip_audit_ignores.py" in run
+
+
+def _builds(job: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        pair for step in job["steps"] for pair in BUILD_PACKAGE.findall(str(step.get("run", "")))
+    ]
+
+
+def test_release_builds_into_the_ignored_dist_folder() -> None:
+    """A dist-core/ folder at the root goes into the portolan-cli sdist; .gitignore excludes dist/."""
+    out_dirs = [out_dir for _, out_dir in _builds(_jobs("release.yml")["release"])]
+    gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+    assert "dist/" in gitignore
+    assert out_dirs == ["dist/core", "dist/cli"]
+
+
+def test_the_build_job_builds_as_the_release_does() -> None:
+    """The build job checks the sdists of the same commands that the release runs."""
+    build = _jobs("ci.yml")["package"]
+
+    assert _builds(build) == _builds(_jobs("release.yml")["release"])
+    assert "dist/*/*.tar.gz" in _run_text(build)
+
+
+def _step_index(steps: list[dict[str, Any]], text: str) -> int:
+    (index,) = [i for i, step in enumerate(steps) if text in str(step.get("run", ""))]
+    return index
+
+
+def test_a_recovery_run_builds_the_tagged_commit() -> None:
+    """main can move on after a partial release, so the build checks out the tag first."""
+    steps = _jobs("release.yml")["release"]["steps"]
+    tag = _step_index(steps, 'git tag -a "$TAG"')
+    checkout = _step_index(steps, 'git checkout --quiet "$TAG"')
+    build = _step_index(steps, "uv build --package portolan-core")
+
+    assert tag < checkout < build
+    assert steps[checkout]["if"] == steps[build]["if"]
+
+
+def test_the_release_compares_the_build_with_pypi_before_it_publishes() -> None:
+    """skip-existing keeps a file that PyPI holds, so a different local build must fail first."""
+    steps = _jobs("release.yml")["release"]["steps"]
+    build = _step_index(steps, "uv build --package portolan-core")
+    compare = _step_index(steps, 'check_pypi_digests.py" portolan-core')
+    first_publish = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
+    )
+    run = str(steps[compare]["run"])
+
+    assert build < compare < first_publish
+    assert 'portolan-core "$VERSION" dist/core' in run
+    assert 'portolan-cli "$VERSION" dist/cli' in run
+
+
+def _load_digests() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "check_pypi_digests", REPO_ROOT / "scripts" / "check_pypi_digests.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("published", "expected"),
+    [
+        ({}, []),  # nothing of the release is on PyPI yet
+        ({"a.whl": "1", "a.tar.gz": "2"}, []),
+        ({"a.whl": "1"}, []),  # the sdist is not on PyPI yet
+        ({"a.whl": "1", "a.tar.gz": "9"}, ["a.tar.gz"]),
+        ({"a.whl": "9", "a.tar.gz": "9", "b.whl": "3"}, ["a.tar.gz", "a.whl"]),
+    ],
+)
+def test_the_digest_check_names_each_file_with_other_bytes(
+    published: dict[str, str], expected: list[str]
+) -> None:
+    local = {"a.whl": "1", "a.tar.gz": "2"}
+
+    assert _load_digests().mismatches(local, published) == expected
+
+
 # Cheap gate faults, run on every pull request
-# ---------------------------------------------------------------------------
 
 selftest = _load_selftest()
 CHEAP_FAULTS = ("library-print", "dead-function", "ci-success-wiring", "unknown-marker")
+
+
+def test_the_gate_env_puts_both_copied_packages_first(tmp_path: Path) -> None:
+    """Without the core folder a gate imports portolan_core from the editable install."""
+    path = selftest.gate_env(tmp_path)["PYTHONPATH"].split(os.pathsep)
+
+    assert path == [str(tmp_path), str(tmp_path / "packages" / "portolan-core" / "src")]
+
+
+def test_the_duplicate_gate_runs_the_prek_jscpd_command() -> None:
+    """The self-test proves the hook that CI runs, so both read portolan-core."""
+    prek = (REPO_ROOT / "prek.toml").read_text(encoding="utf-8")
+    (entry,) = re.findall(r'entry = "(uvx jscpd@[^"]+)"', prek)
+    (gate,) = selftest.FAULTS_BY_NAME["duplicate-block"].gates
+
+    assert gate.command == tuple(entry.split())
+    assert selftest.DUPLICATE_MODULE.startswith("packages/portolan-core/src/")
 
 
 def test_the_ci_success_check_fails_without_plugin_test() -> None:
@@ -462,3 +601,198 @@ def test_the_gate_catches_its_fault(name: str, tmp_path: Path) -> None:
     result = selftest.run_fault(fault, REPO_ROOT, tmp_path)
 
     assert (result.status, result.detail) == ("CAUGHT", "")
+
+
+def _cell_set(job: str, event: str) -> set[tuple[str, str]]:
+    return {(c["os"], c["python-version"]) for c in _cells(_jobs("ci.yml")[job], event)}
+
+
+@pytest.mark.parametrize(
+    ("job", "pull_request", "push"),
+    [
+        (
+            "test",
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13"), ("windows-latest", "3.13")},
+            {
+                ("ubuntu-latest", "3.11"),
+                ("ubuntu-latest", "3.13"),
+                ("windows-latest", "3.13"),
+                ("macos-latest", "3.13"),
+            },
+        ),
+        (
+            "iceberg-e2e",
+            {("ubuntu-latest", "3.11")},
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13")},
+        ),
+        (
+            "plugin-test",
+            {("ubuntu-latest", "3.11")},
+            {("ubuntu-latest", "3.11"), ("windows-latest", "3.13")},
+        ),
+    ],
+)
+def test_the_matrix_cells_per_event(
+    job: str, pull_request: set[tuple[str, str]], push: set[tuple[str, str]]
+) -> None:
+    """Pull requests run the small set. Push to main and dispatch add the rest."""
+    assert _cell_set(job, "pull_request") == pull_request
+    assert _cell_set(job, "push") == push
+    assert _cell_set(job, "workflow_dispatch") == push
+    assert len(_cells(_jobs("ci.yml")[job], "push")) == len(push)
+
+
+MATRIX_JOBS = ["test", "iceberg-e2e", "plugin-test"]
+
+
+@pytest.mark.parametrize("job", MATRIX_JOBS)
+def test_each_matrix_cell_runs_its_own_python(job: str) -> None:
+    """``.python-version`` pins one version, so each cell must override it and prove it."""
+    spec = _jobs("ci.yml")[job]
+    steps = spec["steps"]
+    names = [str(step.get("name", "")) for step in steps]
+    check = names.index("Check the interpreter matches the cell")
+    run = str(steps[check]["run"])
+
+    assert spec["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
+    assert check > names.index("Install dependencies")
+    assert steps[check]["env"] == {"EXPECTED": "${{ matrix.python-version }}"}
+    assert run.startswith("uv run --no-sync python -c ")
+    assert 'os.environ["EXPECTED"]' in run
+    assert "sys.version_info[:2]" in run
+
+
+def test_the_interpreter_check_fails_on_another_version(tmp_path: Path) -> None:
+    """The check exits non-zero when the venv holds another minor version."""
+    import shlex
+    import subprocess
+
+    step = next(
+        s
+        for s in _jobs("ci.yml")["test"]["steps"]
+        if s.get("name") == "Check the interpreter matches the cell"
+    )
+    code = shlex.split(str(step["run"]))[-1]
+    here = f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+    def run(expected: str) -> int:
+        env = {**os.environ, "EXPECTED": expected}
+        return subprocess.run([sys.executable, "-c", code], env=env, check=False).returncode
+
+    assert run(here) == 0
+    assert run("2.7") != 0
+
+
+HEAVY_JOBS = ["test", "iceberg-e2e", "codspeed", "perf-gates", "plugin-test"]
+
+
+@pytest.mark.parametrize("job", HEAVY_JOBS)
+def test_heavy_jobs_wait_for_the_quality_gate(job: str) -> None:
+    """A lint-red push does not fan out the test matrix."""
+    needs = _jobs("ci.yml")[job]["needs"]
+
+    assert "quality" in ([needs] if isinstance(needs, str) else needs)
+
+
+def _ci_success_status(results: str, tmp_path: Path) -> int:
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed")
+    (step,) = _jobs("ci.yml")["ci-success"]["steps"]
+    script = tmp_path / "gate.sh"
+    script.write_text(str(step["run"]), encoding="utf-8", newline="\n")
+    env = {**os.environ, "RESULTS": results}
+    return subprocess.run([bash, "-e", str(script)], env=env, check=False).returncode
+
+
+@pytest.mark.parametrize(
+    ("results", "passes"),
+    [
+        ("success,success,skipped", True),
+        ("skipped", True),
+        ("success,abandoned,success", False),
+        ("success,failure", False),
+        ("cancelled,success", False),
+    ],
+)
+def test_ci_success_passes_only_success_and_skipped(
+    results: str, passes: bool, tmp_path: Path
+) -> None:
+    """A cell that lost its runner reports ``abandoned``, which must fail the gate."""
+    assert (_ci_success_status(results, tmp_path) == 0) is passes
+
+
+def test_main_runs_are_never_cancelled() -> None:
+    """A pull request cancels its superseded run. Each push to main keeps its verdict."""
+    data = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+
+    assert data["concurrency"] == {
+        "group": "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+
+
+def test_a_hung_test_fails_after_five_minutes() -> None:
+    """The thread method dumps every stack and ends the worker, so xdist reports the test."""
+    config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    options = config["tool"]["pytest"]["ini_options"]
+
+    assert options["timeout"] == 300
+    assert options["timeout_method"] == "thread"
+    assert _jobs("ci.yml")["test"]["timeout-minutes"] == 30
+
+
+# The nightly jobs bound to the commit, and the freshness output that gates each one.
+COMMIT_BOUND = {
+    "scenarios": "scenarios",
+    "slow-tests": "slow",
+    "gate-selftest": "gate",
+    "iceberg-e2e-full": "e2e",
+}
+
+
+@pytest.mark.parametrize(("job", "output"), sorted(COMMIT_BOUND.items()))
+def test_a_scheduled_nightly_skips_a_job_that_passed_on_the_commit(job: str, output: str) -> None:
+    jobs = _jobs("nightly.yml")
+    freshness = jobs["freshness"]
+    run = _run_text(freshness)
+
+    assert jobs[job]["needs"] == "freshness"
+    assert jobs[job]["if"].endswith(f"needs.freshness.outputs.{output} != 'false' }}}}")
+    assert jobs[job]["if"].startswith("${{ !cancelled()")
+    assert freshness["outputs"][output] == f"${{{{ steps.check.outputs.{output} }}}}"
+    assert f'"{output}={jobs[job]["name"]}"' in run
+
+
+def test_freshness_skips_only_on_schedule() -> None:
+    freshness = _jobs("nightly.yml")["freshness"]
+    run = _run_text(freshness)
+
+    assert freshness["permissions"] == {"actions": "read"}
+    assert 'if [ "$EVENT" = "schedule" ]; then' in run
+    assert "status=completed" in run
+    assert 'select(.conclusion == "success")' in run
+
+
+def test_the_slow_tests_run_in_parallel() -> None:
+    run = _run_text(_jobs("nightly.yml")["slow-tests"])
+
+    assert "-n logical --dist loadscope" in run
+
+
+def test_a_failed_nightly_opens_a_tracking_issue() -> None:
+    """A scheduled failure emails only the last editor, so an issue carries it."""
+    jobs = _jobs("nightly.yml")
+    job = jobs["report"]
+    (step,) = [
+        s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/github-script@")
+    ]
+
+    assert set(job["needs"]) == set(jobs) - {"report"}
+    assert job["if"] == "${{ always() && github.event_name == 'schedule' }}"
+    assert job["permissions"] == {"issues": "write"}
+    assert step["env"]["RESULTS"] == "${{ toJSON(needs) }}"
+    assert "nightly-failure" in step["with"]["script"]

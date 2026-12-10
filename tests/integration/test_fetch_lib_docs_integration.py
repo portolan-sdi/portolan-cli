@@ -136,7 +136,7 @@ class TestHookEndToEnd:
         import sys
         from io import StringIO
 
-        import scripts.fetch_lib_docs as fetch_lib_docs
+        from scripts import fetch_lib_docs
 
         session_id = "test-e2e-main"
         cache_path = Path(tempfile.gettempdir()) / f"claude-libdocs-fetched-{session_id}"
@@ -177,7 +177,7 @@ class TestHookEndToEnd:
         import sys
         from io import StringIO
 
-        import scripts.fetch_lib_docs as fetch_lib_docs
+        from scripts import fetch_lib_docs
 
         # Use monkeypatch for exception-safe stdin/stdout replacement
         captured_output = StringIO()
@@ -195,11 +195,7 @@ class TestHookEndToEnd:
 
 @pytest.mark.network
 class TestRealGitingestFetch:
-    """Tests that actually fetch from GitHub.
-
-    These are marked with @pytest.mark.network and skipped locally.
-    Run with: pytest -m network
-    """
+    """Tests that actually fetch from GitHub."""
 
     def test_fetch_docs_real_geoparquet_io(self) -> None:
         """Actually fetch geoparquet-io docs from GitHub."""

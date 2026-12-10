@@ -1,12 +1,4 @@
-"""Tests for intermediate catalog.json / README.md upload on push (Issue #547, #552).
-
-A nested collection like
-``tst/latest/adm0`` has a ``catalog.json`` at each intermediate level
-(``tst/`` and ``tst/latest/``) created by ``create_intermediate_catalogs``
-during ``add``. These files were never uploaded by ``push`` -- neither the
-single-collection path nor the catalog-wide path -- breaking STAC navigation for
-any client walking ``child`` links remotely. These tests pin the fix.
-"""
+"""Tests for intermediate catalog.json / README.md upload on push."""
 
 from __future__ import annotations
 
@@ -29,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from portolan_cli.sync.report import Report
+
 pytestmark = pytest.mark.unit
 
 
@@ -50,7 +44,8 @@ def _write_catalog_json(path: Path, catalog_id: str) -> None:
                 "description": f"Catalog: {catalog_id}",
                 "links": [],
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -87,17 +82,7 @@ def _link(catalog_json: Path, *hrefs: str) -> None:
 
 @pytest.fixture
 def nested_catalog(tmp_path: Path) -> Path:
-    """Two sibling leaf collections under a two-level nesting (structure from #552).
-
-    Layout::
-
-        catalog.json                    (root)
-        tst/catalog.json                (intermediate, level 1)
-        tst/README.md                   (intermediate authored readme)
-        tst/latest/catalog.json         (intermediate, level 2)
-        tst/latest/adm0/{collection,versions}.json
-        tst/latest/adm1/{collection,versions}.json
-    """
+    """Two sibling leaf collections under a two-level nesting (structure)."""
     _setup_valid_catalog(tmp_path)
     _write_catalog_json(tmp_path / "catalog.json", "root")
     _write_catalog_json(tmp_path / "tst" / "catalog.json", "tst")
@@ -118,9 +103,8 @@ class TestDiscoverIntermediateCatalogFiles:
         )
         rel = [f.relative_to(nested_catalog).as_posix() for f in files]
 
-        # tst/ and tst/latest/ each appear once despite two sibling collections;
-        # the authored tst/README.md is included, and root catalog.json is NOT.
-        # Sorted by ancestor dir; within a dir, catalog.json precedes README.md.
+        # tst/ and tst/latest/ each appear once despite two sibling collections; the authored
+        # tst/README.md is included, and root catalog.json is NOT.
         assert rel == [
             "tst/catalog.json",
             "tst/README.md",
@@ -144,13 +128,13 @@ def put_order(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 
 
 class TestCatalogWidePushIntermediateCatalogs:
-    """push_all_collections must upload intermediate catalog.json (Issue #547, #552)."""
+    """push_all_collections must upload intermediate catalog.json."""
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_uploads_intermediate_catalogs(
         self, mock_push: MagicMock, put_order: list[str], nested_catalog: Path
     ) -> None:
-        # The scaffolded AGENTS.md beside an intermediate catalog (#905, #935).
+        # The scaffolded AGENTS.md beside an intermediate catalog.
         (nested_catalog / "tst" / "AGENTS.md").write_text("# tst agents\n")
         mock_push.return_value = PushResult(
             success=True, files_uploaded=1, versions_pushed=1, conflicts=[], errors=[]
@@ -204,7 +188,11 @@ class TestCatalogWideDryRun:
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_dry_run_lists_intermediate_catalogs(
-        self, mock_push: MagicMock, nested_catalog: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        mock_push: MagicMock,
+        print_report: Report,
+        nested_catalog: Path,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         mock_push.return_value = PushResult(
             success=True, files_uploaded=0, versions_pushed=0, conflicts=[], errors=[], dry_run=True
@@ -216,6 +204,7 @@ class TestCatalogWideDryRun:
             force=False,
             dry_run=True,
             profile=None,
+            report=print_report,
         )
 
         out = capsys.readouterr().out
@@ -237,13 +226,14 @@ class TestSingleCollectionIntermediateCatalogs:
         assert "tst/README.md" in readme_rel
 
     def test_dry_run_single_collection_lists_intermediates(
-        self, nested_catalog: Path, capsys: pytest.CaptureFixture[str]
+        self, print_report: Report, nested_catalog: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         push(
             catalog_root=nested_catalog,
             collection="tst/latest/adm0",
             destination="s3://bucket/catalog",
             dry_run=True,
+            report=print_report,
         )
         out = capsys.readouterr().out
         assert "tst/catalog.json" in out
@@ -251,11 +241,7 @@ class TestSingleCollectionIntermediateCatalogs:
 
 
 class TestIntermediateSidecarFiles:
-    """Every file that an intermediate catalog names reaches the remote (#905, #935).
-
-    The fixed name list held only catalog.json and README.md. The scaffolded
-    AGENTS.md, which the catalog's rel="agents" link names, was never uploaded.
-    """
+    """Every file that an intermediate catalog names reaches the remote."""
 
     def test_discovers_agents_md_beside_intermediate_catalog(self, nested_catalog: Path) -> None:
         (nested_catalog / "tst" / "AGENTS.md").write_text("# tst agents\n")
@@ -313,7 +299,7 @@ class TestIntermediateSidecarFiles:
     ) -> None:
         """The uploaded set covers the linked set, so no published link dangles."""
         from portolan_cli.catalog import create_intermediate_catalogs
-        from portolan_cli.stac_links import iter_links
+        from portolan_core.stac_links import iter_links
 
         _setup_valid_catalog(tmp_path)
         _write_catalog_json(tmp_path / "catalog.json", "root")
@@ -376,18 +362,13 @@ def _push_unchanged_collection(
                 collection=collection,
                 destination="s3://bucket/catalog",
                 include_catalog=include_catalog,
-                json_mode=True,
             )
         )
     return result, uploaded_keys
 
 
 class TestMetadataOnlyPushIntermediateFiles:
-    """A push with no new version still syncs intermediate files (#816, #905).
-
-    An edited intermediate AGENTS.md bumps no version. A standalone push takes
-    the metadata-only path, which must upload it like a root or collection file.
-    """
+    """A push with no new version still syncs intermediate files."""
 
     def test_standalone_push_uploads_intermediate_agents_md(self, nested_catalog: Path) -> None:
         (nested_catalog / "tst" / "AGENTS.md").write_text("# edited agents\n")

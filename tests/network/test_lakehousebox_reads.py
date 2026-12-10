@@ -1,18 +1,6 @@
-"""Read the public proof catalog with no credential, as a reader of a published catalog does.
+"""Read the public proof catalog ``portolan_cli_tests`` with no credential, as a reader does.
 
-The maintainer built the catalog ``portolan_cli_tests`` with ``portolan init
---backend iceberg`` and ``portolan add`` (PR #1102), then made it public. It
-holds two tables in the namespace ``portolake``:
-
-- ``housing``: 501 rows of a CRS84 GeoParquet file, 25 null geometries,
-  versions 1.0.0 and 1.1.0, ``main`` rolled back to 1.0.0.
-- ``utm``: 20 rows of an EPSG:25830 GeoParquet file, version 1.0.0.
-
-The hosted catalog runs maintenance on its tables. These tests check that
-the version record, the typed geometry, and the published STAC fields stay
-readable after it. No test writes, so no secret is needed. A failure of the
-STAC test means the published ``collection.json`` names a metadata file that
-no longer answers. Run ``portolan version refresh`` and upload it again.
+``housing`` has 501 rows and two versions, rolled back to 1.0.0. ``utm`` has 20 EPSG:25830 rows.
 """
 
 from __future__ import annotations
@@ -162,7 +150,8 @@ def test_the_published_metadata_location_answers(
     document: dict[str, Any] = response.json()
     location = document["iceberg:metadata_location"]
 
-    row = reader.execute(f"SELECT count(*) FROM iceberg_scan('{location}')").fetchone()  # noqa: S608
+    row = reader.execute(f"SELECT count(*) FROM iceberg_scan('{location}')").fetchone()
 
     assert document["assets"]["iceberg"]["href"] == location
+    # A failure means maintenance moved the metadata. Run `portolan version refresh` and upload.
     assert row == (document["table:row_count"],)

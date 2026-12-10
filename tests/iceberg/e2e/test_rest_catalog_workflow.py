@@ -1,9 +1,6 @@
 """The version lifecycle against the REST catalog and the object store of the stack.
 
-Each test gets its own namespace on the compose stack through
-``iceberg_stack``, builds the backend from the environment the fixture
-set, and reads the result back the two ways a user has: the ``loadTable``
-document, and DuckDB's ``iceberg_scan`` over the metadata file.
+Each test reads the result through ``loadTable`` and through ``iceberg_scan`` of the metadata file.
 """
 
 from __future__ import annotations
@@ -48,7 +45,8 @@ def test_a_later_publish_replaces_the_rows_and_a_rollback_restores_them(
     iceberg_stack: IcebergStack, tmp_path: Path
 ) -> None:
     """Three publishes of 1, 2, and 3 rows under one key: each version holds its own rows."""
-    for rows in (1, 2, 3):
+    backend = publish_rows(tmp_path, "lifecycle", 1, message="1 rows")
+    for rows in (2, 3):
         backend = publish_rows(tmp_path, "lifecycle", rows, message=f"{rows} rows")
 
     versions = backend.list_versions("lifecycle")

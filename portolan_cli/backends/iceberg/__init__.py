@@ -1,13 +1,6 @@
-"""Iceberg backend: version history as Iceberg table snapshots.
+"""Iceberg backend: DuckDB writes one format version 3 table per collection through a REST catalog.
 
-DuckDB writes one format version 3 table per collection through an Iceberg
-REST catalog. ``rest`` calls the catalog for the version record, rollback, and
-snapshot expiry. It integrates with portolan-cli as a built-in plugin (#947).
-
-``hooks`` registers the backend and ``cli`` holds ``version rollback``,
-``version prune``, and ``version refresh``. Neither imports DuckDB or httpx,
-so the package root imports nothing heavy. ``IcebergBackend`` loads on first
-access.
+``hooks`` and ``cli`` import neither DuckDB nor httpx. ``IcebergBackend`` loads on first access.
 """
 
 from __future__ import annotations
@@ -20,7 +13,7 @@ if TYPE_CHECKING:
 
 __version__ = "0.1.0"
 
-__all__ = ["__version__", "IcebergBackend"]
+__all__ = ["IcebergBackend", "__version__"]
 
 
 def __getattr__(name: str) -> Any:

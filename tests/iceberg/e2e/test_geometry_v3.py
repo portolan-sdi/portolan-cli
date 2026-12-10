@@ -1,9 +1,6 @@
 """The table is format version 3 and its geometry column carries the CRS of the file.
 
-P4 of the Iceberg specification asks for a typed geometry column. The
-backend copies the type DuckDB reports for the GeoParquet file, so a
-projected file lands as ``geometry(EPSG:25830)`` and a CRS84 file as
-``geometry(OGC:CRS84)``, in the unquoted form of the Iceberg specification.
+A projected file lands as ``geometry(EPSG:25830)``, and a CRS84 file as ``geometry(OGC:CRS84)``.
 """
 
 from __future__ import annotations
@@ -72,9 +69,8 @@ def test_a_crs84_file_with_null_geometries_keeps_every_row(
         "housing",
     )
 
-    # OGC:CRS84 is the default CRS of the Iceberg geometry type, and a catalog
-    # may store it implicit or explicit. Both forms mean the same CRS. A hosted
-    # catalog stored it as geometry(ogc:crs84) on 2026-11-06, so the case is ignored.
+    # OGC:CRS84 is the default CRS of the Iceberg geometry type, so a catalog can omit it.
+    # A hosted catalog can also write it in lower case, so the comparison ignores the case.
     assert _geometry_type(iceberg_stack, "housing").lower() in ("geometry", "geometry(ogc:crs84)")
     assert iceberg_stack.row_count("housing") == 501
     assert iceberg_stack.rows("housing", "SELECT count(*) FROM t WHERE geometry IS NULL") == [(25,)]
@@ -83,12 +79,7 @@ def test_a_crs84_file_with_null_geometries_keeps_every_row(
 def test_a_bbox_filter_over_two_disjoint_files_answers_the_rows_of_one(
     iceberg_stack: IcebergStack, tmp_path: Path
 ) -> None:
-    """Two files with disjoint extents in one publish: a bbox filter returns one file's rows.
-
-    DuckDB writes the rows of one publish into one data file, so the manifest
-    bounds that let a reader skip a file show up across publishes, not within
-    one. The read-side probe of 2026-10-29 saw one of two files read.
-    """
+    """Two files with disjoint extents in one publish: a bbox filter returns one file's rows."""
     (tmp_path / "two").mkdir()
     near = write_geo_parquet(tmp_path / "two" / "near.parquet", rows=10, origin=(0, 0))
     far = write_geo_parquet(tmp_path / "two" / "far.parquet", rows=10, origin=(100, 100))
@@ -138,4 +129,5 @@ def test_partition_keys_make_a_partitioned_table(
         ("b", 4),
     ]
     data_files = [k for k in iceberg_stack.objects("parts", "data/") if k.endswith(".parquet")]
-    assert any("/region=a/" in k for k in data_files) and any("/region=b/" in k for k in data_files)
+    assert any("/region=a/" in k for k in data_files)
+    assert any("/region=b/" in k for k in data_files)

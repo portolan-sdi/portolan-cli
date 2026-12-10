@@ -1,10 +1,4 @@
-"""The `check --json` payload: rashid findings enriched with remediation.
-
-The payload is the agent contract. A finding passes through rashid's
-``to_dict()`` verbatim — same rule_id, same fix_hint, same expected/actual — and
-gains three CLI-owned keys telling the agent whether to wait for `--fix` or act
-itself.
-"""
+"""The `check --json` payload: rashid findings enriched with remediation."""
 
 from __future__ import annotations
 
@@ -12,7 +6,8 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from rashid.model import Finding, Report, Severity
+from rashid_core import Finding
+from rashid_core.api import Report, Severity
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
 from portolan_cli.validation.remediation import Bucket
@@ -75,7 +70,7 @@ class TestEnvelope:
         assert payload["validator"] == {"name": "rashid", "version": version("rashid")}
 
     def test_spec_version_is_reported(self) -> None:
-        from portolan_cli.constants import PORTOLAN_SPEC_VERSION
+        from portolan_core.constants import PORTOLAN_SPEC_VERSION
 
         assert build_check_payload(_outcome([]), mode="all")["spec_version"] == (
             PORTOLAN_SPEC_VERSION
@@ -139,6 +134,17 @@ class TestFindingEnrichment:
         assert emitted["remediation"] == Bucket.AUTO.value
         assert emitted["auto_fixable"] is True
         assert emitted["requirement"].startswith("Declare the versioned Portolan schema URI")
+
+    def test_an_info_finding_of_an_auto_rule_is_not_auto_fixable(self) -> None:
+        """An INFO is a note, so an agent running ``--fix`` until ``auto`` is zero stops."""
+        payload = build_check_payload(
+            _outcome([_finding("PTL-DAT-006", Severity.INFO)]), mode="all"
+        )
+        emitted = payload["findings"][0]
+        assert emitted["remediation"] == Bucket.INSTRUCT.value
+        assert emitted["auto_fixable"] is False
+        assert emitted["requirement"]
+        assert payload["counts_by_remediation"][Bucket.AUTO.value] == 0
 
     def test_instruct_rule_is_not_auto_fixable(self) -> None:
         emitted = build_check_payload(_outcome([_finding("PTL-LIC-001")]), mode="all")["findings"][
@@ -294,6 +300,14 @@ class TestFixPayloadAccounting:
         )
         assert payload["auto_count"] == 1
 
+    def test_an_info_finding_is_neither_counted_nor_a_survivor(self) -> None:
+        info = _finding("PTL-DAT-006", Severity.INFO)
+        payload = _fix_payload(pre_findings=[info])
+        annotate_survivors(payload, _outcome([info]), pre_findings=[info])
+        assert payload["auto_count"] == 0
+        assert payload["survivors"] == []
+        assert payload["fixed_count"] == 0
+
     def test_legacy_and_dry_run_keys_survive(self) -> None:
         payload = _fix_payload(dry_run=True)
         assert payload["metadata_fix"] == {}
@@ -344,14 +358,7 @@ class TestSurvivorIndexing:
 
 
 class TestFixedCountCountsOnlyRepairedFindings:
-    """``fixed_count`` measures pre-fix defects resolved, not post-fix noise.
-
-    A repair pass can expose a defect that was not reportable before it ran —
-    the links fixer writes a child link, and the title rule then fires on it.
-    Counting every post-fix AUTO finding as a survivor made those newly exposed
-    defects cancel out repairs that really happened, so a pass that fixed
-    something reported ``Fixed automatically (0)``.
-    """
+    """``fixed_count`` measures pre-fix defects resolved, not post-fix noise."""
 
     def test_a_newly_exposed_finding_does_not_cancel_a_repair(self) -> None:
         pre = [_finding("PTL-BBX-001")]

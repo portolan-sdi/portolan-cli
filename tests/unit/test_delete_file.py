@@ -1,8 +1,4 @@
-"""``delete_file`` removes one object through the same store setup as ``upload_file``.
-
-The Iceberg backend's prune calls it for data files that no kept snapshot
-names. obstore is allowed in ``sync.upload`` only, so the helper lives there.
-"""
+"""``delete_file`` removes one object through the store setup of ``upload_file``."""
 
 from __future__ import annotations
 
@@ -10,7 +6,7 @@ from typing import Any
 
 import pytest
 
-import portolan_cli.sync.upload as upload
+from portolan_cli.sync import upload
 
 pytestmark = pytest.mark.unit
 

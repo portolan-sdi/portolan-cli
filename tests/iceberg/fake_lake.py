@@ -1,18 +1,6 @@
 """An in-process Iceberg REST catalog and a DuckDB stand-in, for the backend's unit tests.
 
-``FakeCatalog`` answers the REST calls the backend makes and applies the
-``commitTable`` updates it sends: properties, refs, snapshot removal,
-partition specs. ``FakeConnection`` answers the SQL the backend sends to
-DuckDB and turns each DDL or DML statement into a change of the same
-catalog: ``CREATE TABLE`` makes a table, ``TRUNCATE`` and ``INSERT`` make
-snapshots, ``DESCRIBE`` answers from the table schema or from a map of
-source files. Together they let a test run ``publish``, ``rollback``, and
-``prune`` end to end with no network and no DuckDB, and assert the exact
-requests the backend made.
-
-The double mirrors what the probe of 2026-11-04 saw on DuckDB 1.5.6: a
-truncate-plus-insert transaction commits two snapshots, a delete and an
-append, and ``main`` ends on the append.
+As on DuckDB 1.5.6, a truncate and an insert commit a delete and an append snapshot.
 """
 
 from __future__ import annotations
@@ -49,8 +37,7 @@ _DUCKDB_TO_ICEBERG = {value: key for key, value in _ICEBERG_TO_DUCKDB.items()}
 def duckdb_type(iceberg_type: str) -> str:
     """Return the DuckDB type of an Iceberg type string, as DESCRIBE of the table reports it.
 
-    DuckDB reads an Iceberg geometry column back as ``GEOMETRY`` with no CRS
-    (seen on 1.5.6 against the Apache REST fixture).
+    DuckDB 1.5.6 reads an Iceberg geometry column back as ``GEOMETRY`` with no CRS.
     """
     if iceberg_type.startswith("geometry"):
         return "GEOMETRY"
@@ -97,7 +84,13 @@ class FakeCatalog:
         self.tables[(namespace, name)] = {"location": 1, "metadata": metadata}
 
     def create_table(
-        self, namespace: str, name: str, columns: list[tuple[str, str]], *, format_version: int = 3
+        self,
+        namespace: str,
+        name: str,
+        columns: list[tuple[str, str]],
+        *,
+        format_version: int = 3,
+        properties: dict[str, str] | None = None,
     ) -> None:
         """Create an empty table. ``columns`` holds ``(name, iceberg type)`` pairs."""
         self.namespaces.add(namespace)
@@ -118,7 +111,7 @@ class FakeCatalog:
                 "current-snapshot-id": -1,
                 "refs": {},
                 "snapshots": [],
-                "properties": {},
+                "properties": dict(properties or {}),
             },
         }
 
@@ -154,7 +147,7 @@ class FakeCatalog:
     def add_column(self, namespace: str, name: str, column: str, kind: str) -> None:
         document = self.metadata(namespace, name)
         schema = dict(document["schemas"][-1])
-        schema["schema-id"] = schema["schema-id"] + 1
+        schema["schema-id"] += 1
         schema["fields"] = [
             *schema["fields"],
             {"id": self._field_id(), "name": column, "required": False, "type": kind},
@@ -265,7 +258,7 @@ class FakeCatalog:
         return f"unsupported requirement {kind}"
 
     @staticmethod
-    def _apply(document: dict[str, Any], update: dict[str, Any]) -> None:  # noqa: C901
+    def _apply(document: dict[str, Any], update: dict[str, Any]) -> None:
         action = update["action"]
         if action == "set-properties":
             document.setdefault("properties", {}).update(update["updates"])
@@ -299,16 +292,26 @@ class FakeCatalog:
 
 _TABLE = r'lake\."(?P<ns>[^"]+)"\."(?P<name>[^"]+)"'
 _CREATE = re.compile(
-    rf"CREATE TABLE {_TABLE} \((?P<cols>.*)\) WITH \('format-version' = (?P<fv>\d)\)"
+    rf"CREATE TABLE {_TABLE} \((?P<cols>.*)\) "
+    r"WITH \('format-version' = (?P<fv>\d)(?P<props>(?:, '[^']+' = '[^']*')*)\)"
 )
+_PROPERTY = re.compile(r"'([^']+)' = '([^']*)'")
 _ADD_COLUMN = re.compile(rf'ALTER TABLE {_TABLE} ADD COLUMN "(?P<col>[^"]+)" (?P<kind>.+)')
 _TRUNCATE = re.compile(rf"TRUNCATE {_TABLE}")
 _INSERT = re.compile(
-    rf"INSERT INTO {_TABLE} BY NAME SELECT \* FROM read_parquet\(\[(?P<files>.*)\], "
+    rf"INSERT INTO {_TABLE} BY NAME SELECT \*(?: REPLACE \(.*\))? "
+    r"FROM read_parquet\(\[(?P<files>.*)\], "
 )
 _DESCRIBE_TABLE = re.compile(rf"DESCRIBE SELECT \* FROM {_TABLE}")
 _DESCRIBE_FILES = re.compile(r"DESCRIBE SELECT \* FROM read_parquet\(\[(?P<files>.*)\], ")
 _COUNT = re.compile(rf"SELECT count\(\*\) FROM {_TABLE}")
+_GEOMETRY_CRS = re.compile(
+    r"SELECT file_name, name, logical_type FROM parquet_schema\(\[(?P<files>.*)\]\) "
+)
+_FOOTER = re.compile(
+    r"SELECT decode\(value\) FROM parquet_kv_metadata\('(?P<file>(?:[^']|'')*)'\) "
+    r"WHERE key = encode\('(?P<key>(?:[^']|'')*)'\)"
+)
 _FILES = re.compile(r"FROM iceberg_metadata\('(?P<loc>[^']+)', snapshot_from_id => (?P<sid>\d+)\)")
 _COLUMN = re.compile(r'"((?:[^"]|"")+)" (.+)')
 
@@ -320,14 +323,12 @@ def _quoted_list(text: str) -> list[str]:
 class FakeConnection:
     """Answers the backend's SQL and turns its writes into catalog changes.
 
-    Attributes:
-        statements: Every statement, in order.
-        sources: Source file path -> ``(columns, rows)``, where columns are
-            ``(name, duckdb type)`` pairs. ``DESCRIBE`` of a file list unions
-            the columns by name, as ``union_by_name`` does.
-        files: ``(namespace, name, snapshot id)`` -> the ``iceberg_metadata``
-            rows of that snapshot, as ``(manifest_content, status, content, file_path)``.
+    ``sources`` maps a file to ``(columns, rows)``, and ``files`` maps a snapshot to its manifest rows.
     """
+
+    #: The Parquet geometry logical type of each column of a file, and the footer of a file.
+    geometry: dict[str, dict[str, str]]
+    footers: dict[str, dict[str, str]]
 
     def __init__(self, catalog: FakeCatalog) -> None:
         self.catalog = catalog
@@ -335,6 +336,8 @@ class FakeConnection:
         self.sources: dict[str, tuple[list[tuple[str, str]], int]] = {}
         self.files: dict[tuple[str, str, int], list[tuple[str, str, str, str]]] = {}
         self.row_counts: dict[tuple[str, str], int] = {}
+        self.geometry = {}
+        self.footers = {}
         self._rows: list[tuple[Any, ...]] = []
         self._pending: list[tuple[str, str, str, int]] | None = None
         self.closed = False
@@ -361,6 +364,7 @@ class FakeConnection:
                 match.group("name"),
                 columns,
                 format_version=int(match.group("fv")),
+                properties=dict(_PROPERTY.findall(match.group("props"))),
             )
             self.row_counts[(match.group("ns"), match.group("name"))] = 0
         elif match := _ADD_COLUMN.fullmatch(sql):
@@ -386,6 +390,16 @@ class FakeConnection:
                 for column, kind in self.sources[path][0]:
                     merged.setdefault(column, kind)
             self._rows = list(merged.items())
+        elif match := _GEOMETRY_CRS.match(sql):
+            self._rows = [
+                (path, column, logical_type)
+                for path in _quoted_list(match.group("files"))
+                for column, logical_type in self.geometry.get(path, {}).items()
+            ]
+        elif match := _FOOTER.fullmatch(sql):
+            footer = self.footers.get(match.group("file").replace("''", "'"), {})
+            value = footer.get(match.group("key").replace("''", "'"))
+            self._rows = [] if value is None else [(value,)]
         elif match := _COUNT.fullmatch(sql):
             self._rows = [(self.row_counts.get((match.group("ns"), match.group("name")), 0),)]
         elif match := _FILES.search(sql):
@@ -444,7 +458,7 @@ def _settings(*, use_ssl: bool = True) -> IcebergSettings:
             region="us-east-1",
             url_style="path",
             key_id="k",
-            secret="s",  # noqa: S106  # a test value
+            secret="s",  # a test value
             session_token=None,
         ),
     )
@@ -466,13 +480,22 @@ class Lake:
         )
 
     def source(
-        self, collection: str, name: str, columns: list[tuple[str, str]] = POINTS, rows: int = 3
+        self,
+        collection: str,
+        name: str,
+        columns: list[tuple[str, str]] = POINTS,
+        rows: int = 3,
+        *,
+        geometry: dict[str, str] | None = None,
+        footer: dict[str, str] | None = None,
     ) -> str:
-        """Create a (fake) Parquet file under the collection and register its schema."""
+        """Create a fake Parquet file with its DESCRIBE columns, geometry logical types and footer."""
         path = self.root / collection / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"parquet " + name.encode())
         self.connection.sources[str(path)] = (columns, rows)
+        self.connection.geometry[str(path)] = dict(geometry or {})
+        self.connection.footers[str(path)] = dict(footer or {})
         return str(path)
 
     def publish(self, collection: str = "roads", **kwargs: Any) -> Any:

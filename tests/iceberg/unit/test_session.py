@@ -1,8 +1,6 @@
 """The DuckDB session: one connection, the extensions, two secrets, one ATTACH.
 
-The statements are checked as text against a fake connection, so no test
-here reaches a catalog. One test loads the real extensions, which the
-network guard installed before the run, to prove the load needs no download.
+The statements are checked on a fake connection. One test loads the cached extensions offline.
 """
 
 from __future__ import annotations
@@ -70,7 +68,7 @@ def _storage(
         region="us-east-1",
         url_style="path" if endpoint else "vhost",
         key_id=key_id,
-        secret="s3-secret" if key_id else None,  # noqa: S106  # a test value
+        secret="s3-secret" if key_id else None,  # a test value
         session_token=session_token,
     )
 

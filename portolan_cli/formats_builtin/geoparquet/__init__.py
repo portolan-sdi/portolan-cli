@@ -1,4 +1,4 @@
-"""Vector sources to GeoParquet through geoparquet-io (#947)."""
+"""Vector sources to GeoParquet through geoparquet-io."""
 
 from __future__ import annotations
 
@@ -35,13 +35,7 @@ class GeoParquetHandler:
         return output_dir / f"{source.stem}.parquet"
 
     def convert(self, source: Path, output_dir: Path, catalog_root: Path | None) -> Path:
-        """Convert and validate.
-
-        A GeoParquet source is copied, or rewritten in place behind the
-        fidelity gate when it lacks the bbox covering column (issue #805).
-        There is no per-file thumbnail: ``add`` writes one thumbnail per
-        collection, and a collection can hold thousands of vector files.
-        """
+        """Convert and validate."""
         output = api.convert_vector(source, output_dir, catalog_root)
         # A table with no geometry is tabular data. ``add`` reads no bbox from
         # it, removes it, and tracks the source as a tabular asset.
@@ -50,12 +44,16 @@ class GeoParquetHandler:
         return output
 
     def reconvert(self, source: Path, catalog_root: Path | None) -> Path:
-        """Rewrite a GeoParquet file with the current settings (``add --reconvert``).
-
-        There is no ``reoptimize``: ``check --fix --force`` re-encodes rasters
-        only (issue #530).
-        """
+        """Rewrite a GeoParquet file with the current settings (``add --reconvert``)."""
         output = api.convert_vector(source, source.parent, catalog_root, reconvert=True)
+        self._check(output)
+        return output
+
+    def reoptimize(self, source: Path, catalog_root: Path | None) -> Path:
+        """Rewrite a GeoParquet file that a ``check --fix`` finding names. A failed rewrite raises."""
+        output = api.convert_vector(
+            source, source.parent, catalog_root, reconvert=True, strict=True
+        )
         self._check(output)
         return output
 

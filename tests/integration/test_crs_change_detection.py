@@ -1,10 +1,4 @@
-"""Reproduction test for issue #388: CRS change not detected after reprojection.
-
-This test verifies that when a GeoParquet file is reprojected externally,
-`portolan add` detects the change and updates the collection metadata.
-
-See: https://github.com/portolan-sdi/portolan-cli/issues/388
-"""
+"""Integration tests: ``add`` detects a CRS change after an external reprojection."""
 
 from __future__ import annotations
 
@@ -12,13 +6,14 @@ import json
 import os
 from pathlib import Path
 
-import geopandas as gpd
+import geopandas
 import pytest
 from click.testing import CliRunner
 from shapely.geometry import Point
 
-from portolan_cli.add import add_files, is_current
+from portolan_cli.add import add_files
 from portolan_cli.cli import cli
+from portolan_core.query import is_current
 
 
 @pytest.fixture
@@ -29,13 +24,7 @@ def runner() -> CliRunner:
 
 @pytest.fixture
 def catalog_with_3857_geoparquet(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Create a catalog with a GeoParquet file in EPSG:3857.
-
-    Uses collection-level asset (file directly in collection dir).
-
-    Returns:
-        Tuple of (catalog_root, collection_dir, geoparquet_path).
-    """
+    """Create a catalog with a GeoParquet file in EPSG:3857."""
     catalog_root = tmp_path / "catalog"
     catalog_root.mkdir()
 
@@ -50,7 +39,7 @@ def catalog_with_3857_geoparquet(tmp_path: Path) -> tuple[Path, Path, Path]:
     collection_dir.mkdir(parents=True)
 
     # Create a simple GeoDataFrame in EPSG:3857 (Web Mercator)
-    gdf = gpd.GeoDataFrame(
+    gdf = geopandas.GeoDataFrame(
         {"name": ["point1", "point2"]},
         geometry=[
             Point(-8238310, 4970072),  # ~NYC in EPSG:3857
@@ -67,21 +56,16 @@ def catalog_with_3857_geoparquet(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 class TestCRSChangeDetection:
-    """Tests for issue #388: CRS change detection after reprojection."""
+    """CRS change detection after reprojection."""
 
     @pytest.mark.integration
     def test_is_current_detects_reprojected_file(
         self, catalog_with_3857_geoparquet: tuple[Path, Path, Path]
     ) -> None:
-        """Verify is_current() returns False for a reprojected file.
-
-        This tests the detection layer: after reprojection, the file
-        should be detected as changed (not current).
-        """
         catalog_root, collection_dir, parquet_path = catalog_with_3857_geoparquet
 
         # Add the file initially
-        added, skipped, failures = add_files(
+        added, _skipped, failures = add_files(
             paths=[parquet_path],
             catalog_root=catalog_root,
         )
@@ -94,7 +78,8 @@ class TestCRSChangeDetection:
         assert is_current(parquet_path, versions_path), "File should be current after add"
 
         # Simulate external reprojection: read, reproject, overwrite
-        gdf = gpd.read_parquet(parquet_path)
+        gdf = geopandas.read_parquet(parquet_path)
+        assert gdf.crs is not None
         assert gdf.crs.to_epsg() == 3857, f"Expected EPSG:3857, got {gdf.crs}"
 
         # Capture original mtime before reprojection
@@ -102,6 +87,7 @@ class TestCRSChangeDetection:
 
         # Reproject to EPSG:4326
         gdf_4326 = gdf.to_crs("EPSG:4326")
+        assert gdf_4326.crs is not None
         assert gdf_4326.crs.to_epsg() == 4326
 
         # Overwrite the original file (simulating gpio convert + mv)
@@ -112,7 +98,8 @@ class TestCRSChangeDetection:
         os.utime(parquet_path, (orig_mtime, orig_mtime))
 
         # Verify CRS actually changed in file
-        gdf_check = gpd.read_parquet(parquet_path)
+        gdf_check = geopandas.read_parquet(parquet_path)
+        assert gdf_check.crs is not None
         assert gdf_check.crs.to_epsg() == 4326, "File should now be EPSG:4326"
 
         # THE KEY TEST: is_current() should return False (file changed)
@@ -125,20 +112,10 @@ class TestCRSChangeDetection:
     def test_readd_reprocesses_reprojected_file(
         self, catalog_with_3857_geoparquet: tuple[Path, Path, Path]
     ) -> None:
-        """Verify re-adding a reprojected file reprocesses it (not skipped).
-
-        This is the core fix for issue #388: after external reprojection,
-        `portolan add` must detect the change and reprocess the file.
-
-        Note: CRS propagation to collection.json is a separate concern.
-        GeoParquetMetadata.to_stac_properties() currently doesn't include CRS,
-        so proj:epsg/proj:code won't appear in collection.json for collection-level
-        GeoParquet assets. That's a potential enhancement for a future issue.
-        """
-        catalog_root, collection_dir, parquet_path = catalog_with_3857_geoparquet
+        catalog_root, _collection_dir, parquet_path = catalog_with_3857_geoparquet
 
         # Add the collection-level file
-        added, skipped, failures = add_files(
+        added, _skipped, _failures = add_files(
             paths=[parquet_path],
             catalog_root=catalog_root,
         )
@@ -146,7 +123,7 @@ class TestCRSChangeDetection:
 
         # Reproject the file
         orig_mtime = Path(parquet_path).stat().st_mtime
-        gdf = gpd.read_parquet(parquet_path)
+        gdf = geopandas.read_parquet(parquet_path)
         gdf_4326 = gdf.to_crs("EPSG:4326")
         gdf_4326.to_parquet(parquet_path)
         os.utime(parquet_path, (orig_mtime, orig_mtime))  # Force mtime within tolerance
@@ -157,7 +134,7 @@ class TestCRSChangeDetection:
             catalog_root=catalog_root,
         )
 
-        # THE KEY TEST: file should NOT be skipped (issue #388 fix)
+        # A reprojected file is not skipped.
         assert len(skipped2) == 0, (
             f"File should NOT be skipped after reprojection, but was: {skipped2}"
         )
@@ -168,11 +145,6 @@ class TestCRSChangeDetection:
     def test_versions_json_tracks_reprojection(
         self, catalog_with_3857_geoparquet: tuple[Path, Path, Path]
     ) -> None:
-        """Verify versions.json sha256 changes after reprojection.
-
-        This confirms the detection mechanism: sha256 should differ for
-        the reprojected file, triggering reprocessing on re-add.
-        """
         catalog_root, collection_dir, parquet_path = catalog_with_3857_geoparquet
 
         # Add the file
@@ -189,7 +161,7 @@ class TestCRSChangeDetection:
 
         # Reproject the file
         orig_mtime = Path(parquet_path).stat().st_mtime
-        gdf = gpd.read_parquet(parquet_path)
+        gdf = geopandas.read_parquet(parquet_path)
         gdf_4326 = gdf.to_crs("EPSG:4326")
         gdf_4326.to_parquet(parquet_path)
         os.utime(parquet_path, (orig_mtime, orig_mtime))  # Force mtime within tolerance

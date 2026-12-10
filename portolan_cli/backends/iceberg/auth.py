@@ -1,19 +1,6 @@
-"""Token providers for the Iceberg REST catalog.
+"""Token providers for the Iceberg REST catalog: none, a static bearer, or OAuth2 client credentials.
 
-The REST client asks a provider for its request headers, and the DuckDB
-session asks the same provider for the options of its
-``CREATE SECRET (TYPE iceberg, ...)``, so both speak to the catalog with one
-credential. Three providers cover the catalogs the backend targets:
-
-- ``NoAuth`` for a catalog with no authentication, such as the e2e stack.
-- ``StaticBearer`` for an access token an identity provider minted, which
-  the caller passes in whole.
-- ``OAuth2ClientCredentials`` for the client credentials grant the Iceberg
-  REST specification defines, at ``/v1/oauth/tokens`` by default.
-
-The OAuth2 provider caches its token and fetches a new one a minute before
-it expires, or at once after ``invalidate()``, which the REST client calls
-on a 401. No provider puts a secret in ``repr`` or in an error message.
+The REST client and the DuckDB secret share one provider, and no provider shows a secret.
 """
 
 from __future__ import annotations
@@ -83,15 +70,9 @@ class StaticBearer:
 
 
 class OAuth2ClientCredentials:
-    """The OAuth2 client credentials grant, cached until the token expires.
+    """The OAuth2 client credentials grant, cached until a minute before the token expires.
 
-    Args:
-        token_url: The token endpoint.
-        client_id: The client id.
-        client_secret: The client secret.
-        scope: An optional scope to request.
-        http: The HTTP client to post with. The default has a 30 s timeout.
-        clock: A monotonic clock, replaceable in tests.
+    ``invalidate()`` drops the token, and the REST client calls it on a 401.
     """
 
     def __init__(
@@ -169,15 +150,7 @@ class OAuth2ClientCredentials:
 
 
 def token_provider(settings: IcebergSettings, *, http: httpx.Client | None = None) -> TokenProvider:
-    """Build the provider that the settings name.
-
-    Args:
-        settings: The backend settings.
-        http: The HTTP client for the OAuth2 grant, or None for a default.
-
-    Returns:
-        The provider.
-    """
+    """Build the provider that ``settings`` names, with ``http`` for the OAuth2 grant."""
     if settings.auth == "oauth2":
         # load_settings guarantees the three values under oauth2.
         return OAuth2ClientCredentials(

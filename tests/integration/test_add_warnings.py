@@ -1,8 +1,4 @@
-"""Integration tests for warnings during add().
-
-These tests verify that the proper warnings and errors are emitted when adding
-data based on their cloud-native status per spec 002-cloud-native-warnings.
-"""
+"""Integration tests for warnings during add()."""
 
 from __future__ import annotations
 
@@ -11,11 +7,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli.errors import UnsupportedFormatError
 from portolan_cli.formats import (
     CloudNativeStatus,
     get_cloud_native_status,
 )
+from portolan_core.errors import UnsupportedFormatError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -125,8 +121,9 @@ class TestUnsupportedEmitsError:
 
         result = get_cloud_native_status(las_file)
         assert result.status == CloudNativeStatus.UNSUPPORTED
-        assert "COPC" in result.error_message  # type: ignore
-        assert "pdal" in result.error_message.lower()  # type: ignore
+        assert result.error_message is not None
+        assert "COPC" in result.error_message
+        assert "pdal" in result.error_message.lower()
 
     @pytest.mark.integration
     def test_unsupported_format_error_exception(self, tmp_path: Path) -> None:
@@ -136,9 +133,9 @@ class TestUnsupportedEmitsError:
 
         result = get_cloud_native_status(nc_file)
 
+        assert result.status == CloudNativeStatus.UNSUPPORTED
         with pytest.raises(UnsupportedFormatError) as exc_info:
-            if result.status == CloudNativeStatus.UNSUPPORTED:
-                raise UnsupportedFormatError(str(nc_file), "NetCDF")
+            raise UnsupportedFormatError(str(nc_file), "NetCDF")
 
         assert "NetCDF" in str(exc_info.value)
         assert "Unsupported format" in str(exc_info.value)
@@ -158,10 +155,8 @@ class TestAddIntegration:
         # For now, we just verify the format detection returns CLOUD_NATIVE.
         result = get_cloud_native_status(valid_points_parquet)
         assert result.status == CloudNativeStatus.CLOUD_NATIVE
-        # In a full integration test, we would:
-        # 1. Initialize a catalog
-        # 2. Call add with the GeoParquet
-        # 3. Verify no warning was printed to stderr
+        # A full test would init a catalog, add the GeoParquet, and check that
+        # stderr has no warning.
         _ = capsys  # Silence unused warning; will be used in full integration test
 
     @pytest.mark.integration

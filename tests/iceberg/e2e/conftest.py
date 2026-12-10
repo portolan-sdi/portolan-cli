@@ -1,9 +1,4 @@
-"""Helpers for the e2e tests against the compose stack.
-
-The fixtures live in ``tests/conftest.py`` (``iceberg_stack`` and the ones
-it builds on), so a test in any directory can use the stack. This file
-holds the file writers the e2e tests share.
-"""
+"""File writers of the e2e tests. The stack fixtures live in ``tests/conftest.py``."""
 
 from __future__ import annotations
 
@@ -39,8 +34,7 @@ def write_geo_parquet(
 ) -> Path:
     """Write a GeoParquet file of points typed with ``crs``, through DuckDB spatial.
 
-    DuckDB writes the ``geo`` key with the CRS, and reads the column back as
-    ``GEOMETRY('<crs>')``, which is what the backend copies into the table.
+    DuckDB writes the CRS in the ``geo`` key and reads the column back as ``GEOMETRY('<crs>')``.
     """
     if not re.fullmatch(r"[A-Za-z]+:[A-Za-z0-9]+", crs):
         raise ValueError(f"not an authority:code CRS: {crs!r}")
@@ -51,7 +45,7 @@ def write_geo_parquet(
         connection.execute(
             # The type parameter and the COPY target must be literals; the CRS
             # is checked above and the path is quoted.
-            f"COPY (SELECT i AS id, ST_Point(? + i, ? + i)::GEOMETRY('{crs}') AS geometry "  # noqa: S608
+            f"COPY (SELECT i AS id, ST_Point(? + i, ? + i)::GEOMETRY('{crs}') AS geometry "
             f"FROM range(?) r(i)) TO '{target}' (FORMAT parquet)",
             [origin[0], origin[1], rows],
         )

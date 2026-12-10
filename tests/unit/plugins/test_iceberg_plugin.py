@@ -1,9 +1,4 @@
-"""Iceberg uses the built-in plugin form (#947).
-
-Its backend comes from a `portolan_backends` hook module, and its `version
-rollback` and `version prune` commands come from `portolan.commands` entry
-points that portolan-cli declares.
-"""
+"""Iceberg uses the built-in plugin form."""
 
 from __future__ import annotations
 
@@ -40,7 +35,7 @@ def test_a_missing_catalog_uri_names_the_variable(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.delenv("PORTOLAN_ICEBERG_URI", raising=False)
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(ValueError, match=r"PORTOLAN_ICEBERG_URI") as excinfo:
         get_backend("iceberg")
 
     assert str(excinfo.value) == (

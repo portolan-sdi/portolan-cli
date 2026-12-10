@@ -1,18 +1,4 @@
-"""ArcGIS ImageServer extract functionality.
-
-This module handles discovery and extraction of raster data from ArcGIS
-ImageServer endpoints into Portolan catalogs.
-
-Modules:
-- discovery: Metadata discovery from ImageServer endpoints
-- resume: Tile-based resume state tracking
-- tiling: Tile grid calculation for partitioning large extents
-- extractor: Full extraction pipeline orchestrator (COG files only)
-- orchestrator: CLI-facing wrapper for Click commands
-
-Note: STAC metadata is created via the Portolan API (init_catalog + add_files)
-after extraction, not by the extractor itself.
-"""
+"""ArcGIS ImageServer extract functionality."""
 
 from __future__ import annotations
 
@@ -47,28 +33,28 @@ from portolan_cli.extract.arcgis.imageserver.tiling import (
 )
 
 __all__ = [
-    # discovery
-    "ImageServerDiscoveryError",
-    "ImageServerMetadata",
-    "discover_imageserver",
-    "parse_imageserver_response",
     # extractor
     "ExtractionConfig",
     "ExtractionResult",
+    # orchestrator
+    "ImageServerCLIOptions",
+    # discovery
+    "ImageServerDiscoveryError",
     "ImageServerExtractionError",
-    "download_tile",
-    "extract_imageserver",
+    "ImageServerMetadata",
     # resume
     "ImageServerResumeState",
-    "load_resume_state",
-    "save_resume_state",
-    "should_process_tile",
     # tiling
     "TileSpec",
     "compute_tile_grid",
-    "tile_count",
-    # orchestrator
-    "ImageServerCLIOptions",
+    "discover_imageserver",
+    "download_tile",
+    "extract_imageserver",
+    "load_resume_state",
+    "parse_imageserver_response",
     "run_imageserver_extraction",
     "run_imageserver_extraction_sync",
+    "save_resume_state",
+    "should_process_tile",
+    "tile_count",
 ]

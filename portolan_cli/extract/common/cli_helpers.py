@@ -1,7 +1,4 @@
-"""Click helpers that the extract commands share (#947).
-
-This module is part of the CLI layer.
-"""
+"""Click helpers that the extract commands share, in the CLI layer."""
 
 from __future__ import annotations
 
@@ -13,16 +10,17 @@ import click
 from portolan_cli.cli import output_json_envelope
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.json_output import ErrorDetail, error_envelope, success_envelope
-from portolan_cli.licensing import CLI_LICENSE_REMEDIATION
 from portolan_cli.output import info as info_output
 from portolan_cli.validation import InputValidationError, validate_catalog_id
+from portolan_core.licensing import CLI_LICENSE_REMEDIATION
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from portolan_cli.errors import MissingLicenseError
-    from portolan_cli.extract.common.progress import ExtractionProgress
-    from portolan_cli.extract.common.report import ExtractionReport
+    from portolan_cli.extract.common.progress import ExtractionProgress, LayerProgressCallback
+    from portolan_cli.extract.common.report import ExtractRunResult
+    from portolan_core.errors import MissingLicenseError
+from portolan_core.bbox import BBOX_2D_LEN
 
 
 def parse_filter_patterns(pattern_str: str | None) -> list[str] | None:
@@ -78,16 +76,7 @@ def validate_collection_name_cli(
     json_output: bool,
     url: str,
 ) -> None:
-    """Validate collection_name at CLI layer (fail fast).
-
-    Args:
-        collection_name: User-provided collection name (may be None).
-        json_output: If True, output errors as JSON.
-        url: Source URL for error context.
-
-    Raises:
-        SystemExit: If collection_name is invalid.
-    """
+    """Validate collection_name at CLI layer (fail fast)."""
     if collection_name is None:
         return
     # Reject path separators and parent references
@@ -118,10 +107,7 @@ def output_extract_error(
     url: str,
     command: str = "extract-arcgis",
 ) -> None:
-    """Output extraction error in JSON or text format.
-
-    The envelope names the service URL without its credential (#981).
-    """
+    """Output an extraction error in JSON or text, with no credential in the URL."""
     from portolan_cli.output import error
 
     if use_json:
@@ -132,10 +118,24 @@ def output_extract_error(
         error(message)
 
 
+def print_message(level: str, text: str) -> None:
+    """Print one library message, the ``on_message`` callback of an extract run."""
+    from portolan_cli import output
+
+    printers = {
+        "info": output.info,
+        "detail": output.detail,
+        "success": output.success,
+        "warn": output.warn,
+        "error": output.error,
+    }
+    printers[level](text)
+
+
 def make_extract_progress_callback(
     *,
     skipped_message: str = "  ↪ Skipped (already extracted)",
-) -> Callable[[ExtractionProgress], None]:
+) -> LayerProgressCallback:
     """Build the text-mode progress callback that every extract command shares."""
     from portolan_cli.output import detail, info, warn
 
@@ -145,7 +145,7 @@ def make_extract_progress_callback(
         elif progress.status == "success":
             detail("  ✓ Success")
         elif progress.status == "failed":
-            # Issue #504: show the error inline instead of "Failed" alone.
+            # Show the error inline instead of "Failed" alone.
             warn(f"  ✗ Failed: {progress.error}" if progress.error else "  ✗ Failed")
         elif progress.status == "skipped":
             detail(f"  ↪ {progress.error}" if progress.error else skipped_message)
@@ -168,7 +168,7 @@ def parse_extract_bbox(
     except ValueError as e:
         output_extract_error(use_json, "InvalidBBoxError", str(e), url, command=command)
         raise SystemExit(1) from None
-    if len(parts) != 4:
+    if len(parts) != BBOX_2D_LEN:
         output_extract_error(
             use_json,
             "InvalidBBoxError",
@@ -193,12 +193,7 @@ def confirm_extraction(
     dry_run: bool,
     use_json: bool,
 ) -> None:
-    """Show the extraction plan and ask the user to confirm it.
-
-    The prompt runs only in interactive text mode. `line` and `sub_line` select
-    the output channel, because the ArcGIS command writes with `click.echo` and
-    the other commands write with `output.py`.
-    """
+    """Show the extraction plan and ask the user to confirm it."""
     if auto or dry_run or use_json:
         return
     line(f"Extract from: {redact_credentials(url)}")
@@ -219,23 +214,7 @@ def check_extract_catalog_id(
     command: str,
     use_json: bool,
 ) -> None:
-    """Check ``--id`` before the extraction starts.
-
-    ``init_catalog`` validates the id, but extract calls it after the whole
-    download. A rejected id would cost the harvest and leave data on disk with
-    no catalog.json. This check fails on the first line instead. ``--raw``
-    writes no catalog at all, so the flag does nothing and says so (issue #821).
-
-    Args:
-        catalog_id: The id the caller supplied, or None.
-        raw: True when ``--raw`` suppresses catalog creation.
-        url: The service URL, for the JSON error envelope.
-        command: The command name for the JSON error envelope.
-        use_json: True when the command emits JSON.
-
-    Raises:
-        SystemExit: If the id is not a valid STAC identifier.
-    """
+    """Check ``--id`` before the extraction starts."""
     if catalog_id is None:
         return
 
@@ -252,65 +231,34 @@ def check_extract_catalog_id(
 
 
 def output_extract_result(
-    report: ExtractionReport,
-    output_dir: Path,
+    result: ExtractRunResult,
     use_json: bool,
     dry_run: bool,
     command: str = "extract-arcgis",
 ) -> None:
-    """Output extraction results in JSON or text format."""
+    """Output extraction results in JSON or text format.
+
+    The envelope ``data`` is ``result.to_dict()``, unchanged.
+    """
     from portolan_cli.output import error, success, warn
 
+    report, output_dir = result.report, result.output_dir
     if use_json:
-        data = {
-            "source_url": report.source_url,
-            "output_dir": str(output_dir),
-            "summary": {
-                "total_layers": report.summary.total_layers,
-                "succeeded": report.summary.succeeded,
-                "failed": report.summary.failed,
-                "skipped": report.summary.skipped,
-                "empty": report.summary.empty,
-                "total_features": report.summary.total_features,
-                "total_size_bytes": report.summary.total_size_bytes,
-            },
-            "layers": [
-                {
-                    "id": layer.id,
-                    "name": layer.name,
-                    "status": layer.status,
-                    "features": layer.features,
-                    "output_path": layer.output_path,
-                    "error": layer.error,
-                }
-                for layer in report.layers
-            ],
-        }
-
-        coverage = report.folder_coverage
-        if coverage is not None:
-            data["folder_coverage"] = coverage.to_dict()
-
+        data = result.to_dict()
         if report.summary.failed > 0:
             # Emit error envelope for partial failures
-            failed_layers = [
-                {"id": layer.id, "name": layer.name, "error": layer.error}
-                for layer in report.layers
-                if layer.status == "failed"
-            ]
             errors = [
                 ErrorDetail(
                     type="ExtractionFailed",
-                    message=f"Layer '{fl['name']}' (ID: {fl['id']}): {fl['error']}",
+                    message=f"Layer '{layer.name}' (ID: {layer.id}): {layer.error}",
                 )
-                for fl in failed_layers
+                for layer in report.layers
+                if layer.status == "failed"
             ]
-            envelope = error_envelope(command, errors, data=data)
-            output_json_envelope(envelope)
+            output_json_envelope(error_envelope(command, errors, data=data))
             raise SystemExit(1)
 
-        envelope = success_envelope(command, data)
-        output_json_envelope(envelope)
+        output_json_envelope(success_envelope(command, data))
         return
 
     if dry_run:
@@ -394,14 +342,7 @@ def source_arguments(command: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def run_options(unit: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Add ``--resume``, ``--dry-run``, ``--json``, ``--auto``, and ``--raw``.
-
-    Args:
-        unit: What the source extracts, ``layers`` or ``tables``, for the help text.
-
-    Returns:
-        A decorator for the command.
-    """
+    """Add ``--resume``, ``--dry-run``, ``--json``, ``--auto``, and ``--raw``."""
     decorators = [
         click.option(
             "--resume",
@@ -423,11 +364,7 @@ def run_options(unit: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]
 
 
 def catalog_options(command: Callable[..., Any]) -> Callable[..., Any]:
-    """Add ``--id``, ``--license``, and ``--license-url`` to an extract command.
-
-    Click lists options in decorator order. This decorator applies the three
-    in that order, so it can stand where the three decorators stood.
-    """
+    """Add ``--id``, ``--license``, and ``--license-url`` to an extract command."""
     options = [
         click.option(
             "--id",
@@ -461,11 +398,7 @@ def fail_missing_license(
     url: str,
     command: str = "extract-arcgis",
 ) -> NoReturn:
-    """Report a harvest with no usable license and stop the command.
-
-    Extract raises it before the download starts, so the user re-runs the
-    command rather than the harvest (issue #686).
-    """
+    """Report a harvest with no usable license and stop the command."""
     output_extract_error(use_json, type(err).__name__, str(err), url, command=command)
     if not use_json:
         info_output(CLI_LICENSE_REMEDIATION)
