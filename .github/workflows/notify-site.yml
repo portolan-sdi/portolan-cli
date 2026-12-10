@@ -1,9 +1,7 @@
 name: Notify Site
 
-# portolan-sdi.org mirrors the example READMEs as tutorials. Its Sync CLI
-# Tutorials workflow copies them and opens a pull request there. This dispatch
-# starts that sync as soon as an example changes on main. Without it, the
-# site's daily run finds the change within 24 hours.
+# portolan-sdi.org mirrors the example READMEs. This dispatch starts its sync
+# when an example changes on main, instead of waiting for its daily run.
 on:
   push:
     branches:
@@ -12,10 +10,7 @@ on:
       - 'examples/**'
   workflow_dispatch:
 
-# Least-privilege default. The portolan-ops-sync app token carries the
-# cross-repo permission, not GITHUB_TOKEN. That app is installed on every
-# org repo, and its secrets are org secrets, so this workflow needs no
-# repo-level secret.
+# The portolan-ops-sync app token, an org secret, carries the cross-repo permission.
 permissions:
   contents: read
 
@@ -36,7 +31,7 @@ jobs:
 
       - name: Create site token
         if: env.HAS_BOT == 'true'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: site-token
         with:
           client-id: ${{ secrets.OPS_SYNC_APP_CLIENT_ID }}

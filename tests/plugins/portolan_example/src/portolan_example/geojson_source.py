@@ -1,7 +1,5 @@
 """The ``example`` extractor: each GeoJSON file in a directory is a layer.
-
-It implements ``LayerSource``. ``portolan_cli.api.extractor_from`` gives it
-filters, resume, retry, the report, and catalog setup.
+``portolan_cli.api.extractor_from`` adds filters, resume, retry, the report, and catalog setup.
 """
 
 from __future__ import annotations
@@ -43,7 +41,7 @@ class GeoJSONDirectory:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
         """Convert the layer's file to GeoParquet with geoparquet-io."""
-        import geoparquet_io as gpio  # type: ignore[import-untyped]
+        import geoparquet_io as gpio
 
         table = gpio.convert(str(layer.data))
         table.write(str(dest))

@@ -1,16 +1,10 @@
-"""Tests for scan progress reporting (Phase 5).
-
-Tests verify:
-1. Directory pre-counting for determinate progress
-2. Progress callback invocation during scan
-3. Progress suppression in JSON mode
-4. Timing measurement in scan results
-"""
+"""Tests for scan progress reporting."""
 
 from __future__ import annotations
 
+import os
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -52,11 +46,7 @@ class TestDirectoryPreCount:
     @pytest.mark.unit
     def test_count_nested_structure(self, tmp_path: Path) -> None:
         """Count all directories in nested structure."""
-        # Create nested structure:
-        # tmp_path/
-        #   ├── collection1/
-        #   └── collection2/
-        #       └── nested/
+        # Create collection1/, collection2/ and collection2/nested/.
         (tmp_path / "collection1").mkdir()
         (tmp_path / "collection1" / "data.parquet").touch()
         (tmp_path / "collection2").mkdir()
@@ -101,18 +91,30 @@ class TestDirectoryPreCount:
         assert count == 4
 
     @pytest.mark.unit
-    def test_count_is_fast(self, tmp_path: Path) -> None:
-        """Pre-counting should be fast (< 100ms for typical trees)."""
-        # Create a moderate structure (50 directories)
+    def test_count_lists_each_directory_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The pre-count lists each directory once and never descends into a file."""
         for i in range(50):
-            (tmp_path / f"dir_{i}").mkdir()
+            sub = tmp_path / f"dir_{i}"
+            sub.mkdir()
+            for j in range(5):
+                (sub / f"file_{j}.txt").write_text("x")
+        listed: list[str] = []
+        real_scandir = os.scandir
 
-        start = time.perf_counter()
+        def spy(path: str | os.PathLike[str]) -> Any:
+            listed.append(os.fspath(path))
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", spy)
         count = count_directories(tmp_path)
-        elapsed = time.perf_counter() - start
+        monkeypatch.undo()
 
-        assert count == 51  # 50 + root
-        assert elapsed < 0.1  # < 100ms
+        assert count == 51
+        assert sorted(listed) == sorted(
+            [str(tmp_path)] + [str(tmp_path / f"dir_{i}") for i in range(50)]
+        )
 
 
 class TestScanProgressReporter:

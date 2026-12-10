@@ -1,8 +1,4 @@
-"""Tests for JSON output envelope module.
-
-These tests verify the OutputEnvelope dataclass and factory functions
-for consistent JSON output across all CLI commands.
-"""
+"""Tests for JSON output envelope module."""
 
 from __future__ import annotations
 
@@ -231,7 +227,7 @@ class TestEnvelopeEdgeCases:
     @pytest.mark.unit
     def test_envelope_with_none_data(self) -> None:
         """Envelope with None data should serialize correctly."""
-        envelope = OutputEnvelope(success=True, command="init", data=None)  # type: ignore
+        envelope = OutputEnvelope(success=True, command="init", data=None)
 
         result = envelope.to_dict()
 

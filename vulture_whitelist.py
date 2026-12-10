@@ -1,16 +1,6 @@
-"""Vulture whitelist.
+"""Vulture whitelist: vulture reads this file as source, so each name below counts as used.
 
-Vulture reads this file as source. Each name below counts as used. See
-https://github.com/jendrikseipp/vulture#whitelisting.
-
-``[tool.vulture]`` runs at ``min_confidence = 60``. The names below are
-vulture's own ``--make-whitelist`` output at 60 on 2026-10-23, deduplicated by
-name and grouped by package. Each comment keeps the first place vulture
-reported and the count of further places.
-
-``tests/docs/test_quality_config.py`` pins the name count. The list only
-shrinks. Delete a name when its code goes away or gains a caller, and lower
-the pinned count in the same commit. Do not add a name to hide new dead code.
+tests/docs/test_quality_config.py pins the name count, so the list only shrinks.
 """
 
 from __future__ import annotations
@@ -28,8 +18,8 @@ DEFAULT_RESOLUTIONS  # unused variable (portolan_cli/conversion_config.py:578)
 document_path  # unused variable (portolan_cli/hookspecs.py:59)
 HUMAN_ENRICHABLE_ASSET_FIELDS  # unused variable (portolan_cli/stac.py:77)
 info_cmd  # unused function (portolan_cli/cli.py:1109)
-is_geospatial  # unused variable (portolan_cli/extension_registry.py:65)
-is_tabular  # unused variable (portolan_cli/extension_registry.py:66)
+is_geospatial  # unused variable (packages/portolan-core/src/portolan_core/extension_registry.py:65)
+is_tabular  # unused variable (packages/portolan-core/src/portolan_core/extension_registry.py:66)
 list_cmd  # unused function (portolan_cli/cli.py:829)
 logo_cmd  # unused function (portolan_cli/cli.py:6224)
 metadata_init  # unused function (portolan_cli/cli.py:5286)
@@ -38,8 +28,8 @@ pull_command  # unused function (portolan_cli/cli.py:4326)
 REQUIRED_FIELDS  # unused variable (portolan_cli/metadata_yaml.py:59)
 ResamplingMethod  # unused variable (portolan_cli/convert.py:56)
 rm_cmd  # unused function (portolan_cli/cli.py:3699)
-routes_as  # unused variable (portolan_cli/extension_registry.py:56)
-scan_category  # unused variable (portolan_cli/extension_registry.py:58)
+routes_as  # unused variable (packages/portolan-core/src/portolan_core/extension_registry.py:56)
+scan_category  # unused variable (packages/portolan-core/src/portolan_core/extension_registry.py:58)
 skills_list_cmd  # unused function (portolan_cli/cli.py:7091)
 skills_show_cmd  # unused function (portolan_cli/cli.py:7104)
 status_cmd  # unused function (portolan_cli/cli.py:964)
@@ -117,7 +107,6 @@ _.testinspect_geoparquet_includes_version_when_tracked  # unused method (tests/u
 _.testinspect_geoparquet_no_version_when_not_tracked  # unused method (tests/unit/test_inspect.py:264)
 _.testinspect_geoparquet_returns_metadata  # unused method (tests/unit/test_inspect.py:237)
 _.testvalidate_geoparquet_handles_directory  # unused method (tests/unit/test_convert.py:1939)
-_add_scripts_to_path  # unused function (tests/unit/test_scripts.py:87)
 _create_versions_file  # unused function (tests/unit/test_status.py:27)
 _no_rashid  # unused function (tests/unit/validation/test_workflow_notice.py:36)
 converted_parquet  # unused function (tests/unit/test_check_remove_legacy.py:108)

@@ -1,9 +1,4 @@
-"""E2E test fixtures for the Iceberg backend against the compose stack.
-
-The lifecycle and the inspection helpers live in ``tests/iceberg_stack.py``.
-This file turns them into fixtures and adds the PyIceberg catalog that the
-current backend still takes at construction.
-"""
+"""E2E fixtures for the Iceberg backend. The lifecycle lives in ``tests/iceberg_stack.py``."""
 
 from __future__ import annotations
 

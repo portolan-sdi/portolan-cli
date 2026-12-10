@@ -1,23 +1,23 @@
-"""Unit tests for thumbnail module (Issue #13).
-
-Tests vector thumbnail generation from PMTiles and GeoParquet sources.
-"""
+"""Unit tests for thumbnail module."""
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 
-from portolan_cli import trace
+from portolan_core import trace
 from tests.perf.runner import STUB_TILE_RGBA
 
-# =============================================================================
-# Phase 1: ThumbnailConfig Tests
-# =============================================================================
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
+
+# ThumbnailConfig Tests
 
 
 class TestThumbnailConfig:
@@ -75,9 +75,7 @@ class TestThumbnailConfig:
             config.max_size = 100  # type: ignore[misc]
 
 
-# =============================================================================
-# Phase 2: PMTiles Thumbnail Generation Tests
-# =============================================================================
+# PMTiles Thumbnail Generation Tests
 
 
 class TestGenerateThumbnailFromPmtiles:
@@ -165,18 +163,11 @@ class TestGenerateThumbnailFromPmtiles:
             assert result == tmp_path / "my-data.thumb.jpg"
 
 
-# =============================================================================
-# Regression Tests: Basemap Ordering (PR #468)
-# =============================================================================
+# Regression Tests: Basemap Ordering
 
 
 class TestBasemapOrdering:
-    """The frame is set before the basemap reads it.
-
-    The basemap zoom and tile range come from the axes limits. If the basemap
-    ran before the limits were set it would fetch tiles for the default 0..1
-    extent (PR #468).
-    """
+    """The frame is set before the basemap reads it."""
 
     @pytest.mark.unit
     def test_render_geometries_sets_limits_before_basemap(self, tmp_path: Path) -> None:
@@ -225,12 +216,11 @@ class TestBasemapOrdering:
         (figure,) = saved_figures
         xlim = figure.axes[0].get_xlim()
         # 10 and 20 degrees east in EPSG:3857 metres, inside the framed limits.
-        assert xlim[0] < 1_113_194.9 < 2_226_389.8 < xlim[1]
+        assert xlim[0] < 1_113_194.9
+        assert xlim[1] > 2_226_389.8
 
 
-# =============================================================================
-# Phase 3: GeoParquet Thumbnail Generation Tests
-# =============================================================================
+# GeoParquet Thumbnail Generation Tests
 
 
 class TestGenerateThumbnailFromGeoparquet:
@@ -291,9 +281,7 @@ class TestGenerateThumbnailFromGeoparquet:
             assert result == tmp_path / "census.thumb.jpg"
 
 
-# =============================================================================
-# Phase 4: Vector Thumbnail Orchestrator Tests
-# =============================================================================
+# Vector Thumbnail Orchestrator Tests
 
 
 class TestGenerateVectorThumbnail:
@@ -301,7 +289,7 @@ class TestGenerateVectorThumbnail:
 
     @pytest.mark.unit
     def test_prefers_geoparquet_when_available(self, tmp_path: Path) -> None:
-        """Prefers the exact GeoParquet geometry over PMTiles (issue #786)."""
+        """Prefers the exact GeoParquet geometry over PMTiles."""
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_vector_thumbnail
 
         pmtiles_path = tmp_path / "data.pmtiles"
@@ -433,9 +421,7 @@ class TestGenerateVectorThumbnail:
         assert result is None
 
 
-# =============================================================================
-# Phase 5: Basemap Integration Tests
-# =============================================================================
+# Basemap Integration Tests
 
 
 class TestAddBasemap:
@@ -495,9 +481,7 @@ class TestAddBasemap:
         assert "Unknown basemap provider 'No.SuchProvider'" in caplog.text
 
 
-# =============================================================================
-# Phase 6: Real PMTiles Fixture Test (Integration)
-# =============================================================================
+# Real PMTiles Fixture Test (Integration)
 
 
 class TestPmtilesThumbnailIntegration:
@@ -532,9 +516,7 @@ class TestPmtilesThumbnailIntegration:
             assert result.stat().st_size > 0
 
 
-# =============================================================================
-# Phase 7: Config Loading Tests
-# =============================================================================
+# Config Loading Tests
 
 
 class TestGetThumbnailConfig:
@@ -598,21 +580,14 @@ thumbnails:
         assert config.enabled is False
 
 
-# =============================================================================
-# Phase 8: CRS Reprojection and Metadata-Based Reading Tests (Issue #423)
-# =============================================================================
+# CRS Reprojection and Metadata-Based Reading Tests
 
 
 class TestPmtilesBoundsExtraction:
-    """Tests for PMTiles geometry bounds extraction (Issue #423 Bug 1)."""
+    """Tests for PMTiles geometry bounds extraction."""
 
     @pytest.mark.unit
     def test_process_tile_data_uses_geometry_bounds_not_tile_bounds(self) -> None:
-        """_process_tile_data accumulates geometry coordinate bounds, not tile bounds.
-
-        Bug: At z=0, tile (0,0) covers the entire world (-180 to 180, -85 to 85).
-        Using tile bounds causes basemap to render globally while data is invisible.
-        """
         from portolan_cli.viz.thumbnail import _process_tile_data, _tile_bounds
 
         mock_mvt_data = {
@@ -660,7 +635,7 @@ class TestPmtilesBoundsExtraction:
 
 
 class TestGeoparquetMetadataBounds:
-    """Tests for GeoParquet metadata-based bbox reading (Issue #423 Performance)."""
+    """Tests for GeoParquet metadata-based bbox reading."""
 
     @staticmethod
     def _write_parquet_with_geo(path: Path, geo_metadata: dict) -> Path:
@@ -680,8 +655,8 @@ class TestGeoparquetMetadataBounds:
         "bbox",
         [
             pytest.param([-60.5, -32.5, -60.0, -32.0], id="2d"),
-            # Distinct z values, so a slice of the first four cannot pass by coincidence.
-            # A 6-element 3D bbox reduces to 2D rather than keeping minz (issue #854).
+            # Distinct z values, so a slice of the first four cannot pass by coincidence. A
+            # 6-element 3D bbox reduces to 2D rather than keeping minz.
             pytest.param([-60.5, -32.5, 120.0, -60.0, -32.0, 480.0], id="3d"),
         ],
     )
@@ -731,13 +706,11 @@ class TestGeoparquetThumbnailIntegration:
         assert result.stat().st_size > 0
 
 
-# =============================================================================
-# Phase 5: Data-aware framing (#518 Track 1)
-# =============================================================================
+# Data-aware framing
 
 
 class TestFrameBounds:
-    """Tests for _frame_bounds aspect-cap + padding (Issue #518)."""
+    """Tests for _frame_bounds aspect-cap + padding."""
 
     @pytest.mark.unit
     def test_square_bounds_only_get_margin(self) -> None:
@@ -788,7 +761,7 @@ class TestFrameBounds:
 
 
 class TestComputeRenderParams:
-    """Tests for data-aware _compute_render_params (Issue #518)."""
+    """Tests for data-aware _compute_render_params."""
 
     @pytest.mark.unit
     def test_sparse_points_larger_than_dense(self) -> None:
@@ -810,11 +783,6 @@ class TestComputeRenderParams:
 
     @pytest.mark.unit
     def test_opacity_never_washed_out(self) -> None:
-        """Fill opacity stays >= 0.5 for every geometry type and density.
-
-        This is the anti-washout guarantee: the pale WFS default (0.2) must
-        never reach the canvas via these params.
-        """
         from portolan_cli.viz.thumbnail import _compute_render_params
 
         for geom in ("point", "line", "polygon"):
@@ -831,13 +799,6 @@ class TestComputeRenderParams:
     @pytest.mark.unit
     @pytest.mark.parametrize("geom", ["point", "line", "polygon"])
     def test_off_axis_dimensions_are_floored_not_zeroed(self, geom: str) -> None:
-        """Both marker_size and stroke_width stay > 0 for every geometry type.
-
-        A single RenderParams is applied to every feature in a layer, so a
-        mixed-geometry layer would render its minority type invisibly if the
-        off-axis dimension were zero (points need marker_size, lines/edges need
-        stroke_width). Regression for that: every type must keep both positive.
-        """
         from portolan_cli.viz.thumbnail import _compute_render_params
 
         params = _compute_render_params(geom, 100)
@@ -846,12 +807,7 @@ class TestComputeRenderParams:
 
 
 class TestThumbnailIgnoresPaleStylePaint:
-    """The matplotlib floor must NOT honor pale WFS paint (Issue #518).
-
-    Regression for the washed-out bug: a present style used to override the
-    punchy thumbnail defaults with its own opacity/edge (e.g. fill-opacity 0.2,
-    hairline outline, #dadada). These tests fail against that old behavior.
-    """
+    """The matplotlib floor must NOT honor pale WFS paint."""
 
     @staticmethod
     def _pale_style_file(tmp_path: Path) -> Path:
@@ -880,7 +836,7 @@ class TestThumbnailIgnoresPaleStylePaint:
 
         The pale style fill is #dadada. The preset fill #3388ff is blue.
         """
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         import numpy as np
         from PIL import Image
         from shapely.geometry import box
@@ -888,7 +844,7 @@ class TestThumbnailIgnoresPaleStylePaint:
         from portolan_cli.viz.thumbnail import ThumbnailConfig, _render_geoparquet
 
         gpq_path = tmp_path / "test.parquet"
-        gpd.GeoDataFrame(geometry=[box(10, 10, 90, 90)], crs="OGC:CRS84").to_parquet(gpq_path)
+        geopandas.GeoDataFrame(geometry=[box(10, 10, 90, 90)], crs="OGC:CRS84").to_parquet(gpq_path)
         output_path = tmp_path / "test.thumb.jpg"
         config = ThumbnailConfig(basemap_provider="none")
 
@@ -904,13 +860,6 @@ class TestThumbnailIgnoresPaleStylePaint:
 
     @pytest.mark.integration
     def test_pmtiles_path_uses_punchy_fill_not_pale_style(self, tmp_path: Path) -> None:
-        """_render_geometries (PMTiles twin) ignores a pale fill-only style.
-
-        Parity with the GeoParquet test above: the historically regression-prone
-        PMTiles path must also render the punchy preset (#3388ff), not the pale
-        WFS fill (#dadada). Pre-fix the old code read style.fill_color into the
-        default fill, so the polygon would render gray — this asserts blue.
-        """
         pytest.importorskip("matplotlib")
         np = pytest.importorskip("numpy")
         pil = pytest.importorskip("PIL.Image")
@@ -941,17 +890,13 @@ class TestThumbnailIgnoresPaleStylePaint:
 
 
 class TestThumbnailRendersVisibleGeometry:
-    """End-to-end render of a representative spread — assert non-blank output.
-
-    Pixel variance / a non-white minimum proves geometry actually drew, which
-    is the concrete regression for the washed-out bug (#514/#518).
-    """
+    """End-to-end render of a representative spread — assert non-blank output."""
 
     @staticmethod
     def _write_gdf(geometries: list, tmp_path: Path, name: str) -> Path:
-        import geopandas as gpd
+        import geopandas
 
-        gdf = gpd.GeoDataFrame(geometry=geometries, crs="EPSG:4326")
+        gdf = geopandas.GeoDataFrame(geometry=geometries, crs="EPSG:4326")
         path = tmp_path / f"{name}.parquet"
         gdf.to_parquet(path)
         return path
@@ -970,6 +915,7 @@ class TestThumbnailRendersVisibleGeometry:
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
 
+        geoms: list[BaseGeometry]
         if kind == "sparse_points":
             geoms = [Point(x, x) for x in range(-50, 50, 5)]
         elif kind == "dense_lines":
@@ -987,7 +933,8 @@ class TestThumbnailRendersVisibleGeometry:
         config = ThumbnailConfig(basemap_provider="none")  # no network
         result = generate_thumbnail_from_geoparquet(gpq_path, config)
 
-        assert result is not None and result.exists()
+        assert result is not None
+        assert result.exists()
         assert result.stat().st_size > 0
         arr = np.asarray(pil.open(result).convert("L"))
         # Not a blank white tile: real ink is present.
@@ -996,13 +943,6 @@ class TestThumbnailRendersVisibleGeometry:
 
     @pytest.mark.integration
     def test_mixed_geometry_minority_points_stay_visible(self, tmp_path: Path) -> None:
-        """Points in a polygon-dominant layer still render (visibility floor, #518).
-
-        One RenderParams is applied to the whole frame, keyed off the dominant
-        geometry type. With marker_size zeroed for polygons (the pre-fix
-        behavior), the minority points drew at size 0 and vanished. Polygons sit
-        bottom-left, points top-right; we assert the points' corner has ink.
-        """
         pytest.importorskip("geopandas")
         pytest.importorskip("matplotlib")
         np = pytest.importorskip("numpy")
@@ -1023,7 +963,8 @@ class TestThumbnailRendersVisibleGeometry:
         config = ThumbnailConfig(basemap_provider="none")  # no network
         result = generate_thumbnail_from_geoparquet(gpq_path, config)
 
-        assert result is not None and result.exists()
+        assert result is not None
+        assert result.exists()
         arr = np.asarray(pil.open(result).convert("L"))
         h, w = arr.shape
         # Top-right block holds only the points (polygons are bottom-left).
@@ -1032,14 +973,7 @@ class TestThumbnailRendersVisibleGeometry:
 
     @pytest.mark.integration
     def test_renders_geographic_crs_with_projected_coords(self, tmp_path: Path) -> None:
-        """A layer declaring a geographic CRS but holding projected-magnitude
-        coords still renders (every collection gets a thumbnail, #518).
-
-        geopandas otherwise tries a latitude-corrected aspect on the mislabeled
-        coords and raises "aspect must be finite and positive", yielding no
-        thumbnail. We force an equal aspect to keep the floor robust.
-        """
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         pytest.importorskip("matplotlib")
         from shapely.geometry import Polygon
 
@@ -1057,32 +991,28 @@ class TestThumbnailRendersVisibleGeometry:
             )
             for i in range(0, 1000, 100)
         ]
-        gdf = gpd.GeoDataFrame(geometry=geoms, crs="OGC:CRS84")
+        gdf = geopandas.GeoDataFrame(geometry=geoms, crs="OGC:CRS84")
         gpq_path = tmp_path / "mislabeled.parquet"
         gdf.to_parquet(gpq_path)
 
         config = ThumbnailConfig(basemap_provider="none")
         result = generate_thumbnail_from_geoparquet(gpq_path, config)
 
-        assert result is not None and result.exists()
+        assert result is not None
+        assert result.exists()
         assert result.stat().st_size > 0
 
 
 class TestGeoparquetSampling:
-    """A bounded render, since thumbnails are now generated on every add (#683)."""
+    """A bounded render, since thumbnails are now generated on every add."""
 
     @staticmethod
     def _write_geoparquet(path: Path, rows: int, row_group_size: int) -> None:
-        """A real GeoParquet whose points march west to east across the extent.
-
-        Spatially ordered on purpose: geoparquet-io writes spatially sorted
-        output, so a leading-N sample would draw only the western corner. The
-        ordering is what makes the stride assertion meaningful.
-        """
-        import geopandas as gpd
+        """A real GeoParquet whose points march west to east across the extent."""
+        import geopandas
         import shapely
 
-        gdf = gpd.GeoDataFrame(
+        gdf = geopandas.GeoDataFrame(
             {"idx": list(range(rows))},
             geometry=[shapely.Point(x / rows * 10.0, 0.5) for x in range(rows)],
             crs="EPSG:4326",
@@ -1091,7 +1021,7 @@ class TestGeoparquetSampling:
 
     @pytest.mark.unit
     def test_below_the_cap_reads_every_feature(self, tmp_path: Path) -> None:
-        """The guarantee from #423 still holds for ordinary files."""
+        """The guarantee still holds for ordinary files."""
         from portolan_cli.viz.thumbnail import _read_geoparquet_for_thumbnail
 
         gpq = tmp_path / "small.parquet"
@@ -1169,11 +1099,6 @@ class TestGeoparquetSampling:
 
 @pytest.mark.unit
 def test_the_render_leaves_the_global_backend_alone() -> None:
-    """The render draws on its own Agg canvas, so no pyplot state is involved.
-
-    TkAgg, the Windows default, can abort the process from a thread. Before the
-    fix the render switched the process-wide backend to Agg through pyplot.
-    """
     import matplotlib as mpl
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -1219,9 +1144,7 @@ def test_thumbnails_quality_reaches_the_geoparquet_render(tmp_path: Path) -> Non
     assert sizes[5] < sizes[95] / 2
 
 
-# =============================================================================
-# Cheap basemap, one draw, bulk geometry (Issues #993 and #1007)
-# =============================================================================
+# Cheap basemap, one draw, bulk geometry
 
 _STUB_TILE_RGBA = STUB_TILE_RGBA
 
@@ -1270,7 +1193,9 @@ def _expected_frame(gpq_path: Path) -> tuple[float, float, float, float]:
 
     from portolan_cli.viz.thumbnail import _frame_bounds
 
-    geo = json.loads(pq.ParquetFile(gpq_path).metadata.metadata[b"geo"])
+    footer = pq.ParquetFile(gpq_path).metadata.metadata
+    assert footer is not None
+    geo = json.loads(footer[b"geo"])
     minx, miny, maxx, maxy = geo["columns"][geo["primary_column"]]["bbox"]
     to_mercator = Transformer.from_crs("OGC:CRS84", "EPSG:3857", always_xy=True)
     return _frame_bounds(to_mercator.transform_bounds(minx, miny, maxx, maxy, densify_pts=21))
@@ -1287,7 +1212,7 @@ def _stub_pixels(image_path: Path) -> int:
 
 
 class TestCheapBasemap:
-    """The basemap stays on by default and costs one draw and no warp (#993)."""
+    """The basemap stays on by default and costs one draw and no warp."""
 
     @pytest.mark.integration
     @pytest.mark.parametrize("name", ["fieldmaps-boundaries.parquet", "open-buildings.parquet"])
@@ -1298,12 +1223,6 @@ class TestCheapBasemap:
         stub_tiles: list[str],
         saved_figures: list[Any],
     ) -> None:
-        """One draw, the tiles of one fetch, and an image that fills the frame.
-
-        Before the fix, savefig with bbox_inches="tight" and contextily's
-        attribution each forced a draw (3 draws), and the axes filled about
-        396 of the 512 px because the figure kept the default subplot margins.
-        """
         from PIL import Image
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
@@ -1338,11 +1257,6 @@ class TestCheapBasemap:
     def test_contextily_add_basemap_and_its_warp_never_run(
         self, tmp_path: Path, stub_tiles: list[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The render draws in EPSG:3857, so no tile is reprojected.
-
-        Before the fix the data stayed in its CRS and contextily warped the
-        tiles into it, which took 17 s of a 36 s 100-collection add.
-        """
         import contextily
         import contextily.plotting
         import contextily.tile
@@ -1416,12 +1330,6 @@ class TestCheapBasemap:
     def test_the_zoom_fetches_no_more_than_the_image_needs(
         self, tmp_path: Path, stub_tiles: list[str]
     ) -> None:
-        """The merged tiles cover the frame at 1x to 2x the output resolution.
-
-        One zoom level lower would give less than one tile pixel per output
-        pixel, so the basemap would blur. One level higher would fetch about
-        four times the tiles.
-        """
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
 
         gpq = _copy_fixture("open-buildings.parquet", tmp_path)
@@ -1438,20 +1346,15 @@ class TestCheapBasemap:
     def test_a_tiny_extent_clamps_to_the_provider_max_zoom(
         self, tmp_path: Path, stub_tiles: list[str]
     ) -> None:
-        """A 1 m polygon would need zoom 20 or more. Esri serves up to 16.
-
-        contextily raises for a zoom above the provider maximum, so an
-        unclamped zoom would leave the thumbnail with no basemap.
-        """
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         from shapely.geometry import box
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
 
         gpq = tmp_path / "tiny.parquet"
-        gpd.GeoDataFrame(geometry=[box(2.0, 41.0, 2.00001, 41.00001)], crs="OGC:CRS84").to_parquet(
-            gpq
-        )
+        geopandas.GeoDataFrame(
+            geometry=[box(2.0, 41.0, 2.00001, 41.00001)], crs="OGC:CRS84"
+        ).to_parquet(gpq)
 
         result = generate_thumbnail_from_geoparquet(gpq, ThumbnailConfig())
 
@@ -1509,12 +1412,12 @@ class TestCheapBasemap:
     @pytest.mark.integration
     def test_polar_data_keeps_its_basemap(self, tmp_path: Path, stub_tiles: list[str]) -> None:
         """Latitude 90 maps to infinity in EPSG:3857, so the render clips it."""
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         from shapely.geometry import Polygon
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
 
-        gdf = gpd.GeoDataFrame(
+        gdf = geopandas.GeoDataFrame(
             geometry=[Polygon([(-65, -90), (-63, -90), (-63, -20), (-65, -20)])], crs="OGC:CRS84"
         )
         gpq = tmp_path / "polar.parquet"
@@ -1550,12 +1453,12 @@ class TestCheapBasemap:
         self, tmp_path: Path, stub_tiles: list[str]
     ) -> None:
         """Coordinates that cannot be lon/lat get no basemap, but still a thumbnail."""
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         from shapely.geometry import box
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
 
-        gdf = gpd.GeoDataFrame(
+        gdf = geopandas.GeoDataFrame(
             geometry=[box(1_611_000 + i, 1_910_000, 1_611_500 + i, 1_910_500) for i in range(5)],
             crs="OGC:CRS84",
         )
@@ -1613,11 +1516,6 @@ class TestBasemapApiKey:
     def test_keyless_carto_warns_once_and_draws_no_watermark(
         self, tmp_path: Path, stub_tiles: list[str], caplog: pytest.LogCaptureFixture
     ) -> None:
-        """CARTO without a key gives one warning per run and no basemap.
-
-        CARTO answers a keyless request with a tile that reads "API KEY
-        REQUIRED". Before the fix every thumbnail carried that watermark.
-        """
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
 
         config = ThumbnailConfig(basemap_provider="CartoDB.Positron")
@@ -1649,12 +1547,12 @@ class TestBasemapApiKey:
 
 
 class TestBulkGeometry:
-    """One path per colour, not one matplotlib object per feature (#993 part 4)."""
+    """One path per colour, not one matplotlib object per feature."""
 
     @pytest.mark.integration
     def test_polygons_draw_as_one_path(self, tmp_path: Path, saved_figures: list[Any]) -> None:
         """Before the fix geopandas built one PathPatch per polygon (2,000 here)."""
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         from shapely.geometry import box
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
@@ -1665,7 +1563,7 @@ class TestBulkGeometry:
             for j in range(40)
         ]
         gpq = tmp_path / "boxes.parquet"
-        gpd.GeoDataFrame(geometry=boxes, crs="OGC:CRS84").to_parquet(gpq)
+        geopandas.GeoDataFrame(geometry=boxes, crs="OGC:CRS84").to_parquet(gpq)
 
         assert generate_thumbnail_from_geoparquet(gpq, ThumbnailConfig(basemap_provider="none"))
 
@@ -1704,7 +1602,7 @@ class TestBulkGeometry:
     @pytest.mark.integration
     def test_a_hole_stays_empty(self, tmp_path: Path) -> None:
         """The interior ring of a polygon is not filled, whatever its winding."""
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         import numpy as np
         from PIL import Image
         from shapely.geometry import Polygon
@@ -1714,7 +1612,7 @@ class TestBulkGeometry:
         outer = [(0, 0), (10, 0), (10, 10), (0, 10)]
         inner = [(3, 3), (7, 3), (7, 7), (3, 7)]  # the same winding as the shell, on purpose
         gpq = tmp_path / "donut.parquet"
-        gpd.GeoDataFrame(geometry=[Polygon(outer, [inner])], crs="OGC:CRS84").to_parquet(gpq)
+        geopandas.GeoDataFrame(geometry=[Polygon(outer, [inner])], crs="OGC:CRS84").to_parquet(gpq)
 
         result = generate_thumbnail_from_geoparquet(gpq, ThumbnailConfig(basemap_provider="none"))
 
@@ -1726,14 +1624,14 @@ class TestBulkGeometry:
 
 
 class TestGeometryOnlyReads:
-    """The thumbnail reads the geometry column and nothing else (#993)."""
+    """The thumbnail reads the geometry column and nothing else."""
 
     @staticmethod
     def _wide_parquet(path: Path, rows: int) -> None:
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         import shapely
 
-        gdf = gpd.GeoDataFrame(
+        gdf = geopandas.GeoDataFrame(
             {
                 "name": [f"feature-{i}" for i in range(rows)],
                 "kind": ["a" if i % 2 else "b" for i in range(rows)],
@@ -1792,9 +1690,7 @@ class TestGeometryOnlyReads:
         assert connects == []
 
 
-# =============================================================================
 # Extents at the edges of EPSG:3857, and the tile placement of PMTiles
-# =============================================================================
 
 #: EPSG:3857 metres per degree of longitude.
 _DEGREE = 111_319.49
@@ -1811,10 +1707,10 @@ def _data_pixels(image_path: Path) -> int:
 
 def _write_crs84(path: Path, geometries: list[Any], bbox: list[float] | None = None) -> Path:
     """Write CRS84 geometries to GeoParquet, with an optional footer bbox."""
-    gpd = pytest.importorskip("geopandas")
+    geopandas = pytest.importorskip("geopandas")
     import pyarrow.parquet as pq
 
-    gpd.GeoDataFrame(geometry=geometries, crs="OGC:CRS84").to_parquet(path)
+    geopandas.GeoDataFrame(geometry=geometries, crs="OGC:CRS84").to_parquet(path)
     if bbox is not None:
         table = pq.read_table(path)
         metadata = dict(table.schema.metadata)
@@ -1832,11 +1728,6 @@ class TestWebMercatorEdges:
     def test_longitudes_past_180_stay_east_of_the_antimeridian(
         self, tmp_path: Path, saved_figures: list[Any]
     ) -> None:
-        """A 0 to 360 longitude is not wrapped to the other side of the world.
-
-        Before the fix, longitude 190 projected to -170. The frame and the
-        drawn box spanned the whole world.
-        """
         from shapely.geometry import box
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
@@ -1853,11 +1744,6 @@ class TestWebMercatorEdges:
     def test_an_antimeridian_bbox_frames_the_crossing(
         self, tmp_path: Path, saved_figures: list[Any]
     ) -> None:
-        """A footer bbox with minx > maxx crosses the antimeridian (GeoParquet 1.1).
-
-        Before the fix, the frame spanned the whole world and the data was two
-        slivers at its edges.
-        """
         import shapely
         from shapely.geometry import box
 
@@ -1904,11 +1790,6 @@ class TestWebMercatorEdges:
     def test_data_beyond_the_mercator_limit_is_drawn(
         self, polygon: tuple[float, float, float, float], tmp_path: Path, stub_tiles: list[str]
     ) -> None:
-        """Data that lies wholly past latitude 85.05 draws in its own CRS.
-
-        Before the fix, the clip to 85.05 collapsed it to a line, and the
-        thumbnail showed the basemap and no data.
-        """
         from shapely.geometry import box
 
         from portolan_cli.viz.thumbnail import ThumbnailConfig, generate_thumbnail_from_geoparquet
@@ -1945,11 +1826,6 @@ class TestPmtilesTilePlacement:
 
     @pytest.mark.integration
     def test_the_fixture_points_keep_their_latitude(self, fixtures_dir: Path) -> None:
-        """sample.pmtiles holds New York, Chicago, and San Francisco.
-
-        Before the fix the decoder flipped y, and the transform flipped it
-        again. Each point was mirrored in its tile: New York at latitude 22.
-        """
         pytest.importorskip("pmtiles")
         pytest.importorskip("mapbox_vector_tile")
         from portolan_cli.viz.thumbnail import _read_pmtiles_geometries
@@ -2006,12 +1882,6 @@ class TestBasemapKeyStaysPrivate:
     def test_the_written_files_hold_no_key(
         self, tmp_path: Path, stub_tiles: list[str], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An add with a keyed basemap writes the key into no catalog file.
-
-        The check reads every byte of every file, the JPEG metadata, README,
-        and collection.json included. The key comes from the environment, so
-        .portolan/config.yaml holds none.
-        """
         from click.testing import CliRunner
 
         from portolan_cli.cli import cli
@@ -2044,12 +1914,12 @@ class TestOneOpenPerThumbnail:
     @staticmethod
     def _record_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         """Record each ParquetFile and each geopandas.read_parquet call."""
-        import geopandas as gpd
+        import geopandas
         import pyarrow.parquet as pq
 
         opens: list[str] = []
         original_init = pq.ParquetFile.__init__
-        original_read = gpd.read_parquet
+        original_read = geopandas.read_parquet
 
         def init(self: Any, *args: Any, **kwargs: Any) -> None:
             opens.append("ParquetFile")
@@ -2060,7 +1930,7 @@ class TestOneOpenPerThumbnail:
             return original_read(*args, **kwargs)
 
         monkeypatch.setattr(pq.ParquetFile, "__init__", init)
-        monkeypatch.setattr(gpd, "read_parquet", read)
+        monkeypatch.setattr(geopandas, "read_parquet", read)
         return opens
 
     @pytest.mark.integration
@@ -2069,14 +1939,14 @@ class TestOneOpenPerThumbnail:
         self, max_features: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Before the fix, the footer read and geopandas each opened the file."""
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         from shapely.geometry import box
 
         from portolan_cli.viz.thumbnail import _read_geoparquet_for_thumbnail
 
         gpq = tmp_path / "geoarrow.parquet"
         boxes = [box(i, 0, i + 1, 1) for i in range(10)]
-        gpd.GeoDataFrame(geometry=boxes, crs="EPSG:4326").to_parquet(
+        geopandas.GeoDataFrame(geometry=boxes, crs="EPSG:4326").to_parquet(
             gpq, geometry_encoding="geoarrow"
         )
         opens = self._record_opens(monkeypatch)
@@ -2097,7 +1967,7 @@ class TestOneOpenPerThumbnail:
 
         Before the fix, geopandas opened the file a second time for it.
         """
-        gpd = pytest.importorskip("geopandas")
+        geopandas = pytest.importorskip("geopandas")
         from shapely.geometry import Point
 
         from portolan_cli.viz.thumbnail import _read_geoparquet_for_thumbnail
@@ -2106,7 +1976,7 @@ class TestOneOpenPerThumbnail:
         # The one far point is row 1, so a stride of 3 does not sample it.
         points = [Point(i, i) for i in range(30)]
         points[1] = Point(-50, 70)
-        gpd.GeoDataFrame(geometry=points, crs="EPSG:4326").to_parquet(
+        geopandas.GeoDataFrame(geometry=points, crs="EPSG:4326").to_parquet(
             gpq, write_covering_bbox=False, row_group_size=7
         )
         # The footer that to_parquet writes holds a bbox, so drop it.
@@ -2174,18 +2044,13 @@ class TestHungTileServer:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """The thumbnail has no basemap after the deadline, and the run stops asking.
-
-        Before the fix each tile waited for the server with no limit. A new
-        run asks the server again.
-        """
         import threading
         import time
 
         from shapely.geometry import box
 
-        from portolan_cli.run_state import RunState
         from portolan_cli.viz import thumbnail
+        from portolan_core.run_state import RunState
 
         release = threading.Event()
         asked: list[str] = []
@@ -2229,7 +2094,9 @@ class TestHungTileServer:
             assert len(asked) == asked_in_first
             warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
             assert len(warnings) == 1, warnings
-            assert "basemaps.cartocdn.com" in warnings[0]
+            match = re.search(r"https?://\S+", warnings[0])
+            assert match
+            assert (urlsplit(match[0]).hostname or "").endswith(".basemaps.cartocdn.com")
             assert self._KEY not in warnings[0]
 
             # A new run asks again.
@@ -2244,11 +2111,7 @@ class TestHungTileServer:
 
 
 class TestContextilyPrivateParts:
-    """The basemap fetch uses private names of contextily 1.7.0.
-
-    A contextily release that changes one of them fails here, and not in the
-    add of a user.
-    """
+    """The basemap fetch uses private names of contextily 1.7.0."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -2308,7 +2171,8 @@ def test_all_provider_token_names_stay_out_of_logs(
     with caplog.at_level("DEBUG", logger="portolan_cli.viz.thumbnail"):
         thumbnail.add_basemap(TestAddBasemap._axes(), provider, api_key=key)
 
-    assert asked and all(key in url for url in asked)
+    assert asked
+    assert all(key in url for url in asked)
     messages = [record.getMessage() for record in caplog.records]
     assert any(
         "Basemap provider" in message or "Failed to add basemap" in message for message in messages

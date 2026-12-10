@@ -160,7 +160,6 @@ class TestRetryWithBackoff:
         assert len(calls) == 1
 
     def test_give_up_on_ends_the_retries_with_a_failed_result(self) -> None:
-        """An empty layer is not retried: the next answer is empty too (#1034)."""
         calls: list[int] = []
         error = LookupError("no features")
 
@@ -183,12 +182,24 @@ def _http_error(status: int) -> httpx.HTTPStatusError:
 
 
 class TestRetryClassification:
-    """The maintainer rule: retry a transient failure only (#1035)."""
+    """The maintainer rule: retry a transient failure only."""
 
     @pytest.mark.parametrize(
         ("code", "transient"),
-        [(408, True), (429, True), (500, True), (503, True), (599, True), (400, False)]
-        + [(401, False), (403, False), (404, False), (498, False), (499, False), ("x", False)],
+        [
+            (408, True),
+            (429, True),
+            (500, True),
+            (503, True),
+            (599, True),
+            (400, False),
+            (401, False),
+            (403, False),
+            (404, False),
+            (498, False),
+            (499, False),
+            ("x", False),
+        ],
     )
     def test_transient_status(self, code: object, transient: bool) -> None:
         assert is_transient_status(code) is transient
@@ -198,16 +209,19 @@ class TestRetryClassification:
     )
     def test_status_in_the_chain(self, status: int, label: str | None) -> None:
         """geoparquet-io raises its own error ``from None``. The context keeps the status."""
-        try:
+
+        def wrap() -> None:
             try:
                 raise _http_error(status)
             except httpx.HTTPStatusError:
                 raise RuntimeError("Remote access error") from None
-        except RuntimeError as wrapped:
-            assert permanent_status(wrapped) == label
+
+        with pytest.raises(RuntimeError, match="Remote access error") as wrapped:
+            wrap()
+        assert permanent_status(wrapped.value) == label
 
     def test_requests_error_with_a_response(self) -> None:
-        import requests  # type: ignore[import-untyped]
+        import requests
 
         response = requests.Response()
         response.status_code = 403

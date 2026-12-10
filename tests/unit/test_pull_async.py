@@ -1,16 +1,4 @@
-"""Unit tests for async pull functionality.
-
-Tests for the async migration of pull operations (Wave 2A).
-These tests verify concurrent download behavior, rate limiting,
-and error handling in the async pull implementation.
-
-Test categories:
-- Concurrent download execution
-- Concurrency limit enforcement
-- Rate limit handling (429 responses)
-- Circuit breaker on repeated failures
-- Progress reporting
-"""
+"""Unit tests for async pull functionality."""
 
 from __future__ import annotations
 
@@ -30,9 +18,35 @@ from portolan_cli.sync.pull import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-# =============================================================================
+    from portolan_core.versions import VersionsFile
+
 # Test Fixtures
-# =============================================================================
+
+
+def _remote_with_files(count: int) -> VersionsFile:
+    """Build a remote versions.json whose version 2.0.0 adds ``count`` files."""
+    from portolan_core.versions import Asset, Version, VersionsFile
+
+    names = [f"file_{i}.parquet" for i in range(count)]
+    return VersionsFile(
+        spec_version="1.0.0",
+        current_version="2.0.0",
+        versions=[
+            Version(
+                version="2.0.0",
+                created=datetime(2024, 1, 20, 10, 0, 0, tzinfo=UTC),
+                breaking=False,
+                message=f"Added {count} files",
+                assets={
+                    name: Asset(
+                        sha256=f"sha256_{i}", size_bytes=1000, href=f"test-collection/{name}"
+                    )
+                    for i, name in enumerate(names)
+                },
+                changes=names,
+            )
+        ],
+    )
 
 
 @pytest.fixture
@@ -92,9 +106,7 @@ def catalog_with_versions(tmp_path: Path) -> Path:
     return catalog_root
 
 
-# =============================================================================
-# Test: Concurrent Downloads
-# =============================================================================
+# Concurrent Downloads
 
 
 @pytest.mark.unit
@@ -102,13 +114,6 @@ def catalog_with_versions(tmp_path: Path) -> Path:
 async def test_pull_async_downloads_concurrently(
     catalog_with_versions: Path,
 ) -> None:
-    """Test that pull_async downloads multiple files concurrently.
-
-    Verifies that:
-    1. Multiple downloads can run at the same time
-    2. All files are downloaded successfully
-    3. The operation completes faster than sequential
-    """
     # Track concurrent execution
     concurrent_count = 0
     max_concurrent = 0
@@ -135,30 +140,7 @@ async def test_pull_async_downloads_concurrently(
         patch("portolan_cli.sync.pull._download_file_async", mock_download_file_async),
     ):
         # Setup mock to return remote versions with 10 files
-        from portolan_cli.versions import Asset, Version, VersionsFile
-
-        remote = VersionsFile(
-            spec_version="1.0.0",
-            current_version="2.0.0",
-            versions=[
-                Version(
-                    version="2.0.0",
-                    created=datetime(2024, 1, 20, 10, 0, 0, tzinfo=UTC),
-                    breaking=False,
-                    message="Added many files",
-                    assets={
-                        f"file_{i}.parquet": Asset(
-                            sha256=f"sha256_{i}",
-                            size_bytes=1000,
-                            href=f"test-collection/file_{i}.parquet",
-                        )
-                        for i in range(10)
-                    },
-                    changes=[f"file_{i}.parquet" for i in range(10)],
-                )
-            ],
-        )
-        mock_fetch.return_value = remote
+        mock_fetch.return_value = _remote_with_files(10)
 
         result = await pull_async(
             remote_url="s3://test-bucket/catalog",
@@ -180,12 +162,6 @@ async def test_pull_async_downloads_concurrently(
 async def test_pull_async_respects_concurrency_limit(
     catalog_with_versions: Path,
 ) -> None:
-    """Test that pull_async never exceeds the concurrency limit.
-
-    Verifies that:
-    1. At most `concurrency` downloads run simultaneously
-    2. Setting concurrency=1 forces sequential execution
-    """
     concurrent_count = 0
     max_concurrent = 0
     concurrency_violations: list[int] = []
@@ -211,31 +187,8 @@ async def test_pull_async_respects_concurrency_limit(
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
         patch("portolan_cli.sync.pull._download_file_async", mock_download_file_async),
     ):
-        from portolan_cli.versions import Asset, Version, VersionsFile
-
         # Create 20 files to download - more than concurrency limit
-        remote = VersionsFile(
-            spec_version="1.0.0",
-            current_version="2.0.0",
-            versions=[
-                Version(
-                    version="2.0.0",
-                    created=datetime(2024, 1, 20, 10, 0, 0, tzinfo=UTC),
-                    breaking=False,
-                    message="Many files",
-                    assets={
-                        f"file_{i}.parquet": Asset(
-                            sha256=f"sha256_{i}",
-                            size_bytes=1000,
-                            href=f"test-collection/file_{i}.parquet",
-                        )
-                        for i in range(20)
-                    },
-                    changes=[f"file_{i}.parquet" for i in range(20)],
-                )
-            ],
-        )
-        mock_fetch.return_value = remote
+        mock_fetch.return_value = _remote_with_files(20)
 
         result = await pull_async(
             remote_url="s3://test-bucket/catalog",
@@ -255,13 +208,6 @@ async def test_pull_async_respects_concurrency_limit(
 async def test_pull_async_handles_rate_limit(
     catalog_with_versions: Path,
 ) -> None:
-    """Test that pull_async handles rate limiting (429 responses) with backoff.
-
-    Verifies that:
-    1. Rate-limited requests are retried after delay
-    2. Backoff increases on repeated rate limits
-    3. Eventually succeeds after rate limit clears
-    """
     call_count = 0
 
     async def mock_download_with_rate_limit(store: Any, key: str, path: Path) -> tuple[bool, int]:
@@ -279,7 +225,7 @@ async def test_pull_async_handles_rate_limit(
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
         patch("portolan_cli.sync.pull._download_file_async", mock_download_with_rate_limit),
     ):
-        from portolan_cli.versions import Asset, Version, VersionsFile
+        from portolan_core.versions import Asset, Version, VersionsFile
 
         remote = VersionsFile(
             spec_version="1.0.0",
@@ -321,13 +267,6 @@ async def test_pull_async_handles_rate_limit(
 async def test_pull_async_circuit_breaker_on_failures(
     catalog_with_versions: Path,
 ) -> None:
-    """Test that pull_async trips circuit breaker on repeated failures.
-
-    Verifies that:
-    1. After N consecutive failures, circuit breaker opens
-    2. Subsequent requests fail fast without attempting download
-    3. Error message indicates circuit breaker tripped
-    """
     call_count = 0
 
     async def mock_download_always_fails(store: Any, key: str, path: Path) -> tuple[bool, int]:
@@ -340,31 +279,8 @@ async def test_pull_async_circuit_breaker_on_failures(
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
         patch("portolan_cli.sync.pull._download_file_async", mock_download_always_fails),
     ):
-        from portolan_cli.versions import Asset, Version, VersionsFile
-
         # Create many files to trigger circuit breaker
-        remote = VersionsFile(
-            spec_version="1.0.0",
-            current_version="2.0.0",
-            versions=[
-                Version(
-                    version="2.0.0",
-                    created=datetime(2024, 1, 20, 10, 0, 0, tzinfo=UTC),
-                    breaking=False,
-                    message="Many files",
-                    assets={
-                        f"file_{i}.parquet": Asset(
-                            sha256=f"sha256_{i}",
-                            size_bytes=1000,
-                            href=f"test-collection/file_{i}.parquet",
-                        )
-                        for i in range(50)
-                    },
-                    changes=[f"file_{i}.parquet" for i in range(50)],
-                )
-            ],
-        )
-        mock_fetch.return_value = remote
+        mock_fetch.return_value = _remote_with_files(50)
 
         result = await pull_async(
             remote_url="s3://test-bucket/catalog",
@@ -380,21 +296,13 @@ async def test_pull_async_circuit_breaker_on_failures(
     assert not result.success
 
 
-# =============================================================================
-# Test: Sync Wrapper
-# =============================================================================
+# Sync Wrapper
 
 
 @pytest.mark.unit
 def test_pull_uses_async_internally(
     catalog_with_versions: Path,
 ) -> None:
-    """Test that sync pull() function wraps pull_async().
-
-    Verifies that:
-    1. The sync pull() function calls pull_async internally
-    2. Results are properly returned from the async call
-    """
     with (
         patch("portolan_cli.sync.pull.pull_async") as mock_async,
     ):
@@ -421,9 +329,7 @@ def test_pull_uses_async_internally(
     assert result.files_downloaded == 5
 
 
-# =============================================================================
-# Test: Progress Reporting
-# =============================================================================
+# Progress Reporting
 
 
 @pytest.mark.unit
@@ -431,55 +337,26 @@ def test_pull_uses_async_internally(
 async def test_pull_async_reports_progress(
     catalog_with_versions: Path,
 ) -> None:
-    """Test that pull_async reports download progress.
-
-    Verifies that:
-    1. Progress callbacks are invoked for each file
-    2. Progress shows completed/total counts
-    """
-
     async def mock_download_file_async(store: Any, key: str, path: Path) -> tuple[bool, int]:
         return True, 1000
 
     with (
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
         patch("portolan_cli.sync.pull._download_file_async", mock_download_file_async),
-        patch("portolan_cli.sync.pull.info") as mock_info,
     ):
-        from portolan_cli.versions import Asset, Version, VersionsFile
+        mock_fetch.return_value = _remote_with_files(5)
 
-        remote = VersionsFile(
-            spec_version="1.0.0",
-            current_version="2.0.0",
-            versions=[
-                Version(
-                    version="2.0.0",
-                    created=datetime(2024, 1, 20, 10, 0, 0, tzinfo=UTC),
-                    breaking=False,
-                    message="Files",
-                    assets={
-                        f"file_{i}.parquet": Asset(
-                            sha256=f"sha256_{i}",
-                            size_bytes=1000,
-                            href=f"test-collection/file_{i}.parquet",
-                        )
-                        for i in range(5)
-                    },
-                    changes=[f"file_{i}.parquet" for i in range(5)],
-                )
-            ],
-        )
-        mock_fetch.return_value = remote
-
+        lines: list[tuple[str, str]] = []
         result = await pull_async(
             remote_url="s3://test-bucket/catalog",
             local_root=catalog_with_versions,
             collection="test-collection",
             concurrency=5,
             force=True,  # Bypass conflict detection for progress testing
+            report=lambda level, message: lines.append((level, message)),
         )
 
     # Verify progress was reported
     assert result.success
-    # Check that info was called (progress reporting)
-    assert mock_info.call_count > 0
+    assert ("info", "Pulling 5 file(s) from s3://test-bucket/catalog") in lines
+    assert ("success", "Updated to version 2.0.0") in lines

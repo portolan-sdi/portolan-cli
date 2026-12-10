@@ -1,26 +1,4 @@
-"""Pull updates from remote cloud storage catalogs.
-
-This module provides functionality to synchronize a local catalog with its
-remote counterpart, similar to `git pull`. It:
-
-1. Fetches remote versions.json
-2. Diffs against local versions.json
-3. Checks for uncommitted local changes
-4. Downloads changed assets (unless --force is used to overwrite)
-5. Updates local versions.json
-
-Mental model: `portolan pull` is like `git pull`
-- If local has uncommitted changes that would be overwritten, refuse (unless --force)
-- Show what would change with --dry-run
-- Update tracking file (versions.json) after successful sync
-
-
-Async Migration (Wave 2A):
-- `pull_async()` is the primary implementation using asyncio
-- `pull()` is a sync wrapper for backward compatibility
-- Concurrent downloads via asyncio.Semaphore with configurable concurrency
-- Circuit breaker pattern for resilience against repeated failures
-"""
+"""Pull updates from remote cloud storage catalogs."""
 
 from __future__ import annotations
 
@@ -34,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import obstore as obs
-from obstore.exceptions import NotFoundError
 
 from portolan_cli.async_utils import (
     CircuitBreaker,
@@ -42,18 +19,18 @@ from portolan_cli.async_utils import (
     get_default_concurrency,
 )
 from portolan_cli.catalog import intermediate_catalog_ids
-from portolan_cli.json_io import write_json_atomic
-from portolan_cli.output import detail, error, info, output_section, success, warn
-from portolan_cli.run_state import stat_matches
-from portolan_cli.stac_links import SIDE_FILES, published_files
-from portolan_cli.sync.checksums import compute_checksum
 from portolan_cli.sync.download import (
     download_file,
     get_remote_file_size_async,
 )
+from portolan_cli.sync.report import Report, silent
 from portolan_cli.sync.upload import _setup_store_and_kwargs, parse_object_store_url
-from portolan_cli.trace import count, span
-from portolan_cli.versions import (
+from portolan_core.checksums import compute_checksum
+from portolan_core.json_io import write_json_atomic
+from portolan_core.run_state import stat_matches
+from portolan_core.stac_links import SIDE_FILES, published_files
+from portolan_core.trace import count, span
+from portolan_core.versions import (
     VersionsFile,
     _parse_versions_file,
     read_versions,
@@ -74,23 +51,23 @@ if TYPE_CHECKING:
 
     ObjectStore = S3Store | GCSStore | AzureStore | HTTPStore | LocalStore | MemoryStore
 
+    from portolan_cli.version_ops import BackendPullResult
+
+_MAX_FILES_LISTED = 5
+
 
 # Default concurrency for async downloads (imported from async_utils)
 DEFAULT_CONCURRENCY = get_default_concurrency()
 
 
-# =============================================================================
 # Exceptions
-# =============================================================================
 
 
 class PullError(Exception):
     """Base exception for pull operations."""
 
 
-# =============================================================================
 # Data Classes
-# =============================================================================
 
 
 @dataclass
@@ -119,22 +96,34 @@ class PullResult:
     dry_run: bool = False
     files_restored: int = 0
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope ``data`` of ``portolan pull --collection``."""
+        return {
+            "files_downloaded": self.files_downloaded,
+            "files_skipped": self.files_skipped,
+            "files_restored": self.files_restored,
+            "local_version": self.local_version,
+            "remote_version": self.remote_version,
+            "up_to_date": self.up_to_date,
+        }
+
+
+@dataclass(frozen=True)
+class BackendPull:
+    """A pull of one collection that a non-file versioning backend ran."""
+
+    result: PullResult
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope ``data`` of the backend pull."""
+        data = self.result.to_dict()
+        del data["files_restored"]
+        return data
+
 
 @dataclass
 class VersionDiff:
-    """Diff between local and remote versions.
-
-    Attributes:
-        local_version: Current local version string.
-        remote_version: Current remote version string.
-        is_behind: True if local is behind remote (remote has newer versions).
-        is_local_ahead: True if local has versions remote doesn't have.
-        is_diverged: True if both local and remote have unique versions.
-        files_to_download: List of file names that need downloading.
-        remote_assets: Dict mapping filename to remote asset metadata.
-        local_only_versions: Versions that exist only locally (unpushed).
-        remote_only_versions: Versions that exist only remotely.
-    """
+    """Diff between local and remote versions."""
 
     local_version: str | None
     remote_version: str | None
@@ -149,16 +138,7 @@ class VersionDiff:
 
 @dataclass
 class PullAllResult:
-    """Result of a catalog-wide pull operation.
-
-    Attributes:
-        success: True if all collections pulled successfully.
-        total_collections: Total number of collections found.
-        successful_collections: Number of collections that pulled successfully.
-        failed_collections: Number of collections that failed.
-        total_files_downloaded: Total files downloaded across all collections.
-        collection_errors: Dict mapping collection name to list of error messages.
-    """
+    """Result of a catalog-wide pull operation."""
 
     success: bool
     total_collections: int
@@ -167,35 +147,25 @@ class PullAllResult:
     total_files_downloaded: int
     collection_errors: dict[str, list[str]] = field(default_factory=dict)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope ``data`` of ``portolan pull`` for the whole catalog."""
+        return {
+            "total_collections": self.total_collections,
+            "successful_collections": self.successful_collections,
+            "failed_collections": self.failed_collections,
+            "total_files_downloaded": self.total_files_downloaded,
+            "collection_errors": self.collection_errors,
+        }
 
-# =============================================================================
+
 # Change Detection
-# =============================================================================
 
 
 def detect_uncommitted_changes(
     catalog_root: Path,
     collection: str,
 ) -> list[str]:
-    """Detect local files that differ from what versions.json says they should be.
-
-    This is like `git status` - it compares the actual local files against
-    what the local versions.json says they should be.
-
-    Uses mtime + size as a fast-path heuristic:
-    - If mtime and size match, skip the expensive checksum computation.
-    - Only compute checksum when mtime/size suggest a change.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection: Collection name/identifier.
-
-    Returns:
-        List of filenames with uncommitted changes.
-
-    Raises:
-        FileNotFoundError: If versions.json doesn't exist.
-    """
+    """Detect local files that differ from what versions.json says they should be."""
     # versions.json at collection root
     versions_path = catalog_root / collection / "versions.json"
 
@@ -237,22 +207,7 @@ def find_missing_files(
     catalog_root: Path,
     collection: str,
 ) -> list[str]:
-    """Find files that are tracked in versions.json but missing from disk.
-
-    Used by --restore to identify files that need re-downloading even when
-    version metadata matches. This addresses issue #325 where deleted local
-    files aren't restored by normal pull (which only checks version metadata).
-
-    Note: This is slower than metadata-only checks (requires filesystem stat
-    for each asset), but necessary for restore functionality.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection: Collection name/identifier.
-
-    Returns:
-        List of asset names (filenames) that are missing from disk.
-    """
+    """Find files that are tracked in versions.json but missing from disk."""
     # versions.json at collection root
     versions_path = catalog_root / collection / "versions.json"
 
@@ -279,29 +234,14 @@ def find_missing_files(
     return missing
 
 
-# =============================================================================
 # Version Diffing
-# =============================================================================
 
 
 def diff_versions(
     local_versions: VersionsFile,
     remote_versions: VersionsFile,
 ) -> VersionDiff:
-    """Diff local and remote versions to determine what needs downloading.
-
-    Detects three sync states:
-    - Remote ahead: Remote has versions local doesn't (safe to pull).
-    - Local ahead: Local has versions remote doesn't (would lose unpushed work).
-    - Diverged: Both have unique versions (conflict, need manual resolution).
-
-    Args:
-        local_versions: Local versions.json content.
-        remote_versions: Remote versions.json content.
-
-    Returns:
-        VersionDiff with files that need downloading and sync state flags.
-    """
+    """Diff local and remote versions to determine what needs downloading."""
     local_version = local_versions.current_version
     remote_version = remote_versions.current_version
 
@@ -317,7 +257,7 @@ def diff_versions(
     is_diverged = bool(local_only) and bool(remote_only)
     is_behind = bool(remote_only) and not local_only
 
-    # Get remote's current assets (always populate for restore support, issue #325)
+    # Get remote's current assets (always populate for restore support)
     remote_assets: dict[str, dict[str, str | int]] = {}
     if remote_versions.versions:
         current_remote = remote_versions.versions[-1]
@@ -335,9 +275,7 @@ def diff_versions(
         for name, asset in current_local.assets.items():
             local_assets[name] = asset.sha256
 
-    # Find files that need downloading:
-    # - New files not in local
-    # - Files with different checksums
+    # Download new files and files whose checksum differs.
     files_to_download = []
     for name, remote_asset in remote_assets.items():
         if name not in local_assets or local_assets[name] != remote_asset["sha256"]:
@@ -356,29 +294,17 @@ def diff_versions(
     )
 
 
-# =============================================================================
 # Remote Fetch
-# =============================================================================
 
 
 def fetch_remote_versions(
     remote_url: str,
     collection: str,
     profile: str | None = None,
+    *,
+    report: Report | None = None,
 ) -> VersionsFile:
-    """Fetch remote versions.json.
-
-    Args:
-        remote_url: Remote catalog URL (e.g., s3://bucket/catalog).
-        collection: Collection name.
-        profile: AWS profile name (for S3).
-
-    Returns:
-        Parsed VersionsFile from remote.
-
-    Raises:
-        PullError: If fetch fails.
-    """
+    """Fetch remote versions.json."""
     # Build remote versions.json path
     remote_versions_url = f"{remote_url.rstrip('/')}/{collection}/versions.json"
 
@@ -391,6 +317,7 @@ def fetch_remote_versions(
             source=remote_versions_url,
             destination=tmp_path,
             profile=profile,
+            report=report,
         )
 
         if not result.success:
@@ -406,20 +333,7 @@ def fetch_remote_versions(
 
 
 def _validate_safe_path(local_root: Path, href: str) -> Path:
-    """Validate that href resolves to a path within local_root.
-
-    Security: Prevents path traversal attacks via malicious hrefs like "../../../etc/passwd".
-
-    Args:
-        local_root: The catalog root directory (trust boundary).
-        href: The href from remote asset metadata.
-
-    Returns:
-        The validated resolved path.
-
-    Raises:
-        ValueError: If href contains path traversal or escapes local_root.
-    """
+    """Validate that href resolves to a path within local_root."""
     import os
 
     # Reject absolute paths
@@ -451,23 +365,9 @@ def _download_assets(
     remote_assets: dict[str, dict[str, str | int]],
     profile: str | None = None,
     dry_run: bool = False,
+    report: Report = silent,
 ) -> tuple[int, int]:
-    """Download assets from remote.
-
-    Args:
-        remote_url: Remote catalog base URL.
-        local_root: Local catalog root directory.
-        files_to_download: List of filenames to download.
-        remote_assets: Dict mapping filename to asset metadata.
-        profile: AWS profile name (for S3).
-        dry_run: If True, don't actually download.
-
-    Returns:
-        Tuple of (files_downloaded, files_failed).
-
-    Raises:
-        ValueError: If any href contains path traversal or escapes catalog root.
-    """
+    """Download assets from remote."""
     downloaded = 0
     failed = 0
     total = len(files_to_download)
@@ -486,11 +386,11 @@ def _download_assets(
         remote_asset_url = f"{remote_url.rstrip('/')}/{href}"
 
         if dry_run:
-            info(f"[DRY RUN] Would download ({i}/{total}): {filename}")
+            report("info", f"[DRY RUN] Would download ({i}/{total}): {filename}")
             continue
 
         # Progress reporting for large downloads
-        info(f"Downloading ({i}/{total}): {filename}")
+        report("info", f"Downloading ({i}/{total}): {filename}")
 
         # Ensure parent directory exists
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -500,6 +400,7 @@ def _download_assets(
             destination=local_path,
             profile=profile,
             overwrite=True,
+            report=report,
         )
 
         if result.success:
@@ -510,32 +411,23 @@ def _download_assets(
     return downloaded, failed
 
 
-# =============================================================================
 # Pre-Pull Validation
-# =============================================================================
 
 
 def _check_sync_state_conflicts(
     diff: VersionDiff,
     force: bool,
+    report: Report = silent,
 ) -> PullResult | None:
-    """Check for local-ahead or diverged states that would cause data loss.
-
-    Args:
-        diff: Version diff between local and remote.
-        force: If True, skip conflict checks.
-
-    Returns:
-        PullResult with failure if conflicts found, None if OK to proceed.
-    """
+    """Check for local-ahead or diverged states that would cause data loss."""
     if force:
         return None
 
     if diff.is_local_ahead:
-        warn("Local has unpushed versions that would be lost:")
+        report("warn", "Local has unpushed versions that would be lost:")
         for v in diff.local_only_versions:
-            detail(f" {v}")
-        warn("Push your changes first, or use --force to discard them")
+            report("detail", f" {v}")
+        report("warn", "Push your changes first, or use --force to discard them")
         return PullResult(
             success=False,
             files_downloaded=0,
@@ -546,10 +438,10 @@ def _check_sync_state_conflicts(
         )
 
     if diff.is_diverged:
-        warn("Local and remote have diverged:")
-        warn(f" Local-only versions: {diff.local_only_versions}")
-        warn(f" Remote-only versions: {diff.remote_only_versions}")
-        warn("Resolve by pushing --force or pulling --force (will lose data)")
+        report("warn", "Local and remote have diverged:")
+        report("warn", f" Local-only versions: {diff.local_only_versions}")
+        report("warn", f" Remote-only versions: {diff.remote_only_versions}")
+        report("warn", "Resolve by pushing --force or pulling --force (will lose data)")
         return PullResult(
             success=False,
             files_downloaded=0,
@@ -567,18 +459,9 @@ def _check_uncommitted_conflicts(
     collection: str,
     diff: VersionDiff,
     force: bool,
+    report: Report = silent,
 ) -> PullResult | None:
-    """Check for uncommitted local changes that would be overwritten.
-
-    Args:
-        local_root: Local catalog root directory.
-        collection: Collection name.
-        diff: Version diff with files to download.
-        force: If True, skip conflict checks.
-
-    Returns:
-        PullResult with failure if conflicts found, None if OK to proceed.
-    """
+    """Check for uncommitted local changes that would be overwritten."""
     if force:
         return None
 
@@ -586,10 +469,10 @@ def _check_uncommitted_conflicts(
     conflicts = [f for f in uncommitted if f in diff.files_to_download]
 
     if conflicts:
-        warn("Uncommitted local changes would be overwritten:")
+        report("warn", "Uncommitted local changes would be overwritten:")
         for filename in conflicts:
-            detail(f" {filename}")
-        warn("Use --force to discard local changes")
+            report("detail", f" {filename}")
+        report("warn", "Use --force to discard local changes")
 
         return PullResult(
             success=False,
@@ -608,38 +491,28 @@ def _report_pull_plan(
     update_files: list[str],
     restore_files: list[str],
     concurrency: int,
+    report: Report = silent,
 ) -> None:
-    """Report what will be downloaded during a pull operation.
-
-    Extracted from pull_async to reduce function complexity.
-
-    Args:
-        remote_url: Remote catalog URL for display.
-        update_files: Files to download due to version changes.
-        restore_files: Files to restore (missing locally).
-        concurrency: Concurrency setting for display.
-    """
+    """Report what will be downloaded during a pull operation."""
     update_count = len(update_files)
     restore_count = len(restore_files)
     all_files = update_files + restore_files
 
     if restore_count > 0 and update_count > 0:
-        info(f"Pulling {update_count} updated file(s) + {restore_count} missing file(s)")
+        report("info", f"Pulling {update_count} updated file(s) + {restore_count} missing file(s)")
     elif restore_count > 0:
-        info(f"Restoring {restore_count} missing file(s) from {remote_url}")
+        report("info", f"Restoring {restore_count} missing file(s) from {remote_url}")
     else:
-        info(f"Pulling {update_count} file(s) from {remote_url}")
+        report("info", f"Pulling {update_count} file(s) from {remote_url}")
 
-    info(f"Using concurrency: {concurrency}")
-    for filename in all_files[:5]:
-        detail(f" {filename}")
-    if len(all_files) > 5:
-        detail(f" ... and {len(all_files) - 5} more")
+    report("info", f"Using concurrency: {concurrency}")
+    for filename in all_files[:_MAX_FILES_LISTED]:
+        report("detail", f" {filename}")
+    if len(all_files) > _MAX_FILES_LISTED:
+        report("detail", f" ... and {len(all_files) - _MAX_FILES_LISTED} more")
 
 
-# =============================================================================
 # Async Download Primitives
-# =============================================================================
 
 
 async def _download_file_async(
@@ -647,20 +520,7 @@ async def _download_file_async(
     remote_key: str,
     local_path: Path,
 ) -> tuple[bool, int]:
-    """Download a single file asynchronously.
-
-    Uses atomic write pattern: writes to a temp file first, then renames
-    to the target path on success. This prevents data loss if download fails
-    when a valid file already exists at local_path.
-
-    Args:
-        store: Object store instance.
-        remote_key: Remote object key to download.
-        local_path: Local path to save the file.
-
-    Returns:
-        Tuple of (success, bytes_downloaded).
-    """
+    """Download a single file asynchronously."""
     # Use a temp file to avoid corrupting existing files on failure
     temp_path = local_path.with_name(local_path.name + ".part")
 
@@ -690,20 +550,10 @@ async def _fetch_remote_versions_async(
     remote_url: str,
     collection: str,
     profile: str | None = None,
+    *,
+    report: Report = silent,
 ) -> VersionsFile:
-    """Fetch remote versions.json asynchronously.
-
-    Args:
-        remote_url: Remote catalog URL (e.g., s3://bucket/catalog).
-        collection: Collection name.
-        profile: AWS profile name (for S3).
-
-    Returns:
-        Parsed VersionsFile from remote.
-
-    Raises:
-        PullError: If fetch fails.
-    """
+    """Fetch remote versions.json asynchronously."""
     # Build remote versions.json path
     import json
 
@@ -711,7 +561,9 @@ async def _fetch_remote_versions_async(
     bucket_url, prefix = parse_object_store_url(remote_versions_url)
 
     # Setup store (chunk_concurrency=4 matches download.py default)
-    store, _kwargs = _setup_store_and_kwargs(bucket_url, profile, chunk_concurrency=4)
+    store, _kwargs = _setup_store_and_kwargs(
+        bucket_url, profile, chunk_concurrency=4, report=report
+    )
 
     try:
         # Fetch using async get
@@ -732,7 +584,7 @@ async def _fetch_remote_versions_async(
         raise PullError(f"Failed to fetch remote versions.json: {e}") from e
 
 
-async def _download_assets_async(
+async def _download_assets_async(  # noqa: PLR0915 - one ordered transport sequence
     store: ObjectStore,
     prefix: str,
     local_root: Path,
@@ -740,27 +592,12 @@ async def _download_assets_async(
     remote_assets: dict[str, dict[str, str | int]],
     concurrency: int = DEFAULT_CONCURRENCY,
     *,
-    verbose: bool = False,
-    json_mode: bool = False,
+    report: Report = silent,
+    # The library draws the bar only when the caller asks. Moving the renderer
+    # to the CLI is a follow-up.
+    show_progress: bool = False,
 ) -> tuple[int, int]:
-    """Download assets concurrently using asyncio.
-
-    Uses progress bar for batch downloads. Per-file output
-    only shown in verbose mode.
-
-    Args:
-        store: Object store instance (pre-configured connection).
-        prefix: Remote path prefix within the bucket.
-        local_root: Local catalog root directory.
-        files_to_download: List of filenames to download.
-        remote_assets: Dict mapping filename to asset metadata.
-        concurrency: Maximum concurrent downloads.
-        verbose: If True, show per-file download messages.
-        json_mode: If True, suppress progress output (for agent/batch usage).
-
-    Returns:
-        Tuple of (files_downloaded, files_failed).
-    """
+    """Download assets concurrently using asyncio."""
     from portolan_cli.async_utils import AsyncProgressReporter
 
     if not files_to_download:
@@ -780,7 +617,7 @@ async def _download_assets_async(
     async with AsyncProgressReporter(
         total_files=total,
         total_bytes=total_bytes,
-        json_mode=json_mode,
+        json_mode=not show_progress,
         description="Downloading",
     ) as progress:
 
@@ -818,9 +655,7 @@ async def _download_assets_async(
                     try:
                         await _download_file_async(store, remote_key, local_path)
                         circuit_breaker.record_success()
-                        # Per-file output only in verbose mode
-                        if verbose:
-                            info(f"Downloaded: {filename}")
+                        logger.debug("Downloaded: %s", filename)
                         return filename, True, None, file_size
                     except Exception as e:
                         error_str = str(e)
@@ -843,7 +678,7 @@ async def _download_assets_async(
         for result in results:
             if isinstance(result, BaseException):
                 failed += 1
-                error(f"Download error: {result}")
+                report("error", f"Download error: {result}")
                 progress.advance(0)
             elif isinstance(result, tuple):
                 filename, success_flag, err_msg, bytes_downloaded = result
@@ -854,14 +689,12 @@ async def _download_assets_async(
                     failed += 1
                     progress.advance(0)
                     if err_msg:
-                        error(f"Failed {filename}: {err_msg}")
+                        report("error", f"Failed {filename}: {err_msg}")
 
     return downloaded, failed
 
 
-# =============================================================================
-# Populate Missing File Sizes (Issue #501)
-# =============================================================================
+# Populate Missing File Sizes
 
 
 def _resolve_asset_url(href: str, base_url: str, rel_path: str = "") -> str:
@@ -892,25 +725,8 @@ async def _populate_missing_file_sizes(
     local_root: Path,
     collection: str,
     remote_url: str,
-    *,
-    verbose: bool = False,
 ) -> int:
-    """Populate missing file:size values in STAC assets via HTTP HEAD.
-
-    After pulling a remote catalog, some assets may not have file:size
-    populated. This function reads the collection.json and item.json files,
-    identifies assets missing file:size, fetches sizes via HTTP HEAD,
-    and updates the STAC files.
-
-    Args:
-        local_root: Local catalog root directory.
-        collection: Collection name.
-        remote_url: Remote catalog URL for constructing asset URLs.
-        verbose: If True, log each file size fetch.
-
-    Returns:
-        Number of file sizes populated.
-    """
+    """Populate missing file:size values in STAC assets via HTTP HEAD."""
     collection_dir = local_root / collection
     collection_json = collection_dir / "collection.json"
 
@@ -921,7 +737,7 @@ async def _populate_missing_file_sizes(
     base_url = f"{remote_url}/{collection}"
 
     # Process collection.json assets
-    populated += await _process_stac_file_sizes(collection_json, base_url, "", verbose)
+    populated += await _process_stac_file_sizes(collection_json, base_url, "")
 
     # Process item.json files
     for item_json in collection_dir.rglob("*.json"):
@@ -930,7 +746,7 @@ async def _populate_missing_file_sizes(
         rel_path = item_json.parent.relative_to(local_root).as_posix()
         item_base = f"{remote_url}/{rel_path}"
         # item_base already includes rel_path, so pass "" to avoid URL duplication
-        populated += await _process_stac_file_sizes(item_json, item_base, "", verbose)
+        populated += await _process_stac_file_sizes(item_json, item_base, "")
 
     return populated
 
@@ -939,29 +755,15 @@ async def _enrich_file_sizes_safe(
     local_root: Path,
     collection: str,
     remote_url: str,
-    *,
-    verbose: bool = False,
 ) -> None:
-    """Safely enrich STAC assets with file:size metadata.
-
-    This is a non-fatal wrapper around _populate_missing_file_sizes.
-    File sizes are nice-to-have, so failures are silently ignored.
-
-    Args:
-        local_root: Local catalog root directory.
-        collection: Collection name.
-        remote_url: Remote catalog URL.
-        verbose: If True, log each file size fetch.
-    """
+    """Safely enrich STAC assets with file:size metadata."""
     try:
         sizes_populated = await _populate_missing_file_sizes(
             local_root=local_root,
             collection=collection,
             remote_url=remote_url,
-            verbose=verbose,
         )
-        if sizes_populated > 0 and verbose:
-            detail(f"Populated file:size for {sizes_populated} asset(s)")
+        logger.debug("Populated file:size for %d asset(s)", sizes_populated)
     except Exception:
         # File sizes are optional. Record why the enrichment stopped.
         logger.debug("Could not populate file:size for %s", collection, exc_info=True)
@@ -971,7 +773,6 @@ async def _process_stac_file_sizes(
     stac_file: Path,
     base_url: str,
     rel_path: str,
-    verbose: bool,
 ) -> int:
     """Process a single STAC file and populate missing file:size values."""
     import json
@@ -1002,8 +803,7 @@ async def _process_stac_file_sizes(
         if await _fetch_and_set_file_size(asset, asset_url):
             modified = True
             populated += 1
-            if verbose:
-                detail(f"Fetched file:size for {stac_file.name}:{asset_key}")
+            logger.debug("Fetched file:size for %s:%s", stac_file.name, asset_key)
 
     if modified:
         write_json_atomic(stac_file, data)
@@ -1011,9 +811,7 @@ async def _process_stac_file_sizes(
     return populated
 
 
-# =============================================================================
 # Async Pull Function
-# =============================================================================
 
 
 async def pull_async(
@@ -1027,43 +825,10 @@ async def pull_async(
     profile: str | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     store: ObjectStore | None = None,
-    verbose: bool = False,
-    json_mode: bool = False,
+    report: Report = silent,
+    show_progress: bool = False,
 ) -> PullResult:
-    """Pull updates from a remote catalog asynchronously.
-
-    Primary async implementation of pull. The sync `pull()` function
-    wraps this with `asyncio.run()`.
-
-    Similar to `git pull`, this:
-    1. Fetches remote versions.json
-    2. Compares with local versions.json
-    3. Checks for uncommitted local changes
-    4. Downloads changed files concurrently (unless blocked)
-    5. Updates local versions.json
-
-    Args:
-        remote_url: Remote catalog URL (e.g., s3://bucket/catalog).
-        local_root: Local catalog root directory.
-        collection: Collection name to pull.
-        force: If True, overwrite uncommitted local changes.
-        dry_run: If True, show what would happen without downloading.
-        restore: If True, re-download files that are missing locally even if
-            version metadata matches. Use this to recover deleted files.
-            See issue #325.
-        profile: AWS profile name (for S3).
-        concurrency: Maximum concurrent downloads (default: 50).
-        store: Optional pre-configured object store. If provided, reuses
-            this connection instead of creating a new one (for connection pooling).
-        verbose: If True, show per-file download messages.
-        json_mode: If True, suppress progress output (for agent/batch usage).
-
-    Returns:
-        PullResult with operation results.
-
-    Raises:
-        ValueError: If remote_url is invalid.
-    """
+    """Pull updates from a remote catalog asynchronously."""
     # Validate URL and parse components
     try:
         bucket_url, base_prefix = parse_object_store_url(remote_url)
@@ -1072,7 +837,9 @@ async def pull_async(
 
     # Create store if not provided (connection pooling support)
     if store is None:
-        store, _kwargs = _setup_store_and_kwargs(bucket_url, profile, chunk_concurrency=4)
+        store, _kwargs = _setup_store_and_kwargs(
+            bucket_url, profile, chunk_concurrency=4, report=report
+        )
 
     # Path to local versions.json
     versions_path = local_root / collection / "versions.json"
@@ -1087,11 +854,11 @@ async def pull_async(
             versions=[],
         )
 
-    # Bug #137: dry-run must not make any network calls.
+    # dry-run must not make any network calls.
     if dry_run:
-        info(f"[DRY RUN] Would pull from {remote_url}/{collection}")
-        info(f"[DRY RUN] Local version: {local_versions.current_version or '(none)'}")
-        warn("[DRY RUN] Remote conflict detection skipped (requires network)")
+        report("info", f"[DRY RUN] Would pull from {remote_url}/{collection}")
+        report("info", f"[DRY RUN] Local version: {local_versions.current_version or '(none)'}")
+        report("warn", "[DRY RUN] Remote conflict detection skipped (requires network)")
         return PullResult(
             success=True,
             files_downloaded=0,
@@ -1104,9 +871,11 @@ async def pull_async(
     # Fetch remote versions asynchronously
     try:
         with span("pull.fetch_remote", collection=collection):
-            remote_versions = await _fetch_remote_versions_async(remote_url, collection, profile)
+            remote_versions = await _fetch_remote_versions_async(
+                remote_url, collection, profile, report=report
+            )
     except PullError as e:
-        error(f"Failed to fetch remote: {e}")
+        report("error", f"Failed to fetch remote: {e}")
         return PullResult(
             success=False,
             files_downloaded=0,
@@ -1128,7 +897,7 @@ async def pull_async(
     # Check if up to date (considering restore mode)
     versions_match = not diff.is_behind and not diff.is_local_ahead and not diff.is_diverged
     if versions_match and not files_to_restore:
-        info("Already up to date")
+        report("info", "Already up to date")
         return PullResult(
             success=True,
             files_downloaded=0,
@@ -1142,17 +911,17 @@ async def pull_async(
     all_files_to_download = diff.files_to_download + files_to_restore
 
     # Data loss prevention checks
-    sync_conflict = _check_sync_state_conflicts(diff, force)
+    sync_conflict = _check_sync_state_conflicts(diff, force, report)
     if sync_conflict is not None:
         return sync_conflict
 
-    uncommitted_conflict = _check_uncommitted_conflicts(local_root, collection, diff, force)
+    uncommitted_conflict = _check_uncommitted_conflicts(local_root, collection, diff, force, report)
     if uncommitted_conflict is not None:
         return uncommitted_conflict
 
     # Report what will be downloaded
     restore_count = len(files_to_restore)
-    _report_pull_plan(remote_url, diff.files_to_download, files_to_restore, concurrency)
+    _report_pull_plan(remote_url, diff.files_to_download, files_to_restore, concurrency, report)
 
     # Download assets concurrently (reuses store connection)
     with span(
@@ -1165,14 +934,14 @@ async def pull_async(
             files_to_download=all_files_to_download,
             remote_assets=diff.remote_assets,
             concurrency=concurrency,
-            verbose=verbose,
-            json_mode=json_mode,
+            report=report,
+            show_progress=show_progress,
         )
         stage.set(downloaded=downloaded, failed=failed)
 
     # Handle failures
     if failed > 0:
-        error(f"Failed to download {failed} file(s)")
+        report("error", f"Failed to download {failed} file(s)")
         return PullResult(
             success=False,
             files_downloaded=downloaded,
@@ -1182,22 +951,21 @@ async def pull_async(
             files_restored=min(downloaded, restore_count),
         )
 
-    # Issue #501: Populate missing file:size values via HTTP HEAD
+    # Populate missing file:size values via HTTP HEAD
     with span("pull.populate_sizes", collection=collection):
         await _enrich_file_sizes_safe(
             local_root=local_root,
             collection=collection,
             remote_url=remote_url,
-            verbose=verbose,
         )
 
     # Update local versions.json (only if version actually changed)
     versions_path.parent.mkdir(parents=True, exist_ok=True)
     if diff.remote_version != diff.local_version:
         write_versions(versions_path, remote_versions)
-        success(f"Updated to version {diff.remote_version}")
+        report("success", f"Updated to version {diff.remote_version}")
     elif restore_count > 0:
-        success(f"Restored {restore_count} missing file(s)")
+        report("success", f"Restored {restore_count} missing file(s)")
 
     return PullResult(
         success=True,
@@ -1209,9 +977,7 @@ async def pull_async(
     )
 
 
-# =============================================================================
 # Main Pull Function (Sync Wrapper)
-# =============================================================================
 
 
 def pull(
@@ -1224,49 +990,15 @@ def pull(
     restore: bool = False,
     profile: str | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
-    verbose: bool = False,
-    json_mode: bool = False,
     stac_tree: bool = False,
+    report: Report = silent,
+    show_progress: bool = False,
 ) -> PullResult:
-    """Pull updates from a remote catalog (sync wrapper).
-
-    This is a thin wrapper around `pull_async()` for backward compatibility.
-    All logic is in the async implementation.
-
-    Similar to `git pull`, this:
-    1. Fetches remote versions.json
-    2. Compares with local versions.json
-    3. Checks for uncommitted local changes
-    4. Downloads changed files concurrently (unless blocked)
-    5. Updates local versions.json
-
-    Args:
-        remote_url: Remote catalog URL (e.g., s3://bucket/catalog).
-        local_root: Local catalog root directory.
-        collection: Collection name to pull.
-        force: If True, overwrite uncommitted local changes.
-        dry_run: If True, show what would happen without downloading.
-        restore: If True, re-download files that are missing locally even if
-            version metadata matches. Use this to recover deleted files.
-            See issue #325.
-        profile: AWS profile name (for S3).
-        concurrency: Maximum concurrent downloads (default: 50).
-        verbose: If True, show per-file download messages.
-        json_mode: If True, suppress progress output (for agent/batch usage).
-        stac_tree: If True, also download the STAC documents of the collection
-            and the catalogs above it, and the objects that they name. clone
-            sets it, because versions.json names only the assets (#1042).
-
-    Returns:
-        PullResult with operation results.
-
-    Raises:
-        ValueError: If remote_url is invalid.
-    """
-    # A push can land between the asset download and the tree download. The
-    # tree download then checks the remote version against the one the assets
-    # came from, and a changed remote starts the clone of the collection again.
-    for attempt in range(1, _CLONE_ATTEMPTS + 1):
+    """Pull updates from a remote catalog (sync wrapper)."""
+    # A push can land between the asset and tree downloads. A changed remote
+    # version restarts the clone of the collection.
+    attempt = 1
+    while True:
         result = asyncio.run(
             pull_async(
                 remote_url=remote_url,
@@ -1277,8 +1009,8 @@ def pull(
                 restore=restore,
                 profile=profile,
                 concurrency=concurrency,
-                verbose=verbose,
-                json_mode=json_mode,
+                report=report,
+                show_progress=show_progress,
             )
         )
         if not stac_tree or not result.success:
@@ -1291,22 +1023,28 @@ def pull(
                 profile,
                 concurrency,
                 expected_version=result.remote_version,
+                report=report,
             )
         )
         if not changed:
             break
-        warn(
+        report(
+            "warn",
             f"The remote published a new version of '{collection}' during the clone. "
-            f"Downloading it ({attempt}/{_CLONE_ATTEMPTS})."
+            f"Downloading it ({attempt}/{_CLONE_ATTEMPTS}).",
         )
-    else:
-        result.success = False
-        error(f"The remote of '{collection}' changed during each of {_CLONE_ATTEMPTS} attempts")
-        return result
+        if attempt == _CLONE_ATTEMPTS:
+            result.success = False
+            report(
+                "error",
+                f"The remote of '{collection}' changed during each of {_CLONE_ATTEMPTS} attempts",
+            )
+            return result
+        attempt += 1
     result.files_downloaded += written
     if failed:
         result.success = False
-        error(f"Failed to download {failed} file(s) of '{collection}'")
+        report("error", f"Failed to download {failed} file(s) of '{collection}'")
     return result
 
 
@@ -1322,30 +1060,15 @@ async def _download_stac_tree(
     concurrency: int,
     *,
     expected_version: str | None = None,
+    report: Report = silent,
 ) -> tuple[int, int, bool]:
-    """Download the STAC tree of ``collection`` and the objects it names (#1042).
-
-    clone starts from a fresh local catalog.json with no child links. The remote
-    root and intermediate catalog.json files hold those links. collection.json
-    names the items. Each document brings the files that ``published_files``
-    names, the same set that push uploads. The root and the collection
-    versions.json come as push wrote them. An object that no document names,
-    such as a stale object of a removed asset, stays remote.
-
-    ``expected_version`` is the version the assets came from. When the remote
-    manifest names another version, nothing is written and the third value is
-    True, so the caller pulls again before the tree is read.
-
-    Returns:
-        The number of files written, the number of files that failed, and
-        whether the remote changed.
-    """
+    """Download the STAC tree of ``collection`` and the objects it names."""
     if expected_version is not None:
-        remote = await _fetch_remote_versions_async(remote_url, collection, profile)
+        remote = await _fetch_remote_versions_async(remote_url, collection, profile, report=report)
         if remote.current_version != expected_version:
             return 0, 0, True
     bucket_url, prefix = parse_object_store_url(remote_url)
-    store, _ = _setup_store_and_kwargs(bucket_url, profile, chunk_concurrency=4)
+    store, _ = _setup_store_and_kwargs(bucket_url, profile, chunk_concurrency=4, report=report)
     semaphore = asyncio.Semaphore(concurrency)
     counts = {"written": 0, "failed": 0}
     walked: set[str] = set()
@@ -1356,10 +1079,10 @@ async def _download_stac_tree(
             try:
                 target = _validate_safe_path(local_root, rel)
                 await _download_file_async(store, f"{prefix}/{rel}".lstrip("/"), target)
-            except (NotFoundError, FileNotFoundError):
+            except FileNotFoundError:
                 return False
             except Exception as e:
-                error(f"Failed to download {rel}: {e}")
+                report("error", f"Failed to download {rel}: {e}")
                 counts["failed"] += 1
                 return False
         counts["written"] += 1
@@ -1397,9 +1120,7 @@ async def _download_stac_tree(
     return counts["written"], counts["failed"], False
 
 
-# =============================================================================
 # Catalog-wide Pull (Async)
-# =============================================================================
 
 
 def _report_one_pull_result(
@@ -1408,60 +1129,49 @@ def _report_one_pull_result(
     index: int,
     total: int,
     collection_errors: dict[str, list[str]],
+    report: Report = silent,
 ) -> int | None:
-    """Print the outcome of one collection pull and record any errors.
-
-    Args:
-        result: One entry from asyncio.gather. It is an exception, or a tuple of
-            (collection, PullResult or None, error message or None).
-        coll: Collection name the entry belongs to.
-        index: Zero-based position of the entry.
-        total: Number of collections in the run.
-        collection_errors: Error map. The function adds a key on a failure.
-
-    Returns:
-        The number of files downloaded, or None when the pull failed.
-    """
+    """Print the outcome of one collection pull and record any errors."""
     prefix = f"[{index + 1}/{total}]"
 
     if isinstance(result, BaseException):
-        error(f"{prefix} Failed {coll}: {result}")
+        report("error", f"{prefix} Failed {coll}: {result}")
         collection_errors[coll] = [str(result)]
         return None
 
     if not isinstance(result, tuple):
-        error(f"{prefix} Failed {coll}: Unknown error")
+        report("error", f"{prefix} Failed {coll}: Unknown error")
         collection_errors[coll] = ["Unknown error"]
         return None
 
     coll, pull_result, err_msg = result
     if err_msg:
-        error(f"{prefix} Failed {coll}: {err_msg}")
+        report("error", f"{prefix} Failed {coll}: {err_msg}")
         collection_errors[coll] = [err_msg]
         return None
 
     if pull_result is None:
-        error(f"{prefix} Failed {coll}: Unknown error")
+        report("error", f"{prefix} Failed {coll}: Unknown error")
         collection_errors[coll] = ["Unknown error"]
         return None
 
     if pull_result.success:
         if pull_result.up_to_date:
-            success(f"{prefix} {coll}: Already up to date")
+            report("success", f"{prefix} {coll}: Already up to date")
         else:
-            success(f"{prefix} Pulled {coll}: {pull_result.files_downloaded} file(s)")
+            report("success", f"{prefix} Pulled {coll}: {pull_result.files_downloaded} file(s)")
         return int(pull_result.files_downloaded)
 
     if pull_result.uncommitted_changes:
         errors_list = [f"Uncommitted changes: {', '.join(pull_result.uncommitted_changes)}"]
     else:
         errors_list = ["Pull failed"]
-    error(f"{prefix} Failed {coll}: {', '.join(errors_list)}")
+    report("error", f"{prefix} Failed {coll}: {', '.join(errors_list)}")
     collection_errors[coll] = errors_list
     return None
 
 
-async def pull_all_collections_async(
+async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport sequence
     remote_url: str,
     local_root: Path,
     *,
@@ -1471,40 +1181,15 @@ async def pull_all_collections_async(
     profile: str | None = None,
     concurrency: int | None = None,
     file_concurrency: int | None = None,
-    verbose: bool = False,
-    json_mode: bool = False,
+    report: Report = silent,
+    show_progress: bool = False,
 ) -> PullAllResult:
-    """Pull all collections in a catalog from cloud storage asynchronously.
-
-    Primary async implementation. Uses asyncio.gather() for concurrent
-    collection pulls within a single event loop.
-
-    Args:
-        remote_url: Remote catalog URL (e.g., s3://bucket/catalog).
-        local_root: Path to the local catalog root directory.
-        force: If True, overwrite uncommitted local changes.
-        dry_run: If True, show what would be downloaded without downloading.
-        restore: If True, re-download files that are missing locally even if
-            version metadata matches. Use this to recover deleted files.
-            See issue #325.
-        profile: AWS profile name (for S3 only).
-        concurrency: Maximum concurrent collection pulls. None = auto-detect.
-        file_concurrency: Maximum concurrent file downloads within each collection.
-            None = use pull_async default. (Maps to --concurrency CLI flag.)
-        verbose: If True, show per-file download messages.
-        json_mode: If True, suppress progress output (for agent/batch usage).
-
-    Returns:
-        PullAllResult with aggregate statistics and per-collection errors.
-
-    Raises:
-        ValueError: If local_root is not a valid catalog.
-    """
+    """Pull all collections in a catalog from cloud storage asynchronously."""
     # Import here to avoid circular dependency
-    from portolan_cli.run_state import RunState
-    from portolan_cli.stac_links import catalog_collections
     from portolan_cli.sync.push import discover_collections
     from portolan_cli.version_ops import try_backend_pull
+    from portolan_core.run_state import RunState
+    from portolan_core.stac_links import catalog_collections
 
     # Validate URL and create shared store (connection pooling)
     try:
@@ -1515,7 +1200,7 @@ async def pull_all_collections_async(
     shared_store: ObjectStore | None = None
 
     # discover_collections validates catalog and raises ValueError if invalid
-    collections = discover_collections(local_root)
+    collections = discover_collections(local_root, report=report)
     state = RunState.open(local_root)
     # Plugin history need not have a local versions.json. Keep file discovery
     # intact and include plugin collections from the STAC tree as well.
@@ -1530,8 +1215,8 @@ async def pull_all_collections_async(
     total = len(collections)
 
     if total == 0:
-        warn("No initialized collections found in catalog")
-        warn("Collections need a versions.json file to be pullable")
+        report("warn", "No initialized collections found in catalog")
+        report("warn", "Collections need a versions.json file to be pullable")
         return PullAllResult(
             success=True,  # Empty catalog is not a failure, just nothing to do
             total_collections=0,
@@ -1540,7 +1225,7 @@ async def pull_all_collections_async(
             total_files_downloaded=0,
         )
 
-    info(f"Found {total} collection(s) to pull")
+    report("info", f"Found {total} collection(s) to pull")
 
     # Track aggregate stats
     successful = 0
@@ -1552,7 +1237,7 @@ async def pull_all_collections_async(
     max_concurrent = concurrency if concurrency is not None else min(total, DEFAULT_CONCURRENCY)
     max_concurrent = min(max_concurrent, total)  # Don't exceed collection count
 
-    info(f"Using concurrency: {max_concurrent}")
+    report("info", f"Using concurrency: {max_concurrent}")
 
     # Semaphore for collection-level concurrency control
     semaphore = asyncio.Semaphore(max_concurrent)
@@ -1568,22 +1253,10 @@ async def pull_all_collections_async(
                     try_backend_pull, local_root, remote_url, collection, dry_run, state=state
                 )
                 if backend_result.handled:
-                    return (
-                        collection,
-                        PullResult(
-                            success=backend_result.success,
-                            files_downloaded=backend_result.files_downloaded,
-                            files_skipped=backend_result.files_skipped,
-                            local_version=backend_result.local_version,
-                            remote_version=backend_result.remote_version,
-                            up_to_date=backend_result.up_to_date,
-                            dry_run=dry_run,
-                        ),
-                        None,
-                    )
+                    return collection, _from_backend(backend_result, dry_run), None
                 if shared_store is None and not dry_run:
                     shared_store, _kwargs = _setup_store_and_kwargs(
-                        bucket_url, profile, chunk_concurrency=4
+                        bucket_url, profile, chunk_concurrency=4, report=report
                     )
                 # Build kwargs, only including concurrency if explicitly set
                 pull_kwargs: dict[str, Any] = {
@@ -1595,8 +1268,8 @@ async def pull_all_collections_async(
                     "restore": restore,
                     "profile": profile,
                     "store": shared_store,  # Reuse connection across collections
-                    "verbose": verbose,
-                    "json_mode": json_mode,
+                    "report": report,
+                    "show_progress": show_progress,
                 }
                 if file_concurrency is not None:
                     pull_kwargs["concurrency"] = file_concurrency
@@ -1611,7 +1284,7 @@ async def pull_all_collections_async(
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     for i, result in enumerate(results):
-        files = _report_one_pull_result(result, collections[i], i, total, collection_errors)
+        files = _report_one_pull_result(result, collections[i], i, total, collection_errors, report)
         if files is None:
             failed += 1
         else:
@@ -1619,15 +1292,13 @@ async def pull_all_collections_async(
             total_files += files
 
     # Summary report
-    with output_section():
-        info(f"\n{'=' * 60}")
-        if failed == 0:
-            msg = f"Pulled {successful} collection(s), {total_files} file(s) total"
-            success(msg)
-        else:
-            warn(f"Completed with errors: {successful} succeeded, {failed} failed")
-            for collection, errors in collection_errors.items():
-                warn(f" {collection}: {', '.join(errors)}")
+    report("info", f"\n{'=' * 60}")
+    if failed == 0:
+        report("success", f"Pulled {successful} collection(s), {total_files} file(s) total")
+    else:
+        report("warn", f"Completed with errors: {successful} succeeded, {failed} failed")
+        for collection, errors in collection_errors.items():
+            report("warn", f" {collection}: {', '.join(errors)}")
 
     return PullAllResult(
         success=(failed == 0),
@@ -1649,36 +1320,10 @@ def pull_all_collections(
     profile: str | None = None,
     workers: int | None = None,
     file_concurrency: int | None = None,
-    verbose: bool = False,
-    json_mode: bool = False,
+    report: Report = silent,
+    show_progress: bool = False,
 ) -> PullAllResult:
-    """Pull all collections in a catalog from cloud storage (sync wrapper).
-
-    This is a thin wrapper around `pull_all_collections_async()` for
-    backward compatibility. All logic is in the async implementation.
-
-    Args:
-        remote_url: Remote catalog URL (e.g., s3://bucket/catalog).
-        local_root: Path to the local catalog root directory.
-        force: If True, overwrite uncommitted local changes.
-        dry_run: If True, show what would be downloaded without downloading.
-        restore: If True, re-download files that are missing locally even if
-            version metadata matches. Use this to recover deleted files.
-            See issue #325.
-        profile: AWS profile name (for S3 only).
-        workers: Number of parallel workers. None = auto-detect, 1 = sequential.
-            (Maps to 'concurrency' in async implementation.)
-        file_concurrency: Maximum concurrent file downloads within each collection.
-            None = use pull_async default. (Maps to --concurrency CLI flag.)
-        verbose: If True, show per-file download messages.
-        json_mode: If True, suppress progress output (for agent/batch usage).
-
-    Returns:
-        PullAllResult with aggregate statistics and per-collection errors.
-
-    Raises:
-        ValueError: If local_root is not a valid catalog.
-    """
+    """Pull all collections in a catalog from cloud storage (sync wrapper)."""
     return asyncio.run(
         pull_all_collections_async(
             remote_url=remote_url,
@@ -1689,7 +1334,68 @@ def pull_all_collections(
             profile=profile,
             concurrency=workers,
             file_concurrency=file_concurrency,
-            verbose=verbose,
-            json_mode=json_mode,
+            report=report,
+            show_progress=show_progress,
         )
+    )
+
+
+def _from_backend(backend_result: BackendPullResult, dry_run: bool) -> PullResult:
+    """Return the PullResult of a pull that a non-file backend ran."""
+    return PullResult(
+        success=backend_result.success,
+        files_downloaded=backend_result.files_downloaded,
+        files_skipped=backend_result.files_skipped,
+        local_version=backend_result.local_version,
+        remote_version=backend_result.remote_version,
+        up_to_date=backend_result.up_to_date,
+        dry_run=dry_run,
+    )
+
+
+def pull_catalog(
+    remote_url: str,
+    local_root: Path,
+    collection: str | None = None,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    restore: bool = False,
+    profile: str | None = None,
+    workers: int | None = None,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    report: Report = silent,
+    show_progress: bool = False,
+) -> PullResult | PullAllResult | BackendPull:
+    """Run ``portolan pull``: pull one collection, or each collection of the catalog."""
+    if collection is None:
+        return pull_all_collections(
+            remote_url=remote_url,
+            local_root=local_root,
+            force=force,
+            dry_run=dry_run,
+            restore=restore,
+            profile=profile,
+            workers=workers,
+            file_concurrency=concurrency,
+            report=report,
+            show_progress=show_progress,
+        )
+
+    from portolan_cli.version_ops import try_backend_pull
+
+    backend_result = try_backend_pull(local_root, remote_url, collection, dry_run)
+    if backend_result.handled:
+        return BackendPull(_from_backend(backend_result, dry_run))
+    return pull(
+        remote_url=remote_url,
+        local_root=local_root,
+        collection=collection,
+        force=force,
+        dry_run=dry_run,
+        restore=restore,
+        profile=profile,
+        concurrency=concurrency,
+        report=report,
+        show_progress=show_progress,
     )

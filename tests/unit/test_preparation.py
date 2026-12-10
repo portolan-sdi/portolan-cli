@@ -1,35 +1,30 @@
-"""Unit tests for the preparation module (issue #623).
-
-`preparation.py` holds the per-item conversion/metadata-routing extracted from
-add.py. These tests exercise the routing and STAC-shaping logic directly against
-the new module's seam, independent of the full add() orchestration.
-"""
+"""Unit tests for the preparation module."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from portolan_cli.errors import AssetKeyCollisionError
 from portolan_cli.plugins.builtin.formats import COG, FLATGEOBUF, GEOPARQUET, PMTILES
 from portolan_cli.preparation import (
     _add_statistics_to_properties,
     _convert_and_extract_metadata,
-    _extract_bbox_wgs84,
     _extract_statistics_best_effort,
     _get_asset_role,
     _scan_item_assets,
     _validate_collection_id,
+    wgs84_bbox,
 )
+from portolan_core.errors import AssetKeyCollisionError
 
 pytestmark = pytest.mark.unit
 
 
 class TestConvertAndExtractRouting:
-    """_convert_and_extract_metadata routes by format + extension (issue #368)."""
+    """_convert_and_extract_metadata routes by format + extension."""
 
     def test_pmtiles_copied_and_extracted_as_cloud_native(self, tmp_path: Path) -> None:
         """.pmtiles is copied as-is (no GeoParquet conversion) and metadata read."""
@@ -200,18 +195,13 @@ def _scan(directory: Path, primary: str, *, collection_level: bool = True) -> di
 
 
 class TestStemGroupResolver:
-    """One resolver gives every scanned file its key and role (#933, #960, #929).
-
-    The answer depends on the files only. It must not depend on the ``iterdir``
-    order or on which file of the group is the primary, because every item of a
-    flat collection scans the same files.
-    """
+    """One resolver gives every scanned file its key and role."""
 
     @pytest.mark.parametrize("primary", ["points.parquet", "points.geojson"])
     def test_converted_geoparquet_is_data_and_its_source_is_source(
         self, tmp_path: Path, primary: str
     ) -> None:
-        """Issue #960: the source GeoJSON was registered with the data role."""
+        """The source GeoJSON was registered with the data role."""
         _write(tmp_path, "points.parquet", "points.geojson")
 
         assert _scan(tmp_path, primary) == {
@@ -243,7 +233,7 @@ class TestStemGroupResolver:
     def test_pmtiles_beside_geoparquet_is_the_visual_derivative(
         self, tmp_path: Path, primary: str
     ) -> None:
-        """Issues #929 and #933: the PMTiles never takes the data key or role."""
+        """The PMTiles never takes the data key or role."""
         _write(tmp_path, "zoning.parquet", "zoning.pmtiles")
 
         assert _scan(tmp_path, primary) == {
@@ -365,12 +355,6 @@ class TestStemGroupResolver:
         assert [_get_asset_role(tmp_path / "basemap.pmtiles")] == roles
 
     def test_the_item_mirror_is_never_a_scanned_asset(self, tmp_path: Path) -> None:
-        """``items.parquet`` is GeoParquet, so the scan gave the mirror the data role.
-
-        ``register_mirror_asset`` is its one writer, with the role
-        ``collection-mirror``. The PMTiles and thumbnail side-steps read data
-        assets, so a mirror with the data role became a tile source.
-        """
         _write(tmp_path, "roads.parquet", "items.parquet")
 
         assert _scan(tmp_path, "roads.parquet") == {"roads": ("./roads.parquet", ["data"])}
@@ -448,7 +432,7 @@ class TestValidateCollectionId:
 
     @pytest.mark.parametrize("bad", ["", "..", "a\\b", "a/../b"])
     def test_rejects_unsafe_ids(self, bad: str) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"Invalid collection"):
             _validate_collection_id(bad)
 
 
@@ -456,12 +440,6 @@ class TestScanItemAssetsSymlinks:
     """_scan_item_assets rejects symlinks before is_dir()/is_file() branching."""
 
     def test_symlinked_filegdb_directory_is_not_tracked(self, tmp_path: Path) -> None:
-        """A symlinked .gdb dir must be skipped, not checksummed as a container.
-
-        is_dir() follows symlinks, so before the fix a symlinked FileGDB
-        directory reached the is_filegdb() container path and got tracked,
-        escaping the item boundary. Pin that it is now excluded.
-        """
         collection_dir = tmp_path / "roads"
         collection_dir.mkdir()
         primary = collection_dir / "roads.parquet"
@@ -488,15 +466,9 @@ class TestScanItemAssetsSymlinks:
 
 
 class TestExtractBboxWgs84:
-    """_extract_bbox_wgs84 CRS handling."""
+    """wgs84_bbox CRS handling."""
 
     def test_projjson_dict_crs_is_passed_through(self) -> None:
-        """A PROJJSON dict reaches the CRS layer rather than raising.
-
-        geoparquet-io 1.4.0 keeps the source CRS on write, so a CRS with no
-        authority code now arrives as a PROJJSON dict. pyproj reads PROJJSON
-        directly (Issue #810).
-        """
         projjson = {"type": "ProjectedCRS", "name": "POSGAR 94 / Argentina 5"}
         meta = MagicMock()
         meta.crs = projjson
@@ -506,7 +478,7 @@ class TestExtractBboxWgs84:
             "portolan_cli.preparation.transform_bbox_to_wgs84",
             return_value=(-58.06, -34.94, -57.95, -34.87),
         ) as transform:
-            result = _extract_bbox_wgs84(meta)
+            result = wgs84_bbox(meta)
         assert result == [-58.06, -34.94, -57.95, -34.87]
         transform.assert_called_once_with(meta.bbox, projjson)
 
@@ -518,21 +490,13 @@ class TestExtractBboxWgs84:
             "portolan_cli.preparation.transform_bbox_to_wgs84",
             return_value=(-1.0, -1.0, 2.0, 2.0),
         ) as transform:
-            result = _extract_bbox_wgs84(meta)
+            result = wgs84_bbox(meta)
         assert result == [-1.0, -1.0, 2.0, 2.0]
         transform.assert_called_once_with(meta.bbox, "EPSG:3857")
 
 
 class TestConvertVectorRetriesTransientInterrupt:
-    """The add pipeline's ``convert_vector`` retries a transient DuckDB interrupt.
-
-    Regression guard for the Issue #339 nightly ``test_add_1000_files_*`` flake:
-    ``add`` and ``check --fix`` convert single-layer vectors via
-    ``preparation.convert_vector``, so the bounded transient-interrupt retry
-    must protect this code path. A single ``InterruptException`` on the
-    first ``gpio.convert`` must be retried and succeed; a non-transient error must
-    still fail fast.
-    """
+    """The add pipeline's ``convert_vector`` retries a transient DuckDB interrupt."""
 
     def test_convert_vector_retries_then_succeeds(self, tmp_path: Path) -> None:
         import geoparquet_io as gpio
@@ -550,7 +514,7 @@ class TestConvertVectorRetriesTransientInterrupt:
                 return self
 
             def write(self, path: str) -> None:
-                Path(path).write_text("parquet-bytes")
+                Path(path).write_text("parquet-bytes", encoding="utf-8")
 
         calls = {"n": 0}
 
@@ -598,7 +562,7 @@ class TestConvertVectorRetriesTransientInterrupt:
             geometry_column = None
 
             def write(self, path: str) -> None:
-                Path(path).write_text("parquet-bytes")
+                Path(path).write_text("parquet-bytes", encoding="utf-8")
 
         calls = {"n": 0}
 
@@ -647,13 +611,15 @@ class TestConvertTabularKeepsAForeignFile:
 
         from portolan_cli.convert import PROVENANCE_KEY
         from portolan_cli.preparation import convert_tabular
-        from portolan_cli.sync.checksums import compute_checksum
+        from portolan_core.checksums import compute_checksum
 
         (tmp_path / "t.csv").write_text("id\n1\n")
 
         out = convert_tabular(tmp_path / "t.csv", tmp_path)
 
-        recorded = pq.read_metadata(out).metadata[PROVENANCE_KEY.encode()]
+        file_metadata = pq.read_metadata(out).metadata
+        assert file_metadata is not None
+        recorded = file_metadata[PROVENANCE_KEY.encode()]
         assert json.loads(recorded) == {
             "base": "absolute",
             "path": (tmp_path / "t.csv").resolve().as_posix(),
@@ -662,12 +628,7 @@ class TestConvertTabularKeepsAForeignFile:
 
 
 class TestIsRewriteTemp:
-    """`add` must recognize the scratch file of an in-place rewrite.
-
-    `_rewrite_parquet_in_place` writes a hidden sibling and swaps it in. A hard
-    kill skips the cleanup, and `add` reads the collection directory before it
-    converts anything, so a leftover would be ingested as a source (issue #805).
-    """
+    """`add` must recognize the scratch file of an in-place rewrite."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -694,12 +655,7 @@ class TestIsRewriteTemp:
 
 
 class TestForceRule:
-    """`add --force` keeps an existing output, for every format handler (#386, #805, #947).
-
-    `--force` means "ignore change detection", not "convert again". The handler
-    converts the kept output again only when it reads that format, which brings
-    an existing GeoParquet up to the profile.
-    """
+    """`add --force` keeps an existing output, for every format handler."""
 
     @staticmethod
     def _keep(target: Path, layout: object) -> MagicMock:
@@ -777,12 +733,7 @@ class TestForceRule:
 
 
 class TestAssertRewriteKeptEverything:
-    """The swap gate compares the source and the rewritten file.
-
-    geoparquet-io writes no `crs` key, and the GeoParquet specification reads
-    an absent `crs` as OGC:CRS84. A projected file would come back labelled as
-    longitude and latitude, so the gate refuses the swap (issue #805).
-    """
+    """The swap gate compares the source and the rewritten file."""
 
     @pytest.mark.unit
     def test_it_accepts_a_faithful_rewrite(self, tmp_path: Path) -> None:
@@ -803,9 +754,9 @@ class TestAssertRewriteKeptEverything:
         """A projected CRS that vanishes relabels every coordinate."""
         from pyproj import CRS
 
-        from portolan_cli.errors import RewriteFidelityError
         from portolan_cli.metadata import RewriteFidelity
         from portolan_cli.preparation import _assert_rewrite_kept_everything
+        from portolan_core.errors import RewriteFidelityError
 
         projected = CRS.from_epsg(3857).to_json_dict()
         before = RewriteFidelity(row_count=10, crs=projected, columns=frozenset({"geometry"}))
@@ -820,9 +771,9 @@ class TestAssertRewriteKeptEverything:
     @pytest.mark.unit
     def test_it_refuses_an_unparsable_lost_crs(self, tmp_path: Path) -> None:
         """A CRS pyproj cannot read is not provably WGS84, so the gate holds."""
-        from portolan_cli.errors import RewriteFidelityError
         from portolan_cli.metadata import RewriteFidelity
         from portolan_cli.preparation import _assert_rewrite_kept_everything
+        from portolan_core.errors import RewriteFidelityError
 
         before = RewriteFidelity(row_count=10, crs={"id": 1}, columns=frozenset({"geometry"}))
         after = RewriteFidelity(row_count=10, crs=None, columns=frozenset({"geometry", "bbox"}))
@@ -836,13 +787,6 @@ class TestAssertRewriteKeptEverything:
     @pytest.mark.unit
     @pytest.mark.parametrize("epsg", [4326, "OGC:CRS84"])
     def test_a_dropped_wgs84_crs_is_not_a_loss(self, tmp_path: Path, epsg: object) -> None:
-        """An absent ``crs`` means OGC:CRS84, so dropping WGS84 loses nothing.
-
-        geoparquet-io omits the key for WGS84 data. Treating that as a loss
-        refused the rewrite of every WGS84 file, so the file never gained its
-        bbox covering column. A partitioned ``add`` then rewrote each partition
-        on its own, which made a 100,000-row add take 248s rather than 11s.
-        """
         from pyproj import CRS
 
         from portolan_cli.metadata import RewriteFidelity
@@ -858,9 +802,9 @@ class TestAssertRewriteKeptEverything:
     @pytest.mark.unit
     def test_it_refuses_a_changed_row_count(self, tmp_path: Path) -> None:
         """A rewrite that drops rows destroys data."""
-        from portolan_cli.errors import RewriteFidelityError
         from portolan_cli.metadata import RewriteFidelity
         from portolan_cli.preparation import _assert_rewrite_kept_everything
+        from portolan_core.errors import RewriteFidelityError
 
         before = RewriteFidelity(row_count=10, crs=None, columns=frozenset({"geometry"}))
         after = RewriteFidelity(row_count=9, crs=None, columns=frozenset({"geometry"}))
@@ -874,9 +818,9 @@ class TestAssertRewriteKeptEverything:
     @pytest.mark.unit
     def test_it_refuses_a_dropped_column(self, tmp_path: Path) -> None:
         """An attribute column must survive. A new one may appear."""
-        from portolan_cli.errors import RewriteFidelityError
         from portolan_cli.metadata import RewriteFidelity
         from portolan_cli.preparation import _assert_rewrite_kept_everything
+        from portolan_core.errors import RewriteFidelityError
 
         before = RewriteFidelity(row_count=1, crs=None, columns=frozenset({"geometry", "name"}))
         after = RewriteFidelity(row_count=1, crs=None, columns=frozenset({"geometry", "bbox"}))
@@ -890,9 +834,9 @@ class TestAssertRewriteKeptEverything:
     @pytest.mark.unit
     def test_it_refuses_a_dropped_schema_key(self, tmp_path: Path) -> None:
         """A publisher key on the operator's file must survive the rewrite."""
-        from portolan_cli.errors import RewriteFidelityError
         from portolan_cli.metadata import RewriteFidelity
         from portolan_cli.preparation import _assert_rewrite_kept_everything
+        from portolan_core.errors import RewriteFidelityError
 
         columns = frozenset({"geometry"})
         before = RewriteFidelity(1, None, columns, extra_keys=frozenset({b"source"}))
@@ -916,26 +860,21 @@ class TestAssertRewriteKeptEverything:
 
 
 class TestTheGateSeesWhatTheRewriteDrops:
-    """geoparquet-io 1.7.0 drops some publisher metadata that the old gate did not read.
-
-    Each case writes a GeoParquet with no bbox covering column, so ``add``
-    rewrites it in place. The rewrite loses one field. The gate must keep the
-    operator's file as it is.
-    """
+    """geoparquet-io 1.7.0 drops some publisher metadata that the old gate did not read."""
 
     @staticmethod
     def _geoparquet(path: Path, case: str) -> Path:
         import json
 
-        import geopandas as gpd
+        import geopandas
         import pyarrow as pa
         import pyarrow.parquet as pq
         from shapely.geometry import Point
 
-        frame = gpd.GeoDataFrame(
+        frame = geopandas.GeoDataFrame(
             {"a": [1, 2, 3]}, geometry=[Point(0, 0), Point(1, 1), Point(2, 2)], crs=3857
         )
-        frame["g2"] = gpd.GeoSeries([Point(0, 0)] * 3).to_wkb()
+        frame["g2"] = geopandas.GeoSeries([Point(0, 0)] * 3).to_wkb()
         frame.to_parquet(path)
         table = pq.read_table(path)
         metadata = dict(table.schema.metadata or {})
@@ -954,24 +893,26 @@ class TestTheGateSeesWhatTheRewriteDrops:
             else field
             for field in table.schema
         ]
-        pq.write_table(table.cast(pa.schema(fields, metadata=metadata)), path)
+        # The pyarrow stub types the metadata as an invariant dict of bytes or str.
+        schema_metadata = cast("dict[bytes | str, bytes | str]", metadata)
+        pq.write_table(table.cast(pa.schema(fields, metadata=schema_metadata)), path)
         return path
 
     @pytest.mark.unit
     @pytest.mark.parametrize("case", ["epoch", "orientation", "undefined-crs", "field-metadata"])
-    def test_the_file_is_kept(
-        self, tmp_path: Path, case: str, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_the_file_is_kept(self, tmp_path: Path, case: str) -> None:
         from portolan_cli.preparation import convert_vector
+        from portolan_cli.report import reporting
 
         source = self._geoparquet(tmp_path / "f.parquet", case)
         before = source.read_bytes()
 
-        convert_vector(source, tmp_path)
+        lines: list[tuple[str, str]] = []
+        with reporting(lambda level, message: lines.append((level, message))):
+            convert_vector(source, tmp_path)
 
         assert source.read_bytes() == before
-        captured = capsys.readouterr()
-        assert "Kept f.parquet as it is" in captured.out + captured.err
+        assert [level for level, m in lines if m.startswith("Kept f.parquet as it is")] == ["warn"]
 
     @pytest.mark.unit
     def test_a_file_with_nothing_to_lose_is_rewritten(self, tmp_path: Path) -> None:
@@ -987,32 +928,27 @@ class TestTheGateSeesWhatTheRewriteDrops:
 
 
 class TestTheRewrittenFooterIsReadOnce:
-    """The rewrite gate reads the footer of the new file. The metadata read reuses it.
-
-    The gate opens the scratch file, which then replaces the source. Its footer
-    holds the same bytes as the output, so a second open of the output reads
-    nothing new.
-    """
+    """The rewrite gate reads the footer of the new file. The metadata read reuses it."""
 
     @pytest.mark.unit
     def test_an_in_place_rewrite_opens_two_footers(self, tmp_path: Path) -> None:
-        import geopandas as gpd
+        import geopandas
         from click.testing import CliRunner
         from shapely.geometry import Point
 
-        from portolan_cli import trace
         from portolan_cli.cli import cli
         from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
         from portolan_cli.preparation import prepare_item
-        from portolan_cli.run_state import RunState
+        from portolan_core import trace
+        from portolan_core.run_state import RunState
 
         init = CliRunner().invoke(cli, ["init", str(tmp_path), "--auto", "--license", "CC-BY-4.0"])
         assert init.exit_code == 0, init.output
         (tmp_path / "c1").mkdir()
         source = tmp_path / "c1" / "c1.parquet"
-        gpd.GeoDataFrame({"a": [1, 2]}, geometry=[Point(0, 0), Point(1, 1)], crs=4326).to_parquet(
-            source
-        )
+        geopandas.GeoDataFrame(
+            {"a": [1, 2]}, geometry=[Point(0, 0), Point(1, 1)], crs=4326
+        ).to_parquet(source)
         state = RunState.open(tmp_path)
 
         with trace.tracing():
@@ -1030,21 +966,17 @@ class TestTheRewrittenFooterIsReadOnce:
 
 
 class TestRasterAddCountsGdalReads:
-    """Count Python and GDAL reads, including the VRT's second source open.
-
-    The source gives the dtype and statistics; the VRT reads its pixels.
-    The new COG gives the statistics check and item metadata through the memo.
-    """
+    """Count Python and GDAL reads, including the VRT's second source open."""
 
     @staticmethod
     def _opens(catalog: Path, source: Path) -> int:
         from click.testing import CliRunner
 
-        from portolan_cli import trace
         from portolan_cli.cli import cli
         from portolan_cli.metadata.cog import extract_cog_metadata
         from portolan_cli.preparation import prepare_item
-        from portolan_cli.run_state import RunState
+        from portolan_core import trace
+        from portolan_core.run_state import RunState
 
         init = CliRunner().invoke(cli, ["init", str(catalog), "--auto", "--license", "CC-BY-4.0"])
         assert init.exit_code == 0, init.output
@@ -1097,47 +1029,53 @@ class TestRasterAddCountsGdalReads:
 class TestRewriteOrKeep:
     """A failed rewrite keeps the file. It never fails the whole `add`."""
 
-    @pytest.mark.unit
-    def test_a_fidelity_failure_keeps_the_file(self, tmp_path: Path, capsys: Any) -> None:
-        """The operator reads what the rewrite would have lost."""
+    @staticmethod
+    def _kept(tmp_path: Path, error: Exception) -> list[tuple[str, str]]:
+        """Run ``_rewrite_or_keep`` with a rewrite that raises ``error``, and return its lines."""
         from portolan_cli.conversion_config import VectorSettings
-        from portolan_cli.errors import RewriteFidelityError
         from portolan_cli.preparation import _rewrite_or_keep
+        from portolan_cli.report import reporting
 
         source = tmp_path / "roads.parquet"
         source.write_bytes(b"PAR1")
+        lines: list[tuple[str, str]] = []
+        with (
+            patch("portolan_cli.preparation._rewrite_parquet_in_place", side_effect=error),
+            reporting(lambda level, message: lines.append((level, message))),
+        ):
+            _rewrite_or_keep(source, VectorSettings(), None)
+        assert source.read_bytes() == b"PAR1"
+        return lines
+
+    @pytest.mark.unit
+    def test_a_fidelity_failure_keeps_the_file(self, tmp_path: Path) -> None:
+        """The operator reads what the rewrite would have lost."""
+        from portolan_core.errors import RewriteFidelityError
+
         error = RewriteFidelityError("roads.parquet", "the CRS it declared")
 
-        with patch("portolan_cli.preparation._rewrite_parquet_in_place", side_effect=error):
-            _rewrite_or_keep(source, VectorSettings(), None)
-
-        captured = capsys.readouterr()
-        assert "Kept roads.parquet as it is" in captured.out + captured.err
-        assert "the CRS it declared" in captured.out + captured.err
+        assert self._kept(tmp_path, error) == [
+            ("warn", "Kept roads.parquet as it is: it would lose the CRS it declared")
+        ]
 
     @pytest.mark.unit
-    def test_any_other_failure_also_keeps_the_file(self, tmp_path: Path, capsys: Any) -> None:
+    def test_any_other_failure_also_keeps_the_file(self, tmp_path: Path) -> None:
         """A malformed geometry must not turn `add` into a failure."""
-        from portolan_cli.conversion_config import VectorSettings
-        from portolan_cli.preparation import _rewrite_or_keep
-
-        source = tmp_path / "roads.parquet"
-        source.write_bytes(b"PAR1")
         error = RuntimeError("Invalid Input Error: Skipping beyond end of binary data")
 
-        with patch("portolan_cli.preparation._rewrite_parquet_in_place", side_effect=error):
-            _rewrite_or_keep(source, VectorSettings(), None)
-
-        captured = capsys.readouterr()
-        assert "Kept roads.parquet as it is" in captured.out + captured.err
+        assert self._kept(tmp_path, error) == [
+            (
+                "warn",
+                (
+                    "Kept roads.parquet as it is: geoparquet-io could not rewrite it "
+                    "(Invalid Input Error: Skipping beyond end of binary data)"
+                ),
+            )
+        ]
 
 
 class TestAnAddedCogCarriesItsStatistics:
-    """``convert_raster`` embeds band statistics in a COG that has none (issue #748).
-
-    rashid reads with GDAL_PAM_ENABLED=NO, so a ``.aux.xml`` does not count.
-    A lossless COG gets one rewrite. A lossy COG stays, with a warning.
-    """
+    """``convert_raster`` embeds band statistics in a COG that has none."""
 
     @staticmethod
     def _tags(path: Path) -> dict[str, str]:
@@ -1254,8 +1192,9 @@ class TestAnAddedCogCarriesItsStatistics:
         tmp_path: Path,
         fixtures_dir: Path,
         monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
     ) -> None:
+        from portolan_cli.report import reporting
+
         """GDAL re-encodes JPEG and WEBP tiles on every copy, so a rewrite loses quality."""
         from rio_cogeo.cogeo import cog_translate
         from rio_cogeo.profiles import cog_profiles
@@ -1272,13 +1211,22 @@ class TestAnAddedCogCarriesItsStatistics:
         before = cog.read_bytes()
         calls = self._spy_rewrite(monkeypatch)
 
-        convert_raster(cog, tmp_path)
+        lines: list[tuple[str, str]] = []
+        with reporting(lambda level, message: lines.append((level, message))):
+            convert_raster(cog, tmp_path)
 
         assert calls == []
         assert cog.read_bytes() == before
-        out = capsys.readouterr()
-        assert "PTL-DAT-009" in out.out + out.err
-        assert "photo.tif" in out.out + out.err
+        assert lines == [
+            (
+                "warn",
+                (
+                    "photo.tif has no band statistics in the file (PTL-DAT-009). "
+                    "Portolan keeps it as it is, because its tiles use lossy compression "
+                    "and a rewrite would re-encode them."
+                ),
+            )
+        ]
 
     @pytest.mark.unit
     def test_a_lossy_codec_setting_keeps_the_pixels_of_a_lossless_cog(
@@ -1337,11 +1285,6 @@ class TestTheStatisticsRewriteKeepsEveryPixel:
 
     @pytest.mark.unit
     def test_a_nodata_pixel_of_one_band_stays_nodata(self, tmp_path: Path) -> None:
-        """Band 1 holds the nodata value 0 where bands 2 and 3 hold data.
-
-        A warp through rio-cogeo reads such a pixel as valid. It writes 1 into
-        band 1 so that the pixel does not read as nodata, and the data changes.
-        """
         import numpy as np
         import rasterio
         from rasterio.shutil import copy
@@ -1386,7 +1329,7 @@ def _two_bands_one_empty(path: Path) -> Path:
 
 
 class TestBandStatisticsWriteNoSidecar:
-    """Reading band statistics leaves no ``.aux.xml`` beside the COG (issue #748)."""
+    """Reading band statistics leaves no ``.aux.xml`` beside the COG."""
 
     @pytest.mark.unit
     def test_computed_statistics_leave_no_sidecar(self, tmp_path: Path, fixtures_dir: Path) -> None:

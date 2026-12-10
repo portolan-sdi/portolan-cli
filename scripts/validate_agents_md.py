@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""Validate AGENTS.md references match actual files.
-
-This script checks that:
-1. All file path references point to existing files
-2. All CLI command references match actual Click commands
-3. All test markers match pyproject.toml definitions
-4. All code import examples are valid
-5. Freshness markers are not stale (warn only)
-
-Exit codes:
-    0: All validations pass
-    1: Validation failures found
-"""
+"""Validate that the file paths, CLI commands, test markers, and imports in AGENTS.md exist."""
 
 from __future__ import annotations
 
@@ -19,8 +7,11 @@ import ast
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Repo-specific instructions live in AGENTS.md. CLAUDE.md only imports it,
 # because Claude Code reads CLAUDE.md and every other agent reads AGENTS.md.
@@ -47,23 +38,8 @@ def get_project_root() -> Path:
     return Path.cwd()
 
 
-# =============================================================================
-# FilePathValidator - Check that referenced paths exist
-# =============================================================================
-
-
 def validate_file_paths(claude_md: str, root: Path) -> ValidationResult:
-    """Check that all backtick-quoted file paths in AGENTS.md exist.
-
-    Matches patterns like:
-    - `path/to/file.py`
-    - `pyproject.toml`
-
-    Excludes:
-    - URLs (http://, https://)
-    - Code snippets (function calls, imports, shell commands)
-    - Patterns with wildcards (*, ?)
-    """
+    """Check that all backtick-quoted file paths in AGENTS.md exist."""
     result = ValidationResult(validator="File Paths")
 
     # Match backtick-quoted paths that look like files
@@ -121,11 +97,6 @@ def validate_file_paths(claude_md: str, root: Path) -> ValidationResult:
     return result
 
 
-# =============================================================================
-# CLICommandValidator - Check that CLI commands exist
-# =============================================================================
-
-
 def _normalize_function_name(name: str) -> str:
     """Convert function name to CLI command name."""
     # Remove common suffixes
@@ -146,14 +117,7 @@ def _get_explicit_command_name(decorator: ast.Call) -> str | None:
 
 
 def _parse_click_decorator(decorator: ast.expr) -> tuple[str | None, str | None, bool]:
-    """Parse a Click decorator and extract command info.
-
-    Returns:
-        (decorator_type, parent_group, has_explicit_name)
-        decorator_type: "command" | "group" | None
-        parent_group: parent group name if this is a subcommand, else None
-        has_explicit_name: whether decorator has explicit name arg
-    """
+    """Parse a Click decorator and extract command info."""
     if not isinstance(decorator, ast.Call):
         return None, None, False
 
@@ -177,18 +141,18 @@ def _parse_click_decorator(decorator: ast.expr) -> tuple[str | None, str | None,
 
 
 def _extract_command_info(node: ast.FunctionDef) -> tuple[str | None, str | None, bool]:
-    """Extract command info from a function with Click decorators.
-
-    Returns:
-        (command_name, parent_group, is_group)
-    """
+    """Extract command info from a function with Click decorators."""
     for decorator in node.decorator_list:
         dec_type, parent, has_explicit = _parse_click_decorator(decorator)
         if dec_type is None:
             continue
 
         # Get command name: explicit from decorator or derived from function name
-        cmd_name = _get_explicit_command_name(decorator) if has_explicit else None
+        cmd_name = (
+            _get_explicit_command_name(decorator)
+            if has_explicit and isinstance(decorator, ast.Call)
+            else None
+        )
         if not cmd_name:
             cmd_name = _normalize_function_name(node.name)
 
@@ -228,13 +192,7 @@ def extract_cli_commands_from_source(root: Path) -> set[str]:
 
 
 def validate_cli_commands(claude_md: str, root: Path) -> ValidationResult:
-    """Check that CLI commands mentioned in AGENTS.md exist.
-
-    Matches patterns like:
-    - `portolan init`
-    - `portolan check --fix`
-    - portolan <command> in code blocks
-    """
+    """Check that CLI commands mentioned in AGENTS.md exist."""
     result = ValidationResult(validator="CLI Commands")
 
     # Extract actual commands from source (including grouped subcommands like config-set)
@@ -262,11 +220,6 @@ def validate_cli_commands(claude_md: str, root: Path) -> ValidationResult:
     return result
 
 
-# =============================================================================
-# TestMarkerValidator - Check pytest markers match pyproject.toml
-# =============================================================================
-
-
 def extract_pytest_markers_from_pyproject(root: Path) -> dict[str, str]:
     """Extract pytest markers defined in pyproject.toml."""
     pyproject_path = root / "pyproject.toml"
@@ -285,8 +238,8 @@ def extract_pytest_markers_from_pyproject(root: Path) -> dict[str, str]:
         if match:
             markers_section = match.group(1)
             # Parse individual markers
-            for line in markers_section.split("\n"):
-                line = line.strip().strip(",").strip('"').strip("'")
+            for raw_line in markers_section.split("\n"):
+                line = raw_line.strip().strip(",").strip('"').strip("'")
                 if ":" in line:
                     name, description = line.split(":", 1)
                     markers[name.strip()] = description.strip()
@@ -329,11 +282,6 @@ def validate_test_markers(claude_md: str, root: Path) -> ValidationResult:
     return result
 
 
-# =============================================================================
-# CodeExampleValidator - Check import statements are valid
-# =============================================================================
-
-
 def _find_module_source(module_path: str, root: Path) -> Path | None:
     """Find the source file for a module path."""
     file_path = root / module_path.replace(".", "/")
@@ -349,7 +297,7 @@ def _find_module_source(module_path: str, root: Path) -> Path | None:
 def _extract_defined_names(source_file: Path) -> set[str]:
     """Extract all defined names (functions, classes, variables) from a source file."""
     try:
-        tree = ast.parse(source_file.read_text())
+        tree = ast.parse(source_file.read_text(encoding="utf-8"))
     except (SyntaxError, FileNotFoundError):
         return set()
 
@@ -398,87 +346,11 @@ def validate_code_examples(claude_md: str, root: Path) -> ValidationResult:
     return result
 
 
-# =============================================================================
-# FreshnessValidator - Check freshness markers aren't stale
-# =============================================================================
-
-
-@dataclass
-class FreshnessMarker:
-    """A freshness marker found in AGENTS.md."""
-
-    section: str
-    last_verified: datetime
-    line_number: int
-
-
-def extract_freshness_markers(claude_md: str) -> list[FreshnessMarker]:
-    """Extract freshness markers from AGENTS.md.
-
-    Format:
-    <!-- freshness: last-verified: 2026-02-27 -->
-    ## Section Name
-    ...
-    <!-- /freshness -->
-    """
-    markers: list[FreshnessMarker] = []
-
-    # Match freshness markers
-    pattern = r"<!--\s*freshness:\s*last-verified:\s*(\d{4}-\d{2}-\d{2})\s*-->\s*\n##\s*([^\n]+)"
-
-    for match in re.finditer(pattern, claude_md):
-        date_str = match.group(1)
-        section = match.group(2).strip()
-        line_number = claude_md[: match.start()].count("\n") + 1
-
-        try:
-            last_verified = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC)
-            markers.append(
-                FreshnessMarker(
-                    section=section, last_verified=last_verified, line_number=line_number
-                )
-            )
-        except ValueError:
-            pass
-
-    return markers
-
-
-def validate_freshness(claude_md: str, _root: Path, stale_days: int = 30) -> ValidationResult:
-    """Check that freshness markers aren't too old (warning only)."""
-    result = ValidationResult(validator="Freshness")
-
-    markers = extract_freshness_markers(claude_md)
-    now = datetime.now(UTC)
-
-    stale_sections: list[str] = []
-    for marker in markers:
-        age = (now - marker.last_verified).days
-        if age > stale_days:
-            stale_sections.append(
-                f"  - '{marker.section}' (line {marker.line_number}): "
-                f"verified {age} days ago ({marker.last_verified.date()})"
-            )
-
-    if stale_sections:
-        result.warnings.append(
-            f"Sections with stale freshness markers (>{stale_days} days):\n"
-            + "\n".join(stale_sections)
-        )
-
-    return result
-
-
-# =============================================================================
-# Main Validation Runner
-# =============================================================================
-
-VALIDATORS = [
+VALIDATORS: list[Callable[[str, Path], ValidationResult]] = [
     validate_file_paths,
     validate_cli_commands,
     validate_test_markers,
     validate_code_examples,
-    validate_freshness,
 ]
 
 

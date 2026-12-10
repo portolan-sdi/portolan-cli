@@ -1,12 +1,8 @@
-"""Tests for Vector extension support (STAC v0.1.0).
-
-Tests the add_vector_extension() function that adds vector:geometry_types
-to STAC items from GeoParquet metadata.
-
-Use experimental extensions, accept migration cost.
-"""
+"""Tests for Vector extension support (STAC v0.1.0)."""
 
 from __future__ import annotations
+
+from typing import ClassVar
 
 import pystac
 import pytest
@@ -60,17 +56,17 @@ class TestAddVectorExtension:
         """Should preserve geometry_types when already a list."""
 
         class MockMetadata:
-            geometry_type = ["Polygon", "MultiPolygon"]
+            geometry_type: ClassVar[list[str]] = ["Polygon", "MultiPolygon"]
 
         add_vector_extension(sample_item, MockMetadata())
 
         assert sample_item.properties["vector:geometry_types"] == ["Polygon", "MultiPolygon"]
 
     def test_mixed_types_are_deduplicated_in_order(self, sample_item: pystac.Item) -> None:
-        """Issue #1010: every declared type is kept once, in footer order."""
+        """Every declared type is kept once, in footer order."""
 
         class MockMetadata:
-            geometry_type = ["LineString", "MultiLineString", "LineString"]
+            geometry_type: ClassVar[list[str]] = ["LineString", "MultiLineString", "LineString"]
 
         add_vector_extension(sample_item, MockMetadata())
 
@@ -80,7 +76,7 @@ class TestAddVectorExtension:
         """GeoParquet reads an empty list as unknown, so no field is written."""
 
         class MockMetadata:
-            geometry_type: list[str] = []
+            geometry_type: ClassVar[list[str]] = []
 
         add_vector_extension(sample_item, MockMetadata())
 

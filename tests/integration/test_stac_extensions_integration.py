@@ -1,14 +1,9 @@
-"""Integration tests for STAC extension support.
-
-Tests the full workflow integration of STAC extensions:
-- Table extension added to collections for vector data
-- Projection extension added to items (including proj:shape/transform for rasters)
-- Bbox transformation to WGS84 with antimeridian handling
-"""
+"""Integration tests for STAC extension support."""
 
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING
 
 import pystac
@@ -80,6 +75,7 @@ class TestProjectionExtensionVector:
     def test_projection_extension_skips_when_crs_none(self, open_buildings_path: Path) -> None:
         """Projection extension does nothing when CRS is None."""
         metadata = extract_geoparquet_metadata(open_buildings_path)
+        assert metadata.bbox is not None
 
         # Many GeoParquet files have CRS=None (implied WGS84)
         assert metadata.crs is None
@@ -102,6 +98,7 @@ class TestProjectionExtensionVector:
             pytest.skip("UTM fixture not available")
 
         metadata = extract_geoparquet_metadata(utm_path)
+        assert metadata.bbox is not None
         item = create_item(item_id="utm-item", bbox=[0, 0, 1, 1])
 
         add_projection_extension(item, metadata)
@@ -207,6 +204,7 @@ class TestBboxTransformation:
     def test_wgs84_bbox_unchanged(self, open_buildings_path: Path) -> None:
         """WGS84 bbox passes through unchanged."""
         metadata = extract_geoparquet_metadata(open_buildings_path)
+        assert metadata.bbox is not None
 
         # This file should be in WGS84
         crs_str = metadata.crs if isinstance(metadata.crs, str) else None
@@ -222,6 +220,7 @@ class TestAntimeridianHandling:
     def test_antimeridian_bbox_valid(self, fieldmaps_boundaries_path: Path) -> None:
         """Antimeridian-crossing bbox produces valid WGS84 coordinates."""
         metadata = extract_geoparquet_metadata(fieldmaps_boundaries_path)
+        assert metadata.bbox is not None
 
         crs_str = metadata.crs if isinstance(metadata.crs, str) else None
         wgs84_bbox = transform_bbox_to_wgs84(metadata.bbox, crs_str)
@@ -230,7 +229,7 @@ class TestAntimeridianHandling:
 
         # All coordinates should be valid numbers
         assert all(isinstance(c, float) for c in wgs84_bbox)
-        assert all(c == c for c in wgs84_bbox)  # Not NaN
+        assert all(not math.isnan(c) for c in wgs84_bbox)  # Not NaN
 
         # Latitude should be valid and ordered
         assert -90 <= south <= 90
@@ -249,7 +248,7 @@ class TestAntimeridianHandling:
             pytest.skip("Antimeridian fixture not available")
 
         # Read the GeoJSON to get the bbox
-        with open(antimeridian_path) as f:
+        with open(antimeridian_path, encoding="utf-8") as f:
             geojson = json.load(f)
 
         if "bbox" in geojson:
@@ -270,6 +269,7 @@ class TestEndToEndWorkflow:
         """Vector workflow adds table extension (projection only if CRS present)."""
         # Extract metadata (simulating add.py workflow)
         metadata = extract_geoparquet_metadata(open_buildings_path)
+        assert metadata.bbox is not None
 
         # Transform bbox
         crs_str = metadata.crs if isinstance(metadata.crs, str) else None
@@ -309,6 +309,7 @@ class TestEndToEndWorkflow:
             pytest.skip("UTM fixture not available")
 
         metadata = extract_geoparquet_metadata(utm_path)
+        assert metadata.bbox is not None
 
         # Transform bbox from UTM to WGS84
         crs_str = metadata.crs if isinstance(metadata.crs, str) else None
@@ -363,21 +364,11 @@ class TestEndToEndWorkflow:
 
 
 class TestRasterExtensionCompliance:
-    """Integration tests for raster extension compliance (Issue #336).
-
-    Verifies that:
-    1. Raster items declare the raster extension URL
-    2. Collections with raster items declare the raster extension URL
-    3. The bands array and raster:spatial_resolution are properly set
-    """
+    """Integration tests for raster extension compliance."""
 
     @pytest.mark.integration
     def test_raster_item_declares_raster_extension(self, fixtures_dir: Path) -> None:
-        """Raster items must declare raster extension when raster fields are present.
-
-        Issue #336: Items with raster:* fields and bands arrays didn't declare
-        the raster extension URL in stac_extensions.
-        """
+        """Raster items must declare raster extension when raster fields are present."""
         cog_path = fixtures_dir / "raster" / "valid" / "singleband.tif"
         metadata = extract_cog_metadata(cog_path)
 
@@ -398,7 +389,7 @@ class TestRasterExtensionCompliance:
             },
         )
 
-        # Add raster extension (this is what PR #337 fixes)
+        # Add the raster extension
         add_raster_extension(item, metadata)
 
         # Verify raster extension URL is declared
@@ -406,8 +397,8 @@ class TestRasterExtensionCompliance:
             f"Raster extension URL not in stac_extensions: {item.stac_extensions}"
         )
 
-        # raster:spatial_resolution stays on the item; bands live on the data
-        # asset per STAC v1.1.0 (issue #437), never on item.properties.
+        # raster:spatial_resolution stays on the item. Bands live on the data
+        # asset per STAC v1.1.0, never on item.properties.
         assert "raster:spatial_resolution" in item.properties, (
             "raster:spatial_resolution missing from item properties"
         )
@@ -416,11 +407,7 @@ class TestRasterExtensionCompliance:
 
     @pytest.mark.integration
     def test_collection_inherits_raster_extension_from_summaries(self) -> None:
-        """Collections must declare extensions used by their items.
-
-        Issue #336: Collections didn't declare extensions (raster, projection, vector)
-        that were declared by their child items.
-        """
+        """Collections must declare extensions used by their items."""
         # Create collection
         collection = create_collection(
             collection_id="raster-collection-test",
@@ -444,15 +431,10 @@ class TestRasterExtensionCompliance:
 
     @pytest.mark.integration
     def test_bands_key_alone_does_not_trigger_raster_extension(self) -> None:
-        """The core `bands` array does not declare the raster extension (issue #654).
-
-        Reverses issue #336: STAC v1.1.0 moved the unified `bands` array into
-        core, so band metadata (including `statistics`) validates without the
-        extension. Only `raster:`-prefixed fields still require it.
-        """
+        """The core `bands` array does not declare the raster extension."""
         from portolan_cli.stac import build_stac_extensions
 
-        properties = {
+        properties: dict[str, object] = {
             "bands": [{"name": "red", "data_type": "uint8"}],
             "datetime": "2024-01-01T00:00:00Z",
         }

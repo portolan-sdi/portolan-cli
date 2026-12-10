@@ -1,11 +1,4 @@
-"""Unit tests for collection creation (User Story 2).
-
-Tests cover:
-- create_collection() returns CollectionModel
-- Extent extraction from GeoParquet
-- Schema extraction and writing
-- Collection JSON serialization
-"""
+"""Unit tests for collection creation (User Story 2)."""
 
 from __future__ import annotations
 
@@ -14,14 +7,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli.constants import STAC_VERSION
-from portolan_cli.models.collection import (
+from portolan_core.constants import STAC_VERSION
+from portolan_core.models.collection import (
     CollectionModel,
     ExtentModel,
     SpatialExtent,
     TemporalExtent,
 )
-from portolan_cli.models.schema import ColumnSchema, SchemaModel
+from portolan_core.models.schema import ColumnSchema, SchemaModel
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,13 +29,12 @@ class TestCollectionCreation:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        schema = pa.schema(
-            [
-                ("id", pa.int64()),
-                ("name", pa.string()),
-                ("geometry", pa.binary()),
-            ]
-        )
+        types: dict[str, pa.DataType] = {
+            "id": pa.int64(),
+            "name": pa.string(),
+            "geometry": pa.binary(),
+        }
+        schema = pa.schema(types)
 
         geo_metadata = {
             "version": "1.0.0",
@@ -225,7 +217,7 @@ class TestWriteCollectionJson:
 
         result_path = write_collection_json(sample_collection, tmp_path)
 
-        with open(result_path) as f:
+        with open(result_path, encoding="utf-8") as f:
             data = json.load(f)
 
         assert data["type"] == "Collection"
@@ -274,7 +266,7 @@ class TestWriteSchemaJson:
 
         result_path = write_schema_json(sample_schema, tmp_path)
 
-        with open(result_path) as f:
+        with open(result_path, encoding="utf-8") as f:
             data = json.load(f)
 
         assert data["format"] == "geoparquet"

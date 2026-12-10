@@ -1,14 +1,10 @@
-"""Tests for ImageServer extraction orchestrator.
-
-Tests verify the full extraction pipeline using Wave 1 data models.
-Uses mocking for HTTP and COG conversion to keep tests fast and isolated.
-"""
+"""Tests for ImageServer extraction orchestrator."""
 
 from __future__ import annotations
 
 from datetime import UTC
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -25,9 +21,10 @@ from portolan_cli.extract.arcgis.imageserver.extractor import (
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec
 from tests.unit.extract.arcgis.imageserver import requires_lerc
 
-# =============================================================================
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 # Fixtures
-# =============================================================================
 
 
 @pytest.fixture
@@ -87,9 +84,7 @@ def sample_tile() -> TileSpec:
     )
 
 
-# =============================================================================
 # ExtractionConfig Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -167,9 +162,7 @@ class TestExtractionConfig:
         assert config.dry_run is True
 
 
-# =============================================================================
 # ExtractionResult Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -203,9 +196,7 @@ class TestExtractionResult:
         assert result.catalog_initialized is False
 
 
-# =============================================================================
 # Error Handling Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -226,9 +217,7 @@ class TestErrorHandling:
         assert error.__cause__ is cause
 
 
-# =============================================================================
 # Async Function Tests (proper pytest-asyncio)
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -353,9 +342,7 @@ class TestExtractImageserver:
                 )
 
 
-# =============================================================================
 # Integration-style Tests (still unit, but test module interactions)
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -392,14 +379,9 @@ class TestModuleImports:
         assert is_dataclass(ExtractionResult)
 
 
-# =============================================================================
-# Tests for Issue #335 Fixes
-# =============================================================================
-
-
 @pytest.mark.unit
 class TestBboxCrsDetection:
-    """Tests for WGS84 bbox detection and reprojection (issue #335 fix)."""
+    """Tests for WGS84 bbox detection and reprojection."""
 
     def test_is_likely_wgs84_with_lat_lon_coords(self) -> None:
         """Bbox with WGS84-range coordinates is detected."""
@@ -429,9 +411,7 @@ class TestBboxCrsDetection:
         """Bbox is correctly reprojected from WGS84 to Web Mercator."""
         from portolan_cli.extract.arcgis.imageserver.extractor import _reproject_bbox
 
-        # Philadelphia area: known coordinates for verification
-        # WGS84: (-75.17, 39.95, -75.15, 39.97)
-        # Expected Web Mercator (approximately):
+        # Philadelphia. Expected Web Mercator (approximately):
         # minx: -8367886, miny: 4858679, maxx: -8365659, maxy: 4861583
         bbox = (-75.17, 39.95, -75.15, 39.97)
         result = _reproject_bbox(bbox, "EPSG:4326", "EPSG:3857")
@@ -542,7 +522,7 @@ class TestCollectionNameValidation:
 
 @pytest.mark.unit
 class TestJsonErrorParsing:
-    """Tests for JSON error response parsing (issue #335 fix)."""
+    """Tests for JSON error response parsing."""
 
     @pytest.mark.asyncio
     async def test_download_tile_parses_arcgis_json_error(
@@ -580,8 +560,18 @@ class TestJsonErrorParsing:
 
 
 @pytest.mark.unit
+def _recording_add(events: list[str]) -> Callable[..., tuple[list[Path], list[Path], list[Path]]]:
+    """Return a stand-in for ``add_files`` that records each call in ``events``."""
+
+    def fake_add(**_kwargs: object) -> tuple[list[Path], list[Path], list[Path]]:
+        events.append("add")
+        return [], [], []
+
+    return fake_add
+
+
 class TestAutoInitCatalogExistingCatalog:
-    """Tests for _auto_init_catalog on an existing catalog (issue #767, #832)."""
+    """Tests for _auto_init_catalog on an existing catalog."""
 
     def _make_tile(self, output_dir: Path, collection_name: str = "tiles") -> None:
         """Write a placeholder COG so _auto_init_catalog finds a file to add."""
@@ -606,7 +596,7 @@ class TestAutoInitCatalogExistingCatalog:
             return output_dir / "catalog.json", []
 
         monkeypatch.setattr(catalog_mod, "init_catalog", _fake_init)
-        monkeypatch.setattr(add_mod, "add_files", lambda **k: events.append("add") or ([], [], []))
+        monkeypatch.setattr(add_mod, "add_files", _recording_add(events))
 
         result = _auto_init_catalog(tmp_path, service_name="svc")
 
@@ -616,13 +606,6 @@ class TestAutoInitCatalogExistingCatalog:
     def test_second_extraction_skips_init_on_existing_catalog(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A second ImageServer extraction adds tiles without aborting (issue #767).
-
-        The COG tiles download before _auto_init_catalog runs. Before the fix,
-        init_catalog raised CatalogAlreadyExistsError on a MANAGED directory, so
-        the run aborted after the download and never wrote collection.json. The
-        guard must skip init_catalog and add the tiles instead.
-        """
         from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
 
         # Mark the directory as an existing Portolan catalog. detect_state reads
@@ -639,7 +622,7 @@ class TestAutoInitCatalogExistingCatalog:
         monkeypatch.setattr(
             catalog_mod, "init_catalog", lambda *a, **k: (tmp_path / "catalog.json", [])
         )
-        monkeypatch.setattr(add_mod, "add_files", lambda **k: events.append("add") or ([], [], []))
+        monkeypatch.setattr(add_mod, "add_files", _recording_add(events))
 
         result = _auto_init_catalog(tmp_path, service_name="svc", collection_name="naip-2024")
 
@@ -648,9 +631,8 @@ class TestAutoInitCatalogExistingCatalog:
         assert events == ["add"]
 
     def test_reports_init_catalog_warnings(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """The raster path prints what init_catalog had to guess (issue #821)."""
         from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
 
         self._make_tile(tmp_path)
@@ -666,10 +648,10 @@ class TestAutoInitCatalogExistingCatalog:
 
         _auto_init_catalog(tmp_path, service_name="svc")
 
-        assert "Derived catalog id 'publish'" in capsys.readouterr().err
+        assert "Derived catalog id 'publish'" in caplog.text
 
     def test_warns_when_id_cannot_apply_to_an_existing_catalog(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         """An existing catalog keeps its id, so a passed --id must not go silent."""
         from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
@@ -684,12 +666,10 @@ class TestAutoInitCatalogExistingCatalog:
 
         _auto_init_catalog(tmp_path, service_name="svc", catalog_id="phl-housing")
 
-        assert "Ignored --id 'phl-housing'" in capsys.readouterr().err
+        assert "Ignored --id 'phl-housing'" in caplog.text
 
 
-# =============================================================================
-# HTTP error messages (issue #870)
-# =============================================================================
+# HTTP error messages
 
 
 def _mock_client_with_status(status_code: int, content: bytes) -> AsyncMock:
@@ -709,13 +689,7 @@ def _mock_client_with_status(status_code: int, content: bytes) -> AsyncMock:
 
 @pytest.mark.unit
 class TestHttpErrorMessages:
-    """A failed exportImage request reports the reason and the request URL.
-
-    Issue #870 reports NAIP tiles that fail with "HTTP 500" and nothing else.
-    The error must carry the ArcGIS message and details when the body has
-    them, the body text when it is not JSON, and the exportImage URL in every
-    case so the user can reproduce the request.
-    """
+    """A failed exportImage request reports the reason and the request URL."""
 
     EXPORT_URL = (
         "https://example.com/ImageServer/exportImage"
@@ -779,11 +753,6 @@ class TestHttpErrorMessages:
     async def test_http_500_html_body_reports_its_title_only(
         self, sample_tile: TileSpec, tmp_path: Path
     ) -> None:
-        """An error page spends its first 200 characters on boilerplate.
-
-        The request URL is the useful part of the message, so the excerpt
-        quotes the page title alone (pull request #871 review).
-        """
         body = (
             b"<!DOCTYPE html><html><head><style>"
             + b"body{font-family:sans-serif}" * 20
@@ -851,10 +820,10 @@ class TestHttpErrorMessages:
 
 @pytest.mark.unit
 class TestFailedTileOutput:
-    """The per-tile failure line shows the reason (issue #870)."""
+    """The per-tile failure line shows the reason."""
 
     def test_failed_tile_line_includes_reason(
-        self, tmp_path: Path, sample_tile: TileSpec, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, sample_tile: TileSpec, caplog: pytest.LogCaptureFixture
     ) -> None:
         from datetime import datetime
 
@@ -885,30 +854,22 @@ class TestFailedTileOutput:
             attempts=3,
         )
 
-        captured = capsys.readouterr()
         assert (
             "Tile tile_0_0: failed [1/1]: "
             "Tile download failed (tile_0_0): HTTP 500 (empty response body)"
-        ) in captured.err
+        ) in caplog.text
         assert stats.tiles_failed == 1
         assert stats.tile_results[0].error == (
             "Tile download failed (tile_0_0): HTTP 500 (empty response body)"
         )
 
 
-# =============================================================================
-# License resolution on the raster path (issue #870)
-# =============================================================================
+# License resolution on the raster path
 
 
 @pytest.mark.unit
 class TestLicenseResolution:
-    """The raster path honors --license and stops early without one.
-
-    Issue #870 runs `extract arcgis <ImageServer> --license CC-BY-4.0`. Before
-    the fix the raster path dropped the flag, seeded a TODO placeholder, and
-    the add license gate (issue #686) aborted after every tile had downloaded.
-    """
+    """The raster path honors --license and stops early without one."""
 
     def _run(
         self,
@@ -999,7 +960,7 @@ class TestLicenseResolution:
     def test_missing_license_stops_before_download(
         self, tmp_path: Path, small_extent_metadata: ImageServerMetadata
     ) -> None:
-        from portolan_cli.errors import MissingLicenseError
+        from portolan_core.errors import MissingLicenseError
 
         assert small_extent_metadata.license_info is None
 
@@ -1026,7 +987,7 @@ class TestResumeSplitRunsBeforeTheCoarseScan:
         scanned: list[list[TileSpec]] = []
 
         async def fake_scan(
-            url: str, tiles: list[TileSpec], plan: Any, config: ExtractionConfig
+            url: str, tiles: list[TileSpec], plan: Any, config: ExtractionConfig, **_: Any
         ) -> tuple[list[TileSpec], list[TileSpec]]:
             scanned.append(list(tiles))
             return list(tiles), []
@@ -1065,12 +1026,6 @@ class TestResumeSplitRunsBeforeTheCoarseScan:
     async def test_a_completed_tile_is_not_scanned_and_stays_skipped(
         self, tmp_path: Path, sample_metadata: ImageServerMetadata
     ) -> None:
-        """The scan reads the pending tiles only (CodeRabbit review of issue #870).
-
-        Before the fix the scan ran over every tile. A completed tile that the
-        coarse level called empty lost its "skipped" status and was counted as
-        empty instead.
-        """
         from datetime import datetime
 
         from portolan_cli.extract.arcgis.imageserver.resume import ImageServerResumeState
@@ -1092,9 +1047,7 @@ class TestResumeSplitRunsBeforeTheCoarseScan:
         assert [t.status for t in result.report.tiles if t.tile_id == "tile_0_0"] == ["skipped"]
 
 
-# =============================================================================
-# Tile cache routing (issue #870)
-# =============================================================================
+# Tile cache routing
 
 TILE_ORIGIN_X = -12060495.1357351
 TILE_ORIGIN_Y = 5110175.25118694
@@ -1103,11 +1056,7 @@ LERC_FIXTURES = Path(__file__).parents[4] / "fixtures" / "imageserver" / "tileca
 
 @pytest.fixture
 def tiles_only_metadata() -> ImageServerMetadata:
-    """Metadata for a hosted tiled imagery layer, which rejects exportImage.
-
-    The numbers come from the live service named in issue #870. The extent
-    covers 512 x 512 pixels at level 9, so it makes one output tile.
-    """
+    """Metadata for a hosted tiled imagery layer, which rejects exportImage."""
     from portolan_cli.extract.arcgis.imageserver.tilecache import parse_tile_info
 
     cache = parse_tile_info(
@@ -1274,7 +1223,7 @@ class TestTilePlanning:
 
 @pytest.mark.unit
 class TestTilesOnlyExtraction:
-    """End-to-end extraction against a cache-only service (issue #870)."""
+    """End-to-end extraction against a cache-only service."""
 
     @staticmethod
     def _transport(body: bytes) -> httpx.MockTransport:
@@ -1289,11 +1238,7 @@ class TestTilesOnlyExtraction:
 
     @staticmethod
     def _client_factory(transport: httpx.MockTransport) -> Any:
-        """Build a replacement for httpx.AsyncClient that uses a transport.
-
-        The real class is captured now, because patching the attribute would
-        otherwise make the replacement call itself.
-        """
+        """Build a replacement for httpx.AsyncClient that uses a transport."""
         real_client = httpx.AsyncClient
 
         def _build(**kwargs: Any) -> httpx.AsyncClient:
@@ -1356,14 +1301,6 @@ class TestTilesOnlyExtraction:
     async def test_a_float32_cache_keeps_its_mask_in_the_cog(
         self, tmp_path: Path, tiles_only_metadata: ImageServerMetadata
     ) -> None:
-        """A float cache must not report its masked pixels as valid zeros.
-
-        rio-cogeo wraps the raw GeoTIFF in a WarpedVRT with an alpha band. For
-        a float source GDAL builds a float alpha band and reads it as data, so
-        an internal mask alone does not survive the conversion. The raw file
-        carries nan in the masked pixels and declares nan as its nodata value
-        (pull request #871 review).
-        """
         import numpy as np
         import rasterio
 
@@ -1432,7 +1369,7 @@ class TestTilesOnlyExtraction:
 
 @pytest.mark.unit
 class TestCacheRequestCountWarning:
-    """A full-extent cache read must report its own cost (issue #870)."""
+    """A full-extent cache read must report its own cost."""
 
     @staticmethod
     def _blocks(count: int) -> list[TileSpec]:
@@ -1449,7 +1386,7 @@ class TestCacheRequestCountWarning:
         ]
 
     def test_counts_only_the_blocks_that_remain_after_the_scan(
-        self, tiles_only_metadata: ImageServerMetadata, capsys: pytest.CaptureFixture[str]
+        self, tiles_only_metadata: ImageServerMetadata, caplog: pytest.LogCaptureFixture
     ) -> None:
         from portolan_cli.extract.arcgis.imageserver.extractor import (
             _warn_on_cache_request_count,
@@ -1459,10 +1396,10 @@ class TestCacheRequestCountWarning:
         # 64 blocks of 16 x 16 cache tiles is 16,384 requests.
         _warn_on_cache_request_count(self._blocks(64), tiles_only_metadata.tile_cache)
 
-        assert "16,384 cache tiles" in capsys.readouterr().err
+        assert "16,384 cache tiles" in caplog.text
 
     def test_stays_quiet_for_a_small_run(
-        self, tiles_only_metadata: ImageServerMetadata, capsys: pytest.CaptureFixture[str]
+        self, tiles_only_metadata: ImageServerMetadata, caplog: pytest.LogCaptureFixture
     ) -> None:
         from portolan_cli.extract.arcgis.imageserver.extractor import (
             _warn_on_cache_request_count,
@@ -1471,12 +1408,12 @@ class TestCacheRequestCountWarning:
         assert tiles_only_metadata.tile_cache is not None
         _warn_on_cache_request_count(self._blocks(4), tiles_only_metadata.tile_cache)
 
-        assert "cache tiles" not in capsys.readouterr().err
+        assert "cache tiles" not in caplog.text
 
 
 @pytest.mark.unit
 class TestCoarseScan:
-    """Skipping empty blocks after a coarse probe (issue #870)."""
+    """Skipping empty blocks after a coarse probe."""
 
     @staticmethod
     def _wide(metadata: ImageServerMetadata) -> ImageServerMetadata:
@@ -1606,7 +1543,7 @@ class TestCoarseScan:
 
 @pytest.mark.unit
 class TestCoarseScanResume:
-    """A coarse verdict must not become a completed tile (PR #871 review)."""
+    """A coarse verdict must not become a completed tile."""
 
     @requires_lerc
     @pytest.mark.asyncio
@@ -1616,7 +1553,7 @@ class TestCoarseScanResume:
         import json
 
         empty = (LERC_FIXTURES / "lerc2d_empty.bin").read_bytes()
-        seen, handler = TestCoarseScan._recording_handler(empty)
+        _seen, handler = TestCoarseScan._recording_handler(empty)
 
         await TestCoarseScan._run(
             TestCoarseScan._wide(tiles_only_metadata), tmp_path, handler, True
@@ -1640,11 +1577,6 @@ class TestCoarseScanResume:
     async def test_no_coarse_scan_reads_a_block_the_scan_dropped(
         self, tmp_path: Path, tiles_only_metadata: ImageServerMetadata
     ) -> None:
-        """--resume --no-coarse-scan must recover a block the probe skipped.
-
-        The probe reads a coarse level, which can drop a thin feature. The
-        recovery run therefore reads the block at full resolution.
-        """
         data = (LERC_FIXTURES / "lerc2d_level0_0_0.bin").read_bytes()
         empty = (LERC_FIXTURES / "lerc2d_empty.bin").read_bytes()
         wide = TestCoarseScan._wide(tiles_only_metadata)
@@ -1731,26 +1663,26 @@ class TestResumeGridGuard:
         )
 
     def test_a_different_tile_size_starts_a_fresh_state(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         path = self._state(tmp_path, tile_size=3000)
 
         state = self._load(path, 1024, (0.0, 0.0, 100.0, 100.0))
 
         assert state.succeeded_tiles == set()
-        message = capsys.readouterr().err
+        message = caplog.text
         assert "--tile-size 3000" in message
         assert "--tile-size 1024" in message
 
     def test_a_different_extent_starts_a_fresh_state(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         path = self._state(tmp_path, tile_size=1024)
 
         state = self._load(path, 1024, (0.0, 0.0, 200.0, 100.0))
 
         assert state.succeeded_tiles == set()
-        assert "covered another area" in capsys.readouterr().err
+        assert "covered another area" in caplog.text
 
     def test_the_same_grid_resumes(self, tmp_path: Path) -> None:
         path = self._state(tmp_path, tile_size=1024)
@@ -1760,11 +1692,6 @@ class TestResumeGridGuard:
         assert state.succeeded_tiles == {(0, 0), (1, 0)}
 
     def test_a_state_without_a_grid_still_resumes(self, tmp_path: Path) -> None:
-        """A report an older version wrote declares no grid.
-
-        Such a state cannot be checked, and refusing it would break every
-        resume that is already in flight.
-        """
         import json
 
         from portolan_cli.extract.arcgis.imageserver.resume import TileGrid
@@ -1883,11 +1810,6 @@ class TestCacheRateLimit:
 async def test_cog_quality_reaches_the_codec_option(
     tmp_path: Path, compression: str, tag: str
 ) -> None:
-    """conversion.cog.quality reaches the COG as the GTiff option of the codec.
-
-    The GTiff driver has no QUALITY option. It takes JPEG_QUALITY and
-    WEBP_LEVEL, and reports the value back in IMAGE_STRUCTURE.
-    """
     import numpy as np
     import rasterio
     from rasterio.transform import from_origin
@@ -1920,7 +1842,6 @@ async def test_cog_quality_reaches_the_codec_option(
 async def test_tile_download_error_names_the_request_without_its_userinfo(
     sample_tile: TileSpec, tmp_path: Path
 ) -> None:
-    """#981: the error quotes the exportImage request, not the password of the service URL."""
     from portolan_cli.extract.arcgis.imageserver.extractor import ImageServerExtractionError
 
     mock_client = AsyncMock()
@@ -1983,7 +1904,6 @@ async def test_tile_retries_only_a_transient_failure(
     requests: int,
     error: str,
 ) -> None:
-    """#1035: a tile request follows the one retry rule of extract/common/retry.py."""
     import asyncio
 
     from portolan_cli.extract.arcgis.imageserver.extractor import ExtractionConfig, _process_tile
@@ -2012,3 +1932,39 @@ async def test_tile_retries_only_a_transient_failure(
 
     assert (len(sent), result.success, result.attempts) == (requests, False, requests)
     assert result.error_msg == error
+
+
+_TOKEN_SERVICE = "https://h.example/X/ImageServer?token=SECRET"
+
+
+def test_report_holds_no_token(sample_metadata: ImageServerMetadata, tmp_path: Path) -> None:
+    from portolan_cli.extract.arcgis.imageserver.report import (
+        build_imageserver_report,
+        save_imageserver_report,
+    )
+
+    report = build_imageserver_report(_TOKEN_SERVICE, sample_metadata, [], 1.0)
+    path = tmp_path / "extraction-report.json"
+    save_imageserver_report(report, path)
+
+    assert report.source_url == "https://h.example/X/ImageServer"
+    assert report.metadata_extracted.source_url == "https://h.example/X/ImageServer"
+    assert "SECRET" not in repr(report)
+    assert "SECRET" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_non_tiff_answer_error_holds_no_token(sample_tile: TileSpec, tmp_path: Path) -> None:
+    """An HTTP 200 answer that is not a TIFF names the request without its token."""
+    mock_response = AsyncMock()
+    mock_response.status_code = 200
+    mock_response.content = _EXPORT_FAILED
+    mock_response.raise_for_status = MagicMock()
+    client = AsyncMock()
+    client.get.return_value = mock_response
+
+    with pytest.raises(ImageServerExtractionError) as caught:
+        await download_tile(_TOKEN_SERVICE, sample_tile, tmp_path / "t.tif", client)
+
+    assert str(caught.value).startswith("ArcGIS error for tile tile_0_0: HTTP 200 [500]")
+    assert "SECRET" not in str(caught.value)

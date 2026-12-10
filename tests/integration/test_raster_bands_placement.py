@@ -1,14 +1,4 @@
-"""Regression tests for STAC v1.1.0 raster bands placement (issue #437).
-
-STAC v1.1.0 unified the bands model: ``bands`` is an **asset-level** field.
-The core item schema explicitly forbids ``bands`` on ``item.properties``, so
-raster items that put it there fail STAC schema validation.
-
-These tests lock in the fix: the unified ``bands`` array (carrying per-band
-``data_type``, ``nodata`` and ``statistics``) must live on the data asset, and
-a freshly added raster item must pass schema validation via the same engine
-``portolan check`` uses (``stac-check``).
-"""
+"""STAC v1.1.0 raster bands placement."""
 
 from __future__ import annotations
 
@@ -37,9 +27,8 @@ def raster_catalog(tmp_path: Path) -> Path:
                 "type": "Catalog",
                 "stac_version": "1.1.0",
                 "id": "test-catalog",
-                # A title is mandatory and `portolan init` always
-                # writes one; without it the catalog fails the Portolan profile
-                # schema that `add` now declares (issue #654).
+                # A title is mandatory: without it the catalog fails the
+                # Portolan profile schema that `add` declares.
                 "title": "Test Catalog",
                 "description": "Test catalog",
                 "links": [],
@@ -113,9 +102,11 @@ class TestRasterBandsPlacement:
     def test_bands_on_data_asset(self, raster_catalog: Path, float32_raster: Path) -> None:
         item = _add_raster(raster_catalog, float32_raster)
         bands = item["assets"]["data"].get("bands")
-        assert isinstance(bands, list) and len(bands) == 2, f"Expected 2 asset bands, got {bands}"
+        assert isinstance(bands, list), f"Expected 2 asset bands, got {bands}"
+        assert len(bands) == 2, f"Expected 2 asset bands, got {bands}"
         for band in bands:
-            assert "name" in band and "data_type" in band
+            assert "name" in band
+            assert "data_type" in band
 
     def test_band_statistics_preserved_on_asset(
         self, raster_catalog: Path, float32_raster: Path
@@ -130,10 +121,13 @@ class TestRasterBandsPlacement:
         self, raster_catalog: Path, float32_raster: Path
     ) -> None:
         """Relocating bands onto the asset must keep the item schema-valid (STAC 1.1.0)."""
-        from rashid import validate
-        from rashid.structural import STR_INVALID
+        from rashid_core import validate
+        from rashid_core.api import ValidationOptions
+        from rashid_core.ids import STR_INVALID
 
         _add_raster(raster_catalog, float32_raster)
-        report = validate(raster_catalog, rules=(), structural=True, data=False)
+        report = validate(
+            raster_catalog, options=ValidationOptions(rules=(), structural=True, data=False)
+        )
         structural = [f for f in report.findings if f.rule_id == STR_INVALID]
         assert structural == [], f"STAC schema validation failed: {structural}"

@@ -1,12 +1,4 @@
-"""Unit tests for ItemModel and AssetModel dataclasses.
-
-Tests cover:
-- Item creation with required STAC fields
-- Asset creation and media types
-- Geometry and bbox handling
-- Properties including datetime
-- JSON serialization (to_dict/from_dict)
-"""
+"""Unit tests for ItemModel and AssetModel dataclasses."""
 
 from __future__ import annotations
 
@@ -14,11 +6,11 @@ from typing import Any
 
 import pytest
 
-from portolan_cli.constants import STAC_VERSION
-from portolan_cli.models.catalog import Link
+from portolan_core.constants import STAC_VERSION
+from portolan_core.models.catalog import Link
 
 # These will be implemented - tests first!
-from portolan_cli.models.item import AssetModel, ItemModel
+from portolan_core.models.item import AssetModel, ItemModel
 
 
 class TestAssetModel:
@@ -52,6 +44,7 @@ class TestAssetModel:
             type="image/tiff; application=geotiff; profile=cloud-optimized",
             roles=["data"],
         )
+        assert asset.type is not None
         assert "cloud-optimized" in asset.type
 
     @pytest.mark.unit
@@ -357,11 +350,6 @@ class TestItemProperties:
 
     @pytest.mark.unit
     def test_cog_properties(self) -> None:
-        """Item can have COG-specific item-level properties.
-
-        Note: STAC v1.1.0 ``bands`` is an asset-level field (issue #437), so it
-        is not modeled here; raster:spatial_resolution is a valid item property.
-        """
         item = ItemModel(
             id="cog-item",
             geometry={"type": "Polygon", "coordinates": [[]]},
