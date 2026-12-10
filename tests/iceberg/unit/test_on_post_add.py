@@ -122,6 +122,7 @@ def test_the_metadata_asset_points_at_the_https_location(lake: Lake) -> None:
         "href": location,
         "type": "application/vnd.apache.iceberg+json",
         "roles": ["metadata"],
+        "title": "Iceberg table metadata",
         "description": "Apache Iceberg table metadata, read with DuckDB iceberg_scan()",
     }
     assert collection.assets["iceberg"].href == location

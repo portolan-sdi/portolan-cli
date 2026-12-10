@@ -28,8 +28,7 @@ REALDATA = Path(__file__).resolve().parents[2] / "fixtures" / "realdata" / "phil
 
 
 def _geometry_type(stack: IcebergStack, collection: str) -> str:
-    fields = stack.metadata(collection)["schemas"][-1]["fields"]
-    return next(str(f["type"]) for f in fields if f["name"] == "geometry")
+    return stack.fields(collection)["geometry"]
 
 
 def test_a_projected_file_gives_a_geometry_column_with_its_crs(

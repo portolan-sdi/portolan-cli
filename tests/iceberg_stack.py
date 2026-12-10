@@ -343,9 +343,21 @@ class IcebergStack:
         """The metadata document of a collection's table."""
         return self.load_table(name).metadata
 
+    def fields(self, name: str) -> dict[str, str]:
+        """The field types of the current schema of a collection's table, by name."""
+        metadata = self.metadata(name)
+        current = metadata["current-schema-id"]
+        schema = next(s for s in metadata["schemas"] if s["schema-id"] == current)
+        return {str(f["name"]): str(f["type"]) for f in schema["fields"]}
+
+    def location(self, name: str) -> str:
+        """The key of a collection's table folder in the bucket. The catalog chooses it."""
+        location = str(self.metadata(name)["location"])
+        return location.removeprefix(self.lane.bucket_url).rstrip("/")
+
     def objects(self, name: str, prefix: str = "") -> list[str]:
         """The warehouse objects of a collection's table, under ``prefix``."""
-        return warehouse_objects(self.lane, f"{self.namespace}/{name}/{prefix}")
+        return warehouse_objects(self.lane, f"{self.location(name)}/{prefix}")
 
     def row_count(self, name: str) -> int:
         """The row count of the table as a serverless reader sees it."""
