@@ -28,8 +28,7 @@ REALDATA = Path(__file__).resolve().parents[2] / "fixtures" / "realdata" / "phil
 
 
 def _geometry_type(stack: IcebergStack, collection: str) -> str:
-    fields = stack.metadata(collection)["schemas"][-1]["fields"]
-    return next(str(f["type"]) for f in fields if f["name"] == "geometry")
+    return stack.fields(collection)["geometry"]
 
 
 def test_a_projected_file_gives_a_geometry_column_with_its_crs(
@@ -71,7 +70,7 @@ def test_a_crs84_file_with_null_geometries_keeps_every_row(
 
     # OGC:CRS84 is the default CRS of the Iceberg geometry type, and a catalog
     # may store it implicit or explicit. Both forms mean the same CRS.
-    assert _geometry_type(iceberg_stack, "housing") in ("geometry", "geometry(OGC:CRS84)")
+    assert _geometry_type(iceberg_stack, "housing").lower() in ("geometry", "geometry(ogc:crs84)")
     assert iceberg_stack.row_count("housing") == 501
     assert iceberg_stack.rows("housing", "SELECT count(*) FROM t WHERE geometry IS NULL") == [(25,)]
 

@@ -28,14 +28,15 @@ def test_the_data_files_and_the_metadata_files_are_in_the_bucket(
 
     backend.publish("s3-check", {"data.parquet": str(asset)}, SCHEMA, False, "S3")
 
+    location = iceberg_stack.location("s3-check")
     keys = iceberg_stack.objects("s3-check")
-    assert any(
-        key.startswith(f"{iceberg_stack.namespace}/s3-check/data/") and key.endswith(".parquet")
-        for key in keys
-    ), keys
+    assert location.startswith(f"{iceberg_stack.namespace}/"), location
+    assert any(key.startswith(f"{location}/data/") and key.endswith(".parquet") for key in keys), (
+        keys
+    )
     assert any(key.endswith(".metadata.json") for key in keys), keys
     assert iceberg_stack.load_table("s3-check").metadata_location.startswith(
-        f"s3://warehouse/{iceberg_stack.namespace}/s3-check/metadata/"
+        f"s3://{iceberg_stack.lane.bucket}/{location}/metadata/"
     )
 
 

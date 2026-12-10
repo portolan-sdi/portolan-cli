@@ -71,8 +71,7 @@ def _native_geoparquet(path: Path, crs: str, footer: dict[str, str] | None = Non
 
 
 def _field_types(stack: IcebergStack, collection: str) -> dict[str, str]:
-    fields = stack.metadata(collection)["schemas"][-1]["fields"]
-    return {str(f["name"]): str(f["type"]) for f in fields}
+    return stack.fields(collection)
 
 
 def test_the_table_writes_zstd_level_9_data_files(
