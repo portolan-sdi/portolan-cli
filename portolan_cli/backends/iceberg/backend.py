@@ -654,6 +654,7 @@ class IcebergBackend:
                 "href": str(location),
                 "type": "application/vnd.apache.iceberg+json",
                 "roles": ["metadata"],
+                "title": "Iceberg table metadata",
                 "description": "Apache Iceberg table metadata, read with DuckDB iceberg_scan()",
             }
         extensions = (STAC_TABLE_EXTENSION, STAC_ICEBERG_EXTENSION)
