@@ -1,12 +1,4 @@
-"""Unit tests for CLI list command and format helpers.
-
-Tests the CLI layer for the top-level `portolan list` command.
-
-Note: add/remove were moved to top-level `portolan add` and `portolan rm`
-commands (see test_cli_add_rm.py).
-
-Updated for issue #210: list now shows ALL files with status indicators.
-"""
+"""Unit tests for CLI list command and format helpers."""
 
 from __future__ import annotations
 
@@ -36,11 +28,12 @@ def _write_catalog() -> None:
                 "description": "Test",
                 "links": [],
             }
-        )
+        ),
+        encoding="utf-8",
     )
     Path(".portolan").mkdir()
     # config.yaml is the sentinel for catalog detection
-    Path(".portolan/config.yaml").write_text("version: 1\n")
+    Path(".portolan/config.yaml").write_text("version: 1\n", encoding="utf-8")
 
 
 def _write_asset(path: str, size: int) -> None:
@@ -50,9 +43,7 @@ def _write_asset(path: str, size: int) -> None:
     asset.write_bytes(b"x" * size)
 
 
-# =============================================================================
 # Top-level 'portolan list' command tests
-# =============================================================================
 
 
 class TestTopLevelList:
@@ -114,7 +105,7 @@ class TestTopLevelList:
             envelope = json.loads(result.output)
             assert envelope["success"] is True
             assert envelope["command"] == "list"
-            # Updated for #210: JSON structure has collections array (empty when no items)
+            # The collections array is empty when there are no items.
             assert envelope["data"]["collections"] == []
             # Summary shows all zeros
             assert envelope["data"]["summary"]["total_tracked"] == 0
@@ -134,15 +125,6 @@ class TestTopLevelList:
 
     @pytest.mark.unit
     def test_list_shows_tree_view_format(self, runner: CliRunner) -> None:
-        """portolan list shows items in tree view format.
-
-        Expected format (updated for #210 with status indicators):
-        demographics/
-          census/
-            + census.parquet (GeoParquet, 4.2MB)  [untracked]
-          boundaries/
-            + boundaries.parquet (GeoParquet, 1.1MB)  [untracked]
-        """
         with runner.isolated_filesystem():
             _write_catalog()
             # Create actual files for scanning
@@ -220,7 +202,6 @@ class TestTopLevelList:
             envelope = json.loads(result.output)
             assert envelope["success"] is True
             assert envelope["command"] == "list"
-            # Updated for #210: JSON structure has collections with nested items
             assert "collections" in envelope["data"]
             assert len(envelope["data"]["collections"]) == 1
             assert envelope["data"]["collections"][0]["id"] == "col1"
@@ -234,7 +215,7 @@ class TestListFormatSize:
     @pytest.mark.unit
     def test_format_size_bytes(self) -> None:
         """format_size handles bytes correctly."""
-        from portolan_cli.cli import format_size
+        from portolan_cli.utils import format_size
 
         assert format_size(0) == "0B"
         assert format_size(100) == "100B"
@@ -243,7 +224,7 @@ class TestListFormatSize:
     @pytest.mark.unit
     def test_format_size_kilobytes(self) -> None:
         """format_size handles kilobytes correctly."""
-        from portolan_cli.cli import format_size
+        from portolan_cli.utils import format_size
 
         assert format_size(1024) == "1.0KB"
         assert format_size(1536) == "1.5KB"
@@ -252,7 +233,7 @@ class TestListFormatSize:
     @pytest.mark.unit
     def test_format_size_megabytes(self) -> None:
         """format_size handles megabytes correctly."""
-        from portolan_cli.cli import format_size
+        from portolan_cli.utils import format_size
 
         assert format_size(1024 * 1024) == "1.0MB"
         assert format_size(4_400_000) == "4.2MB"
@@ -260,7 +241,7 @@ class TestListFormatSize:
     @pytest.mark.unit
     def test_format_size_gigabytes(self) -> None:
         """format_size handles gigabytes correctly."""
-        from portolan_cli.cli import format_size
+        from portolan_cli.utils import format_size
 
         assert format_size(1024 * 1024 * 1024) == "1.0GB"
         assert format_size(2 * 1024 * 1024 * 1024) == "2.0GB"

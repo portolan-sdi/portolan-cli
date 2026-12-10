@@ -1,44 +1,23 @@
-"""Shared progress plumbing for extract orchestrators.
-
-Every extract backend (arcgis, wfs, carto) reports layer-by-layer progress
-through the same callback contract: an :class:`ExtractionProgress` event is
-constructed and handed to an optional ``on_progress`` callback. This module
-holds the single definition of that event and the :func:`emit_progress` helper
-so the orchestrators no longer each carry a near-identical copy (Issue #621).
-
-Note: ``ExtractionOptions`` intentionally lives in each orchestrator, since the
-backends expose materially different option sets and defaults.
-
-Typical usage:
-    from portolan_cli.extract.common.progress import (
-        ExtractionProgress,
-        emit_progress,
-    )
-
-    emit_progress(on_progress, index, total, layer.name, "starting")
-"""
+"""Shared progress plumbing for extract orchestrators."""
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TypeAlias
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+logger = logging.getLogger(__name__)
+
+MessageCallback: TypeAlias = Callable[[str, str], None]
+"""Called as ``on_message(level, text)`` with a message for the user. See ``emit_message``."""
+
+_LOG_LEVELS = {"warn": logging.WARNING, "error": logging.ERROR}
 
 
 @dataclass
 class ExtractionProgress:
-    """Progress callback data for extraction.
-
-    Attributes:
-        layer_index: Current layer index (0-based).
-        total_layers: Total number of layers to extract.
-        layer_name: Name of current layer.
-        status: Current status ("starting", "extracting", "success", "failed", "skipped").
-        error: Error message when status is "failed" (Issue #504), or the reason
-            when status is "skipped" without a download attempt.
-    """
+    """Progress callback data for extraction."""
 
     layer_index: int
     total_layers: int
@@ -47,8 +26,12 @@ class ExtractionProgress:
     error: str | None = None
 
 
+LayerProgressCallback: TypeAlias = Callable[[ExtractionProgress], None]
+"""Called with the progress of each layer. See ``emit_progress``."""
+
+
 def emit_progress(
-    on_progress: Callable[[ExtractionProgress], None] | None,
+    on_progress: LayerProgressCallback | None,
     layer_index: int,
     total_layers: int,
     layer_name: str,
@@ -66,3 +49,11 @@ def emit_progress(
                 error=error,
             )
         )
+
+
+def emit_message(on_message: MessageCallback | None, level: str, text: str) -> None:
+    """Hand a message for the user to ``on_message(level, text)``."""
+    if on_message:
+        on_message(level, text)
+    else:
+        logger.log(_LOG_LEVELS.get(level, logging.INFO), text)

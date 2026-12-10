@@ -1,19 +1,15 @@
-"""Tests for ArcGIS authentication module.
-
-Covers token pass-through, username/password token minting via generateToken,
-and error paths when minting fails.
-"""
+"""Tests for ArcGIS authentication module."""
 
 from __future__ import annotations
 
 import httpx
 import pytest
 
-from portolan_cli.errors import ArcGISAuthError
 from portolan_cli.extract.arcgis.auth import (
     ArcGISCredentials,
     resolve_token,
 )
+from portolan_core.errors import ArcGISAuthError
 
 pytestmark = pytest.mark.unit
 
@@ -40,7 +36,8 @@ def test_resolve_token_mints_from_username_password(monkeypatch: pytest.MonkeyPa
 
     def fake_post(self: object, url: str, data: dict[str, str] | None = None) -> httpx.Response:
         assert data is not None
-        assert data["username"] == "u" and data["password"] == "p"
+        assert data["username"] == "u"
+        assert data["password"] == "p"
         return httpx.Response(200, json={"token": "MINTED", "expires": 1})
 
     monkeypatch.setattr(httpx.Client, "get", fake_get)
@@ -128,8 +125,6 @@ def test_resolve_token_raises_on_non_object_token_body(monkeypatch: pytest.Monke
 
 @pytest.mark.unit
 def test_info_error_names_the_server_without_its_userinfo(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#981: the error names the server, not the password in its URL."""
-
     def fake_get(self: object, url: str) -> httpx.Response:
         return httpx.Response(503)
 

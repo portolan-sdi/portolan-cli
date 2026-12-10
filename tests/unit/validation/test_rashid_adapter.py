@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
-from rashid.model import Severity
+from rashid_core.api import Severity
 
-from portolan_cli.errors import InvalidLiveUrlError
 from portolan_cli.validation import run_check
 from portolan_cli.validation.config import load_public_url, load_rules_config
 from portolan_cli.validation.runner import validate_live_base_url
+from portolan_core.errors import InvalidLiveUrlError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,8 +48,7 @@ class TestLoadRulesConfig:
         _write_config(tmp_path, {"stac_lint": {"severity": {"check_thumbnail": "error"}}})
         with pytest.warns(DeprecationWarning, match="stac_lint"):
             config = load_rules_config(tmp_path)
-        # Disjoint namespaces: the old keys name native rules that no longer
-        # exist, so nothing is translated.
+        # Disjoint namespaces: the old keys name removed native rules, so nothing is translated.
         assert config.severity_overrides == {}
 
     def test_check_block_alongside_stac_lint_still_applies(self, tmp_path: Path) -> None:
@@ -60,7 +59,7 @@ class TestLoadRulesConfig:
                 "check": {"disabled": ["PTL-TMP-001"]},
             },
         )
-        with pytest.warns(DeprecationWarning):
+        with pytest.warns(DeprecationWarning, match=r"is ignored"):
             config = load_rules_config(tmp_path)
         assert config.disabled == frozenset({"PTL-TMP-001"})
 
@@ -111,7 +110,7 @@ class TestLiveBaseUrl:
         nested = tmp_path / "roads"
         nested.mkdir()
         with pytest.raises(
-            InvalidLiveUrlError, match="Set publish.public_url to a valid https URL"
+            InvalidLiveUrlError, match=r"Set publish.public_url to a valid https URL"
         ):
             validate_live_base_url(nested, None)
 
@@ -238,36 +237,34 @@ class TestRunCheckRouting:
         assert outcome.report.files_checked == 1
 
 
+def _capture_options(monkeypatch: Any) -> dict[str, Any]:
+    """Stub rashid's ``validate`` and return the options it receives."""
+    captured: dict[str, Any] = {}
+
+    def fake_validate(root: Path, **kwargs: Any) -> Any:
+        captured.update(vars(kwargs["options"]))
+        from rashid_core.api import Report
+
+        return Report(findings=[], files_checked=0)
+
+    monkeypatch.setattr("portolan_cli.validation.runner.validate", fake_validate)
+    return captured
+
+
 class TestDataScope:
     """``data_scope`` selects the rashid reader the data pass uses."""
 
     def test_scope_all_uses_the_default_reader(self, tmp_path: Path, monkeypatch: Any) -> None:
         _minimal_catalog(tmp_path)
-        captured: dict[str, Any] = {}
-
-        def fake_validate(root: Path, **kwargs: Any) -> Any:
-            captured.update(kwargs)
-            from rashid.model import Report
-
-            return Report(findings=[], files_checked=0)
-
-        monkeypatch.setattr("portolan_cli.validation.runner.validate", fake_validate)
+        captured = _capture_options(monkeypatch)
         run_check(tmp_path, data=True, geo_assets=False)
         assert captured["data_reader_factory"] is None
 
     def test_scope_local_uses_the_local_only_reader(self, tmp_path: Path, monkeypatch: Any) -> None:
-        from rashid.data.reader import LocalOnlyReader
+        from rashid_core.api import LocalOnlyReader
 
         _minimal_catalog(tmp_path)
-        captured: dict[str, Any] = {}
-
-        def fake_validate(root: Path, **kwargs: Any) -> Any:
-            captured.update(kwargs)
-            from rashid.model import Report
-
-            return Report(findings=[], files_checked=0)
-
-        monkeypatch.setattr("portolan_cli.validation.runner.validate", fake_validate)
+        captured = _capture_options(monkeypatch)
         run_check(tmp_path, data=True, data_scope="local", geo_assets=False)
         assert captured["data_reader_factory"] is LocalOnlyReader
 

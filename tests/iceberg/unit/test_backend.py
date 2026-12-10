@@ -189,7 +189,7 @@ def test_a_breaking_publish_bumps_the_major(lake: Lake) -> None:
 def test_an_explicit_version_is_used_and_a_duplicate_is_refused(lake: Lake) -> None:
     assert lake.publish(version="3.1.0").version == "3.1.0"
 
-    with pytest.raises(ValueError, match="3.1.0"):
+    with pytest.raises(ValueError, match=r"3\.1\.0"):
         lake.publish(version="3.1.0")
 
 
@@ -227,7 +227,7 @@ def test_a_carried_over_asset_must_exist_locally(lake: Lake) -> None:
     (lake.root / "roads" / "roads.parquet").unlink()
     second = lake.source("roads", "more.parquet")
 
-    with pytest.raises(ValueError, match="roads/roads.parquet"):
+    with pytest.raises(ValueError, match=r"roads/roads\.parquet"):
         lake.publish(assets={"more.parquet": second})
 
 
@@ -388,7 +388,7 @@ def test_a_publish_after_a_rollback_bumps_from_the_newest_version(lake: Lake) ->
 def test_rollback_to_an_unknown_version_raises(lake: Lake) -> None:
     lake.publish()
 
-    with pytest.raises(ValueError, match="9.9.9"):
+    with pytest.raises(ValueError, match=r"9\.9\.9"):
         lake.backend.rollback("roads", "9.9.9")
 
 

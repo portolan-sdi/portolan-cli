@@ -28,7 +28,8 @@ pytestmark = pytest.mark.e2e
 
 
 def _three_versions(tmp_path: Path, collection: str) -> IcebergBackend:
-    for rows in (1, 2, 3):
+    backend = publish_rows(tmp_path, collection, 1, message="1")
+    for rows in (2, 3):
         backend = publish_rows(tmp_path, collection, rows, message=f"{rows}")
     return backend
 

@@ -1,26 +1,23 @@
-"""Version operations middle layer.
-
-Bridges CLI commands and versioning backends. All imports of
-portolan_cli.backends and portolan_cli.config are lazy (inside function
-bodies) to keep the module lightweight and avoid circular imports.
-"""
+"""Version operations middle layer."""
 
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.trace import count
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from portolan_cli.backends.protocol import SchemaFingerprint
-    from portolan_cli.run_state import RunState, StagedVersion
-    from portolan_cli.versions import Version
+    from portolan_core.run_state import RunState, StagedVersion
+    from portolan_core.versions import Version
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +43,7 @@ def _resolve_backend_name(
         # collection's configuration rather than silently selecting file.
         resolved = _collection_setting("backend", catalog_root or Path.cwd(), collection, None)
     else:
-        from portolan_cli.config import get_setting
+        from portolan_core.config import get_setting
 
         resolved = get_setting("backend", catalog_path=catalog_root, collection=collection)
     if resolved is not None:
@@ -60,7 +57,7 @@ def _collection_setting(
 ) -> Any | None:
     """Read a setting for a collection through the run state."""
     if state is None:
-        from portolan_cli.run_state import RunState
+        from portolan_core.run_state import RunState
 
         state = RunState.open(catalog_path)
     collection_dir = state.collection_dir(collection) if collection else None
@@ -82,6 +79,39 @@ def get_current_version(
     return backend.get_current_version(collection)
 
 
+def _version_dict(ver: Version) -> dict[str, Any]:
+    """Summarize a version for the JSON envelope: an ISO timestamp and an asset count."""
+    return {
+        "version": ver.version,
+        "created": ver.created.isoformat(),
+        "breaking": ver.breaking,
+        "message": ver.message,
+        "assets": len(ver.assets),
+        "changes": ver.changes,
+    }
+
+
+@dataclass(frozen=True)
+class CurrentVersionResult:
+    """The current version of a collection, the result of ``portolan version current``."""
+
+    collection: str
+    version: Version
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope data of ``portolan version current``."""
+        return {"collection": self.collection, **_version_dict(self.version)}
+
+
+def describe_current_version(
+    collection: str, *, catalog_root: Path | None = None
+) -> CurrentVersionResult:
+    """Return the current version of ``collection`` through the active backend."""
+    return CurrentVersionResult(
+        collection, get_current_version(collection, catalog_root=catalog_root)
+    )
+
+
 def list_versions(
     collection: str,
     *,
@@ -97,6 +127,28 @@ def list_versions(
     return backend.list_versions(collection)
 
 
+@dataclass(frozen=True)
+class VersionHistoryResult:
+    """Each version of a collection, oldest first, the result of ``portolan version list``."""
+
+    collection: str
+    versions: list[Version]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope data of ``portolan version list``."""
+        return {
+            "collection": self.collection,
+            "versions": [_version_dict(v) for v in self.versions],
+        }
+
+
+def describe_version_history(
+    collection: str, *, catalog_root: Path | None = None
+) -> VersionHistoryResult:
+    """Return each version of ``collection`` through the active backend."""
+    return VersionHistoryResult(collection, list_versions(collection, catalog_root=catalog_root))
+
+
 def publish_version(
     collection: str,
     *,
@@ -110,26 +162,7 @@ def publish_version(
     catalog_root: Path | None = None,
     state: RunState | None = None,
 ) -> Version:
-    """Publish a new version of a collection through the active backend.
-
-    The first seven arguments are those of ``VersioningBackend.publish``. A
-    missing schema becomes the ``"unknown"`` fingerprint.
-
-    Args:
-        collection: Collection identifier/path.
-        assets: Mapping of asset names to asset paths/URIs.
-        schema: Schema fingerprint, or None.
-        breaking: Whether this is a breaking change.
-        message: Human-readable description of the change.
-        removed: Asset keys that the version drops.
-        version: Explicit version string, or None for the next one.
-        backend_name: Backend to use. If None, resolved from config.
-        catalog_root: Path to catalog root for config lookup.
-        state: The run state, which reads the backend setting once per run.
-
-    Returns:
-        The newly created Version object.
-    """
+    """Publish a new version of a collection through the active backend."""
     from portolan_cli.backends import get_backend
 
     name = _resolve_backend_name(backend_name, catalog_root, state, collection=collection)
@@ -160,6 +193,113 @@ def check_backend_starts(state: RunState) -> None:
     from portolan_cli.backends import get_backend
 
     get_backend(name, catalog_root=state.catalog_root)
+
+
+_SEMVER = re.compile(r"^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$")
+
+
+def semver_error(version: str) -> str | None:
+    """Return the message that rejects ``version``, or None for a valid semver string."""
+    if _SEMVER.match(version):
+        return None
+    return f"Invalid semver: '{version}'. Expected format: MAJOR.MINOR.PATCH (e.g., '1.2.0')"
+
+
+@dataclass(frozen=True)
+class VersionBumpResult:
+    """The outcome of ``portolan version bump``."""
+
+    collection: str
+    previous_version: str | None = None
+    modified: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+    published: Version | None = None
+    error: tuple[str, str] | None = None
+
+    @property
+    def changed(self) -> bool:
+        """True when a file of the collection changed since the current version."""
+        return bool(self.modified or self.deleted)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope data of ``portolan version bump``."""
+        if self.error is not None or (self.published is None and self.changed):
+            raise ValueError(f"A failed or declined bump of {self.collection} has no envelope data")
+        if self.published is None:
+            return {
+                "collection": self.collection,
+                "message": "No changes detected",
+                "created": False,
+            }
+        return {
+            "collection": self.collection,
+            "version": self.published.version,
+            "previous_version": self.previous_version,
+            "created": self.published.created.isoformat(),
+            "breaking": self.published.breaking,
+            "message": self.published.message,
+            "modified_files": self.modified,
+            "deleted_files": self.deleted,
+        }
+
+
+def bump_collection_version(
+    collection: str,
+    new_version: str,
+    *,
+    catalog_root: Path,
+    notes: str | None = None,
+    breaking: bool = False,
+    confirm: Callable[[VersionBumpResult], bool] | None = None,
+) -> VersionBumpResult:
+    """Publish ``new_version`` of ``collection`` from the files on disk."""
+    from portolan_core.status import detect_deleted_files, detect_modified_files
+    from portolan_core.versions import read_versions
+
+    def failed(error_type: str, message: str) -> VersionBumpResult:
+        return VersionBumpResult(collection, error=(error_type, message))
+
+    invalid = semver_error(new_version)
+    if invalid is not None:
+        return failed("ValidationError", invalid)
+    collection_path = catalog_root / collection
+    versions_path = collection_path / "versions.json"
+    if not versions_path.exists():
+        return failed("NotFoundError", f"No versions.json in {collection}")
+    try:
+        versions_file = read_versions(versions_path)
+    except ValueError as e:
+        return failed("ParseError", f"Invalid versions.json: {e}")
+    if new_version in {v.version for v in versions_file.versions}:
+        return failed("DuplicateVersionError", f"Version '{new_version}' already exists")
+
+    plan = VersionBumpResult(
+        collection,
+        versions_file.current_version,
+        detect_modified_files(collection_path, versions_file),
+        detect_deleted_files(collection_path, versions_file),
+    )
+    if not plan.changed or (confirm is not None and not confirm(plan)):
+        return plan
+    assets = {
+        name: str(collection_path / name)
+        for name in plan.modified
+        if (collection_path / name).exists()
+    }
+    try:
+        published = publish_version(
+            collection,
+            assets=assets,
+            breaking=breaking,
+            message=notes or "",
+            removed=set(plan.deleted) if plan.deleted else None,
+            version=new_version,
+            catalog_root=catalog_root,
+        )
+    # A plugin backend can raise any exception, and the result reports each one.
+    except Exception as e:
+        return replace(plan, error=(type(e).__name__, f"Failed to create version: {e}"))
+    return replace(plan, published=published)
 
 
 def _schema_fingerprint(staged: StagedVersion) -> SchemaFingerprint | None:
@@ -199,32 +339,9 @@ def _commit_to_plugin(
 
 
 def commit_run(state: RunState) -> dict[str, Version]:
-    """Write the versions that a run staged, one version per collection.
-
-    The file backend gets one ``add_version`` and one ``write_versions`` for
-    each staged collection. The staged assets carry their checksums, so nothing
-    is hashed again. A collection whose stage changes nothing gets no write.
-    Then one update of the catalog-level versions.json covers every staged
-    collection, under the catalog lock. A failure of that index update is
-    logged, because the collection records are already on disk. A run with no
-    stages reconciles the file-backed collections again, so an unchanged add
-    repairs an index update that failed in an earlier run.
-
-    Each collection goes to its own backend, which ``RunState.backend`` reads
-    from its config hierarchy. A plugin backend gets one ``publish_version``
-    for each of its staged collections.
-
-    Successful stages are cleared. If a collection fails, unfinished stages
-    remain available for retry, and the index still reflects earlier writes.
-
-    Args:
-        state: The state of the run.
-
-    Returns:
-        Collection id to the version written, for each collection that got one.
-    """
+    """Write the versions that a run staged, one version per collection."""
     from portolan_cli.catalog import CollectionSummary, collection_summaries, update_catalog_index
-    from portolan_cli.versions import write_versions
+    from portolan_core.versions import write_versions
 
     pending = state.take_staged()
     reconcile_index = not pending
@@ -277,32 +394,15 @@ def commit_run(state: RunState) -> dict[str, Version]:
 
 @contextmanager
 def owned_run(catalog_root: Path, state: RunState | None = None) -> Iterator[RunState]:
-    """Yield the run state of a public entry point, and commit it if it is new.
-
-    A caller that passes its own ``state`` commits it itself, so this yields it
-    and commits nothing. With no ``state``, this opens one and commits it when
-    the block ends without an exception. An exception commits nothing.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        state: The caller's state, or None.
-
-    Yields:
-        The state to pass down.
-    """
+    """Yield the run state of a public entry point, and commit it if it is new."""
     if state is not None:
         yield state
         return
-    from portolan_cli.run_state import RunState
+    from portolan_core.run_state import RunState
 
     own = RunState.open(catalog_root)
     yield own
     commit_run(own)
-
-
-# =============================================================================
-# Backend routing helpers (used by CLI for push/pull/version commands)
-# =============================================================================
 
 
 class PushBlockedResult:
@@ -318,14 +418,10 @@ def check_backend_supports_push(
     *,
     state: RunState | None = None,
 ) -> PushBlockedResult | None:
-    """Check if the active backend supports file-based push.
-
-    Returns None if push is allowed, or a PushBlockedResult with the
-    blocking message if push is not supported.
-    """
+    """Check if the active backend supports file-based push."""
     from portolan_cli.backends import get_backend
-    from portolan_cli.run_state import RunState
-    from portolan_cli.stac_links import catalog_collections, versioned_collections
+    from portolan_core.run_state import RunState
+    from portolan_core.stac_links import catalog_collections, versioned_collections
 
     if state is None:
         state = RunState.open(catalog_path)
@@ -382,17 +478,10 @@ def try_backend_pull(
     *,
     state: RunState | None = None,
 ) -> BackendPullResult:
-    """Attempt a pull via the active non-file backend.
-
-    Returns a BackendPullResult with handled=True if the backend handled the pull,
-    or handled=False if the file-based pull should proceed as normal.
-
-    Without ``collection`` the backend pulls each collection of the catalog in
-    turn, and the result sums them (issue #977).
-    """
+    """Attempt a pull via the active non-file backend."""
     from portolan_cli.backends import get_backend
-    from portolan_cli.run_state import RunState
-    from portolan_cli.stac_links import catalog_collections
+    from portolan_core.run_state import RunState
+    from portolan_core.stac_links import catalog_collections
 
     if state is None:
         state = RunState.open(catalog_path)

@@ -1,25 +1,4 @@
-"""The plugin manager, built on the first hook call (#947).
-
-Importing this module creates nothing. ``get_plugin_manager`` builds one
-``pluggy.PluginManager`` and caches it. It registers the built-in hook modules
-first, then each outside plugin from the ``portolan`` entry point group.
-``hook_calls`` and ``call_each`` list the built-ins first. Do not call
-``PluginManager.hook.<name>()`` directly: pluggy calls the plugin registered
-last first, so its results put the outside plugins first.
-
-``PORTOLAN_PLUGINS`` controls discovery of outside plugins:
-
-- unset: load every installed plugin.
-- ``none``: load no outside plugin.
-- ``a,b``: load only the entry points named ``a`` and ``b``.
-
-Built-in plugins always load. A plugin that fails to load produces a
-``PluginLoadWarning``, and the CLI keeps running.
-
-The loop reads entry points itself rather than through
-``PluginManager.load_setuptools_entrypoints``, which stops at the first
-import error and has no filter.
-"""
+"""The plugin manager, built on the first hook call."""
 
 from __future__ import annotations
 
@@ -39,7 +18,6 @@ if TYPE_CHECKING:
 
 ENTRY_POINT_GROUP = "portolan"
 COMMANDS_ENTRY_POINT_GROUP = "portolan.commands"
-# Deprecated in #947. Read by plugins.builtin.legacy_backends.
 LEGACY_BACKENDS_ENTRY_POINT_GROUP = "portolan.backends"
 ENV_VAR = "PORTOLAN_PLUGINS"
 BUILTIN_DISTRIBUTION = "portolan-cli"
@@ -58,8 +36,6 @@ _BUILTIN_MODULES = {
 # group holds third-party backends, so a hook plugin wins a name over it.
 _TRAILING_BUILTINS = frozenset({f"{BUILTIN_PREFIX}legacy_backends"})
 
-_manager: pluggy.PluginManager | None = None
-
 
 class PluginWarning(UserWarning):
     """A plugin misbehaved. The CLI keeps running without its contribution."""
@@ -71,12 +47,7 @@ class PluginLoadWarning(PluginWarning):
 
 @functools.cache
 def _scan(group: str) -> tuple[EntryPoint, ...]:
-    """Read one entry point group once per process.
-
-    The scan reads every installed distribution. One ``portolan --help`` asks
-    for the command group several times, and each scan costs about 8 ms with
-    230 distributions installed. ``reset_plugin_manager`` clears the cache.
-    """
+    """Read one entry point group once per process."""
     return tuple(entry_points(group=group))
 
 
@@ -106,19 +77,7 @@ def is_builtin(ep: EntryPoint) -> bool:
 
 
 def plugin_names(ep: EntryPoint) -> set[str]:
-    """Return the names ``PORTOLAN_PLUGINS`` uses to select ``ep``.
-
-    A hook entry point is selected by its own name. A command is selected by
-    the hook entry point names of its distribution, so one name enables or
-    disables everything a package adds. A distribution with commands and no
-    hooks is selected by the first segment of the command name.
-
-    Args:
-        ep: Entry point from either group.
-
-    Returns:
-        Names that select the entry point.
-    """
+    """Return the names ``PORTOLAN_PLUGINS`` uses to select ``ep``."""
     if ep.group == ENTRY_POINT_GROUP:
         return {ep.name}
     dist = _distribution(ep)
@@ -131,18 +90,7 @@ def plugin_names(ep: EntryPoint) -> set[str]:
 
 
 def enabled_entry_points(group: str) -> list[EntryPoint]:
-    """Return the entry points in ``group`` that ``PORTOLAN_PLUGINS`` enables.
-
-    Entry points that portolan-cli declares always load. Two distributions can
-    declare the same name. An entry point that portolan-cli declares wins the
-    name. Otherwise the first one in discovery order wins.
-
-    Args:
-        group: Entry point group name.
-
-    Returns:
-        Entry points in discovery order, one per name.
-    """
+    """Return the entry points in ``group`` that ``PORTOLAN_PLUGINS`` enables."""
     selected: dict[str, EntryPoint] = {}
     for ep in _enabled(group):
         if ep.name not in selected or (is_builtin(ep) and not is_builtin(selected[ep.name])):
@@ -151,14 +99,7 @@ def enabled_entry_points(group: str) -> list[EntryPoint]:
 
 
 def shadowed_entry_points(group: str) -> list[EntryPoint]:
-    """Return the enabled outside entry points that lose a name to portolan-cli.
-
-    Args:
-        group: Entry point group name.
-
-    Returns:
-        Outside entry points whose name portolan-cli also declares in ``group``.
-    """
+    """Return the enabled outside entry points that lose a name to portolan-cli."""
     enabled = _enabled(group)
     own = {ep.name for ep in enabled if is_builtin(ep)}
     return [ep for ep in enabled if not is_builtin(ep) and ep.name in own]
@@ -199,7 +140,7 @@ def _register_outside_plugins(pm: pluggy.PluginManager) -> None:
             continue
         try:
             plugin = ep.load()
-        except Exception as err:  # noqa: BLE001 - any import failure skips the plugin
+        except Exception as err:  # any import failure skips the plugin
             _warn(f"Plugin '{ep.name}' from {_describe(ep)} did not load: {err}")
             continue
         try:
@@ -225,16 +166,9 @@ def _drop_plugins_with_unknown_hooks(pm: pluggy.PluginManager) -> None:
             return
 
 
+@functools.cache
 def get_plugin_manager() -> pluggy.PluginManager:
-    """Return the plugin manager. Build it on the first call.
-
-    Returns:
-        The cached manager with built-in and enabled outside plugins.
-    """
-    global _manager
-    if _manager is not None:
-        return _manager
-
+    """Return the plugin manager. Build it on the first call."""
     pm = pluggy.PluginManager(hookspecs.PROJECT_NAME)
     pm.add_hookspecs(hookspecs)
     for name, module_name in _BUILTIN_MODULES.items():
@@ -242,30 +176,16 @@ def get_plugin_manager() -> pluggy.PluginManager:
     _warn_unknown_requested_names()
     _register_outside_plugins(pm)
     _drop_plugins_with_unknown_hooks(pm)
-    _manager = pm
     return pm
 
 
 def call_each(hook_name: str, **kwargs: Any) -> list[tuple[str, Any]]:
-    """Call one hook plugin by plugin and keep the plugin name of each result.
-
-    A plugin whose hook raises produces a ``PluginWarning``, and the call
-    continues with the next plugin. A None result is dropped.
-
-    Args:
-        hook_name: Name of a hook in ``hookspecs``.
-        **kwargs: Hook arguments.
-
-    Returns:
-        ``(plugin_name, result)`` pairs in the order of ``hook_calls``. The
-        built-ins come first, then the outside plugins in pluggy call order.
-        ``builtin:legacy_backends`` comes last.
-    """
+    """Call one hook plugin by plugin and keep the plugin name of each result."""
     results: list[tuple[str, Any]] = []
     for plugin_name, call in hook_calls(hook_name):
         try:
             result = call(**kwargs)
-        except Exception as err:  # noqa: BLE001 - one broken plugin must not stop the CLI
+        except Exception as err:  # one broken plugin must not stop the CLI
             warn_hook_failure(plugin_name, hook_name, err)
             continue
         if result is not None:
@@ -274,23 +194,7 @@ def call_each(hook_name: str, **kwargs: Any) -> list[tuple[str, Any]]:
 
 
 def hook_calls(hook_name: str) -> list[tuple[str, Callable[..., Any]]]:
-    """Return one callable per plugin that implements ``hook_name``.
-
-    Each callable takes the full hook arguments as keywords and passes on the
-    ones the implementation names. The built-ins come first in registration
-    order. The outside plugins follow in pluggy call order: ``tryfirst``, then
-    the plugin registered last, then ``trylast``. ``tryfirst`` and ``trylast``
-    cannot move an outside plugin before a built-in. The deprecated
-    ``legacy_backends`` module comes last. A hook wrapper produces a
-    ``PluginWarning`` and is skipped, because a plain call of a wrapper only
-    creates a generator. An empty list means no plugin implements the hook.
-
-    Args:
-        hook_name: Name of a hook in ``hookspecs``.
-
-    Returns:
-        ``(plugin_name, call)`` pairs.
-    """
+    """Return one callable per plugin that implements ``hook_name``."""
     pm = get_plugin_manager()
     ranked: list[tuple[tuple[int, int], str, Callable[..., Any]]] = []
     # get_hookimpls() lists trylast, then registration order, then tryfirst.
@@ -330,6 +234,5 @@ def warn_hook_failure(plugin_name: str, hook_name: str, err: Exception) -> None:
 
 def reset_plugin_manager() -> None:
     """Drop the cached manager and entry points. The next call reads them again."""
-    global _manager
-    _manager = None
+    get_plugin_manager.cache_clear()
     _scan.cache_clear()

@@ -1,48 +1,6 @@
-"""Settings of the Iceberg backend, read from the process environment.
+"""Settings of the Iceberg backend, from ``PORTOLAN_ICEBERG_*``, ``PORTOLAN_S3_*`` and ``AWS_*``.
 
-The backend writes Iceberg tables through a REST catalog. DuckDB, the
-writer, attaches a catalog by its REST endpoint and reads the data files
-through an S3 secret, so the backend needs the endpoint, the catalog
-credential, and the storage credential. All of them come from environment
-variables:
-
-``PORTOLAN_ICEBERG_URI``
-    The REST catalog, such as ``https://catalog.example.org`` or the e2e
-    stack's ``http://localhost:8181``. Required.
-``PORTOLAN_ICEBERG_WAREHOUSE``
-    The warehouse the catalog serves, passed to ``GET /v1/config`` and to
-    DuckDB's ``ATTACH``. Each catalog service names its warehouses its own
-    way; the service's documentation gives the value.
-``PORTOLAN_ICEBERG_NAMESPACE``
-    The namespace that holds one table per collection. Default ``portolake``.
-``PORTOLAN_ICEBERG_AUTH``
-    ``oauth2`` (the client credentials grant the Iceberg REST specification
-    defines), ``bearer`` (an access token minted by an identity provider), or
-    ``none`` (a catalog with no authentication, such as the e2e stack). When
-    unset, a client id selects ``oauth2``, a token selects ``bearer``, and
-    nothing selects ``none``.
-``PORTOLAN_ICEBERG_CLIENT_ID``, ``PORTOLAN_ICEBERG_CLIENT_SECRET``,
-``PORTOLAN_ICEBERG_TOKEN``
-    The credentials. Secrets stay in the environment and out of ``repr``.
-``PORTOLAN_ICEBERG_OAUTH2_SERVER_URI``
-    The token endpoint. Default ``<uri>/v1/oauth/tokens``.
-``PORTOLAN_ICEBERG_STORAGE``
-    ``s3`` (default), ``vended`` (take the storage credential from the
-    catalog's ``loadTable`` response, the mechanism the REST specification
-    defines for a catalog that fronts the object store), or ``gcs``
-    (reserved for a catalog whose data lives on Google Cloud Storage).
-
-The S3 settings come from the conventions ``upload_file`` already follows
-(``PORTOLAN_S3_ENDPOINT``, ``PORTOLAN_S3_USE_SSL``, the ``AWS_*`` variables,
-and the AWS profile), so one shell setup serves the STAC upload and the
-warehouse. The catalog credential and the storage credential stay separate.
-A service that issues one key pair for both takes it twice: as the client
-pair and as the AWS key pair.
-
-Why the environment and not ``.portolan/config.yaml``: ``init --backend
-iceberg`` checks the catalog before the config file exists, and a secret
-must never land in a file the catalog publishes. A config key for the
-non-secret values is a later addition.
+No secret lands in a published file. ``docs/guides/iceberg.md`` lists every variable.
 """
 
 from __future__ import annotations
@@ -65,19 +23,15 @@ StorageKind = Literal["s3", "vended", "gcs"]
 class IcebergSettingsError(ValueError):
     """A setting is missing or has a value the backend cannot use.
 
-    A ``ValueError`` subclass, because the backend factory passes one through
-    unchanged to the command, which reports the class name in its JSON error
-    envelope.
+    A ``ValueError``, so the backend factory passes it to the JSON error envelope of the command.
     """
 
 
 @dataclass(frozen=True)
 class StorageSettings:
-    """The object store that holds the warehouse, as DuckDB's S3 secret needs it.
+    """The object store of the warehouse, in the shape of the DuckDB S3 secret.
 
-    ``endpoint`` is a host with an optional port and no scheme. ``use_ssl``
-    carries the scheme. ``url_style`` is ``path`` whenever an endpoint is
-    set, as ``upload_file`` does for an S3-compatible service.
+    ``endpoint`` has no scheme, which ``use_ssl`` carries. An endpoint sets ``url_style`` to ``path``.
     """
 
     kind: StorageKind
@@ -110,11 +64,9 @@ def _variable(name: str) -> str:
 
 
 def _read(name: str) -> str | None:
-    """Return the variable's value, or None when it is unset.
+    """Return the value of the variable, or None when it is unset.
 
-    A variable that is set to blank is an error. It is almost always a
-    typo in a shell export, and the backend must not fall back to a default
-    silently.
+    A blank value raises, because it is a shell typo and must not fall back to a default.
     """
     variable = _variable(name)
     value = os.environ.get(variable)
@@ -196,17 +148,9 @@ def _resolve_storage(profile: str | None) -> StorageSettings:
 
 
 def load_settings(*, profile: str | None = None) -> IcebergSettings:
-    """Read the backend settings from the environment.
+    """Read the backend settings from the environment, with ``profile`` for the S3 settings.
 
-    Args:
-        profile: An AWS profile for the S3 settings, or None.
-
-    Returns:
-        The settings.
-
-    Raises:
-        IcebergSettingsError: A required variable is missing, or a value is
-            outside its allowed set. The message names the variable.
+    Raises IcebergSettingsError, which names the variable, when a value is missing or not allowed.
     """
     uri = _read("URI")
     if uri is None:

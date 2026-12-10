@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+
 import pytest
 
 from tests import iceberg_stack
@@ -10,7 +12,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_a_missing_docker_binary_skips_with_the_reason(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("tests.iceberg_stack.shutil.which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
 
     with pytest.raises(pytest.skip.Exception) as skipped:
         iceberg_stack.require_docker()
@@ -19,6 +21,6 @@ def test_a_missing_docker_binary_skips_with_the_reason(monkeypatch: pytest.Monke
 
 
 def test_a_present_docker_binary_does_not_skip(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("tests.iceberg_stack.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
 
     iceberg_stack.require_docker()

@@ -154,7 +154,7 @@ class FakeCatalog:
     def add_column(self, namespace: str, name: str, column: str, kind: str) -> None:
         document = self.metadata(namespace, name)
         schema = dict(document["schemas"][-1])
-        schema["schema-id"] = schema["schema-id"] + 1
+        schema["schema-id"] += 1
         schema["fields"] = [
             *schema["fields"],
             {"id": self._field_id(), "name": column, "required": False, "type": kind},
@@ -265,7 +265,7 @@ class FakeCatalog:
         return f"unsupported requirement {kind}"
 
     @staticmethod
-    def _apply(document: dict[str, Any], update: dict[str, Any]) -> None:  # noqa: C901
+    def _apply(document: dict[str, Any], update: dict[str, Any]) -> None:
         action = update["action"]
         if action == "set-properties":
             document.setdefault("properties", {}).update(update["updates"])
@@ -444,7 +444,7 @@ def _settings(*, use_ssl: bool = True) -> IcebergSettings:
             region="us-east-1",
             url_style="path",
             key_id="k",
-            secret="s",  # noqa: S106  # a test value
+            secret="s",  # a test value
             session_token=None,
         ),
     )

@@ -41,6 +41,21 @@ Or with pip:
 pip install portolan-cli
 ```
 
+To install from the source repository before `portolan-core` is on PyPI, use uv:
+
+```sh
+uv tool install git+https://github.com/portolan-sdi/portolan-cli
+```
+
+The same install with pip fails with `No matching distribution found for portolan-core==<version>`.
+pip does not read the uv workspace that holds `portolan-core`.
+
+To use the catalog writer from Python, install the library only:
+
+```sh
+pip install portolan-core
+```
+
 ## Documentation
 
 Start with the [end-to-end publishing example](https://portolan-sdi.github.io/portolan-cli/examples/).

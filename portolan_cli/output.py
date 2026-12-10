@@ -1,39 +1,4 @@
-"""Standardized terminal output utilities.
-
-All user-facing CLI messages should use these functions for consistent
-formatting across the application.
-
-Basic Usage:
-    from portolan_cli.output import success, info, warn, error, detail
-
-    success("Wrote output.parquet (1.2 MB)")
-    info("Reading data.shp (4,231 features)")
-    warn("Missing thumbnail (recommended)")
-    error("No geometry column (required)")
-    detail("Processing chunk 3/10...")
-
-Dry-Run Mode:
-    Add dry_run=True to prefix messages with [DRY RUN], indicating what
-    *would* happen without actually performing the operation:
-
-    success("Would write output.parquet", dry_run=True)
-    # Output: ✓ [DRY RUN] Would write output.parquet
-
-    Use dry-run mode for commands that modify state (add, sync,
-    prune, repair) to preview operations before execution.
-
-Writers:
-    A writer turns a styled message into terminal output. The default writer
-    imports no Click, so a library caller can use this module without the CLI
-    shell (#947). ``cli.py`` installs a writer that uses ``click.echo``, which
-    keeps the CLI behavior of CliRunner color handling and Windows consoles.
-
-JSON Mode:
-    In JSON mode stdout holds the JSON envelope and nothing else (#1005).
-    Library code calls these functions without knowing the output mode, so
-    the CLI wraps a JSON run in ``stdout_to_stderr()``. Inside it, a message
-    that would go to stdout goes to stderr instead.
-"""
+"""Standardized terminal output utilities."""
 
 from __future__ import annotations
 
@@ -47,29 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 # Reentrant lock for console output to prevent interleaved output from concurrent threads
-# RLock allows nested acquisition (e.g., output_section() calling error() which also locks)
 _output_lock = threading.RLock()
-
-
-@contextmanager
-def output_section() -> Generator[None, None, None]:
-    """Context manager for atomic multi-line output sections.
-
-    Use this when you need to output multiple related lines that shouldn't
-    be interleaved with output from other threads.
-
-    Example:
-        with output_section():
-            error(f"Failed {name}: {msg}")
-            for detail_line in details:
-                warn(f"  {detail_line}")
-
-    Note: Individual output functions (success, error, etc.) already use the
-    lock for single-line output. This context manager is for multi-line
-    sections that must stay together.
-    """
-    with _output_lock:
-        yield
 
 
 _STYLES: dict[str, dict[str, str | bool]] = {
@@ -137,37 +80,36 @@ def default_writer(
     stream.flush()
 
 
-_writer: Writer = default_writer
+class _Switches:
+    """Hold the process-wide output switches, so that no function rebinds a global."""
+
+    def __init__(self) -> None:
+        self.writer: Writer = default_writer
+        self.stdout_to_stderr = False
+
+
+_state = _Switches()
 
 
 def set_writer(writer: Writer) -> None:
     """Install the writer that every output function uses."""
-    global _writer
-    _writer = writer
+    _state.writer = writer
 
 
 def get_writer() -> Writer:
     """Return the installed writer."""
-    return _writer
-
-
-_stdout_to_stderr = False
+    return _state.writer
 
 
 @contextmanager
 def stdout_to_stderr() -> Generator[None, None, None]:
-    """Send the stdout-bound messages to stderr until the block ends.
-
-    The switch is process-wide, so messages from worker threads follow it too.
-    A message with an explicit ``file`` keeps that stream.
-    """
-    global _stdout_to_stderr
-    previous = _stdout_to_stderr
-    _stdout_to_stderr = True
+    """Send the stdout-bound messages to stderr until the block ends."""
+    previous = _state.stdout_to_stderr
+    _state.stdout_to_stderr = True
     try:
         yield
     finally:
-        _stdout_to_stderr = previous
+        _state.stdout_to_stderr = previous
 
 
 def _output(
@@ -178,15 +120,7 @@ def _output(
     nl: bool = True,
     dry_run: bool = False,
 ) -> None:
-    """Internal helper for styled output.
-
-    Args:
-        message: The message to display.
-        style: The style name (success, error, info, warn, detail).
-        file: File to write to.
-        nl: Whether to print a newline after the message.
-        dry_run: If True, prefix message with [DRY RUN].
-    """
+    """Internal helper for styled output."""
     # Add dry-run prefix if enabled
     if dry_run:
         message = f"[DRY RUN] {message}"
@@ -195,12 +129,12 @@ def _output(
     fg = str(style_kwargs["fg"]) if "fg" in style_kwargs else None
     dim = bool(style_kwargs.get("dim", False))
 
-    if file is None and _stdout_to_stderr:
+    if file is None and _state.stdout_to_stderr:
         file = sys.stderr
 
     # Thread-safe output to prevent interleaving from concurrent threads
     with _output_lock:
-        _writer(_PREFIXES[style], message, fg=fg, dim=dim, file=file, nl=nl)
+        _state.writer(_PREFIXES[style], message, fg=fg, dim=dim, file=file, nl=nl)
 
 
 def success(
@@ -320,10 +254,7 @@ def detail(
 
     Example:
         >>> detail("Processing chunk 3/10...")
-          Processing chunk 3/10...
-
         >>> detail("Would process chunk", dry_run=True)
-          [DRY RUN] Would process chunk
     """
     _output(message, "detail", file=file, nl=nl, dry_run=dry_run)
 
@@ -336,25 +267,7 @@ def progress(
     context: str | None = None,
     file: TextIO | None = None,
 ) -> None:
-    """Print a progress message showing file N of M.
-
-    Use this for long-running batch operations (conversion, add, etc.)
-    to show users that work is happening.
-
-    Args:
-        filename: The file being processed (Path or string).
-        current: Current file number (1-indexed).
-        total: Total number of files to process.
-        context: Optional context string (e.g., "Converting to GeoParquet").
-        file: File to write to (default: stdout).
-
-    Example:
-        >>> progress("census.shp", current=3, total=10)
-        → Processing file 3 of 10: census.shp
-
-        >>> progress("data.tif", current=1, total=5, context="Converting to COG")
-        → Converting to COG (1 of 5): data.tif
-    """
+    """Print a progress message showing file N of M."""
     # Extract just the filename, not the full path
     name = filename.name if isinstance(filename, Path) else Path(filename).name
 

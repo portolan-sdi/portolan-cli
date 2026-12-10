@@ -137,4 +137,5 @@ def test_partition_keys_make_a_partitioned_table(
         ("b", 4),
     ]
     data_files = [k for k in iceberg_stack.objects("parts", "data/") if k.endswith(".parquet")]
-    assert any("/region=a/" in k for k in data_files) and any("/region=b/" in k for k in data_files)
+    assert any("/region=a/" in k for k in data_files)
+    assert any("/region=b/" in k for k in data_files)

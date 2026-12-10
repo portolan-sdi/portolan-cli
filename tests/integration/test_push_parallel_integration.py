@@ -1,14 +1,4 @@
-"""Integration tests for parallel push functionality (issue #229).
-
-Tests for real filesystem operations and multi-collection parallel push.
-These tests verify:
-- Parallel execution with multiple collections
-- Result aggregation from concurrent operations
-- Error handling during parallel execution
-- CLI integration with --workers flag
-
-Note: remote is a sensitive setting and must be set via env var (Issue #356).
-"""
+"""Integration tests for parallel push."""
 
 from __future__ import annotations
 
@@ -34,21 +24,17 @@ from portolan_cli.sync.push import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-# Remote URL for tests - set via env var (Issue #356: sensitive settings)
+# The remote is sensitive, so tests set it through an env var.
 TEST_REMOTE = "s3://test/catalog"
 
 
 @pytest.fixture
 def multi_collection_catalog(tmp_path: Path) -> Path:
-    """Create a catalog with multiple collections for parallel push testing.
-
-    Note: remote must be set via PORTOLAN_REMOTE env var (Issue #356).
-    """
+    """Create a catalog with multiple collections for parallel push testing."""
     catalog_dir = tmp_path / "catalog"
     catalog_dir.mkdir()
 
-    # Create .portolan/config.yaml (sentinel file)
-    # Note: remote set via env var, not config.yaml (Issue #356)
+    # Create .portolan/config.yaml (sentinel file). The remote comes from the env var.
     portolan_dir = catalog_dir / ".portolan"
     portolan_dir.mkdir()
     (portolan_dir / "config.yaml").write_text("version: '1.0'\n")
@@ -111,14 +97,14 @@ class TestParallelPushIntegration:
     def test_parallel_execution_observes_worker_count(
         self,
         mock_push_async: AsyncMock,
-        _mock_setup_store: MagicMock,
+        mock_setup_store: MagicMock,
         multi_collection_catalog: Path,
     ) -> None:
         """Parallel execution respects the workers parameter."""
         active_count: list[int] = []
         lock = threading.Lock()
 
-        async def track_concurrent(**kwargs):  # type: ignore[no-untyped-def]
+        async def track_concurrent(**kwargs):
             with lock:
                 active_count.append(threading.active_count())
 
@@ -147,13 +133,13 @@ class TestParallelPushIntegration:
     def test_sequential_execution_with_workers_1(
         self,
         mock_push_async: AsyncMock,
-        _mock_setup_store: MagicMock,
+        mock_setup_store: MagicMock,
         multi_collection_catalog: Path,
     ) -> None:
         """workers=1 executes collections sequentially."""
         call_order: list[str] = []
 
-        async def track_order(**kwargs):  # type: ignore[no-untyped-def]
+        async def track_order(**kwargs):
             call_order.append(kwargs["collection"])
             return PushResult(
                 success=True, files_uploaded=1, versions_pushed=1, conflicts=[], errors=[]
@@ -177,12 +163,12 @@ class TestParallelPushIntegration:
     def test_parallel_continues_on_individual_failure(
         self,
         mock_push_async: AsyncMock,
-        _mock_setup_store: MagicMock,
+        mock_setup_store: MagicMock,
         multi_collection_catalog: Path,
     ) -> None:
         """Parallel execution continues when individual collections fail."""
 
-        async def mixed_results(**kwargs):  # type: ignore[no-untyped-def]
+        async def mixed_results(**kwargs):
             if kwargs["collection"] == "collection_b":
                 return PushResult(
                     success=False,

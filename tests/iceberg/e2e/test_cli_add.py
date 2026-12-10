@@ -86,7 +86,8 @@ def test_version_commands_work_over_the_table(catalog: Path) -> None:
     _run("add", "--portolan-dir", str(catalog), str(catalog / "roads" / "more.parquet"))
 
     listed = _run("version", "list", "roads", "--catalog", str(catalog)).output
-    assert "1.0.0" in listed and "1.1.0" in listed
+    assert "1.0.0" in listed
+    assert "1.1.0" in listed
     assert "1.1.0" in _run("version", "current", "roads", "--catalog", str(catalog)).output
 
     pruned = _run(

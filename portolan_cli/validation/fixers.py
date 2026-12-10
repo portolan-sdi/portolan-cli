@@ -1,87 +1,49 @@
-"""The fixers `portolan check --fix` dispatches on.
-
-rashid reports a defect; :mod:`portolan_cli.validation.remediation` says who
-resolves it; this module is the *who* for the AUTO bucket. Every AUTO row names
-a ``fixer`` key, and every key has an entry in :data:`FIXERS` — a completeness
-gate in ``tests/unit/validation/test_fixers.py`` enforces the correspondence in
-both directions, so a rule can never claim a fixer that does not exist.
-
-The signature is deliberately narrow::
-
-    Fixer = Callable[[Path, bool, RunState | None], list[FixResult]]
-    # (catalog_root, dry_run, state)
-
-``check --fix`` passes one run state to every fixer. A fixer that reads the
-config or records a version uses it, so the command parses each YAML file
-once and commits once (issue #995). A fixer called with no state opens its
-own run.
-
-A fixer takes the catalog root and sweeps it whole. It is not handed the
-findings that triggered it, because every repairer here is already a
-whole-catalog sweep: the findings decide *whether* a fixer runs, never *where*
-it looks. That keeps each fixer idempotent, keeps :func:`apply_fixers` free of
-per-finding bookkeeping, and means running a fixer twice costs a re-scan rather
-than a double edit.
-
-``dry_run`` is a hard contract: a fixer must report what it would change and
-write nothing. The tests snapshot the tree before and after to hold it.
-
-Results are :class:`~portolan_cli.metadata.fix.FixResult` values merged into the
-existing :class:`~portolan_cli.metadata.fix.FixReport`, so ``--fix`` has one
-report shape whether the repair came from a fixer or from the metadata
-freshness workflow. :func:`apply_fixers` wraps that report in a
-:class:`FixerRun` that also says which fixers were selected, which actually
-changed something, and what the rest reported — the caller cannot otherwise
-tell a fixer that did nothing from one that never ran.
-
-A defect a fixer cannot resolve without inventing data — a bbox with no
-readable asset behind it, an asset whose extension the registry does not know —
-is reported ``SKIPPED`` with the reason, never guessed at.
-"""
+"""The fixers `portolan check --fix` dispatches on."""
 
 from __future__ import annotations
 
 import importlib
 import json
-import posixpath
-from collections.abc import Callable, Iterable, Iterator, Sequence
+import logging
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
-from rashid.api import STRUCTURAL_RELS, has_cog, links_of, roles_of
-from rashid.catalog import CatalogGraph, Node, is_absolute_href
+from rashid_core.api import (
+    STRUCTURAL_RELS,
+    CatalogGraph,
+    Node,
+    expected_links,
+    has_cog,
+    is_absolute_href,
+    links_of,
+    roles_of,
+)
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
-from portolan_cli.validation.remediation import Bucket, remediation_for
+from portolan_cli.validation.remediation import Bucket, remediation_of
+from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
-    from portolan_cli.run_state import RunState
+    from portolan_core.run_state import RunState
+
 
 #: A fixer sweeps ``catalog_root``. ``dry_run`` means report but do not write.
 #: The run state is the one of the command, or None outside ``check --fix``.
-Fixer = Callable[[Path, bool, "RunState | None"], list[FixResult]]
+class Fixer(Protocol):
+    """A fixer sweeps ``catalog_root``. A call without a state opens its own run."""
+
+    def __call__(
+        self, root: Path, dry_run: bool, state: RunState | None = None, /
+    ) -> list[FixResult]:
+        """Repair the catalog and report each change."""
 
 
 @dataclass(frozen=True)
 class FixerRun:
-    """What one ``apply_fixers`` sweep asked for, what it achieved, and why not.
-
-    ``FixReport`` alone cannot answer "did the fixer the finding named actually
-    do anything?" — a fixer that ran and skipped everything looks identical to
-    one that was never selected. The caller needs the difference to tell an
-    operator whether a surviving finding is a bug or a repair that honestly
-    could not proceed.
-
-    Attributes:
-        report: Every :class:`~portolan_cli.metadata.fix.FixResult` produced.
-        selected: Fixer keys the findings called for, after composite dedup and
-            minus the caller's ``skip``, in :data:`FIXERS` (execution) order.
-        applied: The subset of ``selected`` that produced at least one
-            ``CREATED``/``UPDATED`` result, in the same order.
-        skip_reasons: For each selected-but-not-applied key that said something,
-            its deduplicated messages in first-seen order.
-    """
+    """What one ``apply_fixers`` sweep asked for, what it achieved, and why not."""
 
     report: FixReport
     selected: list[str] = field(default_factory=list)
@@ -89,17 +51,15 @@ class FixerRun:
     skip_reasons: dict[str, list[str]] = field(default_factory=dict)
 
 
-_JSON_TYPE = "application/json"
-_GEOJSON_TYPE = "application/geo+json"
+logger = logging.getLogger(__name__)
+
 _STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 _PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 _MIRROR_ROLE = "collection-mirror"
 _MIRROR_FILENAME = "items.parquet"
 
 
-# --------------------------------------------------------------------------
-# shared plumbing
-# --------------------------------------------------------------------------
+# --- shared plumbing ---
 
 
 def _graph(root: Path) -> CatalogGraph:
@@ -107,7 +67,7 @@ def _graph(root: Path) -> CatalogGraph:
 
 
 def _write_node(node: Node, *, dry_run: bool) -> None:
-    from portolan_cli.json_io import write_json_atomic
+    from portolan_core.json_io import write_json_atomic
 
     if dry_run:
         return
@@ -152,125 +112,49 @@ def _local_asset_path(node: Node, asset: dict[str, Any]) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-# --------------------------------------------------------------------------
-# links — PTL-LNK-001..006
-# --------------------------------------------------------------------------
-
-
-def _relative_href(from_node: Node, to_path: PurePosixPath) -> str:
-    """Href for ``to_path`` written relative to ``from_node``'s own directory."""
-    rel = posixpath.relpath(str(to_path), str(from_node.path.parent))
-    return rel if rel.startswith("../") else f"./{rel}"
-
-
-def _owned_items(node: Node, graph: CatalogGraph) -> Iterator[Node]:
-    """Every item ``node`` owns, descending through organizing catalogs.
-
-    A catalog may group a collection's items (core.md:168-170), so ownership does
-    not stop one level down. Descent halts at a nested collection, whose items
-    are its own to mirror.
-    """
-    for child in graph.children_of(node):
-        if child.kind == "item":
-            yield child
-        elif child.kind == "catalog":
-            yield from _owned_items(child, graph)
-
-
-def _enclosing_collection(node: Node, graph: CatalogGraph) -> Node | None:
-    """The nearest collection above ``node``, which need not be its parent.
-
-    A catalog may sit below a collection to organize its items (core.md:168-170,
-    for example a raster collection grouping items by year). An item there has
-    that catalog as its parent while its ``collection`` link points past it to
-    the enclosing collection, and both are correct.
-    """
-    current = graph.parent_of(node)
-    while current is not None:
-        if current.kind == "collection":
-            return current
-        current = graph.parent_of(current)
-    return None
-
-
-def _expected_structural_links(node: Node, graph: CatalogGraph) -> list[tuple[str, Node]]:
-    """The (rel, target) pairs the spec requires on ``node``, in link order."""
-    expected: list[tuple[str, Node]] = []
-    root = graph.root
-    parent = graph.parent_of(node)
-    if root is not None:
-        expected.append(("root", root))
-    if parent is not None:
-        expected.append(("parent", parent))
-    if node.kind == "item":
-        enclosing = _enclosing_collection(node, graph)
-        if enclosing is not None:
-            expected.append(("collection", enclosing))
-    expected.extend(
-        ("item" if child.kind == "item" else "child", child) for child in graph.children_of(node)
-    )
-    return expected
-
-
-def _reuse_link(
-    existing: list[dict[str, Any]], node: Node, graph: CatalogGraph, rel: str, target: Node
-) -> dict[str, Any] | None:
-    """An existing link to carry forward, so titles and extras survive the repair.
-
-    Matched by where the href *resolves*, not by its spelling: ``./a/b.json`` and
-    ``a/b.json`` name the same file, and a hand-written title on either should
-    outlive the repair. A ``child``/``item`` link that resolves nowhere has no
-    counterpart to carry forward and is simply replaced.
-    """
-    same_rel = [link for link in existing if link.get("rel") == rel]
-    if not same_rel:
-        return None
-    if rel not in ("child", "item"):
-        return same_rel[0]
-    for link in same_rel:
-        href = link.get("href")
-        if isinstance(href, str) and graph.resolve_link(node, href) is target:
-            return link
-    return None
+# --- links: PTL-LNK-001..006 ---
 
 
 def _rebuilt_rels() -> frozenset[str]:
-    """The rels the rebuild re-emits itself, so stale copies are dropped first.
-
-    Derived by membership rather than concatenation: ``STRUCTURAL_RELS`` belongs
-    to rashid, and exporting it as a set or list must not break link repair.
-    """
+    """The rels the rebuild re-emits itself, so stale copies are dropped first."""
     return frozenset(STRUCTURAL_RELS) | {"self"}
 
 
 def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
     """The link block ``node`` should carry: structural first, everything else after."""
     existing = links_of(node)
-    rebuilt: list[dict[str, Any]] = []
-    for rel, target in _expected_structural_links(node, graph):
-        href = _relative_href(node, target.path)
-        link = dict(_reuse_link(existing, node, graph, rel, target) or {})
-        link["rel"] = rel
-        link["href"] = href
-        link["type"] = _GEOJSON_TYPE if rel == "item" else _JSON_TYPE
-        if rel in ("child", "item") and not link.get("title"):
+    made: list[dict[str, Any]] = []
+    for expected in expected_links(graph, node):
+        rel, target = expected.rel, expected.target
+        link: dict[str, Any] = {"rel": rel, "href": expected.href, "type": expected.type}
+        if rel in ("child", "item"):
             # An item holds its title under properties, a catalog at the top.
             properties = target.data.get("properties")
             own = properties if rel == "item" and isinstance(properties, dict) else target.data
             title = own.get("title") or target.id
             if isinstance(title, str) and title:
                 link["title"] = title
-        rebuilt.append(link)
+        made.append(link)
+    rebuilt = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
     rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
     return rebuilt
+
+
+def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
+    """The node that a structural href of ``node`` names, also through the published base."""
+    target = graph.resolve_structural_link(node, href)[1]
+    return target.path if target is not None else None
 
 
 def _fix_links(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Drop self links, backfill and repoint the structural block, relativize hrefs."""
     results: list[FixResult] = []
     graph = _graph(root)
-    for node in graph.iter("catalog", "collection", "item"):
-        rebuilt = _rebuild_links(node, graph)
+    # The root self link names the published base, so every match runs before a write drops it.
+    plans = [
+        (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
+    ]
+    for node, rebuilt in plans:
         if rebuilt == links_of(node) and isinstance(node.data.get("links"), list):
             continue
         node.data["links"] = rebuilt
@@ -279,9 +163,7 @@ def _fix_links(root: Path, dry_run: bool, _state: RunState | None = None) -> lis
     return results
 
 
-# --------------------------------------------------------------------------
-# bbox — PTL-BBX-001
-# --------------------------------------------------------------------------
+# --- bbox: PTL-BBX-001 ---
 
 
 def _extent_bboxes(node: Node) -> list[Any] | None:
@@ -296,7 +178,7 @@ def _extent_bboxes(node: Node) -> list[Any] | None:
 
 
 def _looks_valid(box: Any) -> bool:
-    from portolan_cli.bbox import is_valid_bbox, snap_to_wgs84_range, to_2d_bbox
+    from portolan_core.bbox import is_valid_bbox, snap_to_wgs84_range, to_2d_bbox
 
     if not isinstance(box, list) or len(box) not in (4, 6):
         return False
@@ -305,19 +187,13 @@ def _looks_valid(box: Any) -> bool:
     flat = to_2d_bbox(box)
     if not is_valid_bbox(flat):
         return False
-    # A coordinate a hair past the bound validates once snapped, so
-    # is_valid_bbox accepts it. The stored extent still carries the raw value,
-    # and replacing it is what this fixer is for.
+    # A coordinate just past the bound passes is_valid_bbox once snapped, but the stored extent keeps the raw value.
     return snap_to_wgs84_range(flat) == flat
 
 
 def _child_bboxes(node: Node, graph: CatalogGraph) -> list[list[float]]:
-    """Every bbox contained by ``node``, from items directly and collections' extents.
-
-    Descends through an organizing catalog (core.md:168-170), which carries no
-    extent of its own and would otherwise hide the items beneath it.
-    """
-    from portolan_cli.bbox import to_2d_bbox
+    """Every bbox contained by ``node``, from items directly and collections' extents."""
+    from portolan_core.bbox import to_2d_bbox
 
     found: list[list[float]] = []
     for child in graph.children_of(node):
@@ -331,7 +207,7 @@ def _child_bboxes(node: Node, graph: CatalogGraph) -> list[list[float]]:
     return found
 
 
-#: Asset suffix -> the extractor whose metadata object ``_extract_bbox_wgs84``
+#: Asset suffix -> the extractor whose metadata object ``wgs84_bbox``
 #: understands. Anything absent from this map has no readable footprint, so the
 #: bbox fixer skips it rather than inventing one.
 _BBOX_EXTRACTORS: dict[str, tuple[str, str]] = {
@@ -344,26 +220,20 @@ _BBOX_EXTRACTORS: dict[str, tuple[str, str]] = {
 
 
 def _wgs84_bbox_from_asset(node: Node, asset: dict[str, Any]) -> list[float] | None:
-    """The asset's own footprint in WGS84, or None when it cannot be read.
-
-    Honest by construction: a remote href, an unrecognized suffix, an unreadable
-    file, or a CRS that cannot be reprojected all yield None, so the caller
-    skips. Never falls back to a default or a whole-world box — a wrong extent
-    published as fact is worse than a reported gap.
-    """
+    """The asset's own footprint in WGS84, or None when it cannot be read."""
     path = _local_asset_path(node, asset)
     if path is None:
         return None
     entry = _BBOX_EXTRACTORS.get(path.suffix.lower())
     if entry is None:
         return None
-    from portolan_cli.preparation import _extract_bbox_wgs84
+    from portolan_cli.preparation import wgs84_bbox
 
     module_name, attribute = entry
     try:
         extract = getattr(importlib.import_module(module_name), attribute)
-        return _extract_bbox_wgs84(extract(path))
-    except Exception:  # noqa: BLE001 - any extractor failure is an honest skip
+        return wgs84_bbox(extract(path))
+    except Exception:  # any extractor failure is an honest skip
         return None
 
 
@@ -385,8 +255,8 @@ _BBOX_SKIP_MESSAGE = (
 
 def _fix_item_bbox(node: Node, *, dry_run: bool) -> FixResult | None:
     """Recompute one item's bbox (and, if absent, its geometry) from its assets."""
-    from portolan_cli.bbox import compute_bbox_union
     from portolan_cli.item import _bbox_to_polygon
+    from portolan_core.bbox import compute_bbox_union
 
     declared = "bbox" in node.data
     if declared and _looks_valid(node.data["bbox"]):
@@ -408,12 +278,10 @@ def _fix_container_bbox(node: Node, graph: CatalogGraph, *, dry_run: bool) -> Fi
     boxes = _extent_bboxes(node)
     if boxes is None or all(_looks_valid(box) for box in boxes):
         return None
-    from portolan_cli.errors import InvalidBboxError
     from portolan_cli.stac import build_spatial_extent
+    from portolan_core.errors import InvalidBboxError
 
-    # Items were repaired first and graph nodes are shared objects, so a bbox
-    # written above is already visible here without reloading the tree. The
-    # extent constructor of ``add`` builds it, so a repair equals a rebuild.
+    # Items were repaired first and graph nodes are shared, so the bboxes written above are visible here.
     try:
         extent = build_spatial_extent(_child_bboxes(node, graph) or _asset_bboxes(node))
     except InvalidBboxError:
@@ -424,12 +292,7 @@ def _fix_container_bbox(node: Node, graph: CatalogGraph, *, dry_run: bool) -> Fi
 
 
 def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
-    """Recompute broken bboxes: items from their assets, containers from children.
-
-    Items go first so a container can union the values they just gained. Asset
-    bytes are read only where a bbox is actually missing or invalid, so a clean
-    catalog costs nothing beyond the JSON walk.
-    """
+    """Recompute broken bboxes: items from their assets, containers from children."""
     graph = _graph(root)
     results = [
         result
@@ -444,9 +307,7 @@ def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list
     return results
 
 
-# --------------------------------------------------------------------------
-# assets — PTL-AST-001
-# --------------------------------------------------------------------------
+# --- assets: PTL-AST-001 ---
 
 
 #: What ``preparation._get_media_type`` returns when the extension is unknown.
@@ -501,19 +362,74 @@ def _fix_assets(root: Path, dry_run: bool, _state: RunState | None = None) -> li
     return results
 
 
-# --------------------------------------------------------------------------
-# checksum — PTL-AST-003/004, PTL-DAT-001/002
-# --------------------------------------------------------------------------
+# --- media_type: PTL-DAT-003 ---
+
+#: The magic bytes of each format the data pass sniffs, and the media type they imply.
+_MAGIC_MEDIA_TYPES: tuple[tuple[bytes, str], ...] = (
+    (b"PAR1", _PARQUET_MEDIA_TYPE),
+    (b"II*\x00", "image/tiff; application=geotiff"),
+    (b"MM\x00*", "image/tiff; application=geotiff"),
+    (b"PMTiles", "application/vnd.pmtiles"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+)
+
+
+def _kind(media_type: str) -> str:
+    """The format a media type names, so that equivalent spellings compare equal."""
+    lowered = media_type.lower()
+    family = next((name for name in ("parquet", "pmtiles") if name in lowered), None)
+    return family or lowered.split(";")[0].strip().replace("image/jpg", "image/jpeg")
+
+
+def _sniffed_media_type(path: Path) -> str | None:
+    """The media type the file's magic bytes imply, preferring the extension's spelling."""
+    from portolan_cli.formats import is_cloud_optimized_geotiff
+    from portolan_cli.preparation import _get_media_type
+
+    with path.open("rb") as handle:
+        head = handle.read(8)
+    sniffed = next((kind for magic, kind in _MAGIC_MEDIA_TYPES if head.startswith(magic)), None)
+    if sniffed is None:
+        return None
+    if _kind(sniffed) == "image/tiff":
+        cog = "image/tiff; application=geotiff; profile=cloud-optimized"
+        return cog if is_cloud_optimized_geotiff(path) else sniffed
+    by_extension = _get_media_type(path)
+    return by_extension if _kind(by_extension) == _kind(sniffed) else sniffed
+
+
+def _fix_media_types(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+    """Declare the media type that each local asset's bytes carry."""
+    known = {_kind(media_type) for _, media_type in _MAGIC_MEDIA_TYPES}
+    results: list[FixResult] = []
+    for node in _graph(root).iter("collection", "item"):
+        changed = False
+        for asset in _assets_of(node).values():
+            declared = asset.get("type")
+            path = _local_asset_path(node, asset)
+            if path is None or not isinstance(declared, str) or _kind(declared) not in known:
+                continue
+            try:
+                sniffed = _sniffed_media_type(path)
+            except OSError as exc:
+                logger.warning("Cannot read %s to type it: %s", path.name, exc)
+                continue
+            if sniffed is not None and _kind(sniffed) != _kind(declared):
+                asset["type"] = sniffed
+                changed = True
+        if changed:
+            _write_node(node, dry_run=dry_run)
+            results.append(_updated(node, "Typed the assets from their bytes"))
+    return results
+
+
+# --- checksum: PTL-AST-003/004, PTL-DAT-001/002 ---
 
 
 def _fix_checksums(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
-    """Recompute file:size and the file:checksum multihash from the asset bytes.
-
-    Streams through ``sync.checksums.compute_checksum`` rather than reading each
-    asset whole: a COG is routinely gigabytes, and the whole point of this fixer
-    is that it runs over every asset in the catalog.
-    """
-    from portolan_cli.sync.checksums import file_fields
+    """Recompute file:size and the file:checksum multihash from the asset bytes."""
+    from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
     for node in _graph(root).iter("collection", "item"):
@@ -532,9 +448,7 @@ def _fix_checksums(root: Path, dry_run: bool, _state: RunState | None = None) ->
     return results
 
 
-# --------------------------------------------------------------------------
-# styles — PTL-VIZ-005
-# --------------------------------------------------------------------------
+# --- styles: PTL-VIZ-005 ---
 
 
 def _provides_pmtiles(node: Node) -> bool:
@@ -564,9 +478,7 @@ def _fix_styles(root: Path, dry_run: bool, _state: RunState | None = None) -> li
     return results
 
 
-# --------------------------------------------------------------------------
-# thumbnail — PTL-VIZ-001
-# --------------------------------------------------------------------------
+# --- thumbnail: PTL-VIZ-001 ---
 
 #: rashid's _THUMBNAIL_TYPES. A thumbnail asset typed anything else fails
 #: PTL-VIZ-001 just as surely as a missing one.
@@ -603,13 +515,7 @@ def _retype_thumbnails(node: Node, dry_run: bool) -> FixResult | None:
 
 
 def _fix_thumbnail(root: Path, dry_run: bool, state: RunState | None = None) -> list[FixResult]:
-    """Give every geospatial collection a correctly typed thumbnail asset.
-
-    Two repairs behind one rule id. A mistyped thumbnail is retyped in place.
-    A missing one is adopted or rendered by the same orchestrator ``add`` uses,
-    so a catalog generated before Issue #683 can heal itself with
-    ``portolan check --fix`` instead of being re-added.
-    """
+    """Give every geospatial collection a correctly typed thumbnail asset."""
     from portolan_cli.collection_thumbnail import (
         ensure_collection_thumbnail,
         would_generate_thumbnail,
@@ -625,10 +531,7 @@ def _fix_thumbnail(root: Path, dry_run: bool, state: RunState | None = None) -> 
             continue
         collection_dir = node.abs_path.parent
         if dry_run:
-            # Ask the orchestrator, rather than assuming every collection can
-            # have one. A tabular collection and a collection with no drawable
-            # source both decline, and a dry run that claimed otherwise promised
-            # work the real run would not do.
+            # Ask the orchestrator: a tabular or undrawable collection declines, and a dry run must say so.
             if would_generate_thumbnail(collection_dir, root, state=state):
                 results.append(_skipped(node.abs_path, "Would generate a collection thumbnail"))
             continue
@@ -638,9 +541,7 @@ def _fix_thumbnail(root: Path, dry_run: bool, state: RunState | None = None) -> 
     return results
 
 
-# --------------------------------------------------------------------------
-# item_mirror — PTL-MIR-001/002
-# --------------------------------------------------------------------------
+# --- item_mirror: PTL-MIR-001/002 ---
 
 
 def _mirror_assets(node: Node) -> list[dict[str, Any]]:
@@ -668,23 +569,12 @@ def _register_mirror(node: Node) -> bool:
 
 
 def _has_cog_items(node: Node, graph: CatalogGraph) -> bool:
-    """Whether ``node`` has scene items carrying COGs, exactly as rashid scopes it.
-
-    A plain ``image/tiff`` is a GeoTIFF, not a COG, and PTL-MIR-001 does not
-    fire on it. The media type must also carry ``profile=cloud-optimized``.
-    rashid now exports the predicate it applies (rashid#57), so this reads the
-    answer from ``has_cog`` instead of replicating the rule.
-    """
-    return any(has_cog(item) for item in _owned_items(node, graph))
+    """Whether ``node`` has scene items carrying COGs, exactly as rashid scopes it."""
+    return any(has_cog(item) for item in graph.items_of(node))
 
 
 def _write_mirror(collection_dir: Path, root: Path, state: RunState | None) -> None:
-    """Write items.parquet, register it, and record its bytes in versions.json.
-
-    The snapshot records the new bytes through the writer ``add`` uses, so
-    ``push`` sees the change (issue #1046). One run state carries the item
-    fingerprint from the build to the record.
-    """
+    """Write items.parquet, register it, and record its bytes in versions.json."""
     from portolan_cli.stac_parquet import (
         generate_items_parquet,
         register_mirror_asset,
@@ -735,13 +625,11 @@ def _fix_item_mirror(root: Path, dry_run: bool, state: RunState | None = None) -
     return results
 
 
-# --------------------------------------------------------------------------
-# partition — PTL-PRT-001
-# --------------------------------------------------------------------------
+# --- partition: PTL-PRT-001 ---
 
 
 def _is_partitioned(node: Node) -> bool:
-    from portolan_cli.constants import PARTITION_EXTENSION_URI
+    from portolan_core.constants import PARTITION_EXTENSION_URI
 
     if any(key.startswith("partition:") for key in node.data):
         return True
@@ -751,8 +639,8 @@ def _is_partitioned(node: Node) -> bool:
 
 def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Populate the partition: block from the Hive layout on disk."""
-    from portolan_cli.constants import PARTITION_EXTENSION_URI
     from portolan_cli.partitioning import build_glob_pattern, detect_partitioning
+    from portolan_core.constants import PARTITION_EXTENSION_URI
 
     results: list[FixResult] = []
     for node in _graph(root).iter("collection"):
@@ -788,9 +676,7 @@ def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) ->
     return results
 
 
-# --------------------------------------------------------------------------
-# conformance, required files, and the existing repairers
-# --------------------------------------------------------------------------
+# --- conformance, required files, and the existing repairers ---
 
 
 def _fix_schema_uri(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
@@ -809,21 +695,25 @@ def _fix_schema_uri(root: Path, dry_run: bool, _state: RunState | None = None) -
 
 
 #: (rel-presence predicate, filename) pairs for the two required sibling docs.
-_Gap = Callable[[Path, dict[str, Any]], bool]
+_Gap = Callable[[Path, Path, dict[str, Any]], bool]
 
 
-def _readme_gap(stac_path: Path, data: dict[str, Any]) -> bool:
+def _readme_gap(root: Path, stac_path: Path, data: dict[str, Any]) -> bool:
     """True when README.md is absent or its rel='describedby' link is unfit."""
     from portolan_cli.readme import README_FILENAME, readme_link_gap
 
-    return not (stac_path.parent / README_FILENAME).exists() or readme_link_gap(stac_path, data)
+    return not (stac_path.parent / README_FILENAME).exists() or readme_link_gap(
+        root, stac_path, data
+    )
 
 
-def _agents_gap(stac_path: Path, data: dict[str, Any]) -> bool:
+def _agents_gap(root: Path, stac_path: Path, data: dict[str, Any]) -> bool:
     """True when AGENTS.md is absent or its rel='agents' link is unfit."""
-    from portolan_cli.agents_md import AGENTS_MD_FILENAME, agents_link_gap
+    from portolan_core.agents_md import AGENTS_MD_FILENAME, agents_link_gap
 
-    return not (stac_path.parent / AGENTS_MD_FILENAME).exists() or agents_link_gap(stac_path, data)
+    return not (stac_path.parent / AGENTS_MD_FILENAME).exists() or agents_link_gap(
+        root, stac_path, data
+    )
 
 
 def _fix_markdown_requirement(
@@ -834,16 +724,11 @@ def _fix_markdown_requirement(
     repair: Callable[[Path], Any],
     message: str,
 ) -> list[FixResult]:
-    """Scaffold a required sibling markdown file and its link, and say so honestly.
-
-    ``gap`` mirrors rashid's four-case link check (wrong ``type``, absolute
-    href, unresolvable href, no link at all), which is wider than what the
-    scaffolders normalize. When a repair runs and the gap survives it, the
-    result is SKIPPED rather than UPDATED: the finding will outlive the
-    re-check, and ``--fix`` must not claim work the next check contradicts.
-    """
+    """Scaffold a required sibling markdown file and its link, and say so honestly."""
     gapped = [
-        node for node in _graph(root).iter("catalog", "collection") if gap(node.abs_path, node.data)
+        node
+        for node in _graph(root).iter("catalog", "collection")
+        if gap(root, node.abs_path, node.data)
     ]
     if not gapped or dry_run:
         return [_updated(node, message) for node in gapped]
@@ -851,7 +736,7 @@ def _fix_markdown_requirement(
     results = []
     for node in gapped:
         data = _reload(node.abs_path)
-        if data is None or gap(node.abs_path, data):
+        if data is None or gap(root, node.abs_path, data):
             results.append(
                 _skipped(
                     node.abs_path, f"{message}, but the link still does not conform; fix it by hand"
@@ -877,7 +762,7 @@ def _fix_readme(root: Path, dry_run: bool, state: RunState | None = None) -> lis
 
 def _fix_agents(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Scaffold AGENTS.md and its rel='agents' link."""
-    from portolan_cli.agents_md import ensure_agents_md_tree
+    from portolan_core.agents_md import ensure_agents_md_tree
 
     return _fix_markdown_requirement(
         root,
@@ -910,22 +795,15 @@ def _fix_pmtiles(root: Path, dry_run: bool, _state: RunState | None = None) -> l
 
 
 def _fix_convert(root: Path, _dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
-    """Registered but deliberately inert: conversion belongs to the geo-asset pass.
+    """Inert: the geo-asset pass converts, and rewrites the files that these findings name.
 
-    PTL-DAT-003 names this key, so the registry must carry it. Running a
-    conversion sweep from here was wrong twice over: ``--metadata --fix``
-    silently rewrote asset bytes the operator never asked about, and the sweep
-    ran without the worker and force settings the geo-asset pass is configured
-    with. Reporting the honest hand-off costs the operator one flag and costs
-    nobody their data.
+    ``--metadata --fix`` must not rewrite asset bytes, so this reports the hand-off.
     """
     return [
         _skipped(
             root,
             "Conversion runs in the geo-asset pass; re-run `portolan check --fix` "
-            "without --metadata. A GeoParquet that is already cloud-native but "
-            "unsorted or missing its bbox covering column is rewritten by "
-            "`portolan add --force --reconvert`",
+            "without --metadata",
         )
     ]
 
@@ -942,6 +820,7 @@ FIXERS: dict[str, Fixer] = {
     "links": _fix_links,
     "titles": _fix_titles,
     "assets": _fix_assets,
+    "media_type": _fix_media_types,
     "bbox": _fix_bbox,
     "partition": _fix_partition,
     "item_mirror": _fix_item_mirror,
@@ -960,15 +839,8 @@ FIXERS: dict[str, Fixer] = {
 _COMPOSED_OF: dict[str, tuple[str, ...]] = {"required_files": ("agents", "readme")}
 
 
-#: Repairs that must follow any pass which writes an item JSON.
-#:
-#: The registry is finding-driven, and the findings come from the check that ran
-#: *before* the freshness pass. An item that pass creates therefore never meets
-#: the registry: it lands with no structural links, no ``file:size`` and no
-#: ``file:checksum``, and its collection gains no ``rel="item"`` link, so
-#: ``--fix`` reported more defects than it started with (#709). Both keys name
-#: idempotent whole-catalog sweeps, so a second pass costs a re-scan rather than
-#: a double edit.
+#: Repairs that must follow any pass that writes an item JSON.
+#: Both are idempotent whole-catalog sweeps, so a second pass is safe.
 POST_ITEM_WRITE_FIXERS: tuple[str, ...] = ("links", "checksum")
 
 
@@ -985,13 +857,7 @@ def _collection_dir_of(path: Path, root: Path) -> Path | None:
 def _refresh_mirrors(
     root: Path, changed: Iterable[Path], *, dry_run: bool, state: RunState | None
 ) -> list[FixResult]:
-    """Rewrite ``items.parquet`` for every collection whose items just changed.
-
-    The mirror is a copy of the items, so a pass that rewrites an item and
-    leaves the mirror alone creates the drift PTL-DAT-016 reports. Only
-    collections that already publish a mirror are touched, because creating one
-    where the operator never asked for it is ``add``'s decision, not a repair.
-    """
+    """Rewrite ``items.parquet`` for every collection whose items just changed."""
     collections = {
         collection
         for path in changed
@@ -1026,26 +892,13 @@ def repair_written_items(
     dry_run: bool,
     state: RunState | None = None,
 ) -> list[FixResult]:
-    """Bring items a freshness pass just wrote up to the same standard as the rest.
-
-    Args:
-        root: Catalog root to sweep.
-        changed: Paths the freshness pass created or updated. Only their
-            enclosing collections have their mirror refreshed.
-        dry_run: Report what would change and write nothing.
-        state: The run state of the command. None opens one run per mirror.
-
-    Returns:
-        One :class:`~portolan_cli.metadata.fix.FixResult` per repaired object. A
-        fixer that raises becomes one failed result, so a broken repair cannot
-        strand the others.
-    """
+    """Bring items a freshness pass just wrote up to the same standard as the rest."""
     changed = list(changed)
     results: list[FixResult] = []
     for key in POST_ITEM_WRITE_FIXERS:
         try:
             results.extend(FIXERS[key](root, dry_run, state))
-        except Exception as exc:  # noqa: BLE001 - one bad fixer must not strand the rest
+        except Exception as exc:  # one bad fixer must not strand the rest
             results.append(
                 FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")
             )
@@ -1057,11 +910,7 @@ def repair_written_items(
 def _refresh_collection_fields(
     root: Path, changed: Iterable[Path], *, dry_run: bool, state: RunState | None
 ) -> list[FixResult]:
-    """Derive the extent and summaries again for each collection whose items changed.
-
-    The items the freshness pass rewrote carry new bboxes, so the collection
-    extent follows them, as it does after ``add`` (issue #801).
-    """
+    """Derive the extent and summaries again for each collection whose items changed."""
     from portolan_cli.finalization import refresh_collection_fields
 
     collections = {
@@ -1087,18 +936,10 @@ def _refresh_collection_fields(
 
 
 def auto_fixer_keys(findings: Iterable[Any]) -> list[str]:
-    """The distinct fixer keys the AUTO findings call for, in execution order.
-
-    Args:
-        findings: rashid findings, any severity.
-
-    Returns:
-        Registry keys, deduplicated (including across :data:`_COMPOSED_OF`) and
-        ordered as :data:`FIXERS` is.
-    """
+    """The distinct fixer keys the AUTO findings call for, in execution order."""
     wanted = set()
     for finding in findings:
-        remediation = remediation_for(finding.rule_id)
+        remediation = remediation_of(finding)
         if remediation.bucket is Bucket.AUTO and remediation.fixer in FIXERS:
             wanted.add(remediation.fixer)
     for composite, members in _COMPOSED_OF.items():
@@ -1115,24 +956,7 @@ def apply_fixers(
     skip: Sequence[str] | set[str] = (),
     state: RunState | None = None,
 ) -> FixerRun:
-    """Run every fixer the AUTO findings call for, once each, over ``root``.
-
-    Args:
-        root: Catalog root to sweep.
-        findings: rashid findings from the pre-fix check.
-        dry_run: Report what would change and write nothing.
-        skip: Fixer keys the caller already covers, so no repair runs twice.
-            ``check --fix`` passes ``convert`` when its geo-asset pass is in
-            scope, since that pass is the same conversion sweep.
-        state: The run state of the command, passed to every fixer.
-
-    Returns:
-        A :class:`FixerRun`: the merged report plus which fixers were selected,
-        which actually changed something, and the reasons the rest gave. A fixer
-        that raises becomes one failed result rather than aborting the run — one
-        broken repair must not strand the others — and counts as selected but
-        not applied.
-    """
+    """Run every fixer the AUTO findings call for, once each, over ``root``."""
     selected = [key for key in auto_fixer_keys(findings) if key not in skip]
     results: list[FixResult] = []
     applied: list[str] = []
@@ -1140,7 +964,7 @@ def apply_fixers(
     for key in selected:
         try:
             outcome = FIXERS[key](root, dry_run, state)
-        except Exception as exc:  # noqa: BLE001 - one bad fixer must not strand the rest
+        except Exception as exc:  # one bad fixer must not strand the rest
             outcome = [FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")]
         results.extend(outcome)
         if any(result.action in (FixAction.CREATED, FixAction.UPDATED) for result in outcome):

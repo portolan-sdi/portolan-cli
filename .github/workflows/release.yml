@@ -1,18 +1,5 @@
-# Tag-based release workflow using commitizen
-#
-# This workflow:
-# 1. Detects if the merged commit is a version bump (from `cz bump` in PR)
-# 2. If yes: extracts version, creates git tag, builds, publishes to PyPI
-# 3. If no: exits successfully (normal PR merge)
-#
-# Developer workflow:
-# 1. Accumulate changes via normal PR merges
-# 2. When ready to release, create a PR running: uv run cz bump --changelog
-# 3. Merge bump PR → this workflow creates tag and publishes
-#
-# Recovery workflow (when release fails after bump merge):
-# 1. Delete orphan tag if exists: git push origin :refs/tags/vX.Y.Z
-# 2. Trigger manually: gh workflow run release.yml --ref main
+# Release on a `cz bump` commit to main: tag, build, publish portolan-core, then portolan-cli.
+# Recovery: `gh workflow run release.yml --ref main`. Delete the tag only when PyPI holds no file.
 name: Release
 on:
   push:
@@ -36,14 +23,14 @@ jobs:
     steps:
       # This is the ONE checkout that must keep credentials: the job pushes the
       # release tag back to the repo (git push origin <tag>) using GITHUB_TOKEN.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0  # zizmor: ignore[artipacked] deliberate: tag push needs the persisted token
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1  # zizmor: ignore[artipacked] deliberate: tag push needs the persisted token
         with:
           fetch-depth: 0  # Full history for tag creation
 
       - name: Install uv
         # Cache disabled on the publish path: a poisoned cache could taint the
         # artifact we push to PyPI (zizmor cache-poisoning).
-        uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 
@@ -56,13 +43,15 @@ jobs:
       - name: Extract version from pyproject.toml
         id: version
         run: |
-          # Use head -1 because pyproject.toml has two version lines:
-          # 1. [project].version (the package version - what we want)
-          # 2. [tool.commitizen].version (kept in sync by cz bump)
+          # head -1: [project].version comes before [tool.commitizen].version.
           VERSION=$(grep '^version = ' pyproject.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "tag=v$VERSION" >> $GITHUB_OUTPUT
           echo "Detected version: $VERSION (tag: v$VERSION)"
+
+      # A version mismatch stops the release before it pushes the tag.
+      - name: Check the package versions agree
+        run: uv run pytest -q "tests/unit/test_core_package.py::test_the_versions_agree"
 
       - name: Check release status
         id: release_check
@@ -100,14 +89,48 @@ jobs:
           git tag -a "$TAG" -m "Release $TAG"
           git push origin "$TAG"
 
-      - name: Build package
+      # A recovery run builds the tagged commit. The digest script comes from this revision.
+      - name: Check out the release tag
         if: steps.release_check.outputs.release_exists == 'false'
-        run: uv build
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          cp scripts/check_pypi_digests.py "$RUNNER_TEMP/"
+          git checkout --quiet "$TAG"
 
-      - name: Publish to PyPI
+      # One directory per distribution under dist/, so the portolan-cli sdist
+      # does not hold the portolan-core files.
+      - name: Build packages
+        if: steps.release_check.outputs.release_exists == 'false'
+        run: |
+          uv build --package portolan-core --out-dir dist/core
+          uv build --package portolan-cli --out-dir dist/cli
+
+      # skip-existing keeps a file that PyPI holds, so fail on other bytes.
+      # hatchling is not pinned, so a hatchling release between runs also fails here.
+      - name: Compare the built files with PyPI
+        if: steps.release_check.outputs.release_exists == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          uv run --no-project python "$RUNNER_TEMP/check_pypi_digests.py" portolan-core "$VERSION" dist/core
+          uv run --no-project python "$RUNNER_TEMP/check_pypi_digests.py" portolan-cli "$VERSION" dist/cli
+
+      # portolan-cli pins portolan-core exactly, so portolan-core goes first.
+      - name: Publish portolan-core to PyPI
         if: steps.release_check.outputs.release_exists == 'false'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
+          packages-dir: dist/core
+          skip-existing: true
+          print-hash: true
+
+      - name: Publish portolan-cli to PyPI
+        if: steps.release_check.outputs.release_exists == 'false'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/cli
+          skip-existing: true
           print-hash: true
 
       - name: Create GitHub Release
@@ -116,7 +139,7 @@ jobs:
           gh release create "$TAG" \
             --title "$TAG" \
             --notes "See [CHANGELOG](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md) for details." \
-            dist/*
+            dist/core/* dist/cli/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}

@@ -1,7 +1,4 @@
-"""Integration tests for clone command git-style ergonomics (Issue #146).
-
-These tests verify the CLI command works end-to-end with mocked S3.
-"""
+"""Integration tests for clone command git-style ergonomics."""
 
 from __future__ import annotations
 
@@ -42,9 +39,9 @@ class TestCloneCLIIntegration:
 
         try:
             with (
-                patch("portolan_cli.sync.core.list_remote_collections") as mock_list,
-                patch("portolan_cli.sync.core.init_catalog") as mock_init,
-                patch("portolan_cli.sync.core.pull") as mock_pull,
+                patch("portolan_cli.sync.transport.list_remote_collections") as mock_list,
+                patch("portolan_cli.sync.transport.init_catalog") as mock_init,
+                patch("portolan_cli.sync.transport.pull") as mock_pull,
             ):
                 mock_list.return_value = ["collection-a"]
                 mock_init.return_value = None
@@ -80,9 +77,9 @@ class TestCloneCLIIntegration:
         target = tmp_path / "catalog"
 
         with (
-            patch("portolan_cli.sync.core.list_remote_collections") as mock_list,
-            patch("portolan_cli.sync.core.init_catalog") as mock_init,
-            patch("portolan_cli.sync.core.pull") as mock_pull,
+            patch("portolan_cli.sync.transport.list_remote_collections") as mock_list,
+            patch("portolan_cli.sync.transport.init_catalog") as mock_init,
+            patch("portolan_cli.sync.transport.pull") as mock_pull,
         ):
             mock_list.return_value = ["demographics", "imagery", "boundaries"]
             mock_init.return_value = None
@@ -117,9 +114,9 @@ class TestCloneCLIIntegration:
         target = tmp_path / "catalog"
 
         with (
-            patch("portolan_cli.sync.core.list_remote_collections") as mock_list,
-            patch("portolan_cli.sync.core.init_catalog") as mock_init,
-            patch("portolan_cli.sync.core.pull") as mock_pull,
+            patch("portolan_cli.sync.transport.list_remote_collections") as mock_list,
+            patch("portolan_cli.sync.transport.init_catalog") as mock_init,
+            patch("portolan_cli.sync.transport.pull") as mock_pull,
         ):
             mock_init.return_value = None
             mock_pull.return_value = MagicMock(
@@ -160,8 +157,8 @@ class TestCloneCLIIntegration:
 
         try:
             with (
-                patch("portolan_cli.sync.core.init_catalog") as mock_init,
-                patch("portolan_cli.sync.core.pull") as mock_pull,
+                patch("portolan_cli.sync.transport.init_catalog") as mock_init,
+                patch("portolan_cli.sync.transport.pull") as mock_pull,
             ):
                 mock_init.return_value = None
                 mock_pull.return_value = MagicMock(
@@ -207,9 +204,9 @@ class TestCloneCLIIntegration:
         target = tmp_path / "catalog"
 
         with (
-            patch("portolan_cli.sync.core.list_remote_collections") as mock_list,
-            patch("portolan_cli.sync.core.init_catalog") as mock_init,
-            patch("portolan_cli.sync.core.pull") as mock_pull,
+            patch("portolan_cli.sync.transport.list_remote_collections") as mock_list,
+            patch("portolan_cli.sync.transport.init_catalog") as mock_init,
+            patch("portolan_cli.sync.transport.pull") as mock_pull,
         ):
             mock_list.return_value = ["good", "bad", "also-good"]
             mock_init.return_value = None
@@ -228,4 +225,6 @@ class TestCloneCLIIntegration:
             # Should exit with error (partial failure)
             assert result.exit_code == 1
             # Should mention the failed collection
-            assert "bad" in result.output
+            assert "Pull failed for collection 'bad'" in result.output
+            assert "Cloned 2/3 collections with errors" in result.output
+            assert mock_pull.call_count == 3

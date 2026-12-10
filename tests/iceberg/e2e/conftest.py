@@ -51,7 +51,7 @@ def write_geo_parquet(
         connection.execute(
             # The type parameter and the COPY target must be literals; the CRS
             # is checked above and the path is quoted.
-            f"COPY (SELECT i AS id, ST_Point(? + i, ? + i)::GEOMETRY('{crs}') AS geometry "  # noqa: S608
+            f"COPY (SELECT i AS id, ST_Point(? + i, ? + i)::GEOMETRY('{crs}') AS geometry "
             f"FROM range(?) r(i)) TO '{target}' (FORMAT parquet)",
             [origin[0], origin[1], rows],
         )

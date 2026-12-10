@@ -1,20 +1,16 @@
-"""Unit tests for convert module.
-
-Tests ConversionStatus enum, ConversionResult dataclass, convert_file(),
-ConversionReport, and convert_directory() functions.
-"""
+"""Unit tests for convert module."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, ClassVar, Literal, Self
 
 import pytest
 
-# =============================================================================
+from portolan_core.errors import CRSMismatchError, CRSTransformError, InvalidBboxError
+
 # Phase 1: ConversionStatus Enum Tests
-# =============================================================================
 
 
 class TestConversionStatus:
@@ -85,7 +81,8 @@ class TestConversionStatus:
         from portolan_cli.convert import ConversionStatus
 
         assert ConversionStatus.SUCCESS == ConversionStatus.SUCCESS
-        assert ConversionStatus.SUCCESS != ConversionStatus.FAILED
+        # The test compares two distinct members on purpose.
+        assert ConversionStatus.SUCCESS != ConversionStatus.FAILED  # type: ignore[comparison-overlap]
 
     @pytest.mark.unit
     def test_can_use_as_dict_key(self) -> None:
@@ -104,9 +101,7 @@ class TestConversionStatus:
         assert "SUCCESS" in str(ConversionStatus.SUCCESS)
 
 
-# =============================================================================
 # Phase 1: ConversionResult Dataclass Tests
-# =============================================================================
 
 
 class TestConversionResult:
@@ -334,9 +329,7 @@ class TestConversionResult:
         assert result.duration_ms is not None
 
 
-# =============================================================================
 # Phase 2: convert_file() Tests
-# =============================================================================
 
 
 class TestConvertFileSkip:
@@ -416,7 +409,7 @@ class TestClaimOutput:
         import pyarrow.parquet as pq
 
         from portolan_cli.convert import PROVENANCE_KEY
-        from portolan_cli.sync.checksums import compute_checksum
+        from portolan_core.checksums import compute_checksum
 
         table = pa.table({"a": [1]}).replace_schema_metadata(
             {
@@ -468,13 +461,13 @@ class TestClaimOutput:
     @pytest.mark.unit
     def test_no_free_name_raises(self, tmp_path: Path) -> None:
         from portolan_cli.convert import claim_output
-        from portolan_cli.errors import OutputExistsError
+        from portolan_core.errors import OutputExistsError
 
         (tmp_path / "a.csv").write_text("x\n")
         (tmp_path / "a.parquet").write_bytes(b"operator data")
         (tmp_path / "a-csv.parquet").write_bytes(b"more operator data")
 
-        with pytest.raises(OutputExistsError, match="would replace a.parquet"):
+        with pytest.raises(OutputExistsError, match=r"would replace a.parquet"):
             claim_output(tmp_path / "a.csv", tmp_path / "a.parquet")
 
 
@@ -538,12 +531,7 @@ class TestConvertFileRaster:
 
 
 class TestTheConversionKeepsEveryPixel:
-    """write_cog writes the pixels of the source as they are.
-
-    rio-cogeo wraps the source in a WarpedVRT. The warper reads a pixel at the
-    nodata value of one band as valid when another band holds data there, and
-    writes nodata + 1 into the first band.
-    """
+    """Write_cog writes the pixels of the source as they are."""
 
     @pytest.mark.unit
     def test_a_nodata_pixel_under_valid_pixels_of_another_band_survives(
@@ -574,11 +562,7 @@ class TestTheConversionKeepsEveryPixel:
 
 
 class TestTheCogCarriesItsStatistics:
-    """A converted COG embeds its band statistics (issue #748, PTL-DAT-009/010).
-
-    rashid reads with GDAL_PAM_ENABLED=NO, so statistics in a ``.aux.xml``
-    sidecar do not count. The conversion writes them into the COG itself.
-    """
+    """A converted COG embeds its band statistics."""
 
     @staticmethod
     def _gtiff(path: Path) -> Path:
@@ -654,12 +638,7 @@ class TestTheCogCarriesItsStatistics:
 
 
 class TestTheCogProfileSuitsItsCompression:
-    """write_cog sends GDAL only the creation options that its codec accepts.
-
-    GDAL accepts PREDICTOR only for DEFLATE, LZW, LZMA, and ZSTD. GDAL names
-    the uncompressed codec NONE, and Portolan accepts it as RAW, after the
-    rio-cogeo profile of that name.
-    """
+    """Write_cog sends GDAL only the creation options that its codec accepts."""
 
     @staticmethod
     def _write(tmp_path: Path, compression: str, caplog: pytest.LogCaptureFixture) -> Path:
@@ -677,9 +656,8 @@ class TestTheCogProfileSuitsItsCompression:
     def _gdal_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
         import logging
 
-        # rio-cogeo copies the profile into an uncompressed intermediate file.
-        # GDAL warns about the PREDICTOR of that file with COMPRESS=NONE.
-        # Portolan does not write that file, so these tests ignore it.
+        # rio-cogeo writes an uncompressed intermediate file, and GDAL warns about its
+        # PREDICTOR with COMPRESS=NONE. Portolan does not write that file, so ignore it.
         return [
             r.getMessage()
             for r in caplog.records
@@ -806,9 +784,7 @@ class TestConvertFileValidation:
         assert result.error is not None
 
 
-# =============================================================================
 # Phase 3: ConversionReport Tests
-# =============================================================================
 
 
 class TestConversionReport:
@@ -1051,9 +1027,7 @@ class TestConversionReport:
         )
 
 
-# =============================================================================
 # Phase 3: convert_directory() Tests
-# =============================================================================
 
 
 class TestConvertDirectoryBasic:
@@ -1120,16 +1094,7 @@ class TestConvertDirectoryBasic:
 
 
 class TestConvertDirectoryPoolFallback:
-    """Parallel conversion falls back to serial when the process pool can't start.
-
-    A ``ProcessPoolExecutor`` can fail to spawn workers in restricted
-    environments: locked-down containers with no ``/dev/shm``, seccomp filters
-    that block ``clone``, or a nested multiprocessing context inside another
-    test runner. Each one surfaces as ``BrokenProcessPool`` in the parent.
-    Without a fallback every file is reported FAILED even though the inputs are
-    valid. Conversion must still complete by dropping to the serial path
-    (issue #612).
-    """
+    """Parallel conversion falls back to serial when the process pool can't start."""
 
     @pytest.mark.unit
     def test_falls_back_to_serial_when_pool_broken(
@@ -1160,7 +1125,7 @@ class TestConvertDirectoryPoolFallback:
             def __enter__(self) -> Self:
                 return self
 
-            def __exit__(self, *args: object) -> bool:
+            def __exit__(self, *args: object) -> Literal[False]:
                 return False
 
             def submit(self, *args: object, **kwargs: object) -> object:
@@ -1203,7 +1168,7 @@ class TestConvertDirectoryPoolFallback:
                 self._source = source
                 self._ok = ok
 
-            def result(self) -> tuple[ConversionResult, dict[str, int]]:
+            def result(self) -> tuple[ConversionResult, dict[str, int], list[tuple[str, str]]]:
                 if not self._ok:
                     raise BrokenProcessPool("pool died after first file")
                 # A sentinel status the serial path never produces, so we can
@@ -1217,7 +1182,7 @@ class TestConvertDirectoryPoolFallback:
                     error=None,
                     duration_ms=0,
                 )
-                return result, {}
+                return result, {}, []
 
         class _PartialPool:
             """First submitted file succeeds; the pool then dies."""
@@ -1228,7 +1193,7 @@ class TestConvertDirectoryPoolFallback:
             def __enter__(self) -> Self:
                 return self
 
-            def __exit__(self, *args: object) -> bool:
+            def __exit__(self, *args: object) -> Literal[False]:
                 return False
 
             def submit(self, _fn: object, source: Path, **_kw: object) -> _Future:
@@ -1237,7 +1202,7 @@ class TestConvertDirectoryPoolFallback:
 
         monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _PartialPool)
         # as_completed must yield the futures; identity keeps submission order.
-        monkeypatch.setattr(concurrent.futures, "as_completed", lambda fs: list(fs))
+        monkeypatch.setattr(concurrent.futures, "as_completed", list)
 
         progressed: list[Path] = []
         report = convert_directory(
@@ -1417,30 +1382,16 @@ class TestConvertDirectoryIdempotent:
         assert report2.skipped >= 1
 
 
-# =============================================================================
 # Phase 4.6: convert_file() Error Types Tests
-# =============================================================================
 
 
 class TestConvertFileErrorTypes:
-    """Tests verifying convert_file() uses correct error types.
-
-    Task 4.6: Refactor convert_file() to use new error types from errors.py:
-    - UnsupportedFormatError for unsupported formats
-    - ConversionFailedError for conversion exceptions
-    - ValidationFailedError for validation failures
-    """
+    """Tests verifying convert_file() uses correct error types."""
 
     @pytest.mark.unit
     def test_unsupported_format_returns_unsupported_status(self, tmp_path: Path) -> None:
-        """Unsupported format returns UNSUPPORTED status (not FAILED).
-
-        The convert_file() function returns UNSUPPORTED for formats that aren't
-        convertible (like NetCDF). This is distinct from FAILED which indicates
-        a conversion error.
-        """
         from portolan_cli.convert import ConversionStatus, convert_file
-        from portolan_cli.errors import UnsupportedFormatError
+        from portolan_core.errors import UnsupportedFormatError
 
         # Create a NetCDF file (unsupported format)
         netcdf = tmp_path / "data.nc"
@@ -1463,13 +1414,8 @@ class TestConvertFileErrorTypes:
         reason="geoparquet-io segfaults on malformed input on Windows (upstream bug)",
     )
     def test_conversion_exception_uses_conversion_failed_error(self, tmp_path: Path) -> None:
-        """Conversion exception should use ConversionFailedError internally.
-
-        When geoparquet-io or rio-cogeo throws an exception, the convert_file()
-        function should catch it and use ConversionFailedError for context.
-        """
         from portolan_cli.convert import ConversionStatus, convert_file
-        from portolan_cli.errors import ConversionFailedError
+        from portolan_core.errors import ConversionFailedError
 
         # Create a malformed GeoJSON that will fail conversion
         bad_file = tmp_path / "bad.geojson"
@@ -1512,7 +1458,7 @@ class TestConvertFileErrorTypes:
     @pytest.mark.unit
     def test_error_codes_match_portolan_error_pattern(self) -> None:
         """All conversion error types should have correct PRTLN-CNV* codes."""
-        from portolan_cli.errors import (
+        from portolan_core.errors import (
             ConversionError,
             ConversionFailedError,
             UnsupportedFormatError,
@@ -1528,9 +1474,7 @@ class TestConvertFileErrorTypes:
         assert ValidationFailedError("/path", ["error"]).code == "PRTLN-CNV003"
 
 
-# =============================================================================
 # Phase 7: Edge Cases and Hardening
-# =============================================================================
 
 
 class TestConvertFileEdgeCases:
@@ -1542,11 +1486,6 @@ class TestConvertFileEdgeCases:
         reason="geoparquet-io segfaults on malformed input on Windows (upstream bug)",
     )
     def test_shapefile_with_missing_sidecars(self, tmp_path: Path) -> None:
-        """Shapefile with missing sidecars attempts conversion (delegates to geoparquet-io).
-
-        We delegate to upstream libraries. geoparquet-io may handle
-        incomplete shapefiles differently.
-        """
         from portolan_cli.convert import convert_file
 
         # Create a minimal .shp file without sidecars
@@ -1563,11 +1502,6 @@ class TestConvertFileEdgeCases:
 
     @pytest.mark.unit
     def test_permission_error_handling(self, tmp_path: Path) -> None:
-        """Permission error during conversion returns FAILED with clear message.
-
-        Note: This test is skipped on Windows (permission model differs) and
-        when running as root (root can write anywhere).
-        """
         import os
 
         # Skip on Windows - different permission model
@@ -1655,10 +1589,7 @@ class TestConvertFileEdgeCases:
 
         for name, content in files:
             file_path = tmp_path / name
-            if isinstance(content, str):
-                file_path.write_text(content)
-            else:
-                file_path.write_bytes(content.encode() if isinstance(content, str) else content)
+            file_path.write_text(content)
 
             result = convert_file(file_path, output_dir=tmp_path)
 
@@ -1773,20 +1704,10 @@ class TestConvertFileSourceMtime:
         assert source.stat().st_mtime == source_mtime
 
 
-# =============================================================================
 # SQL Injection Prevention Tests (Security)
-# =============================================================================
 
 
-# NOTE: TestValidateLayerName and TestBuildStReadExpr removed.
-# Those functions were part of the DuckDB workaround for multi-layer support.
-# Now using geoparquet-io's native layer parameter instead.
-# See: https://github.com/geoparquet/geoparquet-io/issues/315
-
-
-# =============================================================================
-# COG Thumbnail Generation Tests (Issue #372)
-# =============================================================================
+# COG Thumbnail Generation Tests
 
 
 class TestGenerateCogThumbnail:
@@ -1800,12 +1721,6 @@ class TestGenerateCogThumbnail:
         caplog: pytest.LogCaptureFixture,
         recwarn: pytest.WarningsRecorder,
     ) -> None:
-        """A thumbnail JPEG is created next to the COG file, with no GDAL or rasterio warning.
-
-        The JPEG driver rejects a PHOTOMETRIC creation option, and GDAL logs
-        that through ``rasterio._env`` on every render. A thumbnail carries no
-        georeference on purpose, so ``NotGeoreferencedWarning`` is noise too.
-        """
         import logging
         import shutil
 
@@ -2090,9 +2005,7 @@ class TestGenerateCogThumbnail:
         assert thumb.exists()
 
 
-# =============================================================================
-# VectorSettings Integration Tests (Issue #340)
-# =============================================================================
+# VectorSettings Integration Tests
 
 
 class TestVectorSettingsIntegration:
@@ -2308,20 +2221,11 @@ class TestVectorSettingsIntegration:
         assert error is None
 
 
-# =============================================================================
 # Transient DuckDB "Query interrupted" retry (nightly stress-test flake)
-# =============================================================================
 
 
 class TestVectorConversionRetriesTransientInterrupt:
-    """`convert_file` retries a transient DuckDB "Query interrupted".
-
-    geoparquet-io runs conversions through DuckDB, which non-deterministically
-    raises ``InterruptException('Query interrupted')`` (~1/1000 files) during
-    bulk ``add`` when a pending signal trips its per-query check. The interrupt
-    clears once raised, so a bounded retry keeps one interrupted query from
-    failing a whole 1000-file add. Any other error must still fail fast.
-    """
+    """`convert_file` retries a transient DuckDB "Query interrupted"."""
 
     @pytest.mark.unit
     def test_detects_transient_by_exception_name(self) -> None:
@@ -2366,7 +2270,7 @@ class TestVectorConversionRetriesTransientInterrupt:
                 return self
 
             def write(self, path: str) -> None:
-                Path(path).write_text("parquet-bytes")
+                Path(path).write_text("parquet-bytes", encoding="utf-8")
 
         calls = {"n": 0}
 
@@ -2435,7 +2339,7 @@ class TestVectorConversionRetriesTransientInterrupt:
 
 
 class TestRepairShapefileEncodingSidecar:
-    """Encoding sidecar repair before shapefile conversion (issue #783)."""
+    """Encoding sidecar repair before shapefile conversion."""
 
     def _dbf(self, path: Path, records: bytes) -> None:
         """Minimal DBF: 32-byte header whose bytes 8-9 point past itself."""
@@ -2505,14 +2409,7 @@ class TestRepairShapefileEncodingSidecar:
 
 
 class TestApplyVectorSettingsSkipsGeometrylessTables:
-    """Spatial operations need a geometry column (issue #805).
-
-    ``gpio.convert`` reads a CSV of records as a plain table with
-    ``geometry_column`` set to None. Calling ``add_bbox()`` on it makes DuckDB
-    raise ``Binder Error: Column "geometry" referenced that exists in the
-    SELECT clause - but this column cannot be referenced before it is
-    defined``, which failed the whole ``add``.
-    """
+    """Spatial operations need a geometry column."""
 
     @pytest.mark.unit
     def test_a_table_with_no_geometry_is_returned_untouched(self) -> None:
@@ -2577,14 +2474,7 @@ class TestApplyVectorSettingsSkipsGeometrylessTables:
 
 
 class TestPartitionedOutputStaysHive:
-    """`_write_partitioned` asks for the Hive layout at every call site.
-
-    geoparquet-io 1.4.0 flipped the Python API default for ``hive`` from True to
-    False (geoparquet-io#661). Portolan needs the directories: each one becomes
-    a STAC Item, and ``partitioning.build_glob_pattern`` matches
-    ``<scheme>_cell=*``. These tests read the keyword arguments rather than the
-    written files, so they hold whatever geoparquet-io defaults to next.
-    """
+    """`_write_partitioned` asks for the Hive layout at every call site."""
 
     @staticmethod
     def _spy(scheme: str) -> tuple[Any, dict[str, Any]]:
@@ -2649,15 +2539,9 @@ class TestPartitionedOutputStaysHive:
 
 
 class TestPartitionedOutputWithGeoparquetIO:
-    """`apply_vector_settings` and `_write_partitioned` run against geoparquet-io.
+    """`apply_vector_settings` and `_write_partitioned` run against geoparquet-io."""
 
-    geoparquet-io 1.5 made every partition method and ``add_kdtree`` refuse a
-    call that names neither a resolution nor ``auto`` (geoparquet-io#800,
-    #855). The spy tests above cannot see that, because they never call the
-    library. These tests write real partitions.
-    """
-
-    _COLUMNS = {
+    _COLUMNS: ClassVar[dict[str, str]] = {
         "h3": "h3_cell",
         "s2": "s2_cell",
         "quadkey": "quadkey_prefix",
@@ -2666,7 +2550,7 @@ class TestPartitionedOutputWithGeoparquetIO:
     }
     # Coarse cells over a small cluster keep every partition above the
     # 100-row floor that geoparquet-io enforces ("Tiny partitions").
-    _EXPLICIT = {"h3": 3, "s2": 5, "quadkey": 6, "a5": 3, "kdtree": 1}
+    _EXPLICIT: ClassVar[dict[str, int]] = {"h3": 3, "s2": 5, "quadkey": 6, "a5": 3, "kdtree": 1}
 
     @staticmethod
     def _points(tmp_path: Path) -> Path:
@@ -2709,12 +2593,6 @@ class TestPartitionedOutputWithGeoparquetIO:
 
     @pytest.mark.integration
     def test_single_file_writers_keep_the_index_column(self, tmp_path: Path) -> None:
-        """`partition: true` alone still adds the column for a single-file write.
-
-        `add` and the multilayer writer call `apply_vector_settings` and write
-        one file whatever `partition` says. Only `preparation.convert_vector`
-        passes `partitioned=True`, when the partition rule partitions next.
-        """
         from portolan_cli.conversion_config import VectorSettings
         from portolan_cli.convert import apply_vector_settings
 
@@ -2737,11 +2615,6 @@ class TestPartitionedOutputWithGeoparquetIO:
 
     @pytest.mark.integration
     def test_add_keeps_one_file_with_the_index_column(self, tmp_path: Path) -> None:
-        """`add` writes one file with the index column, whatever `partition` says.
-
-        The partition rule that `add` runs is the size threshold only. A
-        400-row file stays whole.
-        """
         import pyarrow.parquet as pq
 
         from portolan_cli.partitioning import partition_strategy, partition_vector_file
@@ -2802,13 +2675,8 @@ class TestPartitionedOutputWithGeoparquetIO:
     def test_size_partition_refuses_a_directory_with_partitions(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A second partitioned source in one directory raises and keeps its file.
-
-        geoparquet-io does not write over a cell that exists, so a write into
-        the same directory would lose the rows in each shared cell.
-        """
         from portolan_cli import partitioning
-        from portolan_cli.errors import PartitionCollisionError
+        from portolan_core.errors import PartitionCollisionError
 
         (tmp_path / "kdtree_cell=0000").mkdir()
         (tmp_path / "kdtree_cell=0000" / "0000.parquet").write_bytes(b"PAR1")
@@ -2816,9 +2684,12 @@ class TestPartitionedOutputWithGeoparquetIO:
         converted.write_bytes(b"PAR1")
         called: list[str] = []
         monkeypatch.setattr(partitioning, "partition_strategy", lambda *_, **__: "kdtree")
-        monkeypatch.setattr(
-            partitioning, "partition_geoparquet", lambda **_: called.append("write") or []
-        )
+
+        def _partition(**_: object) -> list[Path]:
+            called.append("write")
+            return []
+
+        monkeypatch.setattr(partitioning, "partition_geoparquet", _partition)
 
         with pytest.raises(PartitionCollisionError, match="kdtree_cell=0000"):
             partitioning.partition_vector_file(converted, tmp_path)
@@ -2848,15 +2719,9 @@ class TestPartitionedOutputWithGeoparquetIO:
     def test_add_collision_removes_only_a_new_copy(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, created_output: bool
     ) -> None:
-        """A collision in `add` removes the converted file only when this run wrote it.
-
-        A new copy goes, so the collection holds no row twice. A file that
-        existed before the run stays: a `.parquet` source that is its own
-        output, or an output that `add --force` kept.
-        """
         from portolan_cli import partitioning
         from portolan_cli.add import _maybe_partition_large_file
-        from portolan_cli.errors import PartitionCollisionError
+        from portolan_core.errors import PartitionCollisionError
 
         coll = tmp_path / "coll"
         (coll / "kdtree_cell=0000").mkdir(parents=True)
@@ -2915,12 +2780,69 @@ class TestPartitionedOutputWithGeoparquetIO:
         assert skips == {}
         assert layer.exists() is existed
 
-    @pytest.mark.integration
-    def test_prepare_item_reports_a_new_output(self, tmp_path: Path) -> None:
-        """`created_output` is True for a new conversion and False for a kept output."""
-        import shutil
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            CRSTransformError("EPSG:999999", "crs not found"),
+            InvalidBboxError("south (10.0) > north (-10.0)"),
+        ],
+        ids=["transform", "invalid-bbox"],
+    )
+    def test_a_failed_layer_cleanup_keeps_the_other_layers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ) -> None:
+        from portolan_cli import add
+        from portolan_cli.convert import LayerConversionResult
 
-        from portolan_cli.preparation import prepare_item
+        coll = tmp_path / "coll"
+        coll.mkdir()
+        gpkg = coll / "multi.gpkg"
+        gpkg.write_bytes(b"x")
+        roads, rivers = coll / "roads.parquet", coll / "rivers.parquet"
+        removed: list[Path] = []
+
+        def _convert(source: Path, out: Path, settings: Any = None, **_: Any) -> list[Any]:
+            roads.write_bytes(b"PAR1")
+            rivers.write_bytes(b"PAR1")
+            return [
+                LayerConversionResult(source, "roads", roads, True),
+                LayerConversionResult(source, "rivers", rivers, True),
+            ]
+
+        def _prepare(path: Path, **_: Any) -> Any:
+            if path == roads:
+                raise failure
+            return self._prepared(path, created_output=False)
+
+        def _locked(self: Path, *_args: Any, **_kwargs: Any) -> None:
+            removed.append(self)
+            raise PermissionError(13, "locked", str(self))
+
+        monkeypatch.setattr(add, "convert_multilayer_file", _convert)
+        monkeypatch.setattr(add, "prepare_item", _prepare)
+        monkeypatch.setattr(Path, "unlink", _locked)
+        opts = add._PrepareOptions(
+            catalog_root=tmp_path,
+            item_id=None,
+            item_datetime=None,
+            force=True,
+            reconvert=False,
+            skip_partitioning=True,
+            batch_exclude_names=frozenset(),
+        )
+
+        prepared, failures, skips = add._prepare_multilayer_file(gpkg, "coll", opts)
+
+        assert [p.item_id for p in prepared] == ["rivers"]
+        assert removed == [roads]
+        assert [(f.path, f.error) for f in failures] == [(roads, f"Layer roads: {failure}")]
+        assert skips == {}
+
+    @staticmethod
+    def _points_catalog(tmp_path: Path) -> tuple[Path, Path]:
+        """Make a catalog with one GeoJSON source in collection ``coll``."""
+        import shutil
 
         (tmp_path / ".portolan").mkdir()
         (tmp_path / ".portolan" / "config.yaml").write_text("{}\n", encoding="utf-8")
@@ -2929,12 +2851,101 @@ class TestPartitionedOutputWithGeoparquetIO:
         fixtures = Path(__file__).parents[1] / "fixtures" / "vector" / "valid"
         source = coll / "points.geojson"
         shutil.copy(fixtures / "points.geojson", source)
+        return coll, source
+
+    @pytest.mark.integration
+    def test_prepare_item_reports_a_new_output(self, tmp_path: Path) -> None:
+        """`created_output` is True for a new conversion and False for a kept output."""
+        from portolan_cli.preparation import prepare_item
+
+        _coll, source = self._points_catalog(tmp_path)
 
         first = prepare_item(path=source, catalog_root=tmp_path, collection_id="coll")
         kept = prepare_item(path=source, catalog_root=tmp_path, collection_id="coll", force=True)
 
         assert first.created_output is True
         assert kept.created_output is False
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            CRSTransformError("EPSG:999999", "crs not found"),
+            CRSMismatchError("EPSG:32610", (-122.5, 37.5, -122.0, 38.0)),
+        ],
+        ids=["transform", "mismatch"],
+    )
+    def test_prepare_item_removes_a_new_output_when_the_crs_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ) -> None:
+        from portolan_cli import preparation
+
+        coll, source = self._points_catalog(tmp_path)
+
+        def unreadable(*_args: object) -> list[float]:
+            raise failure
+
+        monkeypatch.setattr(preparation, "wgs84_bbox", unreadable)
+
+        with pytest.raises(type(failure)):
+            preparation.prepare_item(path=source, catalog_root=tmp_path, collection_id="coll")
+
+        assert sorted(p.name for p in coll.iterdir()) == ["points.geojson"]
+
+    @pytest.mark.integration
+    def test_prepare_item_removes_a_new_raster_with_an_invalid_bbox(self, tmp_path: Path) -> None:
+        """Builder validation must run before a new output leaves the bbox cleanup guard."""
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+
+        from portolan_cli.preparation import prepare_item
+
+        (tmp_path / ".portolan").mkdir()
+        (tmp_path / ".portolan" / "config.yaml").write_text("{}\n", encoding="utf-8")
+        item_dir = tmp_path / "coll" / "scene"
+        item_dir.mkdir(parents=True)
+        source = item_dir / "scene.jp2"
+        with rasterio.open(
+            source, "w", driver="JP2OpenJPEG", width=32, height=32, count=1, dtype="uint8",
+            crs="EPSG:4326", transform=from_origin(1e10, 50, 0.1, 0.1),
+        ) as dst:  # fmt: skip
+            dst.write(np.ones((1, 32, 32), dtype="uint8"))
+
+        with pytest.raises(InvalidBboxError, match="exceeds sane magnitude"):
+            prepare_item(path=source, catalog_root=tmp_path, collection_id="coll")
+
+        assert source.exists()
+        assert not (item_dir / "scene.tif").exists()
+        assert not (item_dir / "scene.json").exists()
+        assert not (tmp_path / "coll" / "versions.json").exists()
+
+    @pytest.mark.integration
+    def test_a_failed_add_keeps_the_user_files_beside_the_output(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from portolan_cli import preparation
+
+        coll, source = self._points_catalog(tmp_path)
+        (coll / "points.parquet.notes.txt").write_text("keep me\n", encoding="utf-8")
+
+        def unreadable(_metadata: object, output_path: Path) -> list[float]:
+            # A sidecar that the conversion wrote, after the run started.
+            output_path.with_name(output_path.name + ".aux.xml").write_text("<x/>")
+            # A parallel add of points.parquet.other.geojson writes this one.
+            output_path.with_name(output_path.name + ".other.parquet").write_bytes(b"PAR1")
+            raise CRSTransformError("EPSG:999999", "crs not found")
+
+        monkeypatch.setattr(preparation, "wgs84_bbox", unreadable)
+
+        with pytest.raises(CRSTransformError):
+            preparation.prepare_item(path=source, catalog_root=tmp_path, collection_id="coll")
+
+        assert sorted(p.name for p in coll.iterdir()) == [
+            "points.geojson",
+            "points.parquet.notes.txt",
+            "points.parquet.other.parquet",
+        ]
 
     @pytest.mark.integration
     def test_single_file_kdtree_index(self, tmp_path: Path) -> None:

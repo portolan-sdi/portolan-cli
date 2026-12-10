@@ -70,7 +70,7 @@ def _storage(
         region="us-east-1",
         url_style="path" if endpoint else "vhost",
         key_id=key_id,
-        secret="s3-secret" if key_id else None,  # noqa: S106  # a test value
+        secret="s3-secret" if key_id else None,  # a test value
         session_token=session_token,
     )
 

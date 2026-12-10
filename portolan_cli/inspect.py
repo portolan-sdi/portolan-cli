@@ -1,12 +1,4 @@
-"""Inspect module - file, collection, and catalog metadata inspection.
-
-Provides file-focused inspection that delegates to upstream libraries
-(geoparquet-io, rio-cogeo) for metadata extraction, adding version info
-from versions.json when files are tracked.
-
-All logic lives here; the CLI is a thin wrapper.
-The output format follows the specified structure.
-"""
+"""Inspect module - file, collection, and catalog metadata inspection."""
 
 from __future__ import annotations
 
@@ -14,20 +6,19 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.stac_links import catalog_collections
 from portolan_cli.stac_parquet import count_items
-from portolan_cli.versions import read_versions
+from portolan_core.stac_links import catalog_collections
+from portolan_core.versions import read_versions
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+_MIN_PATH_PARTS = 2
 
 
 @dataclass
 class FileInfo:
     """Metadata extracted from a geospatial file.
-
-    Combines format-specific metadata from upstream libraries with
-    version tracking from versions.json.
 
     Attributes:
         path: Path to the file.
@@ -82,21 +73,14 @@ class FileInfo:
 
         Returns:
             List of output lines in the format:
-                Format: GeoParquet
-                CRS: EPSG:4326
-                Bbox: [-122.5, 37.7, -122.3, 37.9]
-                Features: 4,231
-                Version: v1.2.0
         """
         lines = []
         lines.append(f"Format: {self.format}")
         lines.append(f"CRS: {self.crs or 'Unknown'}")
 
         if self.bbox:
-            from portolan_cli.bbox import to_2d_bbox
+            from portolan_core.bbox import to_2d_bbox
 
-            # Reduce to 2D so a 6-element bbox shows [west, south, east, north]
-            # instead of its [west, south, min_z, east] slice (issue #592).
             west, south, east, north = to_2d_bbox(self.bbox)
             bbox_str = f"[{west}, {south}, {east}, {north}]"
             lines.append(f"Bbox: {bbox_str}")
@@ -117,17 +101,7 @@ class FileInfo:
 
 @dataclass
 class CollectionInfo:
-    """Metadata for a STAC collection.
-
-    Attributes:
-        collection_id: Collection identifier.
-        title: Human-readable title.
-        description: Collection description.
-        item_count: Number of items in the collection.
-        total_size_bytes: Total size of tracked assets in bytes.
-        bbox: Spatial extent bounding box.
-        has_parquet: Whether items.parquet exists for this collection.
-    """
+    """Metadata for a STAC collection."""
 
     collection_id: str
     title: str | None = None
@@ -162,10 +136,8 @@ class CollectionInfo:
             size_mb = self.total_size_bytes / (1024 * 1024)
             lines.append(f"Total Size: {size_mb:.2f} MB")
         if self.bbox:
-            from portolan_cli.bbox import to_2d_bbox
+            from portolan_core.bbox import to_2d_bbox
 
-            # Reduce to 2D so a 6-element bbox shows [west, south, east, north]
-            # instead of its [west, south, min_z, east] slice (issue #592).
             west, south, east, north = to_2d_bbox(self.bbox)
             bbox_str = f"[{west}, {south}, {east}, {north}]"
             lines.append(f"Bbox: {bbox_str}")
@@ -177,14 +149,7 @@ class CollectionInfo:
 
 @dataclass
 class CatalogInfo:
-    """Metadata for a STAC catalog.
-
-    Attributes:
-        catalog_id: Catalog identifier.
-        title: Human-readable title.
-        description: Catalog description.
-        collection_count: Number of collections in the catalog.
-    """
+    """Metadata for a STAC catalog."""
 
     catalog_id: str
     title: str | None = None
@@ -213,27 +178,10 @@ class CatalogInfo:
 
 
 def inspect_file(path: Path, *, catalog_root: Path | None = None) -> FileInfo:
-    """Inspect a geospatial file and extract metadata.
-
-    Delegates to geoparquet-io for GeoParquet files and rio-cogeo for COGs.
-    If catalog_root is provided and the file is tracked in versions.json,
-    includes the version information.
-
-    Args:
-        path: Path to the file to inspect.
-        catalog_root: Optional catalog root to look up version info.
-
-    Returns:
-        FileInfo with extracted metadata.
-
-    Raises:
-        FileNotFoundError: If file doesn't exist.
-        ValueError: If file format is unsupported.
-    """
+    """Inspect a geospatial file and extract metadata."""
     if not path.exists():
         raise FileNotFoundError(f"File not found: {path}")
 
-    # The format handler describes its own format (#947).
     from portolan_cli.plugins.formats import handler_for
 
     handler = handler_for(path, catalog_root)
@@ -253,7 +201,6 @@ def inspect_geoparquet(path: Path, *, catalog_root: Path | None = None) -> FileI
     Returns:
         FileInfo with GeoParquet metadata.
     """
-    # Lazy: the extractor loads pyarrow, and importing inspect must not (#944).
     from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
 
     metadata = extract_geoparquet_metadata(path)
@@ -288,7 +235,6 @@ def inspect_cog(path: Path, *, catalog_root: Path | None = None) -> FileInfo:
     Returns:
         FileInfo with COG metadata.
     """
-    # Lazy: the extractor loads rasterio, and importing inspect must not (#944).
     from portolan_cli.metadata.cog import extract_cog_metadata
 
     metadata = extract_cog_metadata(path)
@@ -302,7 +248,7 @@ def inspect_cog(path: Path, *, catalog_root: Path | None = None) -> FileInfo:
         path=path,
         format="COG",
         crs=metadata.crs,
-        bbox=list(metadata.bbox) if metadata.bbox else None,
+        bbox=list(metadata.bbox),
         width=metadata.width,
         height=metadata.height,
         band_count=metadata.band_count,
@@ -312,15 +258,7 @@ def inspect_cog(path: Path, *, catalog_root: Path | None = None) -> FileInfo:
 
 
 def _lookup_version(path: Path, catalog_root: Path) -> str | None:
-    """Look up version from versions.json for a tracked file.
-
-    Args:
-        path: Path to the file.
-        catalog_root: Root of the catalog.
-
-    Returns:
-        Version string (e.g., "v1.2.0") or None if not tracked.
-    """
+    """Look up version from versions.json for a tracked file."""
     # Try to determine collection from file path
     try:
         relative = path.resolve().relative_to(catalog_root.resolve())
@@ -329,7 +267,7 @@ def _lookup_version(path: Path, catalog_root: Path) -> str | None:
         return None
 
     parts = relative.parts
-    if len(parts) < 2:
+    if len(parts) < _MIN_PATH_PARTS:
         return None
 
     # First part is collection ID ( subdirectory = collection)
@@ -361,29 +299,16 @@ def _lookup_version(path: Path, catalog_root: Path) -> str | None:
     # Determine item_id from path (parent directory name)
     item_id = path.parent.name if path.parent != catalog_root else ""
 
-    for asset_name in current_version_obj.assets:
-        # Check item-scoped key format (new format)
-        if item_id and asset_name == f"{item_id}/{filename}":
-            return f"v{versions_file.current_version}"
-        # Check legacy format (just filename)
-        if asset_name == filename:
-            return f"v{versions_file.current_version}"
+    # The item-scoped key is the new format. The bare filename is the legacy format.
+    keys = {filename, f"{item_id}/{filename}"} if item_id else {filename}
+    if any(asset_name in keys for asset_name in current_version_obj.assets):
+        return f"v{versions_file.current_version}"
 
     return None
 
 
 def inspect_collection(collection_path: Path) -> CollectionInfo:
-    """Inspect a STAC collection and extract metadata.
-
-    Args:
-        collection_path: Path to the collection directory.
-
-    Returns:
-        CollectionInfo with collection metadata.
-
-    Raises:
-        FileNotFoundError: If collection.json doesn't exist.
-    """
+    """Inspect a STAC collection and extract metadata."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
         raise FileNotFoundError(f"Collection not found: {collection_path}")
@@ -428,26 +353,13 @@ def inspect_collection(collection_path: Path) -> CollectionInfo:
 
 
 def inspect_catalog(catalog_root: Path) -> CatalogInfo:
-    """Inspect a STAC catalog and extract metadata.
-
-    Args:
-        catalog_root: Path to the catalog root directory.
-
-    Returns:
-        CatalogInfo with catalog metadata.
-
-    Raises:
-        FileNotFoundError: If catalog.json doesn't exist.
-    """
+    """Inspect a STAC catalog and extract metadata."""
     catalog_json_path = catalog_root / "catalog.json"
     if not catalog_json_path.exists():
         raise FileNotFoundError(f"Catalog not found: {catalog_root}")
 
     data = json.loads(catalog_json_path.read_text(encoding="utf-8"))
 
-    # The containment walk counts the same collections as `check` (#944). A
-    # child link to a sub-catalog is not a collection, and an unlinked
-    # collection still is one.
     collection_count = len(catalog_collections(catalog_root))
 
     return CatalogInfo(
@@ -456,3 +368,22 @@ def inspect_catalog(catalog_root: Path) -> CatalogInfo:
         description=data.get("description"),
         collection_count=collection_count,
     )
+
+
+def inspect_target(
+    target: Path | None, *, catalog_root: Path
+) -> FileInfo | CollectionInfo | CatalogInfo:
+    """Inspect the file, collection, or catalog that ``target`` names."""
+    if target is None:
+        return inspect_catalog(catalog_root)
+    if target.is_file():
+        return inspect_file(target, catalog_root=catalog_root)
+    if not target.is_dir():
+        raise FileNotFoundError(f"Path not found: {target}")
+    # A directory can hold both files. catalog.json wins, because it gives the
+    # organizing structure.
+    if (target / "catalog.json").exists():
+        return inspect_catalog(target)
+    if (target / "collection.json").exists():
+        return inspect_collection(target)
+    raise ValueError(f"Directory is not a catalog or collection: {target}")

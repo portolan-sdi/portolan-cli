@@ -99,6 +99,15 @@ class SchemaChangeError(ValueError):
     """A column changed type. History must survive, so the table is not recreated."""
 
 
+def _print_line(level: str, message: str) -> None:
+    """Print one line of an upload or a download through the output functions."""
+    from portolan_cli.api import detail, error, info, success, warn
+
+    {"success": success, "info": info, "warn": warn, "error": error, "detail": detail}[level](
+        message
+    )
+
+
 def _merge_into_collection_json(
     path: Path,
     fields: dict[str, Any],
@@ -368,7 +377,7 @@ class IcebergBackend:
         for statement in ddl.add_columns_sql(table, new):
             self._session.execute(statement)
 
-    def publish(
+    def publish(  # noqa: PLR0914 - one ordered sequence: assets, schema, rows, then the record
         self,
         collection: str,
         assets: dict[str, str],
@@ -678,16 +687,22 @@ class IcebergBackend:
         item_json = catalog_root / collection_id / item_id / f"{item_id}.json"
         if item_json.exists():
             upload_file(
-                source=item_json, destination=f"{remote}/{collection_id}/{item_id}/{item_id}.json"
+                source=item_json,
+                destination=f"{remote}/{collection_id}/{item_id}/{item_id}.json",
+                report=_print_line,
             )
         collection_json = catalog_root / collection_id / "collection.json"
         if collection_json.exists():
             upload_file(
-                source=collection_json, destination=f"{remote}/{collection_id}/collection.json"
+                source=collection_json,
+                destination=f"{remote}/{collection_id}/collection.json",
+                report=_print_line,
             )
         catalog_json = catalog_root / "catalog.json"
         if catalog_json.exists():
-            upload_file(source=catalog_json, destination=f"{remote}/catalog.json")
+            upload_file(
+                source=catalog_json, destination=f"{remote}/catalog.json", report=_print_line
+            )
 
     # ------------------------------------------------------------------ pull and push
 
@@ -735,7 +750,9 @@ class IcebergBackend:
                 dest = _local_asset_path(local_root, asset.href)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with span("iceberg.download_file", href=asset.href):
-                    result = download_file(source=f"{remote_url}/{asset.href}", destination=dest)
+                    result = download_file(
+                        source=f"{remote_url}/{asset.href}", destination=dest, report=_print_line
+                    )
                 if result.success:
                     downloaded += result.files_downloaded
                 else:

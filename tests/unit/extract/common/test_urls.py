@@ -1,6 +1,8 @@
-"""Tests for the query-merge helper and the published-string sanitizer (#981, #939)."""
+"""Tests for the query-merge helper and the published-string sanitizer."""
 
 from __future__ import annotations
+
+import time
 
 import pytest
 
@@ -16,7 +18,6 @@ pytestmark = pytest.mark.unit
 
 class TestMergeQuery:
     def test_override_replaces_a_parameter_of_any_case(self) -> None:
-        """#981: SERVICE and service are one parameter, so the URL holds one."""
         url = "https://h.example/geoserver/wfs?SERVICE=WFS&request=GetCapabilities&apikey=SECRET"
 
         merged = merge_query(url, {"service": "WFS", "request": "GetFeature", "typename": "ws:lyr"})
@@ -27,7 +28,6 @@ class TestMergeQuery:
         )
 
     def test_drop_removes_wfs_request_parameters_of_any_case(self) -> None:
-        """#981 rule 3: a WMS URL carries no WFS request parameter."""
         url = "https://h.example/geoserver/wfs?apikey=k%2B1&typeNames=x&OUTPUTFORMAT=json"
 
         merged = merge_query(url, {"service": "WMS"}, drop=WFS_REQUEST_PARAMS)
@@ -81,14 +81,12 @@ class TestSanitizePublishedString:
         ],
     )
     def test_local_location_is_refused(self, value: str) -> None:
-        """#939: a local path names the machine that ran the command."""
         assert sanitize_published_string(value) is None
 
     def test_plain_text_is_unchanged(self) -> None:
         assert sanitize_published_string("City of Philadelphia") == "City of Philadelphia"
 
     def test_url_inside_text_loses_its_credential(self) -> None:
-        """#981: an error message that quotes a request URL drops the credential of the URL."""
         text = "Error page from https://u:pw@h.example/wfs?authkey=SECRET&n=1: blocked. See /tmp/x"
 
         assert sanitize_published_string(text) == (
@@ -141,3 +139,72 @@ class TestRedactCredentials:
 
     def test_local_path_without_query_is_unchanged(self) -> None:
         assert redact_credentials("/home/user/catalog/.portolan") == "/home/user/catalog/.portolan"
+
+    def test_malformed_url_does_not_raise_and_loses_its_credential(self) -> None:
+        """An error message can quote a URL that urlparse rejects (roborev 724)."""
+        text = "Server said: http://user:pw@[bad/x?token=SECRET failed"
+
+        redacted = redact_credentials(text)
+
+        assert redacted == "Server said: http://[bad/x?token=*** failed"
+
+    @pytest.mark.parametrize(
+        ("text", "clean"),
+        [
+            ("GET https://alice:hun'ter2@h.example/x failed", "GET https://h.example/x failed"),
+            ('GET https://alice:hun"ter2@h.example/x failed', "GET https://h.example/x failed"),
+            ("GET https://alice:hun`ter2@h.example/x failed", "GET https://h.example/x failed"),
+            ('url="https://alice:hun\'ter2@h.example/x"', 'url="https://h.example/x"'),
+            ("'https://alice:hun\"ter2@h.example/x'", "'https://h.example/x'"),
+            ("'https://alice:hun'ter2@h.example/x'", "'https://h.example/x'"),
+            ('"https://alice:hun"ter2@h.example/x"', '"https://h.example/x"'),
+            ("Failed 'https://al'ice:pw@h.example/x'", "Failed 'https://h.example/x'"),
+            ("'https://alice:12'34@h.example/x'", "'https://h.example/x'"),
+            ("'https://alice:12',secret@h.example/x'", "'https://h.example/x'"),
+            ("'https://secret'token@h.example/x'", "'https://h.example/x'"),
+            ("'https://secret'-token@h.example/x'", "'https://h.example/x'"),
+            ("'https://secret'.token@h.example/x'", "'https://h.example/x'"),
+            # A host and port before a quote look like a user and password, so they go too.
+            ("'https://h.example:443',bob@example.com", "'https://example.com"),
+            ("1https://alice:pw@h.example/x", "1https://h.example/x"),
+            ("x" * 70 + "https://alice:pw@h.example/x", "x" * 70 + "https://h.example/x"),
+        ],
+    )
+    def test_userinfo_with_a_quote_loses_its_credential(self, text: str, clean: str) -> None:
+        """A quote ends a URL in free text, but the userinfo before the @ still goes."""
+        assert redact_credentials(text) == clean
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "'https://h.example/x' failed for bob@example.com",
+            "'https://h.example','bob@example.com'",
+            '"https://h.example",bob@example.com',
+            "`https://h.example`,bob@example.com",
+            "fetch https://h.example failed, mail ops@example.com",
+        ],
+    )
+    def test_quoted_url_before_an_address_is_unchanged(self, text: str) -> None:
+        """A quote that closes a quoted URL ends it, so a later @ is not its userinfo."""
+        assert redact_credentials(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" * 200_000,
+        "a://" + "x" * 200_000,
+        "1a" * 100_000,
+        "'a://x:" + "'" * 200_000,
+        "a://b" * 40_000,
+    ],
+    ids=["letters", "one-scheme", "digit-letter", "quotes", "many-schemes"],
+)
+def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
+    """A scheme scan has a bounded length, so no input makes the regexes quadratic.
+
+    A quadratic scan of these inputs takes more than 30 seconds, so the bound leaves a wide margin.
+    """
+    start = time.perf_counter()
+    redact_credentials(text)
+    assert time.perf_counter() - start < 5

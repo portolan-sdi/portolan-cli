@@ -1,58 +1,29 @@
-"""Translate `.portolan/config.yaml` into rashid's runner configuration.
-
-The `check:` block tunes validation per catalog::
-
-    check:
-      disabled:
-        - PTL-VIZ-001          # no thumbnails in this catalog, by policy
-      severity:
-        PTL-TMP-001: error     # temporal extent is mandatory here
-
-    publish:
-      public_url: https://data.example.org/my-catalog/
-
-`publish.public_url` is where the catalog is served. It is not a credential —
-it is the same URL the catalog's README prints — so it lives in config.yaml
-rather than the environment (the sensitive-setting rule does not apply).
-`check --live` probes relative asset hrefs against it.
-"""
+"""Translate `.portolan/config.yaml` into rashid's runner configuration."""
 
 from __future__ import annotations
 
 import warnings
 from typing import TYPE_CHECKING, Any
 
-from rashid.config import RulesConfig
+from rashid_core.api import RulesConfig
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from portolan_cli.config import ConfigSource
+    from portolan_core.config import ConfigSource
 
-#: Config block replaced by ``check:``. Its keys named native ``RULE-*`` rules
-#: that no longer exist, so there is nothing to translate —.
+#: Config block replaced by ``check:``; its keys have nothing to translate to.
 LEGACY_BLOCK = "stac_lint"
 
 
 def _load(root: Path, state: ConfigSource | None) -> dict[str, Any]:
-    from portolan_cli.config import load_catalog_config
+    from portolan_core.config import load_catalog_config
 
     return load_catalog_config(root, state=state).data
 
 
 def load_rules_config(root: Path, *, state: ConfigSource | None = None) -> RulesConfig:
-    """Build rashid's ``RulesConfig`` from the catalog's ``check:`` block.
-
-    Args:
-        root: Catalog root (the directory holding ``.portolan/``).
-        state: The run state, which parses config.yaml once per run.
-
-    Returns:
-        The configured rule set; an empty ``RulesConfig`` when unconfigured.
-
-    Raises:
-        ValueError: A ``severity`` value is not one of error/warning/info.
-    """
+    """Build rashid's ``RulesConfig`` from the catalog's ``check:`` block."""
     config = _load(root, state)
 
     if LEGACY_BLOCK in config:
@@ -81,12 +52,7 @@ def load_rules_config(root: Path, *, state: ConfigSource | None = None) -> Rules
 
 
 def load_public_url(root: Path, *, state: ConfigSource | None = None) -> str | None:
-    """Return the URL the catalog is published under, when configured.
-
-    Args:
-        root: Catalog root (the directory holding ``.portolan/``).
-        state: The run state, which parses config.yaml once per run.
-    """
+    """Return the URL the catalog is published under, when configured."""
     publish = _load(root, state).get("publish")
     if not isinstance(publish, dict):
         return None

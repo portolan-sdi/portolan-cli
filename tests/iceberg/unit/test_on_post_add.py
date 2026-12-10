@@ -23,6 +23,7 @@ from portolan_cli.backends.iceberg.stac_generator import (
 from tests.iceberg.fake_lake import Lake
 
 if TYPE_CHECKING:
+    from datetime import datetime
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -50,12 +51,13 @@ def _catalog_with_stac(lake: Lake) -> tuple[Path, pystac.Collection]:
     item_dir = collection_dir / "item1"
     item_dir.mkdir(exist_ok=True)
     (item_dir / "item1.json").write_text('{"type": "Feature"}', encoding="utf-8")
+    open_interval: list[list[datetime | None]] = [[None, None]]
     collection = pystac.Collection(
         id="roads",
         description="test",
         extent=pystac.Extent(
-            spatial=pystac.SpatialExtent(bboxes=[[-180, -90, 180, 90]]),
-            temporal=pystac.TemporalExtent(intervals=[[None, None]]),
+            spatial=pystac.SpatialExtent(bboxes=[[-180.0, -90.0, 180.0, 90.0]]),
+            temporal=pystac.TemporalExtent(intervals=open_interval),
         ),
     )
     return item_dir, collection
@@ -195,3 +197,22 @@ def test_no_remote_means_no_upload(lake: Lake) -> None:
     _, _, upload = _run(lake, remote=None)
 
     upload.assert_not_called()
+
+
+def test_the_hook_prints_each_upload_line(lake: Lake, capsys: pytest.CaptureFixture[str]) -> None:
+    """The hook passes a report to upload_file, so its upload lines print."""
+    item_dir, collection = _catalog_with_stac(lake)
+    lake.publish()
+
+    def upload(*, source: Path, destination: str, report: Any) -> MagicMock:
+        report("info", f"Uploading {source.name}")
+        report("success", "Upload complete")
+        return MagicMock(success=True)
+
+    with patch("portolan_cli.sync.upload.upload_file", side_effect=upload):
+        lake.backend.on_post_add(_context(lake, item_dir, collection, "s3://bucket/catalog"))
+
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "→ Uploading item1.json",
+        "✓ Upload complete",
+    ]

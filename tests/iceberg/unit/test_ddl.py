@@ -1,9 +1,6 @@
-"""SQL text the DuckDB session runs against an attached Iceberg catalog.
+"""SQL text the DuckDB session runs against an attached Iceberg catalog, with every name quoted.
 
-DuckDB binds no parameters in DDL, so every identifier and literal goes
-through a quoting function. The column types come from DuckDB's own
-``DESCRIBE`` of the GeoParquet file, and the DDL copies them verbatim: that is
-how a ``GEOMETRY('EPSG:25830')`` column keeps its CRS.
+The DDL copies the ``DESCRIBE`` types, so a ``GEOMETRY('EPSG:25830')`` column keeps its CRS.
 """
 
 from __future__ import annotations

@@ -1,10 +1,4 @@
-"""Tests for the emit helpers (dual-mode JSON/human output).
-
-These pin the helpers to behavior byte-identical to the inline
-``if use_json: ... else: ...`` blocks they replace in ``cli.py``:
-- JSON mode echoes ``envelope.to_json()`` exactly.
-- Text mode routes through ``output.error`` / renders nothing for success.
-"""
+"""Tests for the emit helpers (dual-mode JSON/human output)."""
 
 from __future__ import annotations
 
@@ -84,7 +78,7 @@ class TestEmitSuccess:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """JSON mode output equals the prior inline success_envelope block."""
-        data = {"collections": []}
+        data: dict[str, object] = {"collections": []}
         result = emit_success("status", data, use_json=True)
         captured = capsys.readouterr().out
 

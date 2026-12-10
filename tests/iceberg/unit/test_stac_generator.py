@@ -33,7 +33,7 @@ def _storage(*, endpoint: str | None = "s3.example.org", use_ssl: bool = True) -
         region="us-east-1",
         url_style="path" if endpoint else "vhost",
         key_id="k",
-        secret="s",  # noqa: S106  # a test value
+        secret="s",  # a test value
         session_token=None,
     )
 

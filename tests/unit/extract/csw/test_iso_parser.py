@@ -422,3 +422,21 @@ class TestExtractKeywordsFromThesauri:
         assert metadata.keywords is not None
         assert "test" in metadata.keywords
         assert metadata.license_url == "https://creativecommons.org/licenses/by/4.0/"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("href", "expected"),
+    [
+        ("https://creativecommons.org/licenses/by/4.0/", True),
+        ("http://www.opensource.org/licenses/MIT", True),
+        ("https://evil.example/creativecommons.org/by/4.0/", False),
+        ("https://creativecommons.org.evil.example/by/4.0/", False),
+        ("https://notopensource.org/licenses/MIT", False),
+        ("", False),
+    ],
+)
+def test_a_license_href_needs_a_license_host(href: str, expected: bool) -> None:
+    from portolan_cli.extract.csw.iso_parser import _is_license_href
+
+    assert _is_license_href(href) is expected

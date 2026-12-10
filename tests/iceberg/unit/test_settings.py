@@ -1,7 +1,6 @@
-"""The Iceberg backend reads its REST catalog from ``PORTOLAN_ICEBERG_*`` variables.
+"""The Iceberg backend reads its REST catalog from ``PORTOLAN_ICEBERG_*`` variables only.
 
-Environment only, no config.yaml key, so ``init --backend iceberg`` can read
-the catalog before the config file exists. Secrets never reach ``repr``.
+No config key exists, so ``init --backend iceberg`` reads the catalog before the config file.
 """
 
 from __future__ import annotations
@@ -207,12 +206,7 @@ def test_the_endpoint_scheme_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_the_client_pair_is_never_an_s3_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The catalog credential and the storage credential stay separate.
-
-    A service that issues one key pair for both takes it twice, as the
-    client pair and as the AWS key pair. The vended mode covers a catalog
-    that fronts its own store.
-    """
+    """The catalog credential and the storage credential stay separate."""
     monkeypatch.setenv("PORTOLAN_ICEBERG_URI", "https://catalog.example.org")
     monkeypatch.setenv("PORTOLAN_ICEBERG_CLIENT_ID", "id-1")
     monkeypatch.setenv("PORTOLAN_ICEBERG_CLIENT_SECRET", "secret-1")

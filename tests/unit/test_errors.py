@@ -1,17 +1,10 @@
-"""Unit tests for Portolan error classes.
-
-Tests cover:
-- Base PortolanError behavior
-- Error codes format (PRTLN-{category}{number})
-- Error to_dict serialization
-- Specific error types for each category
-"""
+"""Unit tests for Portolan error classes."""
 
 from __future__ import annotations
 
 import pytest
 
-from portolan_cli.errors import (
+from portolan_core.errors import (
     ArcGISAuthError,
     AssetKeyCollisionError,
     CatalogAlreadyExistsError,
@@ -83,8 +76,8 @@ class TestPortolanError:
         """PortolanError stores additional context as attributes."""
         error = PortolanError("Test", foo="bar", count=42)
 
-        assert error.foo == "bar"
-        assert error.count == 42
+        assert vars(error)["foo"] == "bar"
+        assert vars(error)["count"] == 42
 
     @pytest.mark.unit
     def test_error_context_cannot_clobber_reserved_attrs(self) -> None:
@@ -107,7 +100,7 @@ class TestPortolanError:
         assert error.context["code"] == "EVIL-CODE"
 
         # Safe keys should work
-        assert error.safe_key == "this should work"
+        assert vars(error)["safe_key"] == "this should work"
 
 
 class TestCatalogErrors:
@@ -360,14 +353,7 @@ class TestErrorCodeFormat:
 
 
 class TestConversionErrors:
-    """Tests for conversion-related error classes.
-
-    Conversion errors use the PRTLN-CNV prefix:
-    - PRTLN-CNV000: ConversionError (base)
-    - PRTLN-CNV001: UnsupportedFormatError
-    - PRTLN-CNV002: ConversionFailedError
-    - PRTLN-CNV003: ValidationFailedError
-    """
+    """Tests for conversion-related error classes."""
 
     @pytest.mark.unit
     def test_conversion_error_base_code(self) -> None:

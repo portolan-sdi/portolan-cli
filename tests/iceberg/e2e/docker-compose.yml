@@ -1,6 +1,7 @@
 # Each image names its tag and the digest that the tag resolved to. A tag that
 # is re-pushed or withdrawn then fails at the pull and does not change the stack.
-# Dependabot proposes each new digest. See .github/dependabot.yml.
+# Renovate proposes each new digest. See renovate/default.json5 in
+# portolan-sdi/portolan-ops, the org preset.
 services:
   rest-catalog:
     image: apache/iceberg-rest-fixture:1.10.1@sha256:f7d679d30ac9c640bdeb2c015dff533cd3c8f1c7d491ebcb5d436f9a42db1d6f
@@ -23,7 +24,7 @@ services:
   # September 2026 (#919). RustFS applies a bucket policy and refuses an
   # anonymous read of a private bucket.
   rustfs:
-    image: rustfs/rustfs:1.0.3@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b
+    image: rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
     ports:
       - "9000:9000"
     environment:

@@ -28,7 +28,7 @@ from portolan_cli.backends.iceberg.versioning import (
     version_payload,
     versions_from_metadata,
 )
-from portolan_cli.versions import Asset, SchemaInfo
+from portolan_core.versions import Asset, SchemaInfo
 
 if TYPE_CHECKING:
     from pathlib import Path

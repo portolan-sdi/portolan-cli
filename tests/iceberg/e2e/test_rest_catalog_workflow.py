@@ -48,7 +48,8 @@ def test_a_later_publish_replaces_the_rows_and_a_rollback_restores_them(
     iceberg_stack: IcebergStack, tmp_path: Path
 ) -> None:
     """Three publishes of 1, 2, and 3 rows under one key: each version holds its own rows."""
-    for rows in (1, 2, 3):
+    backend = publish_rows(tmp_path, "lifecycle", 1, message="1 rows")
+    for rows in (2, 3):
         backend = publish_rows(tmp_path, "lifecycle", rows, message=f"{rows} rows")
 
     versions = backend.list_versions("lifecycle")

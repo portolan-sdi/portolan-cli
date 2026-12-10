@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
-from portolan_cli.bbox import (
+from portolan_core.bbox import (
     BboxValidationResult,
     compute_bbox_union,
     filter_valid_bboxes,
@@ -18,7 +20,7 @@ pytestmark = pytest.mark.unit
 
 
 class TestTo2dBbox:
-    """Tests for to_2d_bbox: reducing STAC 3D bboxes to 2D (issue #592)."""
+    """Tests for to_2d_bbox: reducing STAC 3D bboxes to 2D."""
 
     def test_2d_bbox_returned_unchanged(self) -> None:
         """A 4-element bbox is already 2D and returned as-is."""
@@ -83,7 +85,6 @@ class TestIsValidBbox:
 
     def test_sentinel_inf_value_invalid(self) -> None:
         """The specific sentinel value from IGN Argentina should be invalid."""
-        # This is the actual value that caused issue #516
         sentinel = -1.79e308
         assert is_valid_bbox([sentinel, sentinel, 180.0, 66.55]) is False
 
@@ -112,27 +113,14 @@ class TestIsValidBbox:
         assert is_valid_bbox([-74.0, 40.0, -73.0, 41.0, 0.0]) is False  # 5 elements
 
     def test_6d_bbox_valid(self) -> None:
-        """6-element 3D bbox [w, s, min_z, e, n, max_z] should be valid (#592)."""
         # west=-74, south=40, min_z=0, east=-73, north=41, max_z=100
         assert is_valid_bbox([-74.0, 40.0, 0.0, -73.0, 41.0, 100.0]) is True
 
     def test_6d_bbox_range_check_uses_correct_indices(self) -> None:
-        """Range checks must read east/north from indices 3/4, not 2/3 (#592).
-
-        Here east=190 (index 3) is out of longitude range. The pre-#592 slice
-        read east from index 2 (0.0, in range) and would have wrongly passed.
-        """
         # west=-74, south=40, min_z=0, east=190 (invalid), north=41, max_z=100
         assert is_valid_bbox([-74.0, 40.0, 0.0, 190.0, 41.0, 100.0]) is False
 
     def test_6d_bbox_south_gt_north_invalid(self) -> None:
-        """A 3D bbox whose reduced south > north is invalid (#592).
-
-        This is the exact shape of the old bug-encoding fixture
-        [-74, 40, -73, 41, 0, 100]: read as STAC 3D it is
-        [w=-74, s=40, min_z=-73, e=41, n=0, max_z=100], so north (0) < south (40).
-        The pre-#592 slice read north from index 3 (41) and wrongly passed.
-        """
         assert is_valid_bbox([-74.0, 40.0, -73.0, 41.0, 0.0, 100.0]) is False
 
     def test_6d_bbox_with_invalid_2d_components(self) -> None:
@@ -254,7 +242,7 @@ class TestFilterValidBboxes:
         ]
         result = filter_valid_bboxes(bboxes)
         assert len(result.invalid) == 1
-        bbox, reason = result.invalid[0]
+        _bbox, reason = result.invalid[0]
         assert "inf" in reason.lower() or "finite" in reason.lower()
 
 
@@ -304,12 +292,6 @@ class TestComputeBboxUnion:
         assert result.bbox is None
 
     def test_3d_bboxes_union_uses_2d_extent(self) -> None:
-        """6-element bboxes must union on [w, s, e, n], not the min_z slice (#592).
-
-        With the pre-fix bbox[2]=east assumption, both bboxes' east collapses to
-        their min_z (0.0) and north to their real east, producing a bogus
-        [-122.5, 37.5, 0.0, -73.0] envelope instead of the real 2D union.
-        """
         bboxes = [
             [-74.0, 40.0, 0.0, -73.0, 41.0, 100.0],  # NYC, elevation 0..100
             [-122.5, 37.5, 0.0, -122.0, 38.0, 100.0],  # SF, elevation 0..100
@@ -359,12 +341,6 @@ class TestComputeBboxUnion:
         assert compute_bbox_union(bboxes).bboxes == expected
 
     def test_us_counties_extent_is_never_two_bboxes(self) -> None:
-        """Issue #852: STAC 1.1.0 allows one bbox or three or more, never two.
-
-        The input is the measured extent of us-counties from the issue. On main
-        the union wrote the two hemisphere parts alone, and dropped the
-        overall extent that STAC requires as the first entry.
-        """
         crossing = [172.4616709015344, 17.884812999999998, -65.22111000000001, 71.3525606439998]
         result = compute_bbox_union([crossing])
         assert result.bboxes == [
@@ -412,7 +388,7 @@ class TestComputeBboxUnion:
 class TestIsValidBboxBounds:
     """Each WGS84 bound is inclusive, and each check stands on its own."""
 
-    UTM = [500000.0, 4000000.0, 600000.0, 4100000.0]
+    UTM: ClassVar[list[float]] = [500000.0, 4000000.0, 600000.0, 4100000.0]
 
     def test_wgs84_ranges_apply_by_default(self) -> None:
         assert is_valid_bbox(self.UTM) is False
@@ -451,27 +427,27 @@ class TestBboxValidationResult:
 
 
 class TestWgs84EdgeTolerance:
-    """A coordinate that rounds past a bound is the bound (issue #882)."""
+    """A coordinate that rounds past a bound is the bound."""
 
     def test_rounded_longitude_is_valid(self) -> None:
-        from portolan_cli.bbox import is_valid_bbox
+        from portolan_core.bbox import is_valid_bbox
 
         assert is_valid_bbox([-180.0, -90.0, 180.00000000000006, 83.64513000000001])
 
     def test_rounded_longitude_has_no_validation_reason(self) -> None:
-        from portolan_cli.bbox import get_bbox_validation_reason
+        from portolan_core.bbox import get_bbox_validation_reason
 
         assert get_bbox_validation_reason([-180.0, -90.0, 180.00000000000006, 83.6]) is None
 
     def test_a_degree_past_the_bound_is_still_invalid(self) -> None:
-        from portolan_cli.bbox import get_bbox_validation_reason, is_valid_bbox
+        from portolan_core.bbox import get_bbox_validation_reason, is_valid_bbox
 
         assert not is_valid_bbox([-180.0, -90.0, 181.0, 83.6])
         assert get_bbox_validation_reason([-180.0, -90.0, 181.0, 83.6]) is not None
 
     def test_filter_keeps_the_snapped_value(self) -> None:
         """The filter validates the snapped bbox, so it must keep the snapped one."""
-        from portolan_cli.bbox import filter_valid_bboxes
+        from portolan_core.bbox import filter_valid_bboxes
 
         result = filter_valid_bboxes([[-180.0, -90.0, 180.00000000000006, 83.6]])
 
@@ -479,7 +455,7 @@ class TestWgs84EdgeTolerance:
 
     def test_union_emits_the_bound_not_the_raw_value(self) -> None:
         """An unsnapped value reached the collection extent through the union."""
-        from portolan_cli.bbox import compute_bbox_union
+        from portolan_core.bbox import compute_bbox_union
 
         result = compute_bbox_union(
             [[-180.0, -90.0, 180.00000000000006, 83.6], [10.0, 10.0, 20.0, 20.0]]
@@ -495,7 +471,7 @@ class TestWgs84EdgeTolerance:
         assert _looks_valid([-180.0, -90.0, 180.0, 83.6])
 
     def test_snap_returns_the_bound(self) -> None:
-        from portolan_cli.bbox import snap_to_wgs84_range
+        from portolan_core.bbox import snap_to_wgs84_range
 
         assert snap_to_wgs84_range([-180.0, -90.0, 180.00000000000006, 90.0000000000001]) == [
             -180.0,
@@ -505,11 +481,11 @@ class TestWgs84EdgeTolerance:
         ]
 
     def test_snap_leaves_an_interior_coordinate_alone(self) -> None:
-        from portolan_cli.bbox import snap_to_wgs84_range
+        from portolan_core.bbox import snap_to_wgs84_range
 
         assert snap_to_wgs84_range([-7.33, 38.04, -4.70, 40.49]) == [-7.33, 38.04, -4.70, 40.49]
 
     def test_snap_leaves_a_real_out_of_range_coordinate_alone(self) -> None:
-        from portolan_cli.bbox import snap_to_wgs84_range
+        from portolan_core.bbox import snap_to_wgs84_range
 
         assert snap_to_wgs84_range([-180.0, -90.0, 181.0, 83.6]) == [-180.0, -90.0, 181.0, 83.6]

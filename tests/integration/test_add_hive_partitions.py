@@ -1,11 +1,4 @@
-"""Integration tests for arbitrary Hive partition support in portolan add (Issue #443).
-
-Tests the full workflow:
-1. Adding pre-existing Hive-partitioned data with arbitrary column names
-2. Merge behavior preserving hand-authored partition metadata
-3. Glob pattern generation for arbitrary partitions
-4. Schema consistency validation across partitions
-"""
+"""Integration tests for arbitrary Hive partition support in portolan add."""
 
 from __future__ import annotations
 
@@ -38,17 +31,8 @@ def initialized_catalog(tmp_path: Path) -> Path:
 def create_partitioned_parquet(
     base_dir: Path, partition_col: str, partition_values: list[str]
 ) -> None:
-    """Create a Hive-partitioned GeoParquet collection with consistent schema.
-
-    Creates valid GeoParquet files with point geometries so they're recognized
-    as vector data by Portolan.
-
-    Args:
-        base_dir: Base directory for the partitioned collection.
-        partition_col: Name of the partition column.
-        partition_values: List of partition values to create.
-    """
-    import geopandas as gpd
+    """Create a Hive-partitioned GeoParquet collection with consistent schema."""
+    import geopandas
     from shapely.geometry import Point
 
     for i, val in enumerate(partition_values):
@@ -56,7 +40,7 @@ def create_partitioned_parquet(
         partition_dir.mkdir(parents=True, exist_ok=True)
 
         # Create GeoDataFrame with point geometries
-        gdf = gpd.GeoDataFrame(
+        gdf = geopandas.GeoDataFrame(
             {
                 "id": [i * 10 + j for j in range(5)],
                 "name": [f"item_{i}_{j}" for j in range(5)],
@@ -75,16 +59,8 @@ def create_multilevel_partitioned_parquet(
     level2_col: str,
     level2_values: list[str],
 ) -> None:
-    """Create a multi-level Hive-partitioned GeoParquet collection.
-
-    Args:
-        base_dir: Base directory for the partitioned collection.
-        level1_col: Name of first partition level column.
-        level1_values: Values for first partition level.
-        level2_col: Name of second partition level column.
-        level2_values: Values for second partition level.
-    """
-    import geopandas as gpd
+    """Create a multi-level Hive-partitioned GeoParquet collection."""
+    import geopandas
     from shapely.geometry import Point
 
     for i, l1_val in enumerate(level1_values):
@@ -93,7 +69,7 @@ def create_multilevel_partitioned_parquet(
             partition_dir.mkdir(parents=True, exist_ok=True)
 
             # Create GeoDataFrame with point geometries
-            gdf = gpd.GeoDataFrame(
+            gdf = geopandas.GeoDataFrame(
                 {"id": [1, 2], "measurement": [1.5, 2.5]},
                 geometry=[Point(i, j), Point(i + 0.1, j + 0.1)],
                 crs="EPSG:4326",
@@ -449,7 +425,7 @@ class TestSchemaConsistencyValidation:
         initialized_catalog: Path,
     ) -> None:
         """portolan add warns when partition schemas are inconsistent."""
-        import geopandas as gpd
+        import geopandas
         from shapely.geometry import Point
 
         collection_dir = initialized_catalog / "mixed"
@@ -458,7 +434,7 @@ class TestSchemaConsistencyValidation:
         # Create partitions with inconsistent schemas (different columns)
         partition1 = collection_dir / "part=001"
         partition1.mkdir()
-        gdf1 = gpd.GeoDataFrame(
+        gdf1 = geopandas.GeoDataFrame(
             {"id": [1], "name": ["a"]},
             geometry=[Point(0, 0)],
             crs="EPSG:4326",
@@ -467,7 +443,7 @@ class TestSchemaConsistencyValidation:
 
         partition2 = collection_dir / "part=002"
         partition2.mkdir()
-        gdf2 = gpd.GeoDataFrame(
+        gdf2 = geopandas.GeoDataFrame(
             {"id": [2], "extra_col": [1.5]},  # Different column!
             geometry=[Point(1, 1)],
             crs="EPSG:4326",

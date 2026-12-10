@@ -1,11 +1,4 @@
-"""Unit tests for thumbnail_style module.
-
-Tests parsing of Mapbox GL styles for thumbnail rendering, including:
-- Simple color extraction
-- Match expression parsing (categorical styles)
-- Case-insensitive field matching
-- Edge cases (missing fields, no fill layer, etc.)
-"""
+"""Unit tests for thumbnail_style module."""
 
 from __future__ import annotations
 
@@ -21,16 +14,16 @@ from portolan_cli.viz.thumbnail_style import (
     resolve_colors_for_gdf,
 )
 
-# =============================================================================
 # parse_match_expression tests
-# =============================================================================
 
 
 @pytest.mark.unit
 def test_parse_match_expression_simple():
     """Parse a simple match expression with one category."""
     expr = ["match", ["get", "land_use"], "residential", "#ff6b6b", "#95afc0"]
-    field, color_map, default = parse_match_expression(expr)
+    parsed = parse_match_expression(expr)
+    assert parsed is not None
+    field, color_map, default = parsed
 
     assert field == "land_use"
     assert color_map == {"residential": "#ff6b6b"}
@@ -51,7 +44,9 @@ def test_parse_match_expression_multiple_categories():
         "#45b7d1",
         "#95afc0",
     ]
-    field, color_map, default = parse_match_expression(expr)
+    parsed = parse_match_expression(expr)
+    assert parsed is not None
+    field, color_map, default = parsed
 
     assert field == "land_use"
     assert color_map == {
@@ -66,7 +61,9 @@ def test_parse_match_expression_multiple_categories():
 def test_parse_match_expression_numeric_values():
     """Parse a match expression with numeric category values."""
     expr = ["match", ["get", "zone_code"], 1, "#ff0000", 2, "#00ff00", "#0000ff"]
-    field, color_map, default = parse_match_expression(expr)
+    parsed = parse_match_expression(expr)
+    assert parsed is not None
+    field, color_map, default = parsed
 
     assert field == "zone_code"
     assert color_map == {1: "#ff0000", 2: "#00ff00"}
@@ -89,9 +86,7 @@ def test_parse_match_expression_invalid_format():
     assert parse_match_expression(["match", "not_a_get", "val", "#000", "#fff"]) is None
 
 
-# =============================================================================
 # load_thumbnail_style tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -267,22 +262,21 @@ def test_load_thumbnail_style_from_fixture():
 
     assert style is not None
     assert style.color_field == "land_use"
+    assert style.color_map is not None
     assert "residential" in style.color_map
 
 
-# =============================================================================
 # resolve_colors_for_gdf tests
-# =============================================================================
 
 
 @pytest.mark.unit
 def test_resolve_colors_uniform():
     """Return uniform color when no color_map."""
     pytest.importorskip("geopandas")
-    import geopandas as gpd
+    import geopandas
     from shapely.geometry import Point
 
-    gdf = gpd.GeoDataFrame({"a": [1, 2, 3]}, geometry=[Point(0, 0)] * 3)
+    gdf = geopandas.GeoDataFrame({"a": [1, 2, 3]}, geometry=[Point(0, 0)] * 3)
     style = ThumbnailStyle(
         fill_color="#ff0000",
         fill_opacity=0.5,
@@ -300,10 +294,10 @@ def test_resolve_colors_uniform():
 def test_resolve_colors_categorical():
     """Resolve categorical colors from field values."""
     pytest.importorskip("geopandas")
-    import geopandas as gpd
+    import geopandas
     from shapely.geometry import Point
 
-    gdf = gpd.GeoDataFrame(
+    gdf = geopandas.GeoDataFrame(
         {"land_use": ["residential", "commercial", "residential"]},
         geometry=[Point(0, 0)] * 3,
     )
@@ -324,11 +318,11 @@ def test_resolve_colors_categorical():
 def test_resolve_colors_case_insensitive():
     """Match field names case-insensitively."""
     pytest.importorskip("geopandas")
-    import geopandas as gpd
+    import geopandas
     from shapely.geometry import Point
 
     # GDF has uppercase column, style expects lowercase
-    gdf = gpd.GeoDataFrame(
+    gdf = geopandas.GeoDataFrame(
         {"LAND_USE": ["residential", "commercial"]},
         geometry=[Point(0, 0)] * 2,
     )
@@ -349,10 +343,10 @@ def test_resolve_colors_case_insensitive():
 def test_resolve_colors_missing_field():
     """Use default color when field not in GDF."""
     pytest.importorskip("geopandas")
-    import geopandas as gpd
+    import geopandas
     from shapely.geometry import Point
 
-    gdf = gpd.GeoDataFrame(
+    gdf = geopandas.GeoDataFrame(
         {"other_field": ["a", "b"]},
         geometry=[Point(0, 0)] * 2,
     )
@@ -374,10 +368,10 @@ def test_resolve_colors_missing_field():
 def test_resolve_colors_unmapped_values():
     """Use default color for values not in color_map."""
     pytest.importorskip("geopandas")
-    import geopandas as gpd
+    import geopandas
     from shapely.geometry import Point
 
-    gdf = gpd.GeoDataFrame(
+    gdf = geopandas.GeoDataFrame(
         {"land_use": ["residential", "unknown_type"]},
         geometry=[Point(0, 0)] * 2,
     )
@@ -396,16 +390,11 @@ def test_resolve_colors_unmapped_values():
 
 @pytest.mark.unit
 def test_resolve_colors_unmapped_uses_explicit_fallback():
-    """An explicit fallback overrides the style's (pale) default for unmapped values.
-
-    The thumbnail floor passes a punchy fallback so the WFS pale default never
-    reaches the canvas (#518).
-    """
     pytest.importorskip("geopandas")
-    import geopandas as gpd
+    import geopandas
     from shapely.geometry import Point
 
-    gdf = gpd.GeoDataFrame(
+    gdf = geopandas.GeoDataFrame(
         {"land_use": ["residential", "unknown_type"]},
         geometry=[Point(0, 0)] * 2,
     )
