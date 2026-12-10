@@ -496,12 +496,9 @@ def _resolve_s3_region(
 
 @dataclass(frozen=True)
 class S3Settings:
-    """The S3 settings that ``upload_file`` resolves, for another S3 client.
+    """The S3 settings that ``upload_file`` resolves, for another S3 client such as DuckDB.
 
-    The Iceberg backend builds a DuckDB S3 secret from these, so one shell
-    setup serves the STAC upload and the Iceberg warehouse. ``endpoint`` is
-    the value as resolved, with or without a scheme. ``repr`` hides the
-    secret key and the session token.
+    ``endpoint`` keeps its scheme as resolved, and ``repr`` hides the secret key and the token.
     """
 
     endpoint: str | None
@@ -513,20 +510,14 @@ class S3Settings:
 
 
 def resolve_s3_settings(*, profile: str | None = None, bucket: str | None = None) -> S3Settings:
-    """Resolve the S3 endpoint, key pair, and region the way ``upload_file`` does.
-
-    The order is the one ``_create_s3_store`` applies: ``PORTOLAN_S3_ENDPOINT``
-    and ``PORTOLAN_S3_USE_SSL``, then the AWS endpoint variables and the
-    profile; ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY``, then the
-    profile; ``AWS_REGION``, then the profile, then the bucket name.
+    """Resolve the S3 endpoint, key pair and region in the order that ``upload_file`` applies.
 
     Args:
-        profile: AWS profile name, or None for the environment and the
-            default profile.
+        profile: AWS profile name, or None for the environment and the default profile.
         bucket: A bucket name whose prefix may name the region, or None.
 
     Returns:
-        The resolved settings. Each value is None when nothing supplies it.
+        The resolved settings. A value is None when nothing supplies it.
     """
     endpoint, use_ssl = _resolve_s3_endpoint_settings(None, None, profile)
     access_key, secret_key, session_token, profile_region = _resolve_s3_credentials(profile)
@@ -551,10 +542,7 @@ def delete_file(
     s3_region: str | None = None,
     s3_use_ssl: bool | None = None,
 ) -> None:
-    """Delete one object, through the same store setup as ``upload_file``.
-
-    The Iceberg backend's prune removes the data files that no kept snapshot
-    names. obstore is allowed in this module only, so the helper lives here.
+    """Delete one object through the store setup of ``upload_file``, for the Iceberg prune.
 
     Args:
         url: The object URL, such as ``s3://bucket/prefix/file.parquet``.

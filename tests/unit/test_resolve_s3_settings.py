@@ -1,9 +1,4 @@
-"""``resolve_s3_settings`` exposes the S3 resolution that ``upload_file`` uses.
-
-The Iceberg backend builds a DuckDB S3 secret from it, so one shell setup
-serves the STAC upload and the warehouse. The function composes the private
-resolvers of ``sync/upload.py`` and adds nothing of its own.
-"""
+"""``resolve_s3_settings`` returns the S3 resolution of ``upload_file``, and adds nothing."""
 
 from __future__ import annotations
 

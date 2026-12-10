@@ -1,19 +1,6 @@
-"""SQL text for the DuckDB session that writes an Iceberg table.
+"""SQL text for the DuckDB session that writes an Iceberg table, with every name and literal quoted.
 
-DuckDB binds no parameters in DDL, so every identifier and literal passes
-through a quoting function here, and the session never formats SQL itself.
-
-The column types come from DuckDB's own ``DESCRIBE`` of the GeoParquet
-files, and ``create_table_sql`` copies them verbatim. That is how a geometry
-column keeps its CRS: with the spatial extension loaded, ``read_parquet``
-types a GeoParquet geometry as ``GEOMETRY('EPSG:25830')`` from the Parquet
-logical type or the ``geo`` key, and a ``CREATE TABLE`` with that type lands
-in the Iceberg schema as ``geometry(EPSG:25830)``. Verified 2026-10-29
-against the Apache REST fixture 1.10.1 with DuckDB 1.5.6.
-
-The table is created at format version 3 on purpose. DuckDB's default is
-version 2, and the Java REST catalog refuses a geometry column there
-("geometry is not supported until v3").
+Columns copy the ``DESCRIBE`` types, so a geometry keeps its CRS. Tables are format version 3.
 """
 
 from __future__ import annotations
@@ -40,22 +27,15 @@ def quote_literal(value: str) -> str:
 def qualified_table(catalog: str, namespace: str, name: str) -> str:
     """Return the three-part name of a table in an attached catalog.
 
-    The catalog alias is the one the session chose for ``ATTACH``, so it is
-    not quoted. The namespace and the table name come from the user.
+    The catalog alias of the session stays unquoted. The namespace and the table name are quoted.
     """
     return f"{catalog}.{quote_identifier(namespace)}.{quote_identifier(name)}"
 
 
 def read_parquet_sql(paths: Sequence[str], *, hive_partitioning: bool = False) -> str:
-    """Return a ``read_parquet`` call over ``paths``, unioned by column name.
+    """Return a ``read_parquet`` over ``paths`` with ``union_by_name``, or raise ValueError if empty.
 
-    ``union_by_name`` lets a collection whose files differ in column order,
-    or in an optional column, read as one relation. ``hive_partitioning``
-    reads the ``key=value`` directories of a partitioned collection as
-    columns.
-
-    Raises:
-        ValueError: ``paths`` is empty.
+    ``hive_partitioning`` reads the ``key=value`` directories of a partitioned collection.
     """
     if not paths:
         raise ValueError("read_parquet needs at least one file")
@@ -73,15 +53,9 @@ def describe_sql(source: str) -> str:
 def create_table_sql(
     table: str, columns: Sequence[tuple[str, str]], *, format_version: int = FORMAT_VERSION
 ) -> str:
-    """Return the ``CREATE TABLE`` for ``columns`` at ``format_version``.
+    """Return the ``CREATE TABLE`` for ``(name, type)`` columns at ``format_version``.
 
-    Args:
-        table: The qualified, quoted table name from :func:`qualified_table`.
-        columns: ``(name, type)`` pairs as ``DESCRIBE`` reports them.
-        format_version: The Iceberg format version.
-
-    Raises:
-        ValueError: ``columns`` is empty.
+    Raises ValueError when ``columns`` is empty.
     """
     if not columns:
         raise ValueError("a table needs at least one column")

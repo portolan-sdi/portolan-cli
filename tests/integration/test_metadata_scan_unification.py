@@ -505,12 +505,7 @@ class TestVectorCollectionLevelAsset:
         self,
         tmp_path: Path,
     ) -> None:
-        """The backend writes its metadata asset as ``application/vnd.apache.iceberg+json``.
-
-        That is the media type the STAC Iceberg extension registers, and the
-        one ``IcebergBackend.on_post_add`` writes since #887. A relative href
-        under it is a table location, not a local file.
-        """
+        """A relative href under ``application/vnd.apache.iceberg+json`` is a table, not a missing file."""
         catalog_dir = tmp_path / "catalog"
         catalog_dir.mkdir()
         _write_catalog_json(catalog_dir)

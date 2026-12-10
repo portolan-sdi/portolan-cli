@@ -68,11 +68,7 @@ def test_large_dataset_s3(
     iceberg_lane: IcebergLane,
     tmp_path: Path,
 ) -> None:
-    """10K-row table round-trips through S3, read back the way a user reads it.
-
-    DuckDB's ``iceberg_scan`` over the metadata location, with no catalog
-    server, is the reader path the collection publishes.
-    """
+    """A 10K-row table round-trips through S3, read by ``iceberg_scan`` with no catalog server."""
     rows = 10_000
     table = pa.table(
         {
