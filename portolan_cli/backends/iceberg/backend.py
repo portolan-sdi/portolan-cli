@@ -71,6 +71,10 @@ class SchemaChangeError(ValueError):
     """A column changed type. History must survive, so the table is not recreated."""
 
 
+class GeometryCrsError(ValueError):
+    """The files give a geometry column no authority code, or more than one CRS."""
+
+
 def _print_line(level: str, message: str) -> None:
     """Print one line of an upload or a download through the output functions."""
     from portolan_cli.api import detail, error, info, success, warn
@@ -290,6 +294,63 @@ class IcebergBackend:
             (str(row[0]), str(row[1])) for row in self._session.execute(ddl.describe_sql(source))
         ]
 
+    def _table_columns(
+        self, collection: str, paths: list[str], partitioned: bool
+    ) -> tuple[list[tuple[str, str]], dict[str, str]]:
+        """Return the table columns of the files, and the casts that make the rows match them."""
+        if not paths:
+            return [], {}
+        described = self._describe(ddl.read_parquet_sql(paths, hive_partitioning=partitioned))
+        bare = [name for name, kind in described if kind == "GEOMETRY"]
+        crs = self._geometry_crs(collection, paths, bare) if bare else {}
+        columns: list[tuple[str, str]] = []
+        casts: dict[str, str] = {}
+        for name, kind in described:
+            target = ddl.iceberg_type(kind)
+            if name in crs:
+                target = f"GEOMETRY({ddl.quote_literal(crs[name])})"
+            if target != kind:
+                casts[name] = target
+            columns.append((name, target))
+        return columns, casts
+
+    def _geometry_crs(self, collection: str, paths: list[str], bare: list[str]) -> dict[str, str]:
+        """Return the CRS of each bare geometry column whose files give one other than OGC:CRS84.
+
+        DuckDB 1.5.6 reads no ``srid:`` or ``projjson:`` CRS, so the footers give it.
+        """
+        codes: dict[str, set[str]] = {name: set() for name in bare}
+        for path, column, logical_type in self._session.execute(ddl.geometry_crs_sql(paths)):
+            if column not in codes:
+                continue
+            crs = ddl.parquet_crs(logical_type)
+            try:
+                codes[column].add(ddl.authority_code(crs, self._footer(path, crs)))
+            except ValueError as exc:
+                raise GeometryCrsError(
+                    f"Cannot publish '{collection}': the geometry column {column} of {path} "
+                    f"has a CRS the table cannot carry ({exc}). Write the CRS inline in the "
+                    "file, for example with `gpio convert geoparquet`, then add the file again."
+                ) from exc
+        resolved: dict[str, str] = {}
+        for column, found in codes.items():
+            if len(found) > 1:
+                raise GeometryCrsError(
+                    f"Cannot publish '{collection}': the files give the geometry column "
+                    f"{column} more than one CRS: {', '.join(sorted(found))}"
+                )
+            if found and found != {"OGC:CRS84"}:
+                resolved[column] = found.pop()
+        return resolved
+
+    def _footer(self, path: str, crs: str | None) -> dict[str, str]:
+        """Return the footer value that a ``projjson:<key>`` CRS names, keyed by the key."""
+        if crs is None or not crs.startswith("projjson:"):
+            return {}
+        key = crs.removeprefix("projjson:")
+        row = self._session.fetch_one(ddl.footer_value_sql(path, key))
+        return {} if row is None else {key: str(row[0])}
+
     def _create_table(
         self, namespace: str, name: str, columns: list[tuple[str, str]], partition_keys: list[str]
     ) -> LoadTableResult:
@@ -376,11 +437,7 @@ class IcebergBackend:
             partition_keys = self._partition_keys(name)
 
         with span("iceberg.schema", assets=len(paths)):
-            columns: list[tuple[str, str]] = []
-            if paths:
-                columns = self._describe(
-                    ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys))
-                )
+            columns, casts = self._table_columns(collection, paths, bool(partition_keys))
             if loaded is None:
                 loaded = self._create_table(namespace, name, columns, partition_keys)
             elif columns:
@@ -395,7 +452,7 @@ class IcebergBackend:
                 expected_snapshots += 1
             if paths:
                 source = ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys))
-                self._session.execute(f"INSERT INTO {table} BY NAME SELECT * FROM {source}")  # noqa: S608
+                self._session.execute(ddl.insert_sql(table, source, casts))
                 expected_snapshots += 1
 
         with span("iceberg.record", version=next_version):

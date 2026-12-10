@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from portolan_cli.backends.iceberg.backend import (
+    GeometryCrsError,
     LegacyTableError,
     SchemaChangeError,
 )
@@ -77,7 +78,8 @@ def test_the_first_publish_creates_a_v3_table_from_the_file_schema(lake: Lake) -
     assert lake.sql[0].startswith("DESCRIBE SELECT * FROM read_parquet([")
     assert lake.sql[1] == (
         'CREATE TABLE lake."portolake"."roads" ("id" BIGINT, "name" VARCHAR, '
-        "\"geometry\" GEOMETRY('OGC:CRS84')) WITH ('format-version' = 3)"
+        "\"geometry\" GEOMETRY('OGC:CRS84')) WITH ('format-version' = 3, "
+        "'write.parquet.compression-codec' = 'zstd', 'write.parquet.compression-level' = '9')"
     )
     assert lake.metadata()["format-version"] == 3
     assert lake.catalog.columns("portolake", "roads") == [
@@ -267,6 +269,123 @@ def test_a_changed_column_type_refuses_the_publish_before_any_write(lake: Lake) 
 
     assert len(lake.metadata()["snapshots"]) == snapshots
     assert not any(s.startswith(("TRUNCATE", "INSERT")) for s in lake.sql[-3:])
+
+
+# --- the write rules of gpio convert iceberg ---
+
+#: A file with an A5 cell column, which DuckDB reads as UBIGINT.
+U64 = [("id", "BIGINT"), ("a5", "UBIGINT"), ("geometry", "GEOMETRY('OGC:CRS84')")]
+#: The DESCRIBE of a file whose geometry CRS DuckDB does not read.
+BARE = [("id", "BIGINT"), ("geometry", "GEOMETRY")]
+PROJJSON_25830 = '{"type": "ProjectedCRS", "id": {"authority": "EPSG", "code": 25830}}'
+
+
+def _insert(lake: Lake) -> str:
+    return next(s for s in lake.sql if s.startswith("INSERT"))
+
+
+def test_a_new_table_writes_zstd_level_9_data_files(lake: Lake) -> None:
+    lake.publish()
+
+    properties = lake.metadata()["properties"]
+    assert properties["write.parquet.compression-codec"] == "zstd"
+    assert properties["write.parquet.compression-level"] == "9"
+
+
+def test_a_uint64_column_is_decimal_20_0_in_the_table_and_the_insert(lake: Lake) -> None:
+    data = lake.source("roads", "a5.parquet", columns=U64)
+
+    lake.publish(assets={"a5.parquet": data})
+
+    assert ("a5", "decimal(20,0)") in lake.catalog.columns("portolake", "roads")
+    assert 'SELECT * REPLACE (CAST("a5" AS DECIMAL(20,0)) AS "a5") FROM ' in _insert(lake)
+
+
+def test_a_second_version_of_a_uint64_file_adds_no_column_and_changes_no_type(
+    lake: Lake,
+) -> None:
+    data = lake.source("roads", "a5.parquet", columns=U64)
+    lake.publish(assets={"a5.parquet": data})
+
+    lake.publish(assets={"a5.parquet": data}, message="second")
+
+    assert len(lake.backend.list_versions("roads")) == 2
+    assert not any(s.startswith("ALTER TABLE") for s in lake.sql)
+
+
+def test_an_srid_crs_that_duckdb_drops_types_the_column_with_its_epsg_code(lake: Lake) -> None:
+    data = lake.source(
+        "roads",
+        "utm.parquet",
+        columns=BARE,
+        geometry={"geometry": "GeometryType(crs=srid:25830)"},
+    )
+
+    lake.publish(assets={"utm.parquet": data})
+
+    assert ("geometry", "geometry(EPSG:25830)") in lake.catalog.columns("portolake", "roads")
+    assert 'CAST("geometry" AS GEOMETRY(\'EPSG:25830\')) AS "geometry"' in _insert(lake)
+
+
+def test_a_projjson_key_crs_resolves_through_the_footer_of_the_file(lake: Lake) -> None:
+    data = lake.source(
+        "roads",
+        "utm.parquet",
+        columns=BARE,
+        geometry={"geometry": "GeometryType(crs=projjson:the_crs)"},
+        footer={"the_crs": PROJJSON_25830},
+    )
+
+    lake.publish(assets={"utm.parquet": data})
+
+    assert ("geometry", "geometry(EPSG:25830)") in lake.catalog.columns("portolake", "roads")
+
+
+def test_a_null_crs_keeps_the_default_geometry_type_and_casts_nothing(lake: Lake) -> None:
+    data = lake.source(
+        "roads", "ll.parquet", columns=BARE, geometry={"geometry": "GeometryType(crs=<null>)"}
+    )
+
+    lake.publish(assets={"ll.parquet": data})
+
+    assert ("geometry", "geometry") in lake.catalog.columns("portolake", "roads")
+    assert "REPLACE" not in _insert(lake)
+
+
+def test_a_crs_with_no_authority_code_refuses_the_publish_before_any_write(lake: Lake) -> None:
+    data = lake.source(
+        "roads",
+        "utm.parquet",
+        columns=BARE,
+        geometry={"geometry": "GeometryType(crs=projjson:gone)"},
+    )
+
+    with pytest.raises(GeometryCrsError, match=r"utm\.parquet.*gone"):
+        lake.publish(assets={"utm.parquet": data})
+
+    assert lake.catalog.tables == {}
+    assert not any(s.startswith(("CREATE TABLE", "INSERT")) for s in lake.sql)
+
+
+def test_files_in_two_crs_refuse_the_publish(lake: Lake) -> None:
+    utm = lake.source(
+        "roads", "utm.parquet", columns=BARE, geometry={"geometry": "GeometryType(crs=srid:25830)"}
+    )
+    ll = lake.source(
+        "roads", "ll.parquet", columns=BARE, geometry={"geometry": "GeometryType(crs=srid:4326)"}
+    )
+
+    with pytest.raises(GeometryCrsError, match=r"EPSG:25830, EPSG:4326"):
+        lake.publish(assets={"utm.parquet": utm, "ll.parquet": ll})
+
+    assert lake.catalog.tables == {}
+
+
+def test_a_column_typed_with_its_crs_reads_no_footer(lake: Lake) -> None:
+    lake.publish()
+
+    assert not any("parquet_schema" in s for s in lake.sql)
+    assert "REPLACE" not in _insert(lake)
 
 
 # --- partitions ---

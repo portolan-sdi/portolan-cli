@@ -84,7 +84,13 @@ class FakeCatalog:
         self.tables[(namespace, name)] = {"location": 1, "metadata": metadata}
 
     def create_table(
-        self, namespace: str, name: str, columns: list[tuple[str, str]], *, format_version: int = 3
+        self,
+        namespace: str,
+        name: str,
+        columns: list[tuple[str, str]],
+        *,
+        format_version: int = 3,
+        properties: dict[str, str] | None = None,
     ) -> None:
         """Create an empty table. ``columns`` holds ``(name, iceberg type)`` pairs."""
         self.namespaces.add(namespace)
@@ -105,7 +111,7 @@ class FakeCatalog:
                 "current-snapshot-id": -1,
                 "refs": {},
                 "snapshots": [],
-                "properties": {},
+                "properties": dict(properties or {}),
             },
         }
 
@@ -286,16 +292,26 @@ class FakeCatalog:
 
 _TABLE = r'lake\."(?P<ns>[^"]+)"\."(?P<name>[^"]+)"'
 _CREATE = re.compile(
-    rf"CREATE TABLE {_TABLE} \((?P<cols>.*)\) WITH \('format-version' = (?P<fv>\d)\)"
+    rf"CREATE TABLE {_TABLE} \((?P<cols>.*)\) "
+    r"WITH \('format-version' = (?P<fv>\d)(?P<props>(?:, '[^']+' = '[^']*')*)\)"
 )
+_PROPERTY = re.compile(r"'([^']+)' = '([^']*)'")
 _ADD_COLUMN = re.compile(rf'ALTER TABLE {_TABLE} ADD COLUMN "(?P<col>[^"]+)" (?P<kind>.+)')
 _TRUNCATE = re.compile(rf"TRUNCATE {_TABLE}")
 _INSERT = re.compile(
-    rf"INSERT INTO {_TABLE} BY NAME SELECT \* FROM read_parquet\(\[(?P<files>.*)\], "
+    rf"INSERT INTO {_TABLE} BY NAME SELECT \*(?: REPLACE \(.*\))? "
+    r"FROM read_parquet\(\[(?P<files>.*)\], "
 )
 _DESCRIBE_TABLE = re.compile(rf"DESCRIBE SELECT \* FROM {_TABLE}")
 _DESCRIBE_FILES = re.compile(r"DESCRIBE SELECT \* FROM read_parquet\(\[(?P<files>.*)\], ")
 _COUNT = re.compile(rf"SELECT count\(\*\) FROM {_TABLE}")
+_GEOMETRY_CRS = re.compile(
+    r"SELECT file_name, name, logical_type FROM parquet_schema\(\[(?P<files>.*)\]\) "
+)
+_FOOTER = re.compile(
+    r"SELECT decode\(value\) FROM parquet_kv_metadata\('(?P<file>(?:[^']|'')*)'\) "
+    r"WHERE key = encode\('(?P<key>(?:[^']|'')*)'\)"
+)
 _FILES = re.compile(r"FROM iceberg_metadata\('(?P<loc>[^']+)', snapshot_from_id => (?P<sid>\d+)\)")
 _COLUMN = re.compile(r'"((?:[^"]|"")+)" (.+)')
 
@@ -310,12 +326,18 @@ class FakeConnection:
     ``sources`` maps a file to ``(columns, rows)``, and ``files`` maps a snapshot to its manifest rows.
     """
 
+    #: The Parquet geometry logical type of each column of a file, and the footer of a file.
+    geometry: dict[str, dict[str, str]]
+    footers: dict[str, dict[str, str]]
+
     def __init__(self, catalog: FakeCatalog) -> None:
         self.catalog = catalog
         self.statements: list[str] = []
         self.sources: dict[str, tuple[list[tuple[str, str]], int]] = {}
         self.files: dict[tuple[str, str, int], list[tuple[str, str, str, str]]] = {}
         self.row_counts: dict[tuple[str, str], int] = {}
+        self.geometry = {}
+        self.footers = {}
         self._rows: list[tuple[Any, ...]] = []
         self._pending: list[tuple[str, str, str, int]] | None = None
         self.closed = False
@@ -342,6 +364,7 @@ class FakeConnection:
                 match.group("name"),
                 columns,
                 format_version=int(match.group("fv")),
+                properties=dict(_PROPERTY.findall(match.group("props"))),
             )
             self.row_counts[(match.group("ns"), match.group("name"))] = 0
         elif match := _ADD_COLUMN.fullmatch(sql):
@@ -367,6 +390,16 @@ class FakeConnection:
                 for column, kind in self.sources[path][0]:
                     merged.setdefault(column, kind)
             self._rows = list(merged.items())
+        elif match := _GEOMETRY_CRS.match(sql):
+            self._rows = [
+                (path, column, logical_type)
+                for path in _quoted_list(match.group("files"))
+                for column, logical_type in self.geometry.get(path, {}).items()
+            ]
+        elif match := _FOOTER.fullmatch(sql):
+            footer = self.footers.get(match.group("file").replace("''", "'"), {})
+            value = footer.get(match.group("key").replace("''", "'"))
+            self._rows = [] if value is None else [(value,)]
         elif match := _COUNT.fullmatch(sql):
             self._rows = [(self.row_counts.get((match.group("ns"), match.group("name")), 0),)]
         elif match := _FILES.search(sql):
@@ -447,13 +480,22 @@ class Lake:
         )
 
     def source(
-        self, collection: str, name: str, columns: list[tuple[str, str]] = POINTS, rows: int = 3
+        self,
+        collection: str,
+        name: str,
+        columns: list[tuple[str, str]] = POINTS,
+        rows: int = 3,
+        *,
+        geometry: dict[str, str] | None = None,
+        footer: dict[str, str] | None = None,
     ) -> str:
-        """Create a (fake) Parquet file under the collection and register its schema."""
+        """Create a fake Parquet file with its DESCRIBE columns, geometry logical types and footer."""
         path = self.root / collection / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"parquet " + name.encode())
         self.connection.sources[str(path)] = (columns, rows)
+        self.connection.geometry[str(path)] = dict(geometry or {})
+        self.connection.footers[str(path)] = dict(footer or {})
         return str(path)
 
     def publish(self, collection: str = "roads", **kwargs: Any) -> Any:
