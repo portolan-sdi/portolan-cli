@@ -187,11 +187,9 @@ def test_extract_arcgis_writes_one_document(
 
 @pytest.fixture
 def iceberg_catalog(tmp_path: Path, run_cli: RunCli) -> Path:
-    """A catalog on the Iceberg backend, with no catalog URI in the environment.
+    """A catalog on the Iceberg backend with no catalog URI, so the commands fail at setup.
 
-    The commands then fail at the backend setup, and that failure must still
-    be one JSON document. The success path runs against the compose stack
-    in ``tests/iceberg/e2e``.
+    That failure must still be one JSON document. The compose stack runs the success path.
     """
     root = tmp_path / "lake"
     (root / "roads").mkdir(parents=True)

@@ -1,18 +1,6 @@
-"""The STAC fields of a collection, from the ``loadTable`` document.
+"""The ``table:*`` and ``iceberg:*`` STAC fields of a collection, from the ``loadTable`` document.
 
-Layer 1 is the STAC Table extension: ``table:columns``, ``table:row_count``,
-``table:primary_geometry``. Layer 2 is the STAC Iceberg extension v1.1.0:
-``iceberg:catalog_type``, ``iceberg:catalog_uri``, ``iceberg:rest_prefix``,
-``iceberg:authorization_type``, ``iceberg:table_id``,
-``iceberg:format_version``, ``iceberg:partition_spec``,
-``iceberg:metadata_location``, ``iceberg:current_snapshot_id``.
-
-Everything comes from the table metadata document the REST catalog returns
-and from the backend settings. No table object of any library is involved.
-The row count is an argument, because the backend queries it: under
-DuckDB's merge-on-read writes the snapshot summary's ``total-records``
-counts physical rows, including the rows a deletion vector hides, so it is
-not the row count a reader sees (duckdb/duckdb-iceberg#1659).
+The backend queries the row count, as merge-on-read ``total-records`` counts deleted rows too.
 """
 
 from __future__ import annotations
@@ -31,10 +19,8 @@ STAC_TABLE_EXTENSION = "https://stac-extensions.github.io/table/v1.2.0/schema.js
 #: extension, and serves it from the same host.
 STAC_ICEBERG_EXTENSION = "https://schemas.portolan-sdi.org/incubating/iceberg/v1.1.0/schema.json"
 
-# Iceberg primitive type names to STAC Table extension type names. A
-# parameterized type (``decimal(10, 2)``, ``geometry(EPSG:25830)``) maps by
-# the name before the parenthesis. The CRS is a field of its own in the
-# Iceberg schema and does not belong in the type string.
+# Iceberg type names to STAC Table type names. A parameterized type maps by the name before the
+# parenthesis. The CRS has a field of its own in the Iceberg schema, not in the type string.
 _TYPE_MAP: dict[str, str] = {
     "long": "int64",
     "int": "int32",
@@ -54,9 +40,8 @@ _TYPE_MAP: dict[str, str] = {
     "uuid": "uuid",
 }
 
-# The extension enumerates none, oauth2, and sigv4. A static bearer token is
-# an OAuth2 access token an identity provider minted, so a reader uses the
-# oauth2 mode with it.
+# The extension enumerates none, oauth2, and sigv4. A static bearer is an OAuth2 access token
+# from an identity provider, so a reader uses the oauth2 mode with it.
 _AUTHORIZATION: dict[str, str] = {"none": "none", "oauth2": "oauth2", "bearer": "oauth2"}
 
 
@@ -101,11 +86,9 @@ def _default_partition_fields(metadata: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def https_metadata_location(location: str, storage: StorageSettings | None) -> str:
-    """Return the HTTPS form of an ``s3://`` location when the store serves one.
+    """Return the HTTPS form of an ``s3://`` location when the store serves one, else the location.
 
-    A path-style endpoint over TLS serves ``s3://bucket/key`` at
-    ``https://<endpoint>/bucket/key``, and a reader with no S3 client reads
-    the metadata file from that URL. Any other location is returned as is.
+    A path-style endpoint over TLS serves ``s3://bucket/key`` at ``https://<endpoint>/bucket/key``.
     """
     if storage is None or storage.endpoint is None or not storage.use_ssl:
         return location
@@ -138,20 +121,9 @@ def generate_collection_metadata(
     prefix: str,
     row_count: int,
 ) -> dict[str, Any]:
-    """Return the ``table:*`` and ``iceberg:*`` fields of a collection.
+    """Return the ``table:*`` and ``iceberg:*`` fields of a collection, for ``collection.json``.
 
-    Args:
-        loaded: The ``loadTable`` response of the collection's table.
-        settings: The backend settings, for the catalog URI, the namespace,
-            the authorization mode, and the object store.
-        collection: The collection id, which is the table name.
-        prefix: The REST prefix ``GET /v1/config`` returned, or ``""``.
-        row_count: The row count the backend queried.
-
-    Returns:
-        The fields, ready to merge into ``collection.json``. Assets and
-        ``stac_extensions`` are not among them: the backend sets those on
-        the document itself.
+    ``collection`` is the table name and ``prefix`` the REST prefix. The backend sets the assets.
     """
     metadata = generate_table_metadata(loaded, row_count=row_count)
     document = loaded.metadata
@@ -172,18 +144,16 @@ def generate_collection_metadata(
     if partition_spec:
         metadata["iceberg:partition_spec"] = partition_spec
 
-    # A file:// location is the absolute path of the machine that ran the
-    # command (#939), so it is left out. An s3:// location becomes https when
-    # the store serves it that way, which is what a serverless reader needs.
+    # A file:// location names a path on the machine that ran the command, so it is left out.
+    # An s3:// location becomes https when the store serves it, for a serverless reader.
     published_location = sanitize_published_string(
         https_metadata_location(loaded.metadata_location, settings.storage)
     )
     if published_location:
         metadata["iceberg:metadata_location"] = published_location
 
-    # A string: an Iceberg snapshot id is 64-bit, and a JSON parser that
-    # stores numbers as doubles rounds it above 2^53. A table with no
-    # snapshot has no id, and the field is optional, so it is omitted.
+    # A string, because a JSON double rounds a 64-bit snapshot id above 2^53.
+    # A table with no snapshot has no id, and the optional field is omitted.
     current = document.get("current-snapshot-id")
     if current is not None and int(current) != -1:
         metadata["iceberg:current_snapshot_id"] = str(int(current))

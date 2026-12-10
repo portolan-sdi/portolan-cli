@@ -178,14 +178,9 @@ def publish_version(
 
 
 def check_backend_starts(state: RunState) -> None:
-    """Build the catalog's backend once, before a run writes anything.
+    """Build the catalog's backend once, before a run writes anything, so a bad one fails early.
 
-    A backend that cannot start, for example the Iceberg backend without
-    ``PORTOLAN_ICEBERG_URI`` in the environment, raises here. ``add`` calls
-    this first, so a failed add leaves no half-written collection behind.
-    The backend is built again per collection at finalization; this call
-    only reads its settings. A collection-level ``backend`` override is
-    checked when that collection is finalized.
+    A collection-level ``backend`` override is checked when that collection is finalized.
     """
     name = state.setting("backend") or "file"
     if name == "file":

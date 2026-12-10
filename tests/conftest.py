@@ -958,12 +958,9 @@ class CliHarness:
 
     @contextmanager
     def _iceberg_isolated(self) -> Iterator[None]:
-        """Hide a developer's Iceberg catalog from the command.
+        """Hide a developer's ``PORTOLAN_ICEBERG_*`` catalog from the command.
 
-        The Iceberg backend reads ``PORTOLAN_ICEBERG_*`` from the environment.
-        A developer who exported a catalog in the shell would make a test
-        write to it. The e2e stack sets the variables itself and marks the
-        process with ``PORTOLAN_TEST_ICEBERG_STACK=1``, which keeps them.
+        The e2e stack sets the variables and ``PORTOLAN_TEST_ICEBERG_STACK=1``, which keeps them.
         """
         if os.environ.get(ICEBERG_STACK_SENTINEL) == "1":
             yield
@@ -1046,9 +1043,7 @@ def build_damaged_catalog(run_cli: CliHarness) -> Callable[[Path, str], Path]:
     return _register
 
 
-# ---------------------------------------------------------------------------
 # The Iceberg REST stack (tests/iceberg_stack.py)
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="session")

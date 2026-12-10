@@ -626,8 +626,7 @@ SCENARIOS: dict[str, Scenario] = {
 def _stack_environment(row: Scenario, request: pytest.FixtureRequest) -> Iterator[None]:
     """Point the backend at a namespace of the stack while a row that needs it builds.
 
-    The session fixtures start the stack. The namespace is dropped with its
-    tables when the module ends.
+    The session fixtures start the stack. The namespace and its tables go when the module ends.
     """
     if not row.needs_stack:
         yield

@@ -1,10 +1,6 @@
 """The CLI path on the stack: ``init --backend iceberg``, ``add``, and the version commands.
 
-This is the proof the feature works for a user: a catalog initialized on
-the Iceberg backend, a GeoParquet added to it, the Iceberg fields on the
-collection, and the version commands over the table. The conformance gate
-in ``tests/integration/test_generated_catalog_conformance.py`` runs rashid
-over the same catalog.
+The conformance gate runs rashid over the same kind of catalog.
 """
 
 from __future__ import annotations

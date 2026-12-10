@@ -1,10 +1,6 @@
-"""Shared fixtures for the Iceberg backend tests.
+"""Shared fixtures for the Iceberg backend tests, on the fake lake of ``tests.iceberg.fake_lake``.
 
-The unit tests run on ``tests.iceberg.fake_lake``: a fake REST catalog and
-a fake DuckDB connection, with no network. The e2e tests under
-``tests/iceberg/e2e`` add the compose stack through ``tests/iceberg_stack.py``.
-A developer's ``PORTOLAN_ICEBERG_*`` exports are stripped at session start
-by ``tests/conftest.py``, so a unit test never reaches a real catalog.
+The e2e tests add the compose stack. ``tests/conftest.py`` strips ``PORTOLAN_ICEBERG_*`` exports.
 """
 
 from __future__ import annotations

@@ -1,21 +1,6 @@
 """The Iceberg REST stack of the e2e tests, and the helpers that inspect it through DuckDB.
 
-Lane A is the docker-compose stack in ``tests/iceberg/e2e/docker-compose.yml``:
-the Apache REST fixture on port 8181 and RustFS on port 9000. It is
-deterministic and needs no secret, so it is the catalog of PR CI. A second
-lane, a hosted REST catalog service, reuses the same helpers with its own
-endpoint and credential.
-
-This module holds no fixture. ``tests/conftest.py`` declares the fixtures
-and calls these functions, so a test in any directory gets the stack
-without a second copy of the compose lifecycle. Each test gets its own
-namespace, named by ``new_namespace``, and the fixture drops it with its
-tables afterwards.
-
-The helpers go through the product's own REST client
-(``portolan_cli.backends.iceberg.rest``) and through DuckDB's ``httpfs``, not
-through boto3, so the tests exercise the same S3 settings the backend uses
-and need no extra dependency.
+The compose stack is the catalog of PR CI. The fixtures in ``tests/conftest.py`` call these helpers.
 """
 
 from __future__ import annotations
@@ -90,10 +75,9 @@ def new_namespace() -> str:
 
 
 def stack_environment(lane: IcebergLane, namespace: str) -> dict[str, str]:
-    """Return the variables that point the backend at ``lane`` and ``namespace``.
+    """Return the ``PORTOLAN_ICEBERG_*`` and S3 variables that point the backend at ``lane``.
 
-    The backend reads ``PORTOLAN_ICEBERG_*`` and the S3 conventions of
-    ``upload_file``. The sentinel tells the CLI harness to keep them.
+    The sentinel tells the CLI harness to keep them.
     """
     env = {
         "PORTOLAN_ICEBERG_URI": lane.uri,
@@ -207,8 +191,7 @@ def scan_rows(
 ) -> list[tuple[Any, ...]]:
     """Run ``sql`` over the table read from its metadata file, as ``t``.
 
-    This is the reader path a user has: ``iceberg_scan`` over the metadata
-    location the collection publishes, with no catalog server.
+    This is the reader path of a user: ``iceberg_scan`` of the metadata file, with no server.
     """
     connection = _connection(lane, iceberg=True)
     try:

@@ -71,12 +71,7 @@ def test_a_failed_download_fails_the_pull(lake: Lake, tmp_path: Path) -> None:
 def test_pull_without_a_collection_pulls_every_collection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#977: ``portolan pull <remote>`` with no ``--collection`` exits 0 on Iceberg.
-
-    The catalog holds one collection with no table yet. The backend reads
-    nothing from the catalog here: the version lookup is replaced, because
-    the test is about the routing in core, not about the catalog.
-    """
+    """``portolan pull <remote>`` with no ``--collection`` exits 0 on Iceberg."""
     import json
 
     from click.testing import CliRunner

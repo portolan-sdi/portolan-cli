@@ -1,9 +1,6 @@
 """``IcebergBackend.on_post_add``: the Iceberg fields on collection.json and the remote upload.
 
-The hook runs after ``add`` published the version. It merges the
-``table:*`` and ``iceberg:*`` fields into the collection document on disk,
-adds the extension URLs and the Iceberg metadata asset, and uploads the
-STAC files when a remote is configured. The table is on the fake lake.
+The hook merges the fields into the document on disk, then uploads the STAC files to a remote.
 """
 
 from __future__ import annotations
@@ -155,7 +152,7 @@ def test_the_extensions_are_added_once_and_the_others_kept(lake: Lake) -> None:
 
 
 def test_the_hook_fields_the_data_asset_and_the_links_survive(lake: Lake) -> None:
-    """The merge edits the file on disk. A pystac save would drop the hook fields (#947)."""
+    """The merge edits the file on disk. A pystac save would drop the hook fields."""
     document, _, _ = _run(lake)
 
     assert document["example:enriched"] is True

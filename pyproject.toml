@@ -78,10 +78,8 @@ portolan = "portolan_cli:cli"
 "Source" = "https://github.com/portolan-sdi/portolan-cli"
 
 [project.optional-dependencies]
-# The Iceberg backend writes through DuckDB and talks to the REST catalog
-# through httpx. Both are core dependencies, so the extra is empty. It stays
-# so that `pip install "portolan-cli[iceberg]"` keeps working for a user who
-# installed it that way.
+# The Iceberg backend needs only DuckDB and httpx, both core dependencies. The empty extra keeps
+# `pip install "portolan-cli[iceberg]"` working.
 iceberg = []
 aws = [
     # obstore.auth.boto3 wraps a botocore session for AWS profiles. It is optional,

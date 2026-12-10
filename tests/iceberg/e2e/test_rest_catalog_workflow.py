@@ -1,9 +1,6 @@
 """The version lifecycle against the REST catalog and the object store of the stack.
 
-Each test gets its own namespace on the compose stack through
-``iceberg_stack``, builds the backend from the environment the fixture
-set, and reads the result back the two ways a user has: the ``loadTable``
-document, and DuckDB's ``iceberg_scan`` over the metadata file.
+Each test reads the result through ``loadTable`` and through ``iceberg_scan`` of the metadata file.
 """
 
 from __future__ import annotations

@@ -1,9 +1,6 @@
 """``add`` builds the backend before it writes anything.
 
-A backend that cannot start used to fail at finalization, after
-``collection.json`` was saved, and left a collection with a ``describedby``
-link to a README that was never written. ``add`` is atomic: a failed add
-leaves no item, no copied file, and no version entry.
+A failed add leaves no item, no copied file, no version entry, and no ``collection.json``.
 """
 
 from __future__ import annotations

@@ -1,10 +1,6 @@
 """``IcebergBackend`` on the fake catalog and the fake DuckDB connection.
 
-Each test runs the real backend code. The catalog is ``FakeCatalog``, which
-applies the REST commits the backend sends, and DuckDB is
-``FakeConnection``, which turns the backend's SQL into snapshots on that
-catalog. The tests assert the SQL and the commit bodies, which is what a
-real catalog receives.
+The tests assert the SQL and the REST commit bodies, which is what a real catalog receives.
 """
 
 from __future__ import annotations

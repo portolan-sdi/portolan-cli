@@ -1,18 +1,6 @@
 """An in-process Iceberg REST catalog and a DuckDB stand-in, for the backend's unit tests.
 
-``FakeCatalog`` answers the REST calls the backend makes and applies the
-``commitTable`` updates it sends: properties, refs, snapshot removal,
-partition specs. ``FakeConnection`` answers the SQL the backend sends to
-DuckDB and turns each DDL or DML statement into a change of the same
-catalog: ``CREATE TABLE`` makes a table, ``TRUNCATE`` and ``INSERT`` make
-snapshots, ``DESCRIBE`` answers from the table schema or from a map of
-source files. Together they let a test run ``publish``, ``rollback``, and
-``prune`` end to end with no network and no DuckDB, and assert the exact
-requests the backend made.
-
-The double mirrors what the probe of 2026-11-04 saw on DuckDB 1.5.6: a
-truncate-plus-insert transaction commits two snapshots, a delete and an
-append, and ``main`` ends on the append.
+As on DuckDB 1.5.6, a truncate and an insert commit a delete and an append snapshot.
 """
 
 from __future__ import annotations
@@ -49,8 +37,7 @@ _DUCKDB_TO_ICEBERG = {value: key for key, value in _ICEBERG_TO_DUCKDB.items()}
 def duckdb_type(iceberg_type: str) -> str:
     """Return the DuckDB type of an Iceberg type string, as DESCRIBE of the table reports it.
 
-    DuckDB reads an Iceberg geometry column back as ``GEOMETRY`` with no CRS
-    (seen on 1.5.6 against the Apache REST fixture).
+    DuckDB 1.5.6 reads an Iceberg geometry column back as ``GEOMETRY`` with no CRS.
     """
     if iceberg_type.startswith("geometry"):
         return "GEOMETRY"
@@ -320,13 +307,7 @@ def _quoted_list(text: str) -> list[str]:
 class FakeConnection:
     """Answers the backend's SQL and turns its writes into catalog changes.
 
-    Attributes:
-        statements: Every statement, in order.
-        sources: Source file path -> ``(columns, rows)``, where columns are
-            ``(name, duckdb type)`` pairs. ``DESCRIBE`` of a file list unions
-            the columns by name, as ``union_by_name`` does.
-        files: ``(namespace, name, snapshot id)`` -> the ``iceberg_metadata``
-            rows of that snapshot, as ``(manifest_content, status, content, file_path)``.
+    ``sources`` maps a file to ``(columns, rows)``, and ``files`` maps a snapshot to its manifest rows.
     """
 
     def __init__(self, catalog: FakeCatalog) -> None:

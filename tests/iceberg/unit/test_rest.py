@@ -1,8 +1,5 @@
-"""The Iceberg REST catalog client.
+"""The Iceberg REST client: table metadata, version properties and tags, rollback, and expiry.
 
-DuckDB writes the data. The client does what DuckDB cannot: read the table
-metadata document, and commit the metadata-only updates that record a
-version (properties and tags), roll back ``main``, and expire snapshots.
 Every test runs against an in-process fake server on ``httpx.MockTransport``.
 """
 

@@ -1,26 +1,6 @@
-"""The version record of a collection, as a table property and a snapshot tag.
+"""The version record of a collection: the table property ``portolan.version.<v>`` and tag ``v<v>``.
 
-Version ``1.2.0`` of a collection is two entries in the table metadata: the
-table property ``portolan.version.1.2.0``, whose value is the JSON record
-(assets, schema, message, changes), and the tag ``v1.2.0`` on the snapshot
-that holds the rows of that version. A version exists only when both are
-present. ``publish`` writes the two in one REST commit after DuckDB has
-committed the rows, so a reader never sees one without the other.
-
-Why not the snapshot summary, where the pyiceberg backend kept the record:
-DuckDB writes the snapshot and offers no way to add a custom summary
-property (duckdb/duckdb-iceberg#1249). A table property is a metadata
-update any catalog accepts, and a tag is what keeps the snapshot alive. A
-hosted catalog's maintenance expires an untagged snapshot after a window;
-a tagged one stays, so the tag is the anchor of the version, not a
-convenience. The tag also feeds ``iceberg:ref`` once the STAC extension
-has the field.
-
-A table the pyiceberg backend wrote (format version 2, records in the
-snapshot summaries under ``portolake.*``) is read-only here.
-:func:`legacy_versions_from_metadata` reads it, and the backend refuses to
-write to it, because an in-place upgrade keeps its untyped geometry column
-and buys nothing.
+A version exists only with both. A table the pyiceberg backend wrote is read-only here.
 """
 
 from __future__ import annotations
@@ -33,6 +13,7 @@ from typing import Any
 
 from portolan_cli.api import Asset, SchemaInfo, Version, compute_checksum, parse_version
 
+# DuckDB cannot add a snapshot summary property: https://github.com/duckdb/duckdb-iceberg/issues/1249
 #: The table property that holds the record of one version.
 PROPERTY_PREFIX = "portolan.version."
 #: The tag that holds the snapshot of one version.
@@ -126,9 +107,7 @@ def version_payload(
 ) -> str:
     """Return the JSON record of a version, the value of its table property.
 
-    The property name carries the version, so the value does not repeat it.
-    ``version`` is accepted so a caller cannot pair a record with the wrong
-    name by accident, and it is checked to be a semver string.
+    The record omits the version, which the property name carries. ``version`` must be semver.
     """
     if not _SEMVER.match(version):
         raise ValueError(f"{version!r} is not a semantic version")
@@ -146,10 +125,7 @@ def version_payload(
 def version_from_payload(version: str, payload: str, created: datetime | None) -> Version:
     """Return the ``Version`` that a property value records.
 
-    Args:
-        version: The version the property name carries.
-        payload: The property value.
-        created: The timestamp of the tagged snapshot, or None when unknown.
+    ``created`` is the time of the tagged snapshot. None, when unknown, gives the epoch.
     """
     record = json.loads(payload)
     return Version(
@@ -199,9 +175,7 @@ def _recorded_versions(metadata: dict[str, Any]) -> dict[str, str]:
 def versions_from_metadata(metadata: dict[str, Any]) -> list[Version]:
     """Return every version of the table, oldest version number first.
 
-    A version needs its tag and its property. A tag with no record, or a
-    record with no tag, is not a version: the first is a tag someone else
-    made, the second is the trace of a publish that lost its tag step.
+    A version needs its tag and its property. A tag or a record alone is not a version.
     """
     tags = _tagged_snapshots(metadata)
     records = _recorded_versions(metadata)
@@ -233,10 +207,7 @@ def current_snapshot_id(metadata: dict[str, Any]) -> int | None:
 def current_version_from_metadata(metadata: dict[str, Any]) -> Version | None:
     """Return the version whose tag sits on the current snapshot, or None.
 
-    A rollback moves ``main`` back to an older tagged snapshot, so the
-    current version is read from ``main``, not from the newest tag. A
-    current snapshot with no tag is one another writer made, and no
-    Portolan version describes it.
+    A rollback moves ``main`` back, so the newest tag is not always the current version.
     """
     current = current_snapshot_id(metadata)
     if current is None:
@@ -309,14 +280,9 @@ def is_legacy_table(metadata: dict[str, Any]) -> bool:
 def build_assets(
     assets_input: dict[str, str], collection: str
 ) -> tuple[dict[str, Asset], list[str]]:
-    """Build Asset objects from ``{name: path}``.
+    """Build Asset objects from ``{name: path}``, with the href ``{collection}/{name}``.
 
-    The href is ``{collection}/{name}``, relative to the catalog root, as the
-    file backend records it. A local file gets its SHA-256 and size. A path
-    that does not exist locally gets an empty checksum and size zero.
-
-    Returns:
-        The assets by name, and the list of names, in input order.
+    A local file gets its SHA-256 and size. A path missing locally gets no checksum and size 0.
     """
     asset_objects: dict[str, Asset] = {}
     changes: list[str] = []

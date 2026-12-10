@@ -1,9 +1,6 @@
 """The table is format version 3 and its geometry column carries the CRS of the file.
 
-P4 of the Iceberg specification asks for a typed geometry column. The
-backend copies the type DuckDB reports for the GeoParquet file, so a
-projected file lands as ``geometry(EPSG:25830)`` and a CRS84 file as
-``geometry(OGC:CRS84)``, in the unquoted form of the Iceberg specification.
+A projected file lands as ``geometry(EPSG:25830)``, and a CRS84 file as ``geometry(OGC:CRS84)``.
 """
 
 from __future__ import annotations
@@ -82,12 +79,7 @@ def test_a_crs84_file_with_null_geometries_keeps_every_row(
 def test_a_bbox_filter_over_two_disjoint_files_answers_the_rows_of_one(
     iceberg_stack: IcebergStack, tmp_path: Path
 ) -> None:
-    """Two files with disjoint extents in one publish: a bbox filter returns one file's rows.
-
-    DuckDB writes the rows of one publish into one data file, so the manifest
-    bounds that let a reader skip a file show up across publishes, not within
-    one. The read-side probe of 2026-10-29 saw one of two files read.
-    """
+    """Two files with disjoint extents in one publish: a bbox filter returns one file's rows."""
     (tmp_path / "two").mkdir()
     near = write_geo_parquet(tmp_path / "two" / "near.parquet", rows=10, origin=(0, 0))
     far = write_geo_parquet(tmp_path / "two" / "far.parquet", rows=10, origin=(100, 100))
