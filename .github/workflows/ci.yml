@@ -201,7 +201,7 @@ jobs:
         && (!github.event.pull_request
             || github.event.pull_request.head.repo.full_name
                == github.repository)
-        && format('runs-on={0}/runner=2cpu-linux-x64', github.run_id)
+        && format('runs-on={0}/runner=4cpu-linux-x64', github.run_id)
         || 'ubuntu-latest'
       }}
     timeout-minutes: 20
@@ -248,7 +248,7 @@ jobs:
         && (!github.event.pull_request
             || github.event.pull_request.head.repo.full_name
                == github.repository)
-        && format('runs-on={0}/runner=2cpu-linux-x64', github.run_id)
+        && format('runs-on={0}/runner=4cpu-linux-x64', github.run_id)
         || 'ubuntu-24.04'
       }}
     timeout-minutes: 30
