@@ -401,7 +401,10 @@ def test_the_counter_gates_run_once_per_pull_request() -> None:
 
     assert "--ignore=tests/perf/" in test_run
     assert 'uv run pytest tests/perf -m "not slow" -n 4' in _run_text(jobs["perf-gates"])
-    assert jobs["perf-gates"]["runs-on"] == "ubuntu-latest"
+    # RunsOn or the fallback, both Linux.
+    runs_on = jobs["perf-gates"]["runs-on"]
+    assert "runner=2cpu-linux-x64" in runs_on
+    assert "|| 'ubuntu-latest'" in runs_on
 
 
 def test_codspeed_measures_the_benchmarks() -> None:

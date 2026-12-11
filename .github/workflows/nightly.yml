@@ -293,7 +293,15 @@ jobs:
     name: Slow Tests (Stress/Scale)
     needs: freshness
     if: ${{ !cancelled() && needs.freshness.outputs.slow != 'false' }}
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && format('runs-on={0}/runner=16cpu-linux-x64', github.run_id)
+        || 'ubuntu-latest'
+      }}
     # The two 1000-file tests in test_versioning_stress.py share one add with a 1800s cap.
     # 50m holds a full 30m scale test and the rest of the suite.
     timeout-minutes: 50
@@ -304,6 +312,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Set up Python
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
@@ -376,7 +386,15 @@ jobs:
     if: ${{ !cancelled() && needs.freshness.outputs.gate != 'false' }}
     # Injects one known fault per quality gate into a copy of the tree and
     # fails when a gate stays green. See scripts/gate_selftest.py.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && format('runs-on={0}/runner=2cpu-linux-x64', github.run_id)
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -385,6 +403,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
 
       - name: Set up Python
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
