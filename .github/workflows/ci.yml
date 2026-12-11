@@ -84,7 +84,18 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }} / ${{ matrix.os }})
     needs: quality
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && (matrix.os == 'ubuntu-latest'
+            && format('runs-on={0}/runner=16cpu-linux-x64', github.run_id)
+            || matrix.os == 'windows-latest'
+            && format('runs-on={0}/family=c8i+m8i+c7i+m7i/cpu=16/image=windows25-full-x64', github.run_id))
+        || matrix.os
+      }}
     # Windows 3.13 takes up to 28 minutes.
     timeout-minutes: 30
     strategy:
@@ -110,6 +121,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          enable-cache: true
           version: ${{ env.UV_VERSION }}
 
       - name: Set up Python ${{ matrix.python-version }}
@@ -183,7 +195,15 @@ jobs:
     name: Perf Counter Gates
     needs: quality
     # Counters do not depend on machine load, so one Linux cell gates them at n and 2n.
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && format('runs-on={0}/runner=4cpu-linux-x64', github.run_id)
+        || 'ubuntu-latest'
+      }}
     timeout-minutes: 20
     env:
       AWS_EC2_METADATA_DISABLED: "true"
@@ -195,6 +215,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          enable-cache: true
           version: ${{ env.UV_VERSION }}
 
       - name: Set up Python
@@ -220,8 +241,16 @@ jobs:
     name: CodSpeed Benchmarks
     needs: quality
     # CodSpeed counts instructions, so a CPU regression shows on a shared runner.
-    # ubuntu-24.04: on a newer image the action builds valgrind, and PyArrow hits an illegal instruction.
-    runs-on: ubuntu-24.04
+    # Ubuntu 24.04 on both paths: on a newer image the action builds valgrind, and PyArrow hits an illegal instruction.
+    runs-on: >-
+      ${{
+        vars.RUNSON_ENABLED == 'true'
+        && (!github.event.pull_request
+            || github.event.pull_request.head.repo.full_name
+               == github.repository)
+        && format('runs-on={0}/runner=4cpu-linux-x64/image=ubuntu24-full-x64', github.run_id)
+        || 'ubuntu-24.04'
+      }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -234,6 +263,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          enable-cache: true
           version: ${{ env.UV_VERSION }}
 
       - name: Set up Python
