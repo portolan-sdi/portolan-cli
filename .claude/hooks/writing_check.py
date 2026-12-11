@@ -26,14 +26,13 @@ An issue body must also carry the headings of the issue form its labels
 select, with every required section filled in. GitHub applies a form only in
 the web UI, so `gh issue create` skips it unless this hook holds the body to
 it. The forms come from the repo's .github/ISSUE_TEMPLATE, or from the org
-.github repo when the repo has none. scripts/issue_governance.py runs the
-same check again after the issue exists.
+.github repo when the repo has none.
 
 A `gh issue create` or `gh pr create` whose body the hook cannot read is
 denied, with the fix in the message. So is an issue filed through `gh api`.
 Otherwise the checker denies only when it affirmatively found a blocking
 hit. An internal error exits zero and silent, because a bug here must never
-stop a person from filing an issue. Issue governance still checks the body.
+stop a person from filing an issue.
 
 Standard library only: it runs in every repo with no install step.
 """
@@ -133,7 +132,11 @@ PROTECT = (
     re.compile(r"\b[A-Z]\."),  # initial
 )
 
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(\[]*[A-Z0-9])")
+# A sentence may start with a capital, a digit, a lowercase word, or masked
+# inline code. PROTECT guards the abbreviations, so a lowercase start after a
+# period is a real sentence end.
+_START = "[A-Za-z0-9" + MASK + "]"
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(\[]*" + _START + ")")
 
 
 class Doc:
@@ -271,20 +274,13 @@ def sentences(doc: Doc) -> list[Sentence]:
     out: list[Sentence] = []
     block: list[int] = []
 
-    def flush(single: bool = False) -> None:
+    def flush() -> None:
         if not block:
             return
         start = doc.starts[block[0]]
         last = block[-1]
         end = doc.starts[last + 1] if last + 1 < len(doc.starts) else len(doc.masked)
         chunk = doc.masked[start:end]
-        if single:
-            # A list item is one unit. Its internal periods are usually
-            # abbreviations or a clipped clause, not sentence ends.
-            if chunk.strip(MASK + " \t\n"):
-                out.append(Sentence(start, chunk))
-            block.clear()
-            return
         guard = list(chunk)
         for pattern in PROTECT:
             for m in pattern.finditer(chunk):
@@ -308,8 +304,10 @@ def sentences(doc: Doc) -> list[Sentence]:
             continue
         flush()
         if kind == "list_item":
+            # Each list item is its own block. It splits into sentences the
+            # same way prose does, and never joins the next item.
             block.append(n)
-            flush(single=True)
+            flush()
     flush()
     return out
 
@@ -532,8 +530,68 @@ ING_OK = frozenset(
         "chunking",
         "tiling",
         "shading",
+        # Nouns whose spelling ends in -ing. No verb sits under them.
+        "sibling",
+        "siblings",
+        "sapling",
+        "seedling",
+        "inkling",
+        "duckling",
+        "darling",
+        "shilling",
+        "herring",
+        "pudding",
+        "viking",
+        "beijing",
+        "wellington",
     }
 )
+
+# A word that ends in -ing is a verb form for sure only in a few positions:
+# after a form of "be", after a preposition, after a verb that takes a
+# gerund, after a comma, or at the start of a sentence. Anywhere else it can
+# be a noun or an adjective ("a sibling catalog"), so the hit only advises.
+ING_CERTAIN_BEFORE = frozenset(
+    {
+        "am",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "about",
+        "after",
+        "before",
+        "by",
+        "for",
+        "from",
+        "in",
+        "of",
+        "on",
+        "through",
+        "upon",
+        "when",
+        "while",
+        "without",
+        "avoid",
+        "avoids",
+        "begin",
+        "begins",
+        "continue",
+        "continues",
+        "finish",
+        "finishes",
+        "keep",
+        "keeps",
+        "start",
+        "starts",
+        "stop",
+        "stops",
+    }
+)
+PREV_WORD_RE = re.compile(r"([A-Za-z]+)([^A-Za-z]*)\Z")
 PASSIVE_OK = frozenset(
     {
         "deprecated",
@@ -590,7 +648,6 @@ def _blank_fences(text: str) -> str:
     """Blank fenced lines, keeping length and line breaks.
 
     A marker inside a fence is quoted material, not a claim about this body.
-    The waiver checkbox in lint_body.py already works this way.
     """
     out: list[str] = []
     fence: str | None = None
@@ -723,7 +780,13 @@ def review(body: str, kind: str) -> tuple[list[Finding], list[str]]:
         word = m.group(1).lower()
         if word in ING_OK:
             continue
-        add("GERUND", m.start(), m.end(), f'"{m.group(1)}" -> use a simple verb')
+        add(
+            "GERUND",
+            m.start(),
+            m.end(),
+            f'"{m.group(1)}" -> use a simple verb',
+            blocking=_ing_is_verb(live, m.start()),
+        )
 
     # Closing tails, only near the end of a section.
     bounds = doc.section_bounds() or [("", 0, len(doc.kinds))]
@@ -746,6 +809,30 @@ def review(body: str, kind: str) -> tuple[list[Finding], list[str]]:
     found.extend(_structure(doc, kind, per_line))
     found.sort(key=lambda f: (f.line, f.col))
     return found, labels
+
+
+def _ing_is_verb(live: str, start: int) -> bool:
+    """Whether the -ing word at `start` is a verb form, not a noun.
+
+    The word before it decides. A sentence start, a comma, a form of "be",
+    a preposition, or a verb that takes a gerund marks a verb form. Any other
+    position is uncertain, so the caller only advises.
+    """
+    # Look back through the paragraph. A blank line ends it.
+    window = live[max(0, start - 300) : start]
+    before = window[window.rfind("\n\n") + 1 :] if "\n\n" in window else window
+    prev = PREV_WORD_RE.search(before)
+    if prev is None:
+        # Only markup before it: the word starts the paragraph or item.
+        # Masked code before it leaves the grammar unknown.
+        return not before.strip(" \t\n-*+>#0123456789.)")
+    gap = prev.group(2)
+    if any(mark in gap for mark in ".!?:,"):
+        return True
+    if "\n" in gap and gap.rsplit("\n", 1)[1].strip():
+        # A list marker or heading starts the line, so a new item starts too.
+        return True
+    return prev.group(1).lower() in ING_CERTAIN_BEFORE
 
 
 def _has_content(doc: Doc, first: int, last: int) -> bool:
@@ -821,8 +908,7 @@ def _structure(doc: Doc, kind: str, per_line: dict[int, set[str]]) -> list[Findi
 # GitHub applies an issue form only in the web UI. `gh issue create --body`
 # and the REST API skip it, and the body then has whatever headings its
 # author typed. This section reads the forms themselves and holds a body to
-# the headings the web form would write. The hook runs it before filing.
-# scripts/issue_governance.py imports it and runs it again after filing. A
+# the headings the web form would write. The hook runs it before filing. A
 # form change needs no change here.
 
 PRIORITIES = ("P0", "P1", "P2", "P3")
@@ -882,7 +968,7 @@ def _yaml_scalar(raw: str) -> object:
 def _yaml_load(text: str) -> object:
     """Load the YAML subset that issue forms use.
 
-    The hook and the governance script run with no install step, so PyYAML
+    The hook runs with no install step, so PyYAML
     is out of reach. The subset covers block mappings, block sequences, flow
     sequences of scalars, quoted and plain scalars, and folded or literal
     block scalars. Block scalar whitespace and dates can differ from PyYAML.
@@ -1309,9 +1395,12 @@ UNREADABLE = (
     "The writing hook cannot read this {noun} body. It reads only a literal "
     "--body or a --body-file path that exists when the command starts. Write "
     "the body to a file in one command. Then run gh {noun_cmd} create with "
-    "--body-file <path> in the next command. A heredoc, $(...), backticks, "
-    "and --body-file - all hide the body."
+    "--body-file /absolute/path in the next command. A heredoc, $(...), "
+    "backticks, a shell variable, and --body-file - all hide the body. A "
+    "relative path resolves against the hook's directory, not after a cd."
 )
+
+HELP_FLAGS = frozenset({"--help", "-h"})
 
 FORMS_UNREADABLE = (
     "The writing hook cannot read the issue forms for this repo. It reads "
@@ -1344,10 +1433,13 @@ def body_from_command(command: str) -> tuple[str, str] | None:
             return kind, nxt
         if token.startswith("--body="):
             return kind, token.split("=", 1)[1]
-        if token in ("--body-file", "-F") and nxt:
-            if nxt == "-":
+        path = flag_values([token, nxt or ""], "--body-file", "-F")
+        if path and path[0]:
+            if path[0] == "-":
                 return None
-            return kind, Path(nxt).read_text(encoding="utf-8")
+            # The hook resolves a relative path against its own working
+            # directory, not against a `cd` earlier in the command.
+            return kind, Path(path[0]).read_text(encoding="utf-8")
     return None
 
 
@@ -1359,6 +1451,8 @@ def run_hook() -> int:
     if api_creates_issue(command):
         return deny(API_ISSUE)
     created = create_args(command)
+    if created and HELP_FLAGS.intersection(created[1]):
+        return 0  # Help prints usage. It files nothing.
     if created and ("--web" in created[1] or "-w" in created[1]):
         return 0  # The browser applies the form itself.
     try:

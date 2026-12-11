@@ -35,10 +35,9 @@ body:
     validations:
       required: true
 
-  # issue_governance.py turns the answer into the matching P0 to P3 label,
-  # and writing_check.py requires the section. Keep the label "Priority"
-  # and the P0 to P3 prefixes. norms/repos.md holds the rubric. Change
-  # both in one pull request.
+  # writing_check.py requires this section. Keep the label "Priority" and
+  # the P0 to P3 prefixes. norms/repos.md holds the rubric. Change both in
+  # one pull request.
   - type: dropdown
     id: priority
     attributes:

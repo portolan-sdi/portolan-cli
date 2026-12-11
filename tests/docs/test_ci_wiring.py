@@ -213,7 +213,9 @@ def test_diff_cover_reads_the_two_linux_reports() -> None:
         {"pattern": COVERAGE_PATTERN, "path": "coverage"}
     ]
     assert [name for name in names if not fnmatch.fnmatchcase(name, COVERAGE_PATTERN)] == []
-    assert "reports=(coverage/*/coverage.xml)" in run
+    # One artifact lands in coverage/, several in coverage/<name>/.
+    assert "shopt -s globstar nullglob" in run
+    assert "reports=(coverage/**/coverage.xml)" in run
     assert '"${reports[@]}"' in run
 
 

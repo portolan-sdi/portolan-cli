@@ -464,7 +464,14 @@ jobs:
       - name: Check coverage of the changed lines
         run: |
           git fetch --no-tags origin "$BASE_REF"
-          reports=(coverage/*/coverage.xml)
+          # One artifact lands straight in coverage/, several land in
+          # coverage/<name>/, so match both layouts.
+          shopt -s globstar nullglob
+          reports=(coverage/**/coverage.xml)
+          if [ "${#reports[@]}" -eq 0 ]; then
+            echo "::error::no coverage reports downloaded"
+            exit 1
+          fi
           echo "diff-cover reads ${#reports[@]} reports"
           status=0
           uvx "diff-cover==${DIFF_COVER_VERSION}" "${reports[@]}" \
