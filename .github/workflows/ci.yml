@@ -241,14 +241,14 @@ jobs:
     name: CodSpeed Benchmarks
     needs: quality
     # CodSpeed counts instructions, so a CPU regression shows on a shared runner.
-    # ubuntu-24.04: on a newer image the action builds valgrind, and PyArrow hits an illegal instruction.
+    # Ubuntu 24.04 on both paths: on a newer image the action builds valgrind, and PyArrow hits an illegal instruction.
     runs-on: >-
       ${{
         vars.RUNSON_ENABLED == 'true'
         && (!github.event.pull_request
             || github.event.pull_request.head.repo.full_name
                == github.repository)
-        && format('runs-on={0}/runner=4cpu-linux-x64', github.run_id)
+        && format('runs-on={0}/runner=4cpu-linux-x64/image=ubuntu24-full-x64', github.run_id)
         || 'ubuntu-24.04'
       }}
     timeout-minutes: 30

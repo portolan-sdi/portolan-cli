@@ -420,6 +420,9 @@ def test_codspeed_measures_the_benchmarks() -> None:
         "run": "uv run pytest tests/benchmark -m benchmark --codspeed",
     }
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    # A newer image breaks the action, so both paths pin Ubuntu 24.04.
+    assert "/image=ubuntu24-full-x64'" in job["runs-on"]
+    assert "|| 'ubuntu-24.04'" in job["runs-on"]
     assert "continue-on-error" not in job
     assert not [s for s in job["steps"] if s.get("continue-on-error")]
 
