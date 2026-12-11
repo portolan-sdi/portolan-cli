@@ -16,3 +16,6 @@ CVE-2026-4539   2026-10-08  pygments ReDoS in AdlLexer (CVSS 3.3, local input on
 CVE-2026-3219   2026-08-15  pip 26.0.1 vuln, fixed in pip 26.1 (uv-managed, not user-facing); drop once the lock's pip updates
 CVE-2026-6357   2026-08-15  pip 26.0.1 vuln, fixed in pip 26.1 (uv-managed, not user-facing); drop once the lock's pip updates
 PYSEC-2024-277  2026-12-31  joblib NumpyArrayWrapper.read_array — vendor-disputed (joblib#1582, #977), no fix will ship; transitive via contextily[thumbnails], not imported directly
+PYSEC-2026-4403 2027-01-10  orjson: no fixed release (3.13.0 is latest); transitive via rashid-core; re-check when orjson ships a fix
+PYSEC-2026-4405 2027-01-10  orjson: no fixed release (3.13.0 is latest); transitive via rashid-core; re-check when orjson ships a fix
+PYSEC-2026-4406 2027-01-10  orjson: no fixed release (3.13.0 is latest); transitive via rashid-core; re-check when orjson ships a fix
