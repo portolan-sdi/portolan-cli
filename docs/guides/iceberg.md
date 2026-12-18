@@ -101,7 +101,7 @@ version 3. The table follows the same write rules as `gpio convert iceberg`:
   one geometry column two different CRS. `gpio convert geoparquet` writes the
   CRS inline in the file.
 - A `uint64` column becomes `decimal(20, 0)`, because Iceberg has no unsigned
-  integer type. Each value stays exact.
+  integer type. The decimal type holds every `uint64` value with no rounding.
 
 Each `add` replaces the rows of the table with the rows of every Parquet data
 asset the collection holds, so a second `add` of the same file keeps one row
