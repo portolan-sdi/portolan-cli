@@ -1,10 +1,11 @@
 """The Iceberg REST stack of the e2e tests, and the helpers that inspect it through DuckDB.
 
-The compose stack is the PR CI catalog. ``tests/iceberg/e2e/conftest.py`` holds the fixtures.
+The compose stack is the catalog of PR CI. The fixtures in ``tests/conftest.py`` call these helpers.
 """
 
 from __future__ import annotations
 
+import secrets
 import shutil
 import subprocess
 import time
@@ -12,6 +13,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -26,6 +28,10 @@ S3_HOST = "localhost:9000"
 S3_KEY = "rustfsadmin"
 S3_SECRET = "rustfsadmin"  # the fixture's published test credential
 WAREHOUSE_BUCKET = "warehouse"
+
+#: Set on the process by the stack fixture. The CLI harness keeps the
+#: ``PORTOLAN_ICEBERG_*`` variables when it is set, and strips them otherwise.
+STACK_SENTINEL = "PORTOLAN_TEST_ICEBERG_STACK"
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,32 @@ def docker_lane() -> IcebergLane:
         secret=S3_SECRET,
         bucket=WAREHOUSE_BUCKET,
     )
+
+
+def new_namespace() -> str:
+    """Return a namespace name no other test uses: ``t`` and ten hex digits."""
+    return "t" + secrets.token_hex(5)
+
+
+def stack_environment(lane: IcebergLane, namespace: str) -> dict[str, str]:
+    """Return the ``PORTOLAN_ICEBERG_*`` and S3 variables that point the backend at ``lane``.
+
+    The sentinel tells the CLI harness to keep them.
+    """
+    env = {
+        "PORTOLAN_ICEBERG_URI": lane.uri,
+        "PORTOLAN_ICEBERG_NAMESPACE": namespace,
+        "PORTOLAN_ICEBERG_AUTH": "none",
+        "PORTOLAN_S3_ENDPOINT": lane.s3_host,
+        "PORTOLAN_S3_USE_SSL": "true" if lane.s3_use_ssl else "false",
+        "AWS_ACCESS_KEY_ID": lane.key,
+        "AWS_SECRET_ACCESS_KEY": lane.secret,
+        "AWS_REGION": "us-east-1",
+        STACK_SENTINEL: "1",
+    }
+    if lane.warehouse:
+        env["PORTOLAN_ICEBERG_WAREHOUSE"] = lane.warehouse
+    return env
 
 
 def require_docker() -> None:
@@ -125,19 +157,27 @@ class RestAdmin:
         self.catalog.drop_namespace(namespace)
 
 
+def _connection(lane: IcebergLane, *, iceberg: bool) -> duckdb.DuckDBPyConnection:
+    connection = duckdb.connect()
+    connection.execute("LOAD httpfs")
+    if iceberg:
+        connection.execute("LOAD iceberg")
+        connection.execute("LOAD spatial")
+    connection.execute(
+        "CREATE SECRET lane (TYPE s3, KEY_ID ?, SECRET ?, ENDPOINT ?, URL_STYLE 'path', "
+        "USE_SSL ?, REGION 'us-east-1')",
+        [lane.key, lane.secret, lane.s3_host, lane.s3_use_ssl],
+    )
+    return connection
+
+
 def warehouse_objects(lane: IcebergLane, prefix: str) -> list[str]:
     """Return the object keys under ``prefix`` in the warehouse bucket of the lane.
 
     DuckDB ``httpfs`` lists them with the S3 settings of the backend.
     """
-    connection = duckdb.connect()
+    connection = _connection(lane, iceberg=False)
     try:
-        connection.execute("LOAD httpfs")
-        connection.execute(
-            "CREATE SECRET lane (TYPE s3, KEY_ID ?, SECRET ?, ENDPOINT ?, URL_STYLE 'path', "
-            "USE_SSL ?, REGION 'us-east-1')",
-            [lane.key, lane.secret, lane.s3_host, lane.s3_use_ssl],
-        )
         pattern = f"s3://{lane.bucket}/{prefix}**"
         rows = connection.execute("SELECT file FROM glob(?)", [pattern]).fetchall()
     finally:
@@ -146,21 +186,65 @@ def warehouse_objects(lane: IcebergLane, prefix: str) -> list[str]:
     return sorted(str(row[0]).removeprefix(head) for row in rows)
 
 
-def scan_row_count(lane: IcebergLane, metadata_location: str) -> int:
-    """Return the row count of a table read by ``iceberg_scan`` from its metadata file."""
-    connection = duckdb.connect()
+def scan_rows(
+    lane: IcebergLane, metadata_location: str, sql: str = "SELECT count(*) FROM t"
+) -> list[tuple[Any, ...]]:
+    """Run ``sql`` over the table read from its metadata file, as ``t``.
+
+    This is the reader path of a user: ``iceberg_scan`` of the metadata file, with no server.
+    """
+    connection = _connection(lane, iceberg=True)
     try:
-        connection.execute("LOAD httpfs")
-        connection.execute("LOAD iceberg")
-        connection.execute(
-            "CREATE SECRET lane (TYPE s3, KEY_ID ?, SECRET ?, ENDPOINT ?, URL_STYLE 'path', "
-            "USE_SSL ?, REGION 'us-east-1')",
-            [lane.key, lane.secret, lane.s3_host, lane.s3_use_ssl],
-        )
-        row = connection.execute(
-            "SELECT count(*) FROM iceberg_scan(?)", [metadata_location]
-        ).fetchone()
+        # A view definition takes no bound parameter; the location is a quoted literal.
+        location = metadata_location.replace("'", "''")
+        connection.execute(f"CREATE VIEW t AS SELECT * FROM iceberg_scan('{location}')")
+        return connection.execute(sql).fetchall()
     finally:
         connection.close()
-    assert row is not None
-    return int(row[0])
+
+
+def scan_row_count(lane: IcebergLane, metadata_location: str) -> int:
+    """Return the row count of an Iceberg table read from its metadata file."""
+    rows = scan_rows(lane, metadata_location)
+    return int(rows[0][0])
+
+
+@dataclass(frozen=True)
+class IcebergStack:
+    """One test's view of the stack: the lane, its namespace, and the admin client."""
+
+    lane: IcebergLane
+    namespace: str
+    admin: RestAdmin
+
+    def load_table(self, name: str) -> LoadTableResult:
+        """The ``loadTable`` answer for a collection's table."""
+        return self.admin.load_table(self.namespace, name)
+
+    def metadata(self, name: str) -> dict[str, Any]:
+        """The metadata document of a collection's table."""
+        return self.load_table(name).metadata
+
+    def fields(self, name: str) -> dict[str, str]:
+        """The field types of the current schema of a collection's table, by name."""
+        metadata = self.metadata(name)
+        current = metadata["current-schema-id"]
+        schema = next(s for s in metadata["schemas"] if s["schema-id"] == current)
+        return {str(f["name"]): str(f["type"]) for f in schema["fields"]}
+
+    def location(self, name: str) -> str:
+        """The key of a collection's table folder in the bucket. The catalog chooses it."""
+        bucket = f"s3://{self.lane.bucket}/"
+        return str(self.metadata(name)["location"]).removeprefix(bucket).rstrip("/")
+
+    def objects(self, name: str, prefix: str = "") -> list[str]:
+        """The warehouse objects of a collection's table, under ``prefix``."""
+        return warehouse_objects(self.lane, f"{self.location(name)}/{prefix}")
+
+    def row_count(self, name: str) -> int:
+        """The row count of the table as a serverless reader sees it."""
+        return scan_row_count(self.lane, self.load_table(name).metadata_location)
+
+    def rows(self, name: str, sql: str) -> list[tuple[Any, ...]]:
+        """Run ``sql`` over the table read as ``t`` from its metadata file."""
+        return scan_rows(self.lane, self.load_table(name).metadata_location, sql)

@@ -1,11 +1,10 @@
 """Command parity for the Iceberg commands `version rollback` and `version prune`.
-The default SQLite catalog needs no Docker; the tests need the `iceberg` extra.
+The writes go to the REST catalog of the compose stack, so the tests are e2e.
 """
 
 from __future__ import annotations
 
 import shutil
-import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,16 +17,10 @@ if TYPE_CHECKING:
 
     from portolan_cli.backends.iceberg.commands import PruneResult, RollbackResult
     from tests.catalog_invariants import RunCli
+    from tests.iceberg_stack import IcebergStack
     from tests.parity.harness import Parity
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(
-        sys.platform == "win32",
-        reason="PyIceberg SQL catalog warehouse paths break on Windows"
-        " (https://github.com/apache/iceberg-python/issues/1005)",
-    ),
-]
+pytestmark = pytest.mark.e2e
 
 
 @pytest.fixture
@@ -35,18 +28,13 @@ def iceberg_catalog(
     build_conformant_catalog: Callable[..., Path],
     run_cli: RunCli,
     valid_points_geojson: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    iceberg_stack: IcebergStack,
 ) -> Callable[[Path], None]:
     """Build an Iceberg-backed catalog with one collection, `points`, at version 1.0.0."""
-    pytest.importorskip("pyiceberg")
-    # Hide the developer's ~/.pyiceberg.yaml, as tests/iceberg/conftest.py does.
-    home = tmp_path / "pyiceberg-home"
-    home.mkdir()
-    (home / ".pyiceberg.yaml").write_text("portolan-test-isolation: true\n", encoding="utf-8")
-    monkeypatch.setenv("PYICEBERG_HOME", str(home))
 
     def build(root: Path) -> None:
+        # Each catalog of a test reuses the table name, so a build starts from an empty namespace.
+        iceberg_stack.admin.drop_namespace(iceberg_stack.namespace)
         build_conformant_catalog(root)
         run_cli("config", "set", "backend", "iceberg", cwd=root)
         (root / "points").mkdir()

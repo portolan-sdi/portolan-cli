@@ -27,15 +27,20 @@ class BackendRequiredError(Exception):
 
 
 class BackendUnavailableError(Exception):
-    """Raised when the Iceberg backend cannot start, for example without the extra.
+    """Raised when the Iceberg backend cannot start, for example without PORTOLAN_ICEBERG_URI.
 
     The message is the message of the ``ValueError`` that ``get_backend`` raised.
     """
 
 
-def require_iceberg_backend(catalog_path: Path, command_name: str) -> VersioningBackend:
-    """Load the iceberg backend or raise BackendRequiredError."""
-    backend_name = api.get_setting("backend", catalog_path=catalog_path)
+def require_iceberg_backend(
+    catalog_path: Path, command_name: str, collection: str | None = None
+) -> VersioningBackend:
+    """Load the iceberg backend of ``collection`` or raise BackendRequiredError.
+
+    The backend is a per-collection setting, as ``add``, ``push``, and ``pull`` read it.
+    """
+    backend_name = api.get_setting("backend", catalog_path=catalog_path, collection=collection)
     if backend_name != "iceberg":
         raise BackendRequiredError(command_name, "iceberg", backend_name)
     try:
@@ -65,7 +70,7 @@ def rollback_collection(
     collection: str, target_version: str, *, catalog_root: Path
 ) -> RollbackResult:
     """Set the current snapshot of ``collection`` back to ``target_version``."""
-    backend = require_iceberg_backend(catalog_root, "rollback")
+    backend = require_iceberg_backend(catalog_root, "rollback", collection)
     return RollbackResult(collection, backend.rollback(collection, target_version))
 
 
@@ -94,6 +99,6 @@ def prune_collection(
     collection: str, *, keep: int = 5, dry_run: bool = False, catalog_root: Path
 ) -> PruneResult:
     """Remove the old versions of ``collection``, keeping the ``keep`` most recent."""
-    backend = require_iceberg_backend(catalog_root, "prune")
+    backend = require_iceberg_backend(catalog_root, "prune", collection)
     pruned = backend.prune(collection, keep=keep, dry_run=dry_run)
     return PruneResult(collection, pruned, keep, dry_run)

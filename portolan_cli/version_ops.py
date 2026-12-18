@@ -177,6 +177,19 @@ def publish_version(
     return published
 
 
+def check_backend_starts(state: RunState) -> None:
+    """Build the catalog's backend once, before a run writes anything, so a bad one fails early.
+
+    A collection-level ``backend`` override is checked when that collection is finalized.
+    """
+    name = state.setting("backend") or "file"
+    if name == "file":
+        return
+    from portolan_cli.backends import get_backend
+
+    get_backend(name, catalog_root=state.catalog_root)
+
+
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$")
 
 

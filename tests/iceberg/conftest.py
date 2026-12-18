@@ -1,58 +1,31 @@
-"""Shared test fixtures for iceberg backend tests."""
+"""Shared fixtures for the Iceberg backend tests, on the fake lake of ``tests.iceberg.fake_lake``.
+
+The e2e tests add the compose stack. ``tests/conftest.py`` strips ``PORTOLAN_ICEBERG_*`` exports.
+"""
 
 from __future__ import annotations
 
-import os
-import sys
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from pyiceberg.catalog import load_catalog
 
-# PyIceberg's SQL catalog breaks file:// warehouse URIs on Windows, fix never merged: https://github.com/apache/iceberg-python/issues/1005
-# PyIceberg doesn't run CI on Windows: https://github.com/apache/iceberg-python/issues/2477
+from tests.iceberg.fake_lake import Lake
 
-
-@pytest.fixture(autouse=True)
-def _isolate_pyiceberg_config(tmp_path, monkeypatch):
-    """Hide the developer's ~/.pyiceberg.yaml from every test in this suite."""
-    home = tmp_path / "pyiceberg-home"
-    home.mkdir()
-    (home / ".pyiceberg.yaml").write_text("portolan-test-isolation: true\n", encoding="utf-8")
-    monkeypatch.setenv("PYICEBERG_HOME", str(home))
-    for name in [n for n in os.environ if n.startswith("PYICEBERG_CATALOG__")]:
-        monkeypatch.delenv(name)
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
-def iceberg_catalog(tmp_path):
-    """Create a temporary Iceberg catalog backed by SQLite."""
-    if sys.platform == "win32":
-        pytest.skip(
-            "PyIceberg SQL catalog warehouse paths broken on Windows"
-            " (https://github.com/apache/iceberg-python/issues/1005)"
-        )
-    warehouse_uri = (tmp_path / "warehouse").as_uri()
-    return load_catalog(
-        "test",
-        type="sql",
-        uri=f"sqlite:///{tmp_path}/catalog.db",
-        warehouse=warehouse_uri,
-    )
+def lake(tmp_path: Path) -> Lake:
+    """A backend on the fake catalog and the fake connection, rooted in ``tmp_path``."""
+    return Lake(tmp_path)
 
 
 @pytest.fixture
-def iceberg_backend(iceberg_catalog):
-    """Create an IcebergBackend using a temporary SQLite catalog."""
-    from portolan_cli.backends.iceberg.backend import IcebergBackend
-
-    return IcebergBackend(catalog=iceberg_catalog)
-
-
-@pytest.fixture
-def parquet_file(tmp_path):
-    """Create a simple Parquet file with 3 rows for testing."""
+def parquet_file(tmp_path: Path) -> Path:
+    """A Parquet file with three rows and no geometry."""
     table = pa.table(
         {
             "id": pa.array([1, 2, 3], type=pa.int64()),
@@ -63,29 +36,3 @@ def parquet_file(tmp_path):
     path = tmp_path / "test_data.parquet"
     pq.write_table(table, path)
     return path
-
-
-@pytest.fixture
-def parquet_file_v2(tmp_path):
-    """Create a second Parquet file with 5 rows (different data) for testing updates."""
-    table = pa.table(
-        {
-            "id": pa.array([10, 20, 30, 40, 50], type=pa.int64()),
-            "name": pa.array(["one", "two", "three", "four", "five"], type=pa.string()),
-            "value": pa.array([1.1, 2.2, 3.3, 4.4, 5.5], type=pa.float64()),
-        }
-    )
-    path = tmp_path / "test_data_v2.parquet"
-    pq.write_table(table, path)
-    return path
-
-
-def publish_boundaries(backend, parquet_file) -> None:
-    """Publish the one-column test schema to the boundaries collection."""
-    backend.publish(
-        collection="boundaries",
-        assets={"item1/data.parquet": str(parquet_file)},
-        schema={"columns": ["id"], "types": {"id": "int64"}, "hash": "x"},
-        breaking=False,
-        message="test",
-    )

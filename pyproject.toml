@@ -78,11 +78,9 @@ portolan = "portolan_cli:cli"
 "Source" = "https://github.com/portolan-sdi/portolan-cli"
 
 [project.optional-dependencies]
-iceberg = [
-    "pyiceberg[sql-sqlite]>=0.8.0",
-    "shapely>=2.0.0",
-    "pygeohash>=1.2.0",
-]
+# The Iceberg backend needs only DuckDB and httpx, both core dependencies. The empty extra keeps
+# `pip install "portolan-cli[iceberg]"` working.
+iceberg = []
 aws = [
     # obstore.auth.boto3 wraps a botocore session for AWS profiles. It is optional,
     # because a static key pair and the environment variables need none of it.
@@ -459,7 +457,6 @@ disallow_any_generics = false
 module = [
     "rasterio.*",
     "gitingest.*",
-    "pygeohash.*",
     "contextily.*",
     "geoparquet_io.*",
     "geoarrow.*",
@@ -496,7 +493,6 @@ paths = ["portolan_cli", "packages/portolan-core/src", "tests", "vulture_whiteli
 exclude = [
     "portolan_cli/backends/protocol.py", # Protocol method params are intentionally unused
     "portolan_cli/backends/json_file.py", # Stub methods raise NotImplementedError
-    "portolan_cli/backends/iceberg/backend.py", # Protocol methods + lifecycle hooks
 ]
 sort_by_size = true
 verbose = false
@@ -774,14 +770,10 @@ DEP002 = [
     "aiohttp", # CVE-2026-111063 and others
     "certifi", # PYSEC-2026-4320
     "cryptography", # CVE-2026-39892
-    "duckdb", # 1.5.5 segfaults in ST_Read_Meta: https://github.com/duckdb/duckdb-spatial/issues/860
     "lxml", # CVE-2026-41066
     "pillow", # CVE-2026-40192, CVE-2026-112390 and others
     "pygments", # CVE-2026-4539
     "requests", # CVE-2026-25645
-    "pyiceberg",
-    "shapely",
-    "pygeohash",
     "boto3",
 ]
 

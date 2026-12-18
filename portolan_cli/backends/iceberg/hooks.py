@@ -1,4 +1,7 @@
-"""Hook implementations of the built-in Iceberg plugin."""
+"""Hook implementations of the built-in Iceberg plugin.
+
+The module imports neither DuckDB nor httpx, so ``--help`` and a ``file`` catalog load neither.
+"""
 
 from __future__ import annotations
 
@@ -12,14 +15,12 @@ if TYPE_CHECKING:
 
 
 def iceberg_backend(catalog_root: Path | None = None) -> Any:
-    """Create an ``IcebergBackend``."""
-    try:
-        from portolan_cli.backends.iceberg.backend import IcebergBackend
-    except ImportError as e:
-        raise ValueError(
-            "The 'iceberg' backend requires the iceberg extra. "
-            "Install it with: pip install portolan-cli[iceberg]"
-        ) from e
+    """Create an ``IcebergBackend`` from the ``PORTOLAN_ICEBERG_*`` environment.
+
+    A missing variable raises ``IcebergSettingsError``, a ``ValueError`` that names it.
+    """
+    from portolan_cli.backends.iceberg.backend import IcebergBackend
+
     return IcebergBackend(catalog_root=catalog_root)
 
 
