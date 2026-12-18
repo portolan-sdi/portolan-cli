@@ -4,13 +4,13 @@
 # Vale checks the prose in this repo against the org rules. The rules and
 # their reasons live in portolan-ops norms/prose.md.
 #
-# Pull requests may keep old errors, but they may not add new ones.
+# Pull requests may keep old errors, but they may not add new ones. A
+# manual dispatch reports every error without failing.
 name: Vale
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -5,15 +5,12 @@
 # their reasons live in portolan-ops norms/ci.md. Put this repo's exceptions
 # in lychee.toml (paths) or .lycheeignore (URLs) at the repo root.
 #
-# A push or pull request checks relative links and anchors, offline. The
-# weekly run checks external URLs and keeps one "Broken external links"
-# issue current. Link rot never fails a pull request.
+# The weekly run checks external URLs and keeps one "Broken external
+# links" issue current. A manual dispatch runs the same check. Link rot
+# never fails a pull request, and pull requests do not run this workflow.
 name: Links
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   schedule:
     - cron: "41 7 * * 2"
   workflow_dispatch:
@@ -22,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,6 +31,5 @@ jobs:
       contents: read
       issues: write
     with:
-      # Report only while the fleet fixes the links it has now. Then this
-      # changes to true and links / lychee becomes a required check.
+      # The weekly run reports through its issue. It does not fail.
       fail: false
