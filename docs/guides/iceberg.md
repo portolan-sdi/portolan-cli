@@ -1,9 +1,9 @@
 # Iceberg
 
 Portolan publishes cloud-native files under STAC. The Iceberg storage layer adds an
-Apache Iceberg table per collection, in an Iceberg REST catalog you already
-run, for teams that want ACID commits, concurrent writers, and version
-history as table snapshots.
+Apache Iceberg table per collection, in an Iceberg REST catalog that you
+already run. It is for teams that want ACID commits and concurrent writers.
+The table keeps the version history as snapshots.
 
 DuckDB writes the tables. Portolan talks to the catalog over its REST API for
 the parts DuckDB has no statement for: the version record, rollback, and
@@ -24,8 +24,8 @@ server, and every other part of Portolan assumes it.
 
 ## Point the CLI at the catalog
 
-The CLI reads the catalog settings from environment variables, so a secret never
-lands in a file the catalog publishes.
+The CLI reads the catalog settings from environment variables. The files that
+the catalog publishes do not contain a secret.
 
 | Variable | Meaning | Default |
 |----------|---------|---------|
@@ -35,7 +35,7 @@ lands in a file the catalog publishes.
 | `PORTOLAN_ICEBERG_AUTH` | `oauth2`, `bearer`, or `none`. | inferred from the credential |
 | `PORTOLAN_ICEBERG_CLIENT_ID`, `PORTOLAN_ICEBERG_CLIENT_SECRET` | The OAuth2 client credentials. | |
 | `PORTOLAN_ICEBERG_OAUTH2_SERVER_URI` | The token endpoint. | `<uri>/v1/oauth/tokens` |
-| `PORTOLAN_ICEBERG_TOKEN` | A bearer token an identity provider minted. | |
+| `PORTOLAN_ICEBERG_TOKEN` | A bearer token from an identity provider. | |
 | `PORTOLAN_ICEBERG_STORAGE` | `s3`, `vended` (the catalog hands out the storage credential), or `gcs`. | `s3` |
 
 The S3 settings are the ones `portolan push` uses: `PORTOLAN_S3_ENDPOINT`,
@@ -120,7 +120,7 @@ window, so the tag is what keeps a version alive.
 
 Any Iceberg client reads the table. `collection.json` names the current
 metadata file in `iceberg:metadata_location`, and a serverless reader opens it
-with DuckDB. The metadata file lists its data files as `s3://` paths, so the
+with DuckDB. The metadata file lists its data files as `s3://` paths. The
 reader tells DuckDB which endpoint serves that bucket. A public catalog needs
 no key, and an unsigned request is enough:
 
@@ -158,8 +158,8 @@ portolan version rollback buildings 1.2.0
 portolan version prune buildings --keep 3
 ```
 
-Rollback moves the table's `main` branch to the tagged snapshot. No row is
-copied. The next `add` continues from the newest version number.
+Rollback points the table's `main` branch at the tagged snapshot. The data
+files stay in place. The next `add` continues from the newest version number.
 
 Prune removes the records, the tags, and the snapshots of the older versions,
 keeps the `--keep` newest and the current one. Then it deletes each data file
@@ -182,9 +182,9 @@ that the remaining snapshots do not use.
 
 They follow the
 [STAC Iceberg extension](https://github.com/portolan-sdi/stac-iceberg-extension).
-When the object store serves the metadata file over HTTPS, the collection also
-carries an `iceberg` asset with that URL, so a reader with no catalog
-credential opens the table from the file.
+When the object store serves the metadata file over HTTPS, `add` also writes an
+`iceberg` asset with that URL. A reader with no catalog credential opens the
+table from that file.
 
 ## Limits
 
@@ -198,8 +198,9 @@ Push is not supported with the 'iceberg' backend. The iceberg backend manages ve
 A browser and a plain HTTP client read the GeoParquet file beside the
 collection. Neither reads the warehouse.
 
-DuckDB writes merge-on-read: a replaced data file stays in the warehouse,
-hidden by a deletion vector, and the current snapshot still lists it. Prune
+DuckDB writes merge-on-read. A deletion vector hides the rows of a replaced
+data file. That file stays in the warehouse, and the current snapshot still
+lists it. Prune
 removes versions from the catalog. It deletes a data file only when no
 remaining snapshot uses it. Prune frees no space until the maintenance
 of the catalog compacts the table.
