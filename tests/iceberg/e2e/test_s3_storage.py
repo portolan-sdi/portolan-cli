@@ -36,7 +36,7 @@ def test_the_data_files_and_the_metadata_files_are_in_the_bucket(
     )
     assert any(key.endswith(".metadata.json") for key in keys), keys
     assert iceberg_stack.load_table("s3-check").metadata_location.startswith(
-        f"s3://{iceberg_stack.lane.bucket}/{location}/metadata/"
+        f"{iceberg_stack.lane.bucket_url}{location}/metadata/"
     )
 
 

@@ -1,9 +1,9 @@
-"""Library functions of ``portolan version rollback`` and ``portolan version prune``."""
+"""Library functions of ``portolan version rollback``, ``prune`` and ``refresh``."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from portolan_cli import api
 
@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from portolan_cli.api import Version, VersioningBackend
+    from portolan_cli.backends.iceberg.backend import IcebergBackend
 
 
 class BackendRequiredError(Exception):
@@ -102,3 +103,38 @@ def prune_collection(
     backend = require_iceberg_backend(catalog_root, "prune", collection)
     pruned = backend.prune(collection, keep=keep, dry_run=dry_run)
     return PruneResult(collection, pruned, keep, dry_run)
+
+
+@dataclass(frozen=True)
+class RefreshCollectionResult:
+    """The result of ``portolan version refresh``."""
+
+    collection: str
+    previous_location: str | None
+    metadata_location: str | None
+    remote: str | None
+
+    @property
+    def changed(self) -> bool:
+        """Whether the refresh wrote a different metadata location."""
+        return self.previous_location != self.metadata_location
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope data of ``portolan version refresh``."""
+        return {
+            "collection": self.collection,
+            "previous_location": self.previous_location,
+            "metadata_location": self.metadata_location,
+            "changed": self.changed,
+            "remote": self.remote,
+        }
+
+
+def refresh_collection(collection: str, *, catalog_root: Path) -> RefreshCollectionResult:
+    """Write the current Iceberg fields into ``collection.json``, and upload it to the remote."""
+    backend = cast("IcebergBackend", require_iceberg_backend(catalog_root, "refresh", collection))
+    remote = api.get_setting("remote", catalog_path=catalog_root, collection=collection)
+    result = backend.refresh(collection, remote=remote)
+    return RefreshCollectionResult(
+        collection, result.previous_location, result.metadata_location, remote
+    )

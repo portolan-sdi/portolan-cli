@@ -89,9 +89,19 @@ portolan add buildings/boston-open-space.parquet
 ```
 
 The rows go into the table `portolake.buildings`, created at Iceberg format
-version 3. The geometry column keeps the CRS of the GeoParquet file, as
-`geometry(EPSG:25830)` for a projected file. A CRS84 file gets the default
-`geometry`.
+version 3. The table follows the same write rules as `gpio convert iceberg`:
+
+- The data files are Parquet with ZSTD compression at level 9.
+- The geometry column keeps the CRS of the GeoParquet file, as
+  `geometry(EPSG:25830)` for a projected file. A CRS84 file gets the default
+  `geometry`.
+- `add` also reads a CRS in the `srid:<code>` and `projjson:<key>` forms of the
+  Parquet geometry type.
+- `add` refuses a CRS with no authority code. It also refuses files that give
+  one geometry column two different CRS. `gpio convert geoparquet` writes the
+  CRS inline in the file.
+- A `uint64` column becomes `decimal(20, 0)`, because Iceberg has no unsigned
+  integer type. The decimal type holds every `uint64` value with no rounding.
 
 Each `add` replaces the rows of the table with the rows of every Parquet data
 asset the collection holds, so a second `add` of the same file keeps one row
@@ -151,7 +161,7 @@ SELECT count(*) FROM lake.portolake.buildings;
 ## Version commands
 
 `portolan version current` and `portolan version list` work with every storage
-layer. These two need Iceberg snapshots, so they work only here:
+layer. The commands below need the Iceberg table, so they work only here:
 
 ```bash
 portolan version rollback buildings 1.2.0
@@ -164,6 +174,15 @@ files stay in place. The next `add` continues from the newest version number.
 Prune removes the records, the tags, and the snapshots of the older versions,
 keeps the `--keep` newest and the current one. Then it deletes each data file
 that the remaining snapshots do not use.
+
+The maintenance of a hosted catalog writes a new metadata file. Refresh
+writes the current `iceberg:metadata_location` and the other Iceberg fields
+into `collection.json`. With a remote configured, it also uploads
+`collection.json`:
+
+```bash
+portolan version refresh buildings
+```
 
 ## Iceberg fields on the collection
 

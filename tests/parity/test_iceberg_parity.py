@@ -1,9 +1,10 @@
-"""Command parity for the Iceberg commands `version rollback` and `version prune`.
+"""Command parity for the Iceberg commands `version rollback`, `version prune` and `version refresh`.
 The writes go to the REST catalog of the compose stack, so the tests are e2e.
 """
 
 from __future__ import annotations
 
+import json
 import shutil
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from portolan_cli.backends.iceberg.commands import PruneResult, RollbackResult
+    from portolan_cli.backends.iceberg.commands import (
+        PruneResult,
+        RefreshCollectionResult,
+        RollbackResult,
+    )
     from tests.catalog_invariants import RunCli
     from tests.iceberg_stack import IcebergStack
     from tests.parity.harness import Parity
@@ -160,3 +165,46 @@ def test_version_prune_dry_run(
     before = tree(command_root)
     run_cli("version", "prune", "points", "--keep", "1", "--dry-run", cwd=command_root)
     assert tree(command_root) == before
+
+
+@pytest.fixture
+def maintained(
+    iceberg_catalog: Callable[[Path], None], iceberg_stack: IcebergStack
+) -> Callable[[Path], None]:
+    """Build the Iceberg catalog, then commit a table property, as catalog maintenance does."""
+
+    def build(root: Path) -> None:
+        iceberg_catalog(root)
+        loaded = iceberg_stack.load_table("points")
+        iceberg_stack.admin.catalog.commit_table(
+            iceberg_stack.namespace,
+            "points",
+            requirements=[{"type": "assert-table-uuid", "uuid": loaded.metadata["table-uuid"]}],
+            updates=[{"action": "set-properties", "updates": {"test.maintenance": "1"}}],
+        )
+
+    return build
+
+
+def test_version_refresh(
+    parity: Parity, maintained: Callable[[Path], None], iceberg_stack: IcebergStack
+) -> None:
+    """`version refresh` writes the new metadata location of the table into collection.json."""
+    from portolan_cli.backends.iceberg.commands import refresh_collection
+
+    def refresh(root: Path) -> RefreshCollectionResult:
+        result = refresh_collection("points", catalog_root=root)
+        current = iceberg_stack.load_table("points").metadata_location
+        collection = json.loads((root / "points" / "collection.json").read_text(encoding="utf-8"))
+        assert result.changed
+        assert str(result.metadata_location).rsplit("/", 1)[-1] == current.rsplit("/", 1)[-1]
+        assert collection["iceberg:metadata_location"] == result.metadata_location
+        return result
+
+    parity(
+        "version refresh",
+        ["points"],
+        catalog=maintained,
+        call=refresh,
+        ignore=["previous_location", "metadata_location"],
+    )
