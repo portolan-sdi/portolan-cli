@@ -617,7 +617,8 @@ jobs:
   site-links:
     needs: docs
     if: github.event_name == 'pull_request'
-    uses: portolan-sdi/portolan-ops/.github/workflows/reusable-links.yml@v1
+    # actionlint v1.7.12 rejects the $/ form that zizmor suggests.
+    uses: ./.github/workflows/reusable-links.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       # The reusable job declares issues: write for its weekly mode, so the caller must grant it.
