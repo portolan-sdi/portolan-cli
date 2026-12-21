@@ -45,6 +45,10 @@ class LoadTableResult:
     config: dict[str, str]
 
 
+# These errors happen before the server receives the request, so a retry cannot apply it twice.
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
 class _TransientStatusError(Exception):
     """A response with a transient status, raised so the retry helper sees it."""
 
@@ -135,9 +139,16 @@ class RestCatalog:
                 raise _TransientStatusError(response)
             return response
 
-        result = retry_with_backoff(
-            attempt, self._retry, retry_on=(_TransientStatusError, httpx.TransportError)
+        retry_on = (
+            (_TransientStatusError, httpx.TransportError) if retry_transient else _NOT_SENT_ERRORS
         )
+        try:
+            result = retry_with_backoff(attempt, self._retry, retry_on=retry_on)
+        except httpx.TransportError as exc:
+            raise RestCatalogError(
+                f"{method} {path} failed after the request was sent, so it may have been "
+                f"applied: {exc}"
+            ) from exc
         if result.success:
             return result.value  # type: ignore[return-value]
         if isinstance(result.error, _TransientStatusError):

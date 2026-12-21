@@ -520,6 +520,10 @@ def resolve_s3_settings(*, profile: str | None = None, bucket: str | None = None
         The resolved settings. A value is None when nothing supplies it.
     """
     endpoint, use_ssl = _resolve_s3_endpoint_settings(None, None, profile)
+    # The resolver leaves AWS_ENDPOINT_URL to obstore, but DuckDB does not read it.
+    endpoint = endpoint or os.environ.get("AWS_ENDPOINT_URL") or None
+    if endpoint and "://" in endpoint and os.environ.get("PORTOLAN_S3_USE_SSL") is None:
+        use_ssl = endpoint.startswith("https://")
     access_key, secret_key, session_token, profile_region = _resolve_s3_credentials(profile)
     if profile_region is None:
         profile_region = _read_profile_setting(_effective_profile(profile), "region")

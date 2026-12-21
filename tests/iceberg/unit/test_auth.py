@@ -169,6 +169,52 @@ def test_a_response_without_a_token_is_an_error() -> None:
         provider.headers()
 
 
+def _answering(response: httpx.Response) -> OAuth2ClientCredentials:
+    return OAuth2ClientCredentials(
+        TOKEN_URL,
+        client_id="id-1",
+        client_secret="secret-1",
+        http=httpx.Client(transport=httpx.MockTransport(lambda request: response)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("response", "match"),
+    [
+        (httpx.Response(200, text="<html>Sign in</html>"), "not JSON"),
+        (httpx.Response(200, json={"access_token": "t", "expires_in": "soon"}), "expires_in"),
+        (httpx.Response(200, json={"access_token": "t", "expires_in": 0}), "expires_in"),
+        (httpx.Response(200, json={"access_token": "t", "expires_in": True}), "expires_in"),
+    ],
+)
+def test_a_malformed_token_response_is_a_token_error(response: httpx.Response, match: str) -> None:
+    """A proxy login page or a bad expiry names the endpoint, and raises no raw error."""
+    with pytest.raises(TokenError, match=match) as info:
+        _answering(response).headers()
+
+    assert TOKEN_URL in str(info.value)
+
+
+def test_a_null_expiry_counts_as_no_expiry() -> None:
+    provider = _answering(httpx.Response(200, json={"access_token": "t", "expires_in": None}))
+
+    assert provider.headers() == {"Authorization": "Bearer t"}
+
+
+def test_a_token_shorter_than_the_margin_is_reused_for_half_its_life() -> None:
+    server = _TokenServer(expires_in=30)
+    clock = _FakeClock()
+    provider = _provider(server, clock)
+
+    for _ in range(5):
+        provider.headers()
+        clock.now += 2
+    clock.now += 6
+    provider.headers()
+
+    assert len(server.requests) == 2
+
+
 def test_oauth2_writes_the_duckdb_secret_options() -> None:
     provider = _provider(_TokenServer(), _FakeClock())
 
