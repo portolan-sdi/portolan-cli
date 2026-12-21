@@ -441,7 +441,7 @@ jobs:
       # Passed through env, not spliced into the script (zizmor).
       BASE_REF: ${{ github.base_ref }}
       # renovate: datasource=pypi depName=diff-cover
-      DIFF_COVER_VERSION: "10.6.0"
+      DIFF_COVER_VERSION: "12.0.0"
       FLOOR: "90"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -641,7 +641,8 @@ jobs:
   site-links:
     needs: docs
     if: github.event_name == 'pull_request'
-    uses: portolan-sdi/portolan-ops/.github/workflows/reusable-links.yml@v1
+    # actionlint v1.7.12 rejects the $/ form that zizmor suggests.
+    uses: ./.github/workflows/reusable-links.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       # The reusable job declares issues: write for its weekly mode, so the caller must grant it.

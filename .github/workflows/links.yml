@@ -24,9 +24,10 @@ concurrency:
 
 jobs:
   links:
-    # v1 is a moving major tag. A change to a rule reaches this repo when
-    # the tag moves, not when ops merges.
-    uses: portolan-sdi/portolan-ops/.github/workflows/reusable-links.yml@v1
+    # Sync delivers this workflow file from portolan-ops. A change to it
+    # arrives here as a sync PR.
+    # actionlint v1.7.12 rejects the $/ form that zizmor suggests.
+    uses: ./.github/workflows/reusable-links.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       issues: write

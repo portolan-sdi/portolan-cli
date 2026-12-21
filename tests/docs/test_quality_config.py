@@ -273,7 +273,9 @@ def test_prek_check_comments_hook_covers_the_code_and_config() -> None:
     assert 'entry = "uv run python scripts/check_comments.py",' in hook
     assert 'language = "system",' in hook
     assert "pass_filenames = true," in hook
-    globs = set(re.findall(r'"([^"]+)"', hook.split("glob = ", 1)[1]))
+    files, exclude = re.findall(r"glob = \[([^\]]*)\]", hook)
+    assert re.findall(r'"([^"]+)"', exclude) == [".github/workflows/reusable-*.yml"]
+    globs = set(re.findall(r'"([^"]+)"', files))
     assert globs == {
         "portolan_cli/**/*.py",
         "packages/**/*.py",
