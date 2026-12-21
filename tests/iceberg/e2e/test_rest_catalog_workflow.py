@@ -116,3 +116,38 @@ def test_the_merged_asset_set_is_what_the_table_holds(
     backend.publish("merge", {}, SCHEMA, False, "b", removed={"a.parquet"})
     assert iceberg_stack.row_count("merge") == 3
     assert iceberg_stack.rows("merge", "SELECT min(id) FROM t") == [(100,)]
+
+
+def test_a_version_with_no_rows_does_not_block_the_next_publish(
+    iceberg_stack: IcebergStack, tmp_path: Path
+) -> None:
+    """DuckDB makes no snapshot for a TRUNCATE of an empty table or an INSERT of no rows."""
+    backend = publish_rows(tmp_path, "emptied", 2)
+    backend = publish_rows(tmp_path, "emptied", 0, message="no rows")
+    assert iceberg_stack.row_count("emptied") == 0
+
+    backend = publish_rows(tmp_path, "emptied", 0, message="still no rows")
+    backend = publish_rows(tmp_path, "emptied", 3, message="rows again")
+
+    assert [v.version for v in backend.list_versions("emptied")] == [
+        "1.0.0",
+        "1.1.0",
+        "1.2.0",
+        "1.3.0",
+    ]
+    assert iceberg_stack.row_count("emptied") == 3
+    refs = iceberg_stack.metadata("emptied")["refs"]
+    assert refs[tag_name("1.2.0")]["snapshot-id"] == refs[tag_name("1.1.0")]["snapshot-id"]
+    backend.rollback("emptied", "1.2.0")
+    assert iceberg_stack.row_count("emptied") == 0
+
+
+def test_a_first_version_with_no_rows_is_refused_before_a_table_exists(
+    iceberg_stack: IcebergStack, tmp_path: Path
+) -> None:
+    """A version is a tag on a snapshot, and a table with no rows has no snapshot."""
+    with pytest.raises(ValueError, match="no rows"):
+        publish_rows(tmp_path, "never-filled", 0)
+
+    catalog, namespace = iceberg_stack.admin.catalog, iceberg_stack.namespace
+    assert not catalog.namespace_exists(namespace) or catalog.list_tables(namespace) == []

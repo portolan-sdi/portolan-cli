@@ -30,6 +30,9 @@ _GEOMETRY_LOGICAL_TYPE = re.compile(r"GeometryType\(crs=(?P<crs>.*)\)", re.DOTAL
 _SRID = re.compile(r"srid:(?P<code>[1-9][0-9]*)")
 _AUTHORITY_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]*:[A-Za-z0-9_.]+")
 
+#: The characters DuckDB expands in a ``read_parquet`` path.
+_GLOB_CHARACTER = re.compile(r"[*?\[]")
+
 
 def quote_identifier(name: str) -> str:
     """Return ``name`` as a double-quoted SQL identifier."""
@@ -56,9 +59,14 @@ def read_parquet_sql(paths: Sequence[str], *, hive_partitioning: bool = False) -
     """
     if not paths:
         raise ValueError("read_parquet needs at least one file")
-    files = ", ".join(quote_literal(path) for path in paths)
+    files = ", ".join(quote_literal(_literal_glob(path)) for path in paths)
     hive = "true" if hive_partitioning else "false"
     return f"read_parquet([{files}], union_by_name = true, hive_partitioning = {hive})"
+
+
+def _literal_glob(path: str) -> str:
+    """Return ``path`` as a DuckDB glob that matches that one file: ``[*]`` is a literal ``*``."""
+    return _GLOB_CHARACTER.sub(lambda match: f"[{match.group(0)}]", path)
 
 
 def describe_sql(source: str) -> str:
@@ -118,7 +126,7 @@ def iceberg_type(duckdb_type: str) -> str:
 
 def geometry_crs_sql(paths: Sequence[str]) -> str:
     """Return the query of the Parquet geometry logical type of each column of each file."""
-    files = ", ".join(quote_literal(path) for path in paths)
+    files = ", ".join(quote_literal(_literal_glob(path)) for path in paths)
     # S608: every path is a quoted literal.
     return (
         f"SELECT file_name, name, logical_type FROM parquet_schema([{files}]) "  # noqa: S608
@@ -130,7 +138,7 @@ def footer_value_sql(path: str, key: str) -> str:
     """Return the query of one value of the key-value metadata in the footer of a file."""
     # S608: the path and the key are quoted literals.
     return (
-        f"SELECT decode(value) FROM parquet_kv_metadata({quote_literal(path)}) "  # noqa: S608
+        f"SELECT decode(value) FROM parquet_kv_metadata({quote_literal(_literal_glob(path))}) "  # noqa: S608
         f"WHERE key = encode({quote_literal(key)})"
     )
 

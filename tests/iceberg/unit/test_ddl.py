@@ -51,6 +51,13 @@ def test_read_parquet_lists_every_file_and_unions_by_name() -> None:
     )
 
 
+def test_read_parquet_escapes_glob_characters_in_a_file_name() -> None:
+    """DuckDB expands ``*``, ``?`` and ``[`` in a path. A bracket makes each one literal."""
+    sql = read_parquet_sql(["/a/b[1]*?.parquet"])
+
+    assert sql.startswith("read_parquet(['/a/b[[]1][*][?].parquet'], ")
+
+
 def test_read_parquet_can_read_hive_partitions() -> None:
     sql = read_parquet_sql(["/a/cell=1/x.parquet"], hive_partitioning=True)
 

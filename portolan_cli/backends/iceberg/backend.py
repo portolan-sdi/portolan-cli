@@ -26,11 +26,13 @@ from portolan_cli.backends.iceberg.rest import (
     LoadTableResult,
     NoSuchTableError,
     RestCatalog,
+    RestCatalogError,
 )
 from portolan_cli.backends.iceberg.session import Session
 from portolan_cli.backends.iceberg.settings import load_settings
 from portolan_cli.backends.iceberg.versioning import (
     MAIN_BRANCH,
+    base_version_from_metadata,
     build_assets,
     compute_next_version,
     current_snapshot_id,
@@ -240,16 +242,16 @@ class IcebergBackend:
         current = current_version_from_metadata(loaded.metadata)
         if current is not None:
             return current
-        versions = versions_from_metadata(loaded.metadata)
-        if not versions:
+        base = base_version_from_metadata(loaded.metadata)
+        if base is None:
             raise FileNotFoundError(f"No versions found for collection: {collection}")
         logger.warning(
             "The current snapshot of '%s' carries no Portolan version tag; another writer "
             "committed after version %s. Reporting that version.",
             collection,
-            versions[-1].version,
+            base.version,
         )
-        return versions[-1]
+        return base
 
     def get_current_version(self, collection: str) -> Version:
         """Get the version ``main`` points at."""
@@ -302,6 +304,26 @@ class IcebergBackend:
                 )
             paths.append(str(path))
         return paths
+
+    def _source_with_rows(
+        self, collection: str, paths: list[str], partition_keys: list[str], *, first: bool
+    ) -> str | None:
+        """Return the ``read_parquet`` of ``paths``, or None when they hold no row."""
+        source = (
+            ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys)) if paths else None
+        )
+        if source is not None and self._has_rows(source):
+            return source
+        if first:
+            # A version is a tag on a snapshot, and DuckDB makes no snapshot for no rows.
+            raise ValueError(
+                f"Collection '{collection}' has no rows to publish as the first version"
+            )
+        return None
+
+    def _has_rows(self, source: str) -> bool:
+        # S608: the source is a quoted table name or a read_parquet that ddl built.
+        return bool(self._session.execute(f"SELECT 1 FROM {source} LIMIT 1"))  # noqa: S608
 
     def _describe(self, source: str) -> list[tuple[str, str]]:
         return [
@@ -436,9 +458,12 @@ class IcebergBackend:
             next_version = version or compute_next_version(newest, breaking)
             if any(v.version == next_version for v in versions):
                 raise ValueError(f"Version {next_version} already exists in '{collection}'")
-            current = current_version_from_metadata(loaded.metadata) if loaded else None
+            current = base_version_from_metadata(loaded.metadata) if loaded else None
             if current is None and versions:
-                current = versions[-1]
+                raise ValueError(
+                    f"The current snapshot of '{collection}' has no version below it. "
+                    "Roll back to a version, then publish again."
+                )
             new_assets, changes = build_assets(assets, collection=collection)
             merged: dict[str, Asset] = {**(current.assets if current else {}), **new_assets}
             for key in removed or ():
@@ -449,6 +474,7 @@ class IcebergBackend:
                     f"Collection '{collection}' has no Parquet data asset to publish as a table"
                 )
             partition_keys = self._partition_keys(name)
+            source = self._source_with_rows(collection, paths, partition_keys, first=loaded is None)
 
         with span("iceberg.schema", assets=len(paths)):
             columns, casts = self._table_columns(collection, paths, bool(partition_keys))
@@ -461,11 +487,11 @@ class IcebergBackend:
         expected_snapshots = 0
         with span("iceberg.upload", assets=len(paths)), self._session.transaction():
             table = self._session.table(name)
-            if before is not None:
+            # DuckDB makes a snapshot only for a statement that changes rows, so count only those.
+            if before is not None and self._has_rows(table):
                 self._session.execute(f"TRUNCATE {table}")
                 expected_snapshots += 1
-            if paths:
-                source = ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys))
+            if source is not None:
                 self._session.execute(ddl.insert_sql(table, source, casts))
                 expected_snapshots += 1
 
@@ -485,23 +511,63 @@ class IcebergBackend:
                 },
             )
             payload = version_payload(next_version, breaking, message, merged, schema_info, changes)
-            loaded = self._commit(
-                namespace,
-                name,
-                loaded,
-                [
-                    {"action": "set-properties", "updates": {property_key(next_version): payload}},
-                    {
-                        "action": "set-snapshot-ref",
-                        "ref-name": tag_name(next_version),
-                        "type": "tag",
-                        "snapshot-id": snapshot_id,
-                    },
-                ],
-                main_at=snapshot_id,
+            loaded = self._record(
+                namespace, name, loaded, next_version, payload, before, snapshot_id
             )
         created = _snapshot_time(loaded.metadata, snapshot_id)
         return version_from_payload(next_version, payload, created)
+
+    def _record(
+        self,
+        namespace: str,
+        name: str,
+        loaded: LoadTableResult,
+        version: str,
+        payload: str,
+        before: int | None,
+        written: int,
+    ) -> LoadTableResult:
+        """Commit the record of ``version`` on ``written``, the snapshot the publish made.
+
+        After a failed commit that did not land, main moves back to ``before``: rows with no record are not a version.
+        """
+        record: list[dict[str, Any]] = [
+            {"action": "set-properties", "updates": {property_key(version): payload}},
+            {
+                "action": "set-snapshot-ref",
+                "ref-name": tag_name(version),
+                "type": "tag",
+                "snapshot-id": written,
+            },
+        ]
+        try:
+            return self._commit(namespace, name, loaded, record, main_at=written)
+        except CommitConflictError:
+            raise  # Another writer moved main. Its snapshots stay.
+        except RestCatalogError as error:
+            reloaded = self._catalog.load_table(namespace, name)
+            properties = reloaded.metadata.get("properties") or {}
+            if (
+                snapshot_id_of(reloaded.metadata, version) == written
+                and property_key(version) in properties
+            ):
+                return reloaded
+            if before is not None:
+                undo = [
+                    {
+                        "action": "set-snapshot-ref",
+                        "ref-name": MAIN_BRANCH,
+                        "type": "branch",
+                        "snapshot-id": before,
+                    }
+                ]
+                try:
+                    self._commit(namespace, name, reloaded, undo, main_at=written)
+                except RestCatalogError as undo_error:
+                    logger.warning(
+                        "Could not move main of %s.%s back: %s", namespace, name, undo_error
+                    )
+            raise error
 
     # ------------------------------------------------------------------ rollback and prune
 

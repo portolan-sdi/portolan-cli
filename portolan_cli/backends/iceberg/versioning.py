@@ -205,17 +205,41 @@ def current_snapshot_id(metadata: dict[str, Any]) -> int | None:
 
 
 def current_version_from_metadata(metadata: dict[str, Any]) -> Version | None:
-    """Return the version whose tag sits on the current snapshot, or None.
+    """Return the newest version whose tag sits on the current snapshot, or None.
 
     A rollback moves ``main`` back, so the newest tag is not always the current version.
     """
     current = current_snapshot_id(metadata)
-    if current is None:
-        return None
-    for version in versions_from_metadata(metadata):
-        if snapshot_id_of(metadata, version.version) == current:
+    return None if current is None else _newest_version_at(metadata, current)
+
+
+def base_version_from_metadata(metadata: dict[str, Any]) -> Version | None:
+    """Return the version of the nearest tagged snapshot at or below ``main``, or None.
+
+    A snapshot of another writer on top of a version does not make a rolled-back version current.
+    """
+    parents = {
+        int(s["snapshot-id"]): s.get("parent-snapshot-id") for s in metadata.get("snapshots", [])
+    }
+    cursor = current_snapshot_id(metadata)
+    seen: set[int] = set()
+    while cursor is not None and cursor not in seen:
+        seen.add(cursor)
+        version = _newest_version_at(metadata, cursor)
+        if version is not None:
             return version
+        parent = parents.get(cursor)
+        cursor = int(parent) if parent is not None else None
     return None
+
+
+def _newest_version_at(metadata: dict[str, Any], snapshot_id: int) -> Version | None:
+    tagged = [
+        v
+        for v in versions_from_metadata(metadata)
+        if snapshot_id_of(metadata, v.version) == snapshot_id
+    ]
+    return tagged[-1] if tagged else None
 
 
 # ---------------------------------------------------------------- legacy tables

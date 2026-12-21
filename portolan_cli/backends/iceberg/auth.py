@@ -92,7 +92,7 @@ class OAuth2ClientCredentials:
         self._http = http or httpx.Client(timeout=30.0)
         self._clock = clock
         self._token: str | None = None
-        self._expires_at = 0.0
+        self._refresh_at = 0.0
 
     def __repr__(self) -> str:
         """Name the endpoint and the client id, and hide the secret."""
@@ -103,7 +103,7 @@ class OAuth2ClientCredentials:
 
     def headers(self) -> dict[str, str]:
         """Return the bearer header, fetching a token when none is valid."""
-        if self._token is None or self._clock() >= self._expires_at - REFRESH_MARGIN:
+        if self._token is None or self._clock() >= self._refresh_at:
             self._fetch()
         return {"Authorization": f"Bearer {self._token}"}
 
@@ -140,13 +140,36 @@ class OAuth2ClientCredentials:
             raise TokenError(
                 f"The token endpoint {self._token_url} answered {response.status_code}."
             )
-        body = response.json()
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise TokenError(
+                f"The token endpoint {self._token_url} answered with a body that is not JSON."
+            ) from error
         token = body.get("access_token") if isinstance(body, dict) else None
         if not isinstance(token, str) or not token:
             raise TokenError(f"The token endpoint {self._token_url} answered without access_token.")
-        lifetime = body.get("expires_in", DEFAULT_LIFETIME)
+        lifetime = self._lifetime(body.get("expires_in"))
         self._token = token
-        self._expires_at = self._clock() + float(lifetime)
+        # A token shorter than two margins is reused for half its life, not fetched on every call.
+        self._refresh_at = self._clock() + lifetime - min(REFRESH_MARGIN, lifetime / 2)
+
+    def _lifetime(self, expires_in: object) -> float:
+        """Return ``expires_in`` in seconds, or DEFAULT_LIFETIME when the server sends none."""
+        if expires_in is None:
+            return DEFAULT_LIFETIME
+        lifetime = 0.0
+        if isinstance(expires_in, int | float | str) and not isinstance(expires_in, bool):
+            try:
+                lifetime = float(expires_in)
+            except ValueError:
+                lifetime = 0.0
+        if not lifetime > 0:
+            raise TokenError(
+                f"The token endpoint {self._token_url} answered expires_in={expires_in!r}, "
+                "which is not a positive number of seconds."
+            )
+        return lifetime
 
 
 def token_provider(settings: IcebergSettings, *, http: httpx.Client | None = None) -> TokenProvider:
