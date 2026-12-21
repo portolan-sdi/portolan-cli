@@ -66,6 +66,8 @@ class FakeCatalog:
         self.failures: list[int] = []
         #: A status every commit answers with, for conflict tests.
         self.commit_status: int | None = None
+        #: ``(status, applied)`` for the next commits in order. An applied one lands before it fails.
+        self.commit_errors: list[tuple[int, bool]] = []
         #: The ``config`` of every loadTable answer.
         self.table_config: dict[str, str] = {}
         self.clock_ms = 1_700_000_000_000
@@ -229,6 +231,9 @@ class FakeCatalog:
         self.commits.append(body)
         if self.commit_status is not None:
             return httpx.Response(self.commit_status, json={"error": {"message": "conflict"}})
+        error = self.commit_errors.pop(0) if self.commit_errors else None
+        if error is not None and not error[1]:
+            return httpx.Response(error[0], json={"error": {"message": "unavailable"}})
         document = self.tables[key]["metadata"]
         for requirement in body.get("requirements", []):
             failure = self._check(document, requirement)
@@ -237,6 +242,8 @@ class FakeCatalog:
         for update in body.get("updates", []):
             self._apply(document, update)
         self.tables[key]["location"] += 1
+        if error is not None:
+            return httpx.Response(error[0], json={"error": {"message": "lost answer"}})
         return httpx.Response(200, json=self._load(key))
 
     @staticmethod

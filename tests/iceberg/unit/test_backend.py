@@ -15,7 +15,7 @@ from portolan_cli.backends.iceberg.backend import (
     LegacyTableError,
     SchemaChangeError,
 )
-from portolan_cli.backends.iceberg.rest import CommitConflictError
+from portolan_cli.backends.iceberg.rest import CommitConflictError, RestCatalogError
 from portolan_cli.backends.iceberg.versioning import property_key, tag_name
 from portolan_cli.backends.protocol import VersioningBackend
 from tests.iceberg.fake_lake import POINTS, SCHEMA, Lake
@@ -484,6 +484,54 @@ def test_a_main_that_moved_between_the_rows_and_the_record_is_a_conflict(lake: L
 
     with pytest.raises(CommitConflictError):
         lake.publish(message="second")
+
+
+def test_a_failed_record_commit_moves_main_back_to_the_last_version(lake: Lake) -> None:
+    """Rows with no record are not a version, so main returns to the snapshot of 1.0.0."""
+    lake.publish()
+    first = lake.metadata()["current-snapshot-id"]
+    lake.catalog.commit_errors = [(500, False)]
+
+    with pytest.raises(RestCatalogError):
+        lake.publish(message="second")
+
+    assert lake.metadata()["refs"]["main"]["snapshot-id"] == first
+    assert [v.version for v in lake.backend.list_versions("roads")] == ["1.0.0"]
+    assert lake.backend.get_current_version("roads").version == "1.0.0"
+
+
+def test_a_record_commit_that_landed_despite_an_error_is_a_publish(lake: Lake) -> None:
+    lake.publish()
+    lake.catalog.commit_errors = [(504, True)]
+
+    version = lake.publish(message="second")
+
+    assert version.version == "1.1.0"
+    assert lake.backend.get_current_version("roads").version == "1.1.0"
+
+
+def test_a_rolled_back_asset_does_not_return_with_the_next_publish(lake: Lake) -> None:
+    """With main on a snapshot no tag names, the base is its nearest tagged ancestor."""
+    lake.publish(assets={"a.parquet": lake.source("roads", "a.parquet")})
+    lake.publish(assets={"b.parquet": lake.source("roads", "b.parquet")}, message="a+b")
+    lake.backend.rollback("roads", "1.0.0")
+    lake.catalog.add_snapshot("portolake", "roads", "append")  # another writer, no record
+
+    version = lake.publish(assets={"c.parquet": lake.source("roads", "c.parquet")}, message="a+c")
+
+    assert sorted(version.assets) == ["a.parquet", "c.parquet"]
+
+
+def test_the_newest_of_two_tags_on_one_snapshot_is_current(lake: Lake) -> None:
+    lake.publish()
+    lake.backend.publish("roads", {}, SCHEMA, False, "drop", removed={"roads.parquet"})
+    empty = lake.source("roads", "empty.parquet", rows=0)
+
+    lake.publish(assets={"empty.parquet": empty}, message="an empty file")
+
+    assert lake.backend.get_current_version("roads").version == "1.2.0"
+    version = lake.publish(assets={"more.parquet": lake.source("roads", "more.parquet")})
+    assert sorted(version.assets) == ["empty.parquet", "more.parquet"]
 
 
 # --- current and rollback ---

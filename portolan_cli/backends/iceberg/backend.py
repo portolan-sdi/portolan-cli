@@ -25,11 +25,13 @@ from portolan_cli.backends.iceberg.rest import (
     LoadTableResult,
     NoSuchTableError,
     RestCatalog,
+    RestCatalogError,
 )
 from portolan_cli.backends.iceberg.session import Session
 from portolan_cli.backends.iceberg.settings import load_settings
 from portolan_cli.backends.iceberg.versioning import (
     MAIN_BRANCH,
+    base_version_from_metadata,
     build_assets,
     compute_next_version,
     current_snapshot_id,
@@ -226,16 +228,16 @@ class IcebergBackend:
         current = current_version_from_metadata(loaded.metadata)
         if current is not None:
             return current
-        versions = versions_from_metadata(loaded.metadata)
-        if not versions:
+        base = base_version_from_metadata(loaded.metadata)
+        if base is None:
             raise FileNotFoundError(f"No versions found for collection: {collection}")
         logger.warning(
             "The current snapshot of '%s' carries no Portolan version tag; another writer "
             "committed after version %s. Reporting that version.",
             collection,
-            versions[-1].version,
+            base.version,
         )
-        return versions[-1]
+        return base
 
     def get_current_version(self, collection: str) -> Version:
         """Get the version ``main`` points at."""
@@ -442,9 +444,12 @@ class IcebergBackend:
             next_version = version or compute_next_version(newest, breaking)
             if any(v.version == next_version for v in versions):
                 raise ValueError(f"Version {next_version} already exists in '{collection}'")
-            current = current_version_from_metadata(loaded.metadata) if loaded else None
+            current = base_version_from_metadata(loaded.metadata) if loaded else None
             if current is None and versions:
-                current = versions[-1]
+                raise ValueError(
+                    f"The current snapshot of '{collection}' has no version below it. "
+                    "Roll back to a version, then publish again."
+                )
             new_assets, changes = build_assets(assets, collection=collection)
             merged: dict[str, Asset] = {**(current.assets if current else {}), **new_assets}
             for key in removed or ():
@@ -492,23 +497,63 @@ class IcebergBackend:
                 },
             )
             payload = version_payload(next_version, breaking, message, merged, schema_info, changes)
-            loaded = self._commit(
-                namespace,
-                name,
-                loaded,
-                [
-                    {"action": "set-properties", "updates": {property_key(next_version): payload}},
-                    {
-                        "action": "set-snapshot-ref",
-                        "ref-name": tag_name(next_version),
-                        "type": "tag",
-                        "snapshot-id": snapshot_id,
-                    },
-                ],
-                main_at=snapshot_id,
+            loaded = self._record(
+                namespace, name, loaded, next_version, payload, before, snapshot_id
             )
         created = _snapshot_time(loaded.metadata, snapshot_id)
         return version_from_payload(next_version, payload, created)
+
+    def _record(
+        self,
+        namespace: str,
+        name: str,
+        loaded: LoadTableResult,
+        version: str,
+        payload: str,
+        before: int | None,
+        written: int,
+    ) -> LoadTableResult:
+        """Commit the record of ``version`` on ``written``, the snapshot the publish made.
+
+        After a failed commit that did not land, main moves back to ``before``: rows with no record are not a version.
+        """
+        record: list[dict[str, Any]] = [
+            {"action": "set-properties", "updates": {property_key(version): payload}},
+            {
+                "action": "set-snapshot-ref",
+                "ref-name": tag_name(version),
+                "type": "tag",
+                "snapshot-id": written,
+            },
+        ]
+        try:
+            return self._commit(namespace, name, loaded, record, main_at=written)
+        except CommitConflictError:
+            raise  # Another writer moved main. Its snapshots stay.
+        except RestCatalogError as error:
+            reloaded = self._catalog.load_table(namespace, name)
+            properties = reloaded.metadata.get("properties") or {}
+            if (
+                snapshot_id_of(reloaded.metadata, version) == written
+                and property_key(version) in properties
+            ):
+                return reloaded
+            if before is not None:
+                undo = [
+                    {
+                        "action": "set-snapshot-ref",
+                        "ref-name": MAIN_BRANCH,
+                        "type": "branch",
+                        "snapshot-id": before,
+                    }
+                ]
+                try:
+                    self._commit(namespace, name, reloaded, undo, main_at=written)
+                except RestCatalogError as undo_error:
+                    logger.warning(
+                        "Could not move main of %s.%s back: %s", namespace, name, undo_error
+                    )
+            raise error
 
     # ------------------------------------------------------------------ rollback and prune
 
