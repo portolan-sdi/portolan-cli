@@ -289,6 +289,26 @@ class IcebergBackend:
             paths.append(str(path))
         return paths
 
+    def _source_with_rows(
+        self, collection: str, paths: list[str], partition_keys: list[str], *, first: bool
+    ) -> str | None:
+        """Return the ``read_parquet`` of ``paths``, or None when they hold no row."""
+        source = (
+            ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys)) if paths else None
+        )
+        if source is not None and self._has_rows(source):
+            return source
+        if first:
+            # A version is a tag on a snapshot, and DuckDB makes no snapshot for no rows.
+            raise ValueError(
+                f"Collection '{collection}' has no rows to publish as the first version"
+            )
+        return None
+
+    def _has_rows(self, source: str) -> bool:
+        # S608: the source is a quoted table name or a read_parquet that ddl built.
+        return bool(self._session.execute(f"SELECT 1 FROM {source} LIMIT 1"))  # noqa: S608
+
     def _describe(self, source: str) -> list[tuple[str, str]]:
         return [
             (str(row[0]), str(row[1])) for row in self._session.execute(ddl.describe_sql(source))
@@ -435,6 +455,7 @@ class IcebergBackend:
                     f"Collection '{collection}' has no Parquet data asset to publish as a table"
                 )
             partition_keys = self._partition_keys(name)
+            source = self._source_with_rows(collection, paths, partition_keys, first=loaded is None)
 
         with span("iceberg.schema", assets=len(paths)):
             columns, casts = self._table_columns(collection, paths, bool(partition_keys))
@@ -447,11 +468,11 @@ class IcebergBackend:
         expected_snapshots = 0
         with span("iceberg.upload", assets=len(paths)), self._session.transaction():
             table = self._session.table(name)
-            if before is not None:
+            # DuckDB makes a snapshot only for a statement that changes rows, so count only those.
+            if before is not None and self._has_rows(table):
                 self._session.execute(f"TRUNCATE {table}")
                 expected_snapshots += 1
-            if paths:
-                source = ddl.read_parquet_sql(paths, hive_partitioning=bool(partition_keys))
+            if source is not None:
                 self._session.execute(ddl.insert_sql(table, source, casts))
                 expected_snapshots += 1
 

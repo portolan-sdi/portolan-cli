@@ -75,8 +75,9 @@ def test_the_first_publish_creates_a_v3_table_from_the_file_schema(lake: Lake) -
     assert version.message == "first"
     assert version.changes == ["roads.parquet"]
     assert version.assets["roads.parquet"].href == "roads/roads.parquet"
-    assert lake.sql[0].startswith("DESCRIBE SELECT * FROM read_parquet([")
-    assert lake.sql[1] == (
+    assert lake.sql[0].startswith("SELECT 1 FROM read_parquet([")  # the source has rows
+    assert lake.sql[1].startswith("DESCRIBE SELECT * FROM read_parquet([")
+    assert lake.sql[2] == (
         'CREATE TABLE lake."portolake"."roads" ("id" BIGINT, "name" VARCHAR, '
         "\"geometry\" GEOMETRY('OGC:CRS84')) WITH ('format-version' = 3, "
         "'write.parquet.compression-codec' = 'zstd', 'write.parquet.compression-level' = '9')"
@@ -217,6 +218,36 @@ def test_a_publish_that_only_removes_truncates_and_tags_the_delete_snapshot(lake
     assert (
         lake.metadata()["refs"]["v1.1.0"]["snapshot-id"] == lake.metadata()["current-snapshot-id"]
     )
+
+
+def test_a_publish_onto_an_empty_table_runs_no_truncate_and_tags_the_same_snapshot(
+    lake: Lake,
+) -> None:
+    """DuckDB makes no snapshot for a TRUNCATE of an empty table, so the writer runs none."""
+    lake.publish()
+    lake.backend.publish("roads", {}, SCHEMA, False, "drop", removed={"roads.parquet"})
+    emptied = lake.metadata()["current-snapshot-id"]
+    statements = len(lake.sql)
+
+    version = lake.backend.publish("roads", {}, SCHEMA, False, "still empty")
+
+    assert version.version == "1.2.0"
+    assert not [s for s in lake.sql[statements:] if s.startswith(("TRUNCATE", "INSERT"))]
+    assert lake.metadata()["refs"]["v1.2.0"]["snapshot-id"] == emptied
+    empty = lake.source("roads", "empty.parquet", rows=0)
+    lake.publish(assets={"empty.parquet": empty}, message="an empty file")
+    assert lake.metadata()["refs"]["v1.3.0"]["snapshot-id"] == emptied
+    lake.publish(assets={"roads.parquet": lake.source("roads", "roads.parquet")}, message="rows")
+    assert lake.metadata()["snapshots"][-1]["summary"]["operation"] == "append"
+
+
+def test_a_first_version_with_no_rows_is_refused_before_the_table_is_created(lake: Lake) -> None:
+    empty = lake.source("roads", "empty.parquet", rows=0)
+
+    with pytest.raises(ValueError, match="no rows"):
+        lake.publish(assets={"empty.parquet": empty})
+
+    assert not [s for s in lake.sql if s.startswith("CREATE TABLE")]
 
 
 def test_a_carried_over_asset_must_exist_locally(lake: Lake) -> None:

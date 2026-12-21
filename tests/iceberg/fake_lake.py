@@ -305,6 +305,8 @@ _INSERT = re.compile(
 _DESCRIBE_TABLE = re.compile(rf"DESCRIBE SELECT \* FROM {_TABLE}")
 _DESCRIBE_FILES = re.compile(r"DESCRIBE SELECT \* FROM read_parquet\(\[(?P<files>.*)\], ")
 _COUNT = re.compile(rf"SELECT count\(\*\) FROM {_TABLE}")
+_TABLE_HAS_ROWS = re.compile(rf"SELECT 1 FROM {_TABLE} LIMIT 1")
+_FILES_HAVE_ROWS = re.compile(r"SELECT 1 FROM read_parquet\(\[(?P<files>.*)\], .*\) LIMIT 1")
 _GEOMETRY_CRS = re.compile(
     r"SELECT file_name, name, logical_type FROM parquet_schema\(\[(?P<files>.*)\]\) "
 )
@@ -400,6 +402,13 @@ class FakeConnection:
             footer = self.footers.get(match.group("file").replace("''", "'"), {})
             value = footer.get(match.group("key").replace("''", "'"))
             self._rows = [] if value is None else [(value,)]
+        elif match := _TABLE_HAS_ROWS.fullmatch(sql):
+            self._rows = (
+                [(1,)] if self.row_counts.get((match.group("ns"), match.group("name"))) else []
+            )
+        elif match := _FILES_HAVE_ROWS.fullmatch(sql):
+            rows = sum(self.sources[path][1] for path in _quoted_list(match.group("files")))
+            self._rows = [(1,)] if rows else []
         elif match := _COUNT.fullmatch(sql):
             self._rows = [(self.row_counts.get((match.group("ns"), match.group("name")), 0),)]
         elif match := _FILES.search(sql):
@@ -419,6 +428,9 @@ class FakeConnection:
             self._write(ns, name, operation, rows)
 
     def _write(self, ns: str, name: str, operation: str, rows: int) -> None:
+        changed = rows if operation == "append" else self.row_counts.get((ns, name), 0)
+        if not changed:
+            return  # DuckDB makes no snapshot for a statement that changes no row.
         self.catalog.add_snapshot(ns, name, operation)
         if operation == "delete":
             self.row_counts[(ns, name)] = 0
