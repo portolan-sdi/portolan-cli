@@ -101,3 +101,35 @@ def test_the_secret_stays_out_of_repr(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "very-secret" not in text
     assert "very-session" not in text
     assert "key" in text
+
+
+@pytest.mark.parametrize(
+    ("url", "use_ssl"), [("http://localhost:9000", False), ("https://s3.example.org", True)]
+)
+def test_aws_endpoint_url_is_returned_for_clients_that_do_not_read_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, url: str, use_ssl: bool
+) -> None:
+    """obstore reads AWS_ENDPOINT_URL itself. DuckDB does not, so the result must carry it."""
+    (tmp_path / "config").write_text(
+        "[default]\nendpoint_url = https://profile.example.org\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("AWS_ENDPOINT_URL", url)
+
+    settings = resolve_s3_settings()
+
+    assert (settings.endpoint, settings.use_ssl) == (url, use_ssl)
+
+
+def test_portolan_s3_use_ssl_beats_the_aws_endpoint_url_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:9000")
+    monkeypatch.setenv("PORTOLAN_S3_USE_SSL", "true")
+
+    assert resolve_s3_settings().use_ssl is True
+
+
+def test_the_scheme_of_portolan_s3_endpoint_sets_use_ssl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PORTOLAN_S3_ENDPOINT", "http://localhost:9000")
+
+    assert resolve_s3_settings().use_ssl is False

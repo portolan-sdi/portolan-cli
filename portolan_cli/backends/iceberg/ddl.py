@@ -5,6 +5,7 @@ Columns copy the ``DESCRIBE`` types, so a geometry keeps its CRS. Tables are for
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -12,6 +13,9 @@ if TYPE_CHECKING:
 
 #: The Iceberg format version every table the backend creates has.
 FORMAT_VERSION = 3
+
+#: The characters DuckDB expands in a ``read_parquet`` path.
+_GLOB_CHARACTER = re.compile(r"[*?\[]")
 
 
 def quote_identifier(name: str) -> str:
@@ -39,9 +43,14 @@ def read_parquet_sql(paths: Sequence[str], *, hive_partitioning: bool = False) -
     """
     if not paths:
         raise ValueError("read_parquet needs at least one file")
-    files = ", ".join(quote_literal(path) for path in paths)
+    files = ", ".join(quote_literal(_literal_glob(path)) for path in paths)
     hive = "true" if hive_partitioning else "false"
     return f"read_parquet([{files}], union_by_name = true, hive_partitioning = {hive})"
+
+
+def _literal_glob(path: str) -> str:
+    """Return ``path`` as a DuckDB glob that matches that one file: ``[*]`` is a literal ``*``."""
+    return _GLOB_CHARACTER.sub(lambda match: f"[{match.group(0)}]", path)
 
 
 def describe_sql(source: str) -> str:

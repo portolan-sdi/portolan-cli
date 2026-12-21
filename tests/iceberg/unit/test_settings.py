@@ -205,6 +205,22 @@ def test_the_endpoint_scheme_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None
     assert storage.use_ssl is True
 
 
+def test_aws_endpoint_url_reaches_the_duckdb_storage_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without it, DuckDB sends the local key pair to AWS."""
+    monkeypatch.setenv("PORTOLAN_ICEBERG_URI", "https://catalog.example.org")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:9000")
+
+    storage = load_settings().storage
+
+    assert (storage.endpoint, storage.use_ssl, storage.url_style) == (
+        "localhost:9000",
+        False,
+        "path",
+    )
+
+
 def test_the_client_pair_is_never_an_s3_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """The catalog credential and the storage credential stay separate."""
     monkeypatch.setenv("PORTOLAN_ICEBERG_URI", "https://catalog.example.org")

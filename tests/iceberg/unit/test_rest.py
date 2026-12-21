@@ -389,6 +389,54 @@ def test_a_commit_is_not_retried_on_a_server_error() -> None:
     assert [r.method for r in server.requests].count("POST") == 1
 
 
+def _failing_first_commit(error: type[httpx.TransportError]) -> tuple[FakeServer, RestCatalog]:
+    """A client whose first commit POST raises ``error``. Later requests reach the server."""
+    server = FakeServer()
+    server.add_table("ns", "t", {})
+    posts = {"n": 0}
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "/tables/" in request.url.path:
+            posts["n"] += 1
+            if posts["n"] == 1:
+                raise error("boom", request=request)
+        return server(request)
+
+    client = RestCatalog(
+        BASE,
+        auth=NoAuth(),
+        retry=NO_WAIT,
+        http=httpx.Client(transport=httpx.MockTransport(transport)),
+    )
+    return server, client
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError]
+)
+def test_a_commit_is_not_retried_after_the_request_may_have_reached_the_server(
+    error: type[httpx.TransportError],
+) -> None:
+    """A second POST could apply the commit twice, or fail on the first one's requirement."""
+    server, client = _failing_first_commit(error)
+
+    with pytest.raises(RestCatalogError, match="may have been applied"):
+        client.commit_table("ns", "t", requirements=[], updates=[])
+
+    assert [r.method for r in server.requests].count("POST") == 0
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout])
+def test_a_commit_is_retried_when_the_request_never_left(
+    error: type[httpx.TransportError],
+) -> None:
+    server, client = _failing_first_commit(error)
+
+    client.commit_table("ns", "t", requirements=[], updates=[])
+
+    assert [r.method for r in server.requests].count("POST") == 1
+
+
 def test_a_commit_on_a_missing_table_raises_no_such_table() -> None:
     server = FakeServer()
     server.namespaces.add("ns")
