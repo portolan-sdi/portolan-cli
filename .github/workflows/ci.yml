@@ -441,7 +441,7 @@ jobs:
       # Passed through env, not spliced into the script (zizmor).
       BASE_REF: ${{ github.base_ref }}
       # renovate: datasource=pypi depName=diff-cover
-      DIFF_COVER_VERSION: "10.6.0"
+      DIFF_COVER_VERSION: "12.0.0"
       FLOOR: "90"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
