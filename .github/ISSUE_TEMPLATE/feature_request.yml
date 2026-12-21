@@ -32,9 +32,8 @@ body:
     validations:
       required: true
 
-  # writing_check.py requires this section. Keep the label "Priority" and
-  # the P0 to P3 prefixes. norms/repos.md holds the rubric. Change both in
-  # one pull request.
+  # Keep the label "Priority" and the P0 to P3 prefixes. norms/repos.md
+  # holds the rubric. Change both in one pull request.
   - type: dropdown
     id: priority
     attributes:
