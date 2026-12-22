@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pystac
 import pytest
 
+from portolan_cli.backends.iceberg.backend import UploadError
 from portolan_cli.backends.iceberg.stac_generator import (
     STAC_ICEBERG_EXTENSION,
     STAC_TABLE_EXTENSION,
@@ -202,7 +203,7 @@ def test_the_hook_prints_each_upload_line(lake: Lake, capsys: pytest.CaptureFixt
     item_dir, collection = _catalog_with_stac(lake)
     lake.publish()
 
-    def upload(*, source: Path, destination: str, report: Any) -> MagicMock:
+    def upload(*, source: Path, destination: str, profile: str | None, report: Any) -> MagicMock:
         report("info", f"Uploading {source.name}")
         report("success", "Upload complete")
         return MagicMock(success=True)
@@ -214,3 +215,14 @@ def test_the_hook_prints_each_upload_line(lake: Lake, capsys: pytest.CaptureFixt
         "→ Uploading item1.json",
         "✓ Upload complete",
     ]
+
+
+def test_a_failed_stac_upload_raises_for_the_add_to_report(lake: Lake) -> None:
+    """``add`` logs a hook error as a warning, so a failed upload must raise, not vanish."""
+    item_dir, collection = _catalog_with_stac(lake)
+    lake.publish()
+
+    with patch("portolan_cli.sync.upload.upload_file") as upload:
+        upload.return_value = MagicMock(success=False, errors=[(item_dir, OSError("403"))])
+        with pytest.raises(UploadError, match="403"):
+            lake.backend.on_post_add(_context(lake, item_dir, collection, "s3://bucket/catalog"))

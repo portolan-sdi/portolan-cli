@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from portolan_cli.backends.iceberg.backend import UploadError
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -117,8 +119,39 @@ def test_refresh_uploads_the_collection_to_the_remote(lake: Lake) -> None:
         lake.backend.refresh("roads", remote="gs://bucket/catalog/")
 
     upload.assert_called_once_with(
-        source=path, destination="gs://bucket/catalog/roads/collection.json"
+        source=path,
+        destination="gs://bucket/catalog/roads/collection.json",
+        profile=None,
+        report=None,
     )
+
+
+def test_refresh_uploads_with_the_catalog_aws_profile(
+    lake: Lake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``push`` resolves ``aws_profile``, so refresh does too."""
+    _collection(lake)
+    _maintenance(lake)
+    monkeypatch.setenv("PORTOLAN_AWS_PROFILE", "publisher")
+
+    with patch("portolan_cli.sync.upload.upload_file") as upload:
+        upload.return_value = MagicMock(success=True)
+        lake.backend.refresh("roads", remote="s3://bucket/catalog")
+
+    assert upload.call_args.kwargs["profile"] == "publisher"
+
+
+def test_a_failed_upload_fails_the_refresh(lake: Lake) -> None:
+    """``upload_file`` returns a failure, it does not raise. A refresh must not report success."""
+    path = _collection(lake)
+    _maintenance(lake)
+
+    with patch("portolan_cli.sync.upload.upload_file") as upload:
+        upload.return_value = MagicMock(success=False, errors=[(path, OSError("403 Forbidden"))])
+        with pytest.raises(
+            UploadError, match=r"(?s)s3://bucket/catalog/roads/collection\.json.*403"
+        ):
+            lake.backend.refresh("roads", remote="s3://bucket/catalog")
 
 
 def test_refresh_without_a_remote_uploads_nothing(lake: Lake) -> None:
