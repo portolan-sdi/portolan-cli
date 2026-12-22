@@ -416,10 +416,12 @@ class IcebergBackend:
         updates.append({"action": "set-properties", "updates": dict([RECORD_MARKER])})
         return self._commit(namespace, name, loaded, updates)
 
-    def _drop_new_table(self, namespace: str, name: str, table_uuid: str) -> None:
+    def _drop_new_table(
+        self, namespace: str, name: str, table_uuid: str, written: frozenset[int] = frozenset()
+    ) -> None:
         """Drop a table this publish created, so its schema and CRS do not lock the next publish.
 
-        The table stays when a read fails, its uuid differs, or it holds any tag or version record.
+        It stays on a failed read, another uuid, a tag, a record, or a snapshot not in ``written``.
         """
         try:
             metadata = self._catalog.load_table(namespace, name).metadata
@@ -430,7 +432,8 @@ class IcebergBackend:
             return
         refs = set(metadata.get("refs", {})) - {MAIN_BRANCH}
         records = [key for key in metadata.get("properties", {}) if key.startswith(PROPERTY_PREFIX)]
-        if metadata.get("table-uuid") != table_uuid or refs or records:
+        snapshots = {int(snapshot["snapshot-id"]) for snapshot in metadata.get("snapshots", [])}
+        if metadata.get("table-uuid") != table_uuid or refs or records or snapshots - written:
             logger.warning(
                 "Kept the new table %s.%s: it is not only this publish's", namespace, name
             )
@@ -506,12 +509,14 @@ class IcebergBackend:
             elif columns:
                 self._evolve_table(name, columns)
 
+        written: set[int] = set()
         try:
             return self._write_and_record(
                 collection,
                 namespace,
                 name,
                 loaded,
+                written=written,
                 paths=paths,
                 source=source,
                 casts=casts,
@@ -522,7 +527,8 @@ class IcebergBackend:
             raise  # Another writer uses the table, so it is not this publish's to drop.
         except Exception:
             if created:
-                self._drop_new_table(namespace, name, str(loaded.metadata.get("table-uuid")))
+                table_uuid = str(loaded.metadata.get("table-uuid"))
+                self._drop_new_table(namespace, name, table_uuid, frozenset(written))
             raise
 
     def _write_and_record(
@@ -532,6 +538,7 @@ class IcebergBackend:
         name: str,
         loaded: LoadTableResult,
         *,
+        written: set[int],
         paths: list[str],
         source: str | None,
         casts: dict[str, str],
@@ -560,6 +567,9 @@ class IcebergBackend:
             _check_own_snapshots(
                 loaded.metadata, before, snapshot_id, expected_snapshots, collection
             )
+            written.add(
+                snapshot_id
+            )  # Proven this publish's, so a failed first publish may drop it.
             schema_info = SchemaInfo(
                 type=schema.get("hash", "unknown"),
                 fingerprint={
