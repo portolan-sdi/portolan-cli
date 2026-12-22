@@ -302,6 +302,31 @@ def test_a_changed_column_type_refuses_the_publish_before_any_write(lake: Lake) 
     assert not any(s.startswith(("TRUNCATE", "INSERT")) for s in lake.sql[-3:])
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("DECIMAL(10,2)", "DECIMAL(18,4)"),
+        ("STRUCT(A INTEGER, B VARCHAR)", "STRUCT(A DOUBLE, B VARCHAR, C INTEGER)"),
+    ],
+    ids=["decimal-scale", "struct-fields"],
+)
+def test_a_changed_type_parameter_refuses_the_publish(lake: Lake, before: str, after: str) -> None:
+    first = lake.source("roads", "first.parquet", columns=[*POINTS, ("extra", before)])
+    lake.publish(assets={"first.parquet": first})
+    changed = lake.source("roads", "changed.parquet", columns=[*POINTS, ("extra", after)])
+
+    with pytest.raises(SchemaChangeError, match="extra"):
+        lake.publish(assets={"changed.parquet": changed}, removed={"first.parquet"})
+
+
+def test_a_geometry_column_with_its_crs_matches_the_bare_table_column(lake: Lake) -> None:
+    lake.publish()
+
+    lake.publish(assets={"roads.parquet": lake.source("roads", "roads.parquet")})
+
+    assert len(lake.metadata()["snapshots"]) >= 2
+
+
 # --- the write rules of gpio convert iceberg ---
 
 #: A file with an A5 cell column, which DuckDB reads as UBIGINT.
