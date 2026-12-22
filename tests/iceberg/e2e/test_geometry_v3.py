@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import duckdb
 import pytest
 
 from portolan_cli.backends.iceberg.backend import IcebergBackend
@@ -130,3 +131,25 @@ def test_partition_keys_make_a_partitioned_table(
     data_files = [k for k in iceberg_stack.objects("parts", "data/") if k.endswith(".parquet")]
     assert any("/region=a/" in k for k in data_files)
     assert any("/region=b/" in k for k in data_files)
+
+
+def test_a_failed_first_publish_leaves_no_table_to_lock_the_next(
+    iceberg_stack: IcebergStack, tmp_path: Path
+) -> None:
+    """Two files in two CRSs fail the INSERT. The table they made must not keep the first CRS."""
+    (tmp_path / "mixed").mkdir()
+    utm = write_geo_parquet(
+        tmp_path / "mixed" / "utm.parquet", crs="EPSG:25830", origin=(440000, 4470000)
+    )
+    lonlat = write_geo_parquet(tmp_path / "mixed" / "lonlat.parquet", crs="EPSG:4326")
+    backend = IcebergBackend(catalog_root=tmp_path)
+
+    with pytest.raises(duckdb.Error):
+        backend.publish(
+            "mixed", {"utm.parquet": str(utm), "lonlat.parquet": str(lonlat)}, SCHEMA, False, "m"
+        )
+
+    assert "mixed" not in iceberg_stack.admin.catalog.list_tables(iceberg_stack.namespace)
+    version = backend.publish("mixed", {"lonlat.parquet": str(lonlat)}, SCHEMA, False, "m")
+    assert version.version == "1.0.0"
+    assert _geometry_type(iceberg_stack, "mixed") == "geometry(EPSG:4326)"

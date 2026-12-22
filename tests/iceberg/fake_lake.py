@@ -66,8 +66,9 @@ class FakeCatalog:
         self.failures: list[int] = []
         #: A status every commit answers with, for conflict tests.
         self.commit_status: int | None = None
-        #: ``(status, applied)`` for the next commits in order. An applied one lands before it fails.
-        self.commit_errors: list[tuple[int, bool]] = []
+        #: ``(status, applied)`` for the next commits in order, None for a normal answer.
+        #: An applied one lands before it fails.
+        self.commit_errors: list[tuple[int, bool] | None] = []
         #: The ``config`` of every loadTable answer.
         self.table_config: dict[str, str] = {}
         self.clock_ms = 1_700_000_000_000
