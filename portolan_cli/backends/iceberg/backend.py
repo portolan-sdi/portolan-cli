@@ -32,6 +32,7 @@ from portolan_cli.backends.iceberg.session import Session
 from portolan_cli.backends.iceberg.settings import load_settings
 from portolan_cli.backends.iceberg.versioning import (
     MAIN_BRANCH,
+    PROPERTY_PREFIX,
     base_version_from_metadata,
     build_assets,
     compute_next_version,
@@ -396,16 +397,18 @@ class IcebergBackend:
     ) -> LoadTableResult:
         self._ensure_namespace()
         self._session.execute(ddl.create_table_sql(self._session.table(name), columns))
+        loaded = self._catalog.load_table(namespace, name)
         try:
-            return self._configure_new_table(namespace, name, partition_keys)
+            return self._configure_new_table(namespace, name, loaded, partition_keys)
+        except CommitConflictError:
+            raise  # Another writer uses the table, so it is not this publish's to drop.
         except Exception:
-            self._drop_new_table(namespace, name)
+            self._drop_new_table(namespace, name, str(loaded.metadata.get("table-uuid")))
             raise
 
     def _configure_new_table(
-        self, namespace: str, name: str, partition_keys: list[str]
+        self, namespace: str, name: str, loaded: LoadTableResult, partition_keys: list[str]
     ) -> LoadTableResult:
-        loaded = self._catalog.load_table(namespace, name)
         updates: list[dict[str, Any]] = []
         if partition_keys:
             fields = _current_fields(loaded.metadata)
@@ -431,8 +434,25 @@ class IcebergBackend:
         updates.append({"action": "set-properties", "updates": dict([RECORD_MARKER])})
         return self._commit(namespace, name, loaded, updates)
 
-    def _drop_new_table(self, namespace: str, name: str) -> None:
-        """Drop a table this publish created, so its schema and CRS do not lock the next publish."""
+    def _drop_new_table(self, namespace: str, name: str, table_uuid: str) -> None:
+        """Drop a table this publish created, so its schema and CRS do not lock the next publish.
+
+        The table stays when a read fails, its uuid differs, or it holds any tag or version record.
+        """
+        try:
+            metadata = self._catalog.load_table(namespace, name).metadata
+        except NoSuchTableError:
+            return
+        except RestCatalogError as error:
+            logger.warning("Kept the new table %s.%s: %s", namespace, name, error)
+            return
+        refs = set(metadata.get("refs", {})) - {MAIN_BRANCH}
+        records = [key for key in metadata.get("properties", {}) if key.startswith(PROPERTY_PREFIX)]
+        if metadata.get("table-uuid") != table_uuid or refs or records:
+            logger.warning(
+                "Kept the new table %s.%s: it is not only this publish's", namespace, name
+            )
+            return
         try:
             self._catalog.drop_table(namespace, name)
         except RestCatalogError as error:
@@ -520,7 +540,7 @@ class IcebergBackend:
             raise  # Another writer uses the table, so it is not this publish's to drop.
         except Exception:
             if created:
-                self._drop_new_table(namespace, name)
+                self._drop_new_table(namespace, name, str(loaded.metadata.get("table-uuid")))
             raise
 
     def _write_and_record(

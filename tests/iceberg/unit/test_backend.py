@@ -523,6 +523,40 @@ def test_a_failed_first_publish_drops_the_table_it_created(lake: Lake) -> None:
     assert lake.publish().version == "1.0.0"
 
 
+def test_a_record_that_landed_despite_an_error_keeps_the_first_table(lake: Lake) -> None:
+    lake.catalog.commit_errors = [None, (504, True)]
+
+    assert lake.publish().version == "1.0.0"
+    assert [v.version for v in lake.backend.list_versions("roads")] == ["1.0.0"]
+
+
+def test_a_conflict_on_the_new_table_keeps_it(lake: Lake) -> None:
+    """A conflict means another writer uses the table, so the failed publish leaves it."""
+    lake.catalog.commit_errors = [(409, False)]
+
+    with pytest.raises(CommitConflictError):
+        lake.publish()
+
+    assert ("portolake", "roads") in lake.catalog.tables
+
+
+@pytest.mark.parametrize("change", ["uuid", "tag", "record"])
+def test_the_drop_keeps_a_table_that_is_not_only_this_publishs(lake: Lake, change: str) -> None:
+    lake.catalog.create_table("portolake", "roads", [("id", "long")])
+    metadata = lake.metadata()
+    uuid = metadata["table-uuid"]
+    if change == "uuid":
+        metadata["table-uuid"] = "uuid-of-another-table"
+    elif change == "tag":
+        metadata["refs"]["audit"] = {"snapshot-id": 1, "type": "tag"}
+    else:
+        metadata["properties"][property_key("1.0.0")] = "{}"
+
+    lake.backend._drop_new_table("portolake", "roads", uuid)
+
+    assert ("portolake", "roads") in lake.catalog.tables
+
+
 def test_a_record_commit_that_landed_despite_an_error_is_a_publish(lake: Lake) -> None:
     lake.publish()
     lake.catalog.commit_errors = [(504, True)]
