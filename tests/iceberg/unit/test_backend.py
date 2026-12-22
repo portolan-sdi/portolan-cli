@@ -422,13 +422,17 @@ def test_a_column_typed_with_its_crs_reads_no_footer(lake: Lake) -> None:
 # --- partitions ---
 
 
-def test_partition_keys_in_collection_json_make_an_identity_spec_and_a_hive_read(
-    lake: Lake,
-) -> None:
+def _partition_by_region(lake: Lake) -> None:
     (lake.root / "roads").mkdir()
     (lake.root / "roads" / "collection.json").write_text(
         json.dumps({"partition:keys": [{"name": "region", "type": "string"}]}), encoding="utf-8"
     )
+
+
+def test_partition_keys_in_collection_json_make_an_identity_spec_and_a_hive_read(
+    lake: Lake,
+) -> None:
+    _partition_by_region(lake)
     path = lake.source("roads", "region=a/part.parquet", columns=[*POINTS, ("region", "VARCHAR")])
 
     lake.publish(assets={"region=a/part.parquet": path})
@@ -460,10 +464,7 @@ def test_partition_keys_in_collection_json_make_an_identity_spec_and_a_hive_read
 
 
 def test_a_partition_key_the_files_lack_drops_the_new_table(lake: Lake) -> None:
-    (lake.root / "roads").mkdir()
-    (lake.root / "roads" / "collection.json").write_text(
-        json.dumps({"partition:keys": [{"name": "region", "type": "string"}]}), encoding="utf-8"
-    )
+    _partition_by_region(lake)
 
     with pytest.raises(ValueError, match="region"):
         lake.publish()

@@ -462,6 +462,8 @@ class IcebergBackend:
         for statement in ddl.add_columns_sql(table, new):
             self._session.execute(statement)
 
+    # The protocol fixes this signature, so every backend repeats it.
+    # jscpd:ignore-start  # noqa: ERA001 - a jscpd marker, not code
     def publish(
         self,
         collection: str,
@@ -472,6 +474,7 @@ class IcebergBackend:
         removed: set[str] | None = None,
         version: str | None = None,
     ) -> Version:
+        # jscpd:ignore-end  # noqa: ERA001 - a jscpd marker, not code
         """Publish a new version: replace the rows, then record the version."""
         namespace, name = self._table(collection)
         with span("iceberg.metadata", collection=collection):
