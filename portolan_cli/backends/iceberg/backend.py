@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -71,12 +72,29 @@ class LegacyTableError(ValueError):
     """The table holds pyiceberg-era records. It is read-only here."""
 
 
+@dataclass(frozen=True)
+class RefreshResult:
+    """The metadata location on ``collection.json`` before and after ``refresh``."""
+
+    previous_location: str | None
+    metadata_location: str | None
+
+    @property
+    def changed(self) -> bool:
+        """Whether ``refresh`` wrote a different metadata location."""
+        return self.previous_location != self.metadata_location
+
+
 class SchemaChangeError(ValueError):
     """A column changed type. History must survive, so the table is not recreated."""
 
 
 class GeometryCrsError(ValueError):
     """The files give a geometry column no authority code, or more than one CRS."""
+
+
+class UploadError(RuntimeError):
+    """A STAC file did not reach the remote. ``upload_file`` returns this failure, not raises it."""
 
 
 def _print_line(level: str, message: str) -> None:
@@ -821,6 +839,24 @@ class IcebergBackend:
             Path(collection_dir) / "collection.json", fields, extensions, assets
         )
 
+    def refresh(self, collection: str, *, remote: str | None = None) -> RefreshResult:
+        """Write the current Iceberg fields into ``collection.json``, and upload it to ``remote``.
+
+        Catalog maintenance moves the metadata file. Raises FileNotFoundError with no file or no table.
+        """
+        namespace, name = self._table(collection)
+        path = self._catalog_root / name / "collection.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"No collection.json of collection '{name}' at {path}")
+        if self._load(namespace, name) is None:
+            raise FileNotFoundError(f"No Iceberg table {namespace}.{name} in the catalog")
+        previous = json.loads(path.read_text(encoding="utf-8")).get("iceberg:metadata_location")
+        self.write_stac_fields(name, path.parent)
+        current = json.loads(path.read_text(encoding="utf-8")).get("iceberg:metadata_location")
+        if remote is not None:
+            self._upload(path, f"{remote.rstrip('/')}/{name}/collection.json", name)
+        return RefreshResult(previous_location=previous, metadata_location=current)
+
     def on_post_add(self, context: PostAddContext) -> None:
         """After ``add``: write the Iceberg fields, then upload the STAC files to the remote."""
         collection_id: str = context["collection_id"]
@@ -845,28 +881,43 @@ class IcebergBackend:
         self, catalog_root: Path, collection_id: str, item_id: str, remote: str
     ) -> None:
         """Upload the STAC JSON files. The rows live in the warehouse, not on the remote."""
-        from portolan_cli.api import upload_file
-
         remote = remote.rstrip("/")
-        item_json = catalog_root / collection_id / item_id / f"{item_id}.json"
-        if item_json.exists():
-            upload_file(
-                source=item_json,
-                destination=f"{remote}/{collection_id}/{item_id}/{item_id}.json",
-                report=_print_line,
-            )
-        collection_json = catalog_root / collection_id / "collection.json"
-        if collection_json.exists():
-            upload_file(
-                source=collection_json,
-                destination=f"{remote}/{collection_id}/collection.json",
-                report=_print_line,
-            )
-        catalog_json = catalog_root / "catalog.json"
-        if catalog_json.exists():
-            upload_file(
-                source=catalog_json, destination=f"{remote}/catalog.json", report=_print_line
-            )
+        files = [
+            (
+                catalog_root / collection_id / item_id / f"{item_id}.json",
+                f"{remote}/{collection_id}/{item_id}/{item_id}.json",
+            ),
+            (
+                catalog_root / collection_id / "collection.json",
+                f"{remote}/{collection_id}/collection.json",
+            ),
+            (catalog_root / "catalog.json", f"{remote}/catalog.json"),
+        ]
+        for source, destination in files:
+            if source.exists():
+                self._upload(source, destination, collection_id, report=_print_line)
+
+    def _upload(
+        self,
+        source: Path,
+        destination: str,
+        collection: str,
+        *,
+        report: Callable[[str, str], None] | None = None,
+    ) -> None:
+        """Upload one file with the ``aws_profile`` that ``push`` uses. A failed upload raises."""
+        from portolan_cli.api import get_setting, upload_file
+
+        profile = get_setting(
+            "aws_profile",
+            catalog_path=self._catalog_root,
+            collection=collection,
+            collection_path=self._catalog_root / collection,
+        )
+        result = upload_file(source=source, destination=destination, profile=profile, report=report)
+        if not result.success:
+            causes = "; ".join(str(error) for _, error in result.errors) or "no cause given"
+            raise UploadError(f"Could not upload {source} to {destination}: {causes}")
 
     # ------------------------------------------------------------------ pull and push
 

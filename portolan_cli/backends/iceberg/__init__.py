@@ -1,4 +1,7 @@
-"""Iceberg backend: lakehouse-grade versioning for Portolan catalogs."""
+"""Iceberg backend: DuckDB writes one format version 3 table per collection through a REST catalog.
+
+``hooks`` and ``cli`` import neither DuckDB nor httpx. ``IcebergBackend`` loads on first access.
+"""
 
 from __future__ import annotations
 

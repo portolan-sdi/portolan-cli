@@ -27,9 +27,10 @@ from tests.iceberg_stack import (
     RestAdmin,
     compose_down,
     compose_up,
-    docker_lane,
+    lane_is_hosted,
     new_namespace,
     require_docker,
+    select_lane,
     stack_environment,
 )
 from tests.network_guard import (
@@ -706,10 +707,11 @@ def network_guard(
 ) -> Iterator[NetworkGuard]:
     """Fail a test without the network marker that connects to a remote host.
 
-    A test that expects a block can read ``collect()`` and clear ``attempts``.
+    A test that expects a block can read ``collect()`` and clear ``attempts``. A hosted e2e test passes.
     """
     guard = NetworkGuard(test=request.node.nodeid, sentinel=_sentinel_proxy)
-    if request.node.get_closest_marker("network") is not None:
+    hosted_e2e = lane_is_hosted(os.environ) and request.node.get_closest_marker("e2e") is not None
+    if request.node.get_closest_marker("network") is not None or hosted_e2e:
         yield guard
         return
     guard.install(monkeypatch)
@@ -1048,14 +1050,19 @@ def build_damaged_catalog(run_cli: CliHarness) -> Callable[[Path, str], Path]:
 
 @pytest.fixture(scope="session")
 def iceberg_lane() -> IcebergLane:
-    """The lane every e2e test in this session writes to."""
-    return docker_lane()
+    """The lane every e2e test in this session writes to (``tests/iceberg_stack.py``)."""
+    return select_lane(os.environ)
 
 
 @pytest.fixture(scope="session")
 def docker_services(iceberg_lane: IcebergLane) -> Iterator[None]:
-    """Start the REST catalog and RustFS with docker compose, and stop them after the session."""
-    _ = iceberg_lane
+    """Start the REST catalog and RustFS with docker compose, and stop them after the session.
+
+    The hosted lane starts nothing.
+    """
+    if iceberg_lane.name != "docker":
+        yield
+        return
     require_docker()
     compose_up()
     try:
@@ -1066,9 +1073,12 @@ def docker_services(iceberg_lane: IcebergLane) -> Iterator[None]:
 
 @pytest.fixture(scope="session")
 def rest_admin(docker_services: None, iceberg_lane: IcebergLane) -> RestAdmin:
-    """The product's REST client, pointed at the running stack."""
+    """The REST client of the product on the stack. A hosted lane first drops the leftover namespaces."""
     _ = docker_services
-    return RestAdmin(iceberg_lane)
+    admin = RestAdmin(iceberg_lane)
+    if iceberg_lane.name == "hosted":
+        admin.sweep()
+    return admin
 
 
 @pytest.fixture
@@ -1079,7 +1089,7 @@ def iceberg_stack(
 
     The namespace and its tables are dropped afterwards, with their files.
     """
-    namespace = new_namespace()
+    namespace = new_namespace(iceberg_lane)
     for name, value in stack_environment(iceberg_lane, namespace).items():
         monkeypatch.setenv(name, value)
     try:

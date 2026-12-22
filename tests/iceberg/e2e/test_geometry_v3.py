@@ -69,8 +69,8 @@ def test_a_crs84_file_with_null_geometries_keeps_every_row(
         "housing",
     )
 
-    # OGC:CRS84 is the default CRS of the Iceberg geometry type, and a catalog
-    # may store it implicit or explicit. Both forms mean the same CRS.
+    # OGC:CRS84 is the default CRS of the Iceberg geometry type, so a catalog can omit it.
+    # A hosted catalog can also write it in lower case, so the comparison ignores the case.
     assert _geometry_type(iceberg_stack, "housing").lower() in ("geometry", "geometry(ogc:crs84)")
     assert iceberg_stack.row_count("housing") == 501
     assert iceberg_stack.rows("housing", "SELECT count(*) FROM t WHERE geometry IS NULL") == [(25,)]

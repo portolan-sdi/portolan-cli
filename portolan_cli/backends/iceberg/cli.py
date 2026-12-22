@@ -1,4 +1,4 @@
-"""``portolan version rollback`` and ``portolan version prune``."""
+"""``portolan version rollback``, ``prune`` and ``refresh``, which only the Iceberg backend has."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from portolan_cli.backends.iceberg.commands import (
     BackendRequiredError,
     BackendUnavailableError,
     prune_collection,
+    refresh_collection,
     rollback_collection,
 )
 
@@ -150,3 +151,50 @@ def prune(
     api.info(f"{prefix}{action} {len(pruned)} version(s), keeping {keep}:")
     for v in pruned:
         api.detail(f"  {v.version}  {v.created.strftime('%Y-%m-%d %H:%M:%S')}")
+
+
+@click.command()
+@click.argument("collection")
+@_CATALOG_OPTION
+@click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
+@click.pass_context
+def refresh(
+    ctx: click.Context,
+    collection: str,
+    catalog_path: Path | None,
+    json_output: bool,
+) -> None:
+    r"""Rewrite the Iceberg fields of a collection from its table.
+
+    The maintenance of a hosted catalog writes a new table metadata file.
+    This command reads the table again and writes the current
+    iceberg:metadata_location and the other Iceberg fields into
+    collection.json. With a remote configured, it also uploads
+    collection.json.
+
+    \b
+    Examples:
+        portolan version refresh boundaries
+        portolan version refresh boundaries --json
+    """
+    use_json = _use_json(ctx, json_output)
+    root = _catalog_root(catalog_path, "version refresh", use_json=use_json)
+
+    try:
+        result = refresh_collection(collection, catalog_root=root)
+    except (BackendRequiredError, BackendUnavailableError) as e:
+        _fail("version refresh", "BackendError", str(e), use_json=use_json)
+    except Exception as e:  # any backend failure is reported
+        _fail("version refresh", type(e).__name__, str(e), use_json=use_json)
+
+    if use_json:
+        click.echo(api.success_envelope("version refresh", result.to_dict()).to_json())
+        return
+    if result.changed:
+        api.success(
+            f"Refreshed '{collection}'. The metadata location is now {result.metadata_location}"
+        )
+    else:
+        api.info(f"'{collection}' is current. The metadata location is {result.metadata_location}")
+    if result.remote is not None:
+        api.detail(f"Uploaded {collection}/collection.json to {result.remote}")
