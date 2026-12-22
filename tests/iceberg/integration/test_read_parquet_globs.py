@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -15,18 +16,29 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.integration
 
 
+# Windows forbids * and ? in a file name, so no such file exists there to be misread.
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids * and ? in names")
+
+
 @pytest.mark.parametrize(
-    ("name", "neighbour"),
-    [("a[1].parquet", "a1.parquet"), ("b*.parquet", "bx.parquet"), ("c?.parquet", "cz.parquet")],
+    ("wanted", "neighbour"),
+    [
+        pytest.param("a[1].parquet", "a1.parquet", id="bracket-in-file"),
+        pytest.param("d[1]/x.parquet", "d1/x.parquet", id="bracket-in-folder"),
+        pytest.param("b*.parquet", "bx.parquet", id="star-in-file", marks=_POSIX_ONLY),
+        pytest.param("c?.parquet", "cz.parquet", id="question-mark-in-file", marks=_POSIX_ONLY),
+    ],
 )
-def test_a_glob_character_in_a_file_name_reads_that_file_only(
-    tmp_path: Path, name: str, neighbour: str
+def test_a_glob_character_in_a_path_reads_that_file_only(
+    tmp_path: Path, wanted: str, neighbour: str
 ) -> None:
     con = duckdb.connect()
-    con.execute(f"COPY (SELECT 'wanted' AS v) TO '{tmp_path / name}'")
-    con.execute(f"COPY (SELECT 'neighbour' AS v) TO '{tmp_path / neighbour}'")
+    for name, value in ((wanted, "wanted"), (neighbour, "neighbour")):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        con.execute(f"COPY (SELECT '{value}' AS v) TO '{path}'")
 
-    rows = con.execute(f"SELECT v FROM {read_parquet_sql([str(tmp_path / name)])}").fetchall()
+    rows = con.execute(f"SELECT v FROM {read_parquet_sql([str(tmp_path / wanted)])}").fetchall()
 
     assert rows == [("wanted",)]
 
