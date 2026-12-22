@@ -77,7 +77,7 @@ def test_help_imports_no_plugin_module(tmp_path: Path) -> None:
 
 
 def test_api_import_loads_no_heavy_dependency() -> None:
-    heavy = ["click", "rasterio", "pyarrow", "pyiceberg", "pystac", "geopandas"]
+    heavy = ["click", "rasterio", "pyarrow", "duckdb", "httpx", "pystac", "geopandas"]
     code = (
         f"import sys, portolan_cli.api\nprint(sorted(m for m in {heavy!r} if m in sys.modules))\n"
     )

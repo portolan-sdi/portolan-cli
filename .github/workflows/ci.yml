@@ -43,7 +43,7 @@ jobs:
               - 'portolan_cli/backends/iceberg/**'
               - 'tests/iceberg/**'
               - 'pyproject.toml'
-              # pyiceberg can move in the lock alone, so a lock change runs the Iceberg jobs.
+              # DuckDB or httpx can move in the lock alone, so a lock change runs the Iceberg job.
               - 'uv.lock'
             python:
               - 'portolan_cli/**/*.py'
@@ -154,7 +154,7 @@ jobs:
         shell: bash
         run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
 
-      - name: Run tests (unit + integration, no network, no iceberg)
+      - name: Run tests (unit + integration, no network, no e2e)
         # `-n logical` starts 4 workers where `-n auto` started 2. Only ubuntu 3.11 measures
         # coverage. HYPOTHESIS_PROFILE=ci is the reduced profile, and tests/perf runs in perf-gates.
         env:
@@ -167,8 +167,8 @@ jobs:
           if [ "$MATRIX_OS" = "ubuntu-latest" ] && [ "$MATRIX_PYTHON" = "3.11" ]; then
             coverage=(--cov=portolan_cli --cov=portolan_core --cov-report=xml)
           fi
-          uv run pytest tests/ --ignore=tests/iceberg/ --ignore=tests/perf/ --tb=short \
-            -m "not network and not slow and not benchmark" \
+          uv run pytest tests/ --ignore=tests/perf/ --tb=short \
+            -m "not network and not slow and not benchmark and not e2e and not e2e_slow" \
             -n logical --dist loadscope \
             --durations=25 --durations-min=1.0 \
             "${coverage[@]}"
@@ -347,93 +347,11 @@ jobs:
       - name: Run the example plugin tests
         run: uv run --no-sync pytest tests/plugins -m plugin --tb=short
 
-  iceberg-test:
-    name: Iceberg Unit & Integration Tests (Python ${{ matrix.python-version }} / ${{ matrix.os }})
-    needs: [changes, quality]
-    # A core Python change can break the backend, so it runs these tests too.
-    if: needs.changes.outputs.iceberg == 'true' || needs.changes.outputs.python == 'true' || github.event_name == 'push'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pull requests run ubuntu 3.11 (coverage) and ubuntu 3.13. Push to main adds macos 3.13.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
-        python-version: ['3.13']
-        include:
-          - {os: ubuntu-latest, python-version: '3.11'}
-    env:
-      AWS_EC2_METADATA_DISABLED: "true"
-      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
-      UV_PYTHON: ${{ matrix.python-version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: ${{ env.UV_VERSION }}
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
-        with:
-          timeout_minutes: 5
-          max_attempts: 3
-          retry_wait_seconds: 10
-          command: uv python install ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
-        with:
-          timeout_minutes: 15
-          max_attempts: 3
-          retry_wait_seconds: 15
-          command: uv sync --extra iceberg --extra dev
-
-      - name: Check the interpreter matches the cell
-        env:
-          EXPECTED: ${{ matrix.python-version }}
-        shell: bash
-        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
-
-      - name: Run unit and integration tests
-        # Only the ubuntu-latest 3.11 cell measures coverage.
-        env:
-          MATRIX_OS: ${{ matrix.os }}
-          MATRIX_PYTHON: ${{ matrix.python-version }}
-        shell: bash
-        run: |
-          coverage=()
-          if [ "$MATRIX_OS" = "ubuntu-latest" ] && [ "$MATRIX_PYTHON" = "3.11" ]; then
-            coverage=(--cov-reset --cov=portolan_cli/backends/iceberg --cov-report=term-missing --cov-report=xml)
-          fi
-          uv run pytest tests/iceberg/ -v --tb=short -m "not e2e and not e2e_slow and not network and not slow" "${coverage[@]}"
-
-      - name: Upload coverage reports to Codecov
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: portolan-sdi/portolan-cli
-          flags: iceberg
-
-      # Only the ubuntu-latest 3.11 cell uploads a report.
-      - name: Upload coverage XML
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-iceberg-${{ matrix.os }}-${{ matrix.python-version }}
-          path: coverage.xml
-          if-no-files-found: error
-          retention-days: 7
-
   diff-cover:
     # The coverage gate on changed lines. Codecov never blocks, so this job is the gate.
     # FLOOR is min(90, median of recent PRs rounded down to 5), per the portolan-ops norm.
     name: Diff Coverage
-    needs: [test, iceberg-test, iceberg-e2e]
+    needs: [test, iceberg-e2e]
     if: always() && github.event_name == 'pull_request' && needs.test.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -484,7 +402,9 @@ jobs:
   iceberg-e2e:
     name: Iceberg E2E Tests (Python ${{ matrix.python-version }} / ${{ matrix.os }})
     needs: [changes, quality]
-    if: needs.changes.outputs.iceberg == 'true' || github.event_name == 'push'
+    # The Iceberg writes run only against the compose stack, so this job is the Iceberg gate. A core
+    # Python change runs it too. The Iceberg unit tests run in the test job.
+    if: needs.changes.outputs.iceberg == 'true' || needs.changes.outputs.python == 'true' || github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -539,8 +459,8 @@ jobs:
       - name: Wait for RustFS
         run: timeout 60 bash -c 'until curl -sf http://localhost:9000/health/live; do sleep 2; done'
 
-      # Only this job runs the Iceberg writes, so its coverage must reach diff-cover.
-      # Only the ubuntu-latest 3.11 cell measures coverage, as in the other jobs.
+      # Only this job runs the Iceberg writes, so its coverage must reach diff-cover. Only ubuntu 3.11
+      # measures it. The e2e marker selects every Iceberg e2e test under tests/, the conformance row too.
       - name: Run E2E tests (fast tier, excludes e2e_slow)
         env:
           MATRIX_OS: ${{ matrix.os }}
@@ -551,7 +471,7 @@ jobs:
           if [ "$MATRIX_OS" = "ubuntu-latest" ] && [ "$MATRIX_PYTHON" = "3.11" ]; then
             coverage=(--cov=portolan_cli --cov-report=xml)
           fi
-          uv run pytest tests/iceberg/e2e/ -v --tb=long -m "e2e and not e2e_slow" --timeout=120 "${coverage[@]}"
+          uv run pytest tests/ -v --tb=long -m "e2e and not e2e_slow" --timeout=300 "${coverage[@]}"
 
       # Only the ubuntu-latest 3.11 cell uploads a report.
       - name: Upload coverage XML
@@ -718,7 +638,7 @@ jobs:
     # The one required check for branch protection. needs lists every job but `changes`,
     # and tests/docs/test_ci_wiring.py fails when one is missing.
     if: always()
-    needs: [quality, package, test, plugin-test, perf-gates, codspeed, iceberg-test, iceberg-e2e, diff-cover, docs, site-links]
+    needs: [quality, package, test, plugin-test, perf-gates, codspeed, iceberg-e2e, diff-cover, docs, site-links]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

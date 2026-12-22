@@ -990,10 +990,13 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
     state: RunState | None = None,
 ) -> tuple[list[ItemInfo], list[Path], list[AddFailure]]:
     """Add files to a Portolan catalog."""
-    from portolan_cli.version_ops import owned_run
+    from portolan_cli.version_ops import check_backend_starts, owned_run
 
     # Every footer read of the run goes through the run memo (formats.in_run).
     with owned_run(catalog_root, state) as run_state, in_run(run_state):
+        # Before any write: a backend that cannot start fails the add here,
+        # so a failed add leaves no half-written collection behind.
+        check_backend_starts(run_state)
         skipped: list[Path] = []
 
         # Track which nested collections have had their catalogs set up

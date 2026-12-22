@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pytest
 
-from portolan_cli.backends.iceberg.ddl import read_parquet_sql
+from portolan_cli.backends.iceberg.ddl import footer_value_sql, read_parquet_sql
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -39,5 +39,15 @@ def test_a_glob_character_in_a_path_reads_that_file_only(
         con.execute(f"COPY (SELECT '{value}' AS v) TO '{path}'")
 
     rows = con.execute(f"SELECT v FROM {read_parquet_sql([str(tmp_path / wanted)])}").fetchall()
+
+    assert rows == [("wanted",)]
+
+
+def test_a_footer_read_of_a_glob_named_file_reads_that_file(tmp_path: Path) -> None:
+    con = duckdb.connect()
+    for name, value in (("a[1].parquet", "wanted"), ("a1.parquet", "neighbour")):
+        con.execute(f"COPY (SELECT 1 AS v) TO '{tmp_path / name}' (KV_METADATA {{k: '{value}'}})")
+
+    rows = con.execute(footer_value_sql(str(tmp_path / "a[1].parquet"), "k")).fetchall()
 
     assert rows == [("wanted",)]
