@@ -540,7 +540,7 @@ def test_a_conflict_on_the_new_table_keeps_it(lake: Lake) -> None:
     assert ("portolake", "roads") in lake.catalog.tables
 
 
-@pytest.mark.parametrize("change", ["uuid", "tag", "record"])
+@pytest.mark.parametrize("change", ["uuid", "tag", "record", "snapshot"])
 def test_the_drop_keeps_a_table_that_is_not_only_this_publishs(lake: Lake, change: str) -> None:
     lake.catalog.create_table("portolake", "roads", [("id", "long")])
     metadata = lake.metadata()
@@ -549,8 +549,10 @@ def test_the_drop_keeps_a_table_that_is_not_only_this_publishs(lake: Lake, chang
         metadata["table-uuid"] = "uuid-of-another-table"
     elif change == "tag":
         metadata["refs"]["audit"] = {"snapshot-id": 1, "type": "tag"}
-    else:
+    elif change == "record":
         metadata["properties"][property_key("1.0.0")] = "{}"
+    else:
+        lake.catalog.add_snapshot("portolake", "roads", "append")  # another writer's rows
 
     lake.backend._drop_new_table("portolake", "roads", uuid)
 
