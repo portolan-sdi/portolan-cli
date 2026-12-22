@@ -392,6 +392,15 @@ class IcebergBackend:
     ) -> LoadTableResult:
         self._ensure_namespace()
         self._session.execute(ddl.create_table_sql(self._session.table(name), columns))
+        try:
+            return self._configure_new_table(namespace, name, partition_keys)
+        except Exception:
+            self._drop_new_table(namespace, name)
+            raise
+
+    def _configure_new_table(
+        self, namespace: str, name: str, partition_keys: list[str]
+    ) -> LoadTableResult:
         loaded = self._catalog.load_table(namespace, name)
         updates: list[dict[str, Any]] = []
         if partition_keys:
@@ -418,6 +427,13 @@ class IcebergBackend:
         updates.append({"action": "set-properties", "updates": dict([RECORD_MARKER])})
         return self._commit(namespace, name, loaded, updates)
 
+    def _drop_new_table(self, namespace: str, name: str) -> None:
+        """Drop a table this publish created, so its schema and CRS do not lock the next publish."""
+        try:
+            self._catalog.drop_table(namespace, name)
+        except RestCatalogError as error:
+            logger.warning("Could not drop the new table %s.%s: %s", namespace, name, error)
+
     def _evolve_table(self, name: str, columns: list[tuple[str, str]]) -> None:
         """Add the new columns of the files. A changed type refuses the publish."""
         table = self._session.table(name)
@@ -437,7 +453,7 @@ class IcebergBackend:
         for statement in ddl.add_columns_sql(table, new):
             self._session.execute(statement)
 
-    def publish(  # noqa: PLR0914 - one ordered sequence: assets, schema, rows, then the record
+    def publish(
         self,
         collection: str,
         assets: dict[str, str],
@@ -478,11 +494,46 @@ class IcebergBackend:
 
         with span("iceberg.schema", assets=len(paths)):
             columns, casts = self._table_columns(collection, paths, bool(partition_keys))
+            created = loaded is None
             if loaded is None:
                 loaded = self._create_table(namespace, name, columns, partition_keys)
             elif columns:
                 self._evolve_table(name, columns)
 
+        try:
+            return self._write_and_record(
+                collection,
+                namespace,
+                name,
+                loaded,
+                paths=paths,
+                source=source,
+                casts=casts,
+                next_version=next_version,
+                record=(breaking, message, merged, schema, changes),
+            )
+        except CommitConflictError:
+            raise  # Another writer uses the table, so it is not this publish's to drop.
+        except Exception:
+            if created:
+                self._drop_new_table(namespace, name)
+            raise
+
+    def _write_and_record(
+        self,
+        collection: str,
+        namespace: str,
+        name: str,
+        loaded: LoadTableResult,
+        *,
+        paths: list[str],
+        source: str | None,
+        casts: dict[str, str],
+        next_version: str,
+        record: tuple[bool, str, dict[str, Asset], SchemaFingerprint, Any],
+    ) -> Version:
+        """Replace the rows, then record ``next_version`` on the new snapshot."""
+        breaking, message, merged, schema, changes = record
         before = current_snapshot_id(loaded.metadata)
         expected_snapshots = 0
         with span("iceberg.upload", assets=len(paths)), self._session.transaction():
@@ -913,9 +964,16 @@ def _snapshots_to_remove(
 ) -> list[int]:
     """The snapshots prune removes: the tags of removed versions, and older unreferenced ones.
 
-    Any other branch or tag, and ``main``, stays. The order is the order of the metadata.
+    A snapshot that any other ref or ``main`` points at stays. The order is the metadata's.
     """
+    victim_refs = {tag_name(v.version) for v in victims}
     referenced = {int(ref["snapshot-id"]) for ref in metadata.get("refs", {}).values()}
+    # A catalog drops every ref to a removed snapshot, so a ref outside the victims keeps it.
+    held = {
+        int(ref["snapshot-id"])
+        for name, ref in metadata.get("refs", {}).items()
+        if name not in victim_refs
+    }
     victim_tags = {snapshot_id_of(metadata, v.version) for v in victims}
     kept_ids = {snapshot_id_of(metadata, version) for version in kept}
     timestamps = {
@@ -926,7 +984,7 @@ def _snapshots_to_remove(
     removed: list[int] = []
     for snapshot in metadata.get("snapshots", []):
         snapshot_id = int(snapshot["snapshot-id"])
-        if snapshot_id == main:
+        if snapshot_id == main or snapshot_id in held:
             continue
         if snapshot_id in victim_tags or (
             snapshot_id not in referenced

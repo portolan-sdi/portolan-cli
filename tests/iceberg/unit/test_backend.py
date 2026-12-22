@@ -459,6 +459,18 @@ def test_partition_keys_in_collection_json_make_an_identity_spec_and_a_hive_read
     assert lake.metadata()["default-spec-id"] == 1
 
 
+def test_a_partition_key_the_files_lack_drops_the_new_table(lake: Lake) -> None:
+    (lake.root / "roads").mkdir()
+    (lake.root / "roads" / "collection.json").write_text(
+        json.dumps({"partition:keys": [{"name": "region", "type": "string"}]}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="region"):
+        lake.publish()
+
+    assert ("portolake", "roads") not in lake.catalog.tables
+
+
 def test_an_unpartitioned_collection_gets_only_the_record_marker(lake: Lake) -> None:
     lake.publish()
 
@@ -498,6 +510,17 @@ def test_a_failed_record_commit_moves_main_back_to_the_last_version(lake: Lake) 
     assert lake.metadata()["refs"]["main"]["snapshot-id"] == first
     assert [v.version for v in lake.backend.list_versions("roads")] == ["1.0.0"]
     assert lake.backend.get_current_version("roads").version == "1.0.0"
+
+
+def test_a_failed_first_publish_drops_the_table_it_created(lake: Lake) -> None:
+    """Without the drop, the empty table locks its schema and CRS for every later publish."""
+    lake.catalog.commit_errors = [None, (500, False)]  # the create lands, the record fails
+
+    with pytest.raises(RestCatalogError):
+        lake.publish()
+
+    assert ("portolake", "roads") not in lake.catalog.tables
+    assert lake.publish().version == "1.0.0"
 
 
 def test_a_record_commit_that_landed_despite_an_error_is_a_publish(lake: Lake) -> None:
@@ -655,6 +678,22 @@ def test_prune_is_guarded_on_main_and_keeps_a_snapshot_a_branch_points_at(lake: 
     removed = next(u for u in commit["updates"] if u["action"] == "remove-snapshots")
     assert first in removed["snapshot-ids"]
     assert delete_snapshot not in removed["snapshot-ids"]
+
+
+def test_prune_keeps_a_snapshot_another_ref_points_at(lake: Lake) -> None:
+    """The tag of a pruned version goes. A user tag on the same snapshot keeps the snapshot."""
+    _three_versions(lake)
+    metadata = lake.metadata()
+    tagged = metadata["refs"]["v1.1.0"]["snapshot-id"]
+    metadata["refs"]["audit-2026"] = {"snapshot-id": tagged, "type": "tag"}
+
+    pruned = lake.backend.prune("roads", keep=1, dry_run=False)
+
+    assert [v.version for v in pruned] == ["1.0.0", "1.1.0"]
+    removed = next(u for u in lake.commits[-1]["updates"] if u["action"] == "remove-snapshots")
+    assert tagged not in removed["snapshot-ids"]
+    assert "v1.1.0" not in lake.metadata()["refs"]
+    assert lake.metadata()["refs"]["audit-2026"]["snapshot-id"] == tagged
 
 
 def test_prune_keeps_the_current_version_even_when_it_is_old(lake: Lake) -> None:
