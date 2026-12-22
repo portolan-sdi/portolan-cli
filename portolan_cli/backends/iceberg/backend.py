@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -447,12 +448,10 @@ class IcebergBackend:
         """Add the new columns of the files. A changed type refuses the publish."""
         table = self._session.table(name)
         existing = dict(self._describe(table))
-        # DuckDB reads an Iceberg geometry column back as GEOMETRY with no
-        # CRS, so the comparison is on the type name before the parameter.
         changed = [
             f"{column} is {existing[column]} in the table and {kind} in the files"
             for column, kind in columns
-            if column in existing and _base_type(existing[column]) != _base_type(kind)
+            if column in existing and _comparable(existing[column]) != _comparable(kind)
         ]
         if changed:
             raise SchemaChangeError(
@@ -1091,9 +1090,12 @@ def _local_asset_path(root: Path, href: str) -> Path:
     return candidate
 
 
-def _base_type(duckdb_type: str) -> str:
-    """The DuckDB type name without its parameter: ``GEOMETRY('EPSG:4326')`` -> ``GEOMETRY``."""
-    return duckdb_type.split("(", 1)[0].strip().upper()
+_GEOMETRY_CRS = re.compile(r"GEOMETRY\('(?:[^']|'')*'\)")
+
+
+def _comparable(duckdb_type: str) -> str:
+    """The full type without the geometry CRS, which DuckDB drops when it reads an Iceberg table."""
+    return _GEOMETRY_CRS.sub("GEOMETRY", duckdb_type)
 
 
 def _current_fields(metadata: dict[str, Any]) -> dict[str, int]:

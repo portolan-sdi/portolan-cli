@@ -7,13 +7,18 @@ from __future__ import annotations
 
 import json
 import struct
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from portolan_cli.backends.iceberg.backend import GeometryCrsError, IcebergBackend
+from portolan_cli.backends.iceberg.backend import (
+    GeometryCrsError,
+    IcebergBackend,
+    SchemaChangeError,
+)
 from portolan_cli.backends.iceberg.rest import NoSuchTableError
 from tests.iceberg.e2e.conftest import write_geo_parquet
 
@@ -116,6 +121,76 @@ def test_a_uint64_column_keeps_its_largest_value_over_two_versions(
     assert iceberg_stack.rows("cells", "SELECT a5::VARCHAR FROM t ORDER BY id") == [
         ("1",),
         (str(UINT64_MAX),),
+    ]
+
+
+NESTED = pa.table(
+    {
+        "id": pa.array([0, 1], pa.int64()),
+        "price": pa.array([Decimal("0.01"), Decimal("0.02")], pa.decimal128(10, 2)),
+        "props": pa.array(
+            [{"a": 1, "b": "x", "c": 1}, {"a": 2, "b": "y", "c": UINT64_MAX}],
+            pa.struct([("a", pa.int32()), ("b", pa.string()), ("c", pa.uint64())]),
+        ),
+        "tags": pa.array([[1, 2], [3]], pa.list_(pa.int64())),
+        "counts": pa.array([[("k", 1)], [("v", 2)]], pa.map_(pa.string(), pa.int64())),
+        "seen": pa.array([0, 1], pa.int64()).cast(pa.timestamp("us", tz="UTC")),
+    }
+)
+NESTED_SCHEMA: SchemaFingerprint = {"columns": NESTED.column_names, "types": {}, "hash": "w3"}
+
+
+def _publish_nested(tmp_path: Path, table: pa.Table, message: str) -> IcebergBackend:
+    path = tmp_path / "nested" / "nested.parquet"
+    path.parent.mkdir(exist_ok=True)
+    pq.write_table(table, path)
+    backend = IcebergBackend(catalog_root=tmp_path)
+    backend.publish("nested", {"nested.parquet": str(path)}, NESTED_SCHEMA, False, message)
+    return backend
+
+
+def test_nested_and_decimal_columns_publish_again_unchanged(
+    iceberg_stack: IcebergStack, tmp_path: Path
+) -> None:
+    _publish_nested(tmp_path, NESTED, "first")
+    backend = _publish_nested(tmp_path, NESTED, "again")
+
+    assert len(backend.list_versions("nested")) == 2
+    assert iceberg_stack.rows("nested", "SELECT props.c::VARCHAR FROM t ORDER BY id") == [
+        ("1",),
+        (str(UINT64_MAX),),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column", "values"),
+    [
+        ("price", pa.array([Decimal("1.2345"), Decimal(2)], pa.decimal128(18, 4))),
+        (
+            "props",
+            pa.array(
+                [{"a": 1.5, "b": "x", "c": 1, "d": 3}, {"a": 2.0, "b": "y", "c": 2, "d": 4}],
+                pa.struct(
+                    [("a", pa.float64()), ("b", pa.string()), ("c", pa.uint64()), ("d", pa.int64())]
+                ),
+            ),
+        ),
+    ],
+    ids=["wider-decimal", "struct-with-a-new-field"],
+)
+def test_a_changed_parameter_or_nested_field_refuses_the_publish(
+    iceberg_stack: IcebergStack, tmp_path: Path, column: str, values: pa.Array
+) -> None:
+    backend = _publish_nested(tmp_path, NESTED, "first")
+    changed = NESTED.set_column(NESTED.column_names.index(column), column, values)
+
+    with pytest.raises(SchemaChangeError, match=column):
+        _publish_nested(tmp_path, changed, "changed")
+
+    assert len(backend.list_versions("nested")) == 1
+    assert iceberg_stack.rows("nested", "SELECT price::VARCHAR, props.a FROM t ORDER BY id") == [
+        ("0.01", 1),
+        ("0.02", 2),
     ]
 
 
