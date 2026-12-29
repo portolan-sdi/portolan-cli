@@ -471,6 +471,34 @@ def test_a_published_json_file_stays_an_asset(tmp_path: Path, document: dict[str
     assert "example.json" in versions["versions"][-1]["assets"]
 
 
+@pytest.mark.parametrize("older", [False, True])
+def test_the_item_of_a_data_provider_stays_an_asset(tmp_path: Path, older: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    (item / "s1_nir.tif").rename(item / "LC08.tif")
+    assets = {"data": {"href": "./LC08.tif"}}
+    document = {"type": "Feature", "stac_version": "1.1.0", "id": "LC08", "assets": assets}
+    (item / "LC08.json").write_text(json.dumps(document), encoding="utf-8")
+    _add(root, item)
+    collection = root / "scenes" / "collection.json"
+    if older:
+        # A collection can list a file of an item directory itself.
+        stac = json.loads(collection.read_text("utf-8"))
+        stac.setdefault("assets", {})["provider"] = {
+            "href": "./s1/LC08.json",
+            "roles": ["metadata"],
+        }
+        collection.write_text(json.dumps(stac), encoding="utf-8")
+        _add(root, item, force=True)
+        assert "provider" in json.loads(collection.read_text("utf-8"))["assets"]
+
+    listed = json.loads((item / "s1.json").read_text("utf-8"))["assets"].values()
+    assert "LC08.json" in {Path(asset["href"]).name for asset in listed}
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    assert "s1/LC08.json" in versions["versions"][-1]["assets"]
+    _assert_records_match_the_disk(root)
+
+
 @pytest.mark.parametrize("flat", [False, True])
 def test_one_worker_prepares_all_rasters_of_an_item(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flat: bool

@@ -187,9 +187,13 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
-def is_item_document(path: Path) -> bool:
-    """Whether a JSON file is a STAC item, ``<id>.json``, that names a file beside it."""
+def is_item_document(path: Path, collection_dir: Path) -> bool:
+    """Whether a JSON file is a STAC item, ``<id>.json``, where Portolan writes its own items."""
     if path.suffix.lower() != ".json" or not path.is_file():
+        return False
+    # A data provider can ship an item beside its data. Its name differs from the directory.
+    directory = path.resolve().parent
+    if directory != collection_dir.resolve() and path.stem != directory.name:
         return False
     with path.open("rb") as file:
         # A large data file must not be parsed.
@@ -243,7 +247,7 @@ def _scan_item_assets(
         if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
             continue
         # A later pass writes the item of another collection again, so no size stays right.
-        if is_item_document(file_path):
+        if is_item_document(file_path, collection_dir):
             continue
         # The primary is the file this add publishes. The input filter already
         # accepted its source, so a pattern never drops it here.
