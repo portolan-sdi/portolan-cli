@@ -412,6 +412,23 @@ def test_every_crs_of_a_mixed_collection_is_listed() -> None:
     assert spatial_lines(stac) == ["- **Native CRS**: EPSG:32631, EPSG:32632 (the files differ)"]
 
 
+def test_a_file_without_a_crs_is_named_beside_the_others() -> None:
+    plain = {"table:columns": [{"name": "id", "type": "int64"}]}
+    assets = {
+        "nl": _asset("nl.parquet", PARQUET, "data", **{"proj:code": "EPSG:28992"}),
+        "unknown": _asset("unknown.parquet", PARQUET, "data"),
+        "plain": _asset("plain.parquet", PARQUET, "data", **plain),
+        "parts": _asset("./cell=*/*.parquet", PARQUET, "data"),
+    }
+    stac = {"table:primary_geometry": "geometry", "assets": assets}
+
+    assert "- **Native CRS**: EPSG:28992 (1 file states no CRS code)" in spatial_lines(stac)
+    assets["utm"] = _asset("utm.parquet", PARQUET, "data", **{"proj:code": "EPSG:32631"})
+    assert (
+        "- **Native CRS**: EPSG:28992, EPSG:32631 (the files differ, and 1 file states no CRS code)"
+    ) in spatial_lines(stac)
+
+
 def test_two_names_of_wgs84_are_no_difference() -> None:
     stac = {"summaries": {"proj:code": ["OGC:CRS84", "EPSG:4326"]}}
 
