@@ -96,9 +96,9 @@ _USERINFO = re.compile(r"(://)[^/?#\s<>]*@")
 # A URL with userinfo, with the quote before it. A scheme has at most 64
 # characters, so a long run of letters costs linear time.
 _QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
-# The same in a percent-encoded URL. Each mark has the encoding of the ":" after the scheme.
+# The same in a percent-encoded URL. Each mark has the encoding of the first ":", or is "/".
 _ENCODED_USERINFO = re.compile(
-    r"(%(?P<depth>(?:25)*)3A(?:%(?P=depth)2F){2})"
+    r"(%(?P<depth>(?:25)*)3A(?:/|%(?P=depth)2F){2})"
     r"(?:(?!%(?P=depth)(?:2F|3F|23))[^\s/?#@&<>\"'`])*?%(?P=depth)40",
     re.IGNORECASE,
 )
@@ -120,7 +120,11 @@ def mask_credentials(text: str) -> str:
     """Remove each credential in place, so an XML text or a CDATA section stays well-formed."""
     characters = _XML_CHARACTER.findall(text)
     # A bracket ends the value of a parameter, but not a login.
-    for pattern, mask, inner in ((_USERINFO, "", "<>"), (_CREDENTIAL_VALUE, "***", "")):
+    for pattern, mask, inner in (
+        (_USERINFO, "", "<>"),
+        (_ENCODED_USERINFO, "", "<>"),
+        (_CREDENTIAL_VALUE, "***", ""),
+    ):
         # One character for each entry, so a position in ``plain`` is a position in the list.
         plain = "".join(_read_reference(character, inner) for character in characters)
         for match in reversed(list(pattern.finditer(plain))):

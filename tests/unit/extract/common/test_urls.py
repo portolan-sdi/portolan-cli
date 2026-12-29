@@ -225,9 +225,12 @@ def test_a_credential_in_an_encoded_url_is_masked_in_place() -> None:
     [
         ("next=https%3A%2F%2Fu%3Apw%40h.example%2Fwfs", "next=https%3A%2F%2Fh.example%2Fwfs"),
         ("next=https%253a%252f%252fu%253apw%2540h", "next=https%253a%252f%252fh"),
+        ("next=https%3A//u%3Apw%40h/wfs", "next=https%3A//h/wfs"),
+        ("next=https%3A//h/a%40b", "next=https%3A//h/a%40b"),
         ("next=https%3A%2F%2Fh%2Fa%40b", "next=https%3A%2F%2Fh%2Fa%40b"),
         ("next=https%3A%2F%2Fh&mail=a%40b", "next=https%3A%2F%2Fh&mail=a%40b"),
     ],
 )
 def test_the_login_of_an_encoded_url_is_removed(text: str, clean: str) -> None:
     assert redact_credentials(text) == clean
+    assert mask_credentials(text) == clean

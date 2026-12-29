@@ -131,15 +131,18 @@ def list_services(
 
     client = ArcGISClient(timeout=timeout, token=token)
     types = list(service_types) if service_types else None
-    if recurse:
-        services, traversal = discover_services_recursive(url, client=client, service_types=types)
-        coverage: FolderCoverage | None = _coverage_from_traversal(traversal)
-        folders = traversal.visited
-    else:
-        services, folders = discover_services(
-            url, client=client, service_types=types, return_folders=True
-        )
-        coverage = None
+    with redacted_logs(url, token):
+        if recurse:
+            services, traversal = discover_services_recursive(
+                url, client=client, service_types=types
+            )
+            coverage: FolderCoverage | None = _coverage_from_traversal(traversal)
+            folders = traversal.visited
+        else:
+            services, folders = discover_services(
+                url, client=client, service_types=types, return_folders=True
+            )
+            coverage = None
 
     if service_filter:
         service_names = [s.name for s in services]

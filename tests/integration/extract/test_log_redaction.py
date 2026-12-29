@@ -15,7 +15,7 @@ import pytest
 
 from portolan_cli.extract.arcgis.discovery import ArcGISClient, ArcGISDiscoveryError
 from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions as ArcGISOptions
-from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog
+from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog, list_services
 from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
 from portolan_cli.extract.wfs.discovery import WFSDiscoveryError
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions as WFSOptions
@@ -107,6 +107,17 @@ def test_wfs_token_reaches_no_log(
         assert any(query.get("token") == MARKER for query in server.requests)
 
     assert {"httpx", "geoparquet_io"} <= _loggers(every_record)
+    assert MARKER not in every_record.text
+
+
+def test_the_token_of_a_service_list_reaches_no_log(
+    every_record: pytest.LogCaptureFixture,
+) -> None:
+    with FakeArcGIS([]) as server:
+        list_services(f"{server.base}/arcgis/rest/services", token=MARKER)
+        assert [query.get("token") for query in server.requests] == [MARKER]
+
+    assert "httpx" in _loggers(every_record)
     assert MARKER not in every_record.text
 
 
