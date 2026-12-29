@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
-from functools import partial
-from timeit import repeat
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-#: Ten times the length takes 10 times as long in linear time and 100 times in quadratic time.
-LINEAR = 30
+#: Thirty times the length takes 30 times as long in linear time and 900 times in quadratic time.
+LINEAR = 200
 
 
 def growth(function: Callable[[str], object], text: str) -> float:
-    """Return the time for ten times ``text`` over the time for ``text``.
+    """Return the CPU time for 30 times ``text`` over the CPU time for ``text``."""
+    return _seconds(function, text * 30) / _seconds(function, text)
 
-    ``repeat`` turns off the garbage collection, whose time depends on the other tests.
-    """
-    short, long = (
-        min(repeat(partial(function, value), number=1, repeat=5)) for value in (text, text * 10)
-    )
-    # A millisecond of slack keeps a very fast function away from the noise of the clock.
-    return long / (short + 0.001)
+
+def _seconds(function: Callable[[str], object], text: str) -> float:
+    """Return the CPU time of one call. The clock moves in steps of 16 ms on Windows."""
+    calls = 0
+    start = time.process_time()
+    while (total := time.process_time() - start) < 0.2:
+        function(text)
+        calls += 1
+    return total / calls

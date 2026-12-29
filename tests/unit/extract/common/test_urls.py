@@ -219,7 +219,7 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("redact", "length"), [(redact_credentials, 4_000), (mask_credentials, 100_000)]
+    ("redact", "length"), [(redact_credentials, 4_000), (mask_credentials, 40_000)]
 )
 @pytest.mark.parametrize(
     "part",

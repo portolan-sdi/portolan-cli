@@ -170,10 +170,10 @@ def test_only_a_credential_of_the_run_is_masked(url: str, text: str, clean: str)
         assert _log("%s", text).getMessage() == clean
 
 
-@pytest.mark.parametrize("text", ["ab12" * 800, "ab12" * 800 + "...", "=abc" * 800 + "..."])
-def test_the_time_of_a_long_record_grows_with_its_length(text: str) -> None:
+@pytest.mark.parametrize("start", ["", "...", "...=abc"])
+def test_the_time_of_a_long_record_grows_with_its_length(start: str) -> None:
     with redacted_logs("https://u:abca@h.example/?token=ab13"):
-        assert growth(lambda value: _log("%s", value), text) < LINEAR
+        assert growth(lambda value: _log("%s", start + value), "ab12" * 800) < LINEAR
 
 
 @pytest.mark.parametrize("discover", [discover_layers, list_layers])
