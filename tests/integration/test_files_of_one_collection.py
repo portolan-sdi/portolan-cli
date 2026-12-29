@@ -26,6 +26,7 @@ from portolan_cli.metadata.fix import fix_metadata
 from portolan_cli.metadata.scan import scan_catalog_metadata
 from portolan_cli.preparation import prepare_item
 from portolan_cli.readme import generate_readmes
+from portolan_cli.remove import remove_files
 from portolan_core.collection_facts import spatial_lines
 from portolan_core.run_state import RunState
 
@@ -142,6 +143,56 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     assert stac["table:primary_geometry"] == "geom"
     assert stac["geoparquet:feature_count"] == 4
     assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
+
+
+def test_a_removal_updates_the_table_facts(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    points, line, plain = (root / "v" / f"{name}.parquet" for name in ("points", "line", "plain"))
+    points.parent.mkdir()
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52), Point(6, 52)], crs="EPSG:4326")
+    frame.to_parquet(points)
+    frame = geopandas.GeoDataFrame({"n": [1]}, geometry=[LineString([(5, 52), (6, 53)])], crs=4326)
+    frame.rename_geometry("geom").to_parquet(line)
+    _add(root, points, line)
+    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), plain)
+    _add(root, plain)
+    before = _collection(root)
+    assert before["geoparquet:feature_count"] == 3
+
+    remove_files(paths=[points], catalog_root=root, dry_run=True)
+    assert _collection(root) == before
+    remove_files(paths=[points], catalog_root=root)
+    stac = _collection(root)
+
+    assert stac["geoparquet:feature_count"] == 1
+    assert stac["geoparquet:geometry_type"] == ["LineString"]
+    assert stac["table:row_count"] == 5
+    assert stac["table:primary_geometry"] == "geom"
+    assert {column["name"] for column in stac["table:columns"]} == {"n", "geom", "code"}
+
+    remove_files(paths=[line], catalog_root=root)
+    stac = _collection(root)
+
+    assert not [key for key in stac if key.startswith(("geoparquet:", "table:"))]
+    assert stac["assets"]["plain"]["table:row_count"] == 4
+
+
+def test_a_removal_keeps_the_columns_of_the_last_plain_table(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    (root / ".portolan" / "config.yaml").write_text("tabular:\n  enabled: true\n", encoding="utf-8")
+    first, second = root / "v" / "a.parquet", root / "v" / "b.parquet"
+    first.parent.mkdir()
+    for path in (first, second):
+        pq.write_table(pa.table({path.stem: [1, 2]}), path)
+        _add(root, path)
+    before = _collection(root)
+
+    remove_files(paths=[second], catalog_root=root)
+
+    stac = _collection(root)
+    assert stac["table:columns"] == before["table:columns"]
+    assert stac["table:row_count"] == 2
+    assert "table:primary_geometry" not in stac
 
 
 def _scene(root: Path, *highest: int | None) -> Path:
