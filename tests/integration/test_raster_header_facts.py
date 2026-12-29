@@ -222,6 +222,25 @@ def test_check_fix_repairs_null_nodata(old_catalog: Path, run_cli: RunCli) -> No
     assert all(math.isnan(band["nodata"]) for band in rows["nan"]["assets"]["data"]["bands"])
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_terminal_says_which_values_are_corrected(
+    old_catalog: Path, run_cli: RunCli, dry_run: bool
+) -> None:
+    flags = ["--dry-run"] if dry_run else []
+
+    result = run_cli("check", str(old_catalog), "--fix", *flags, expect=None)
+
+    verb = "Would correct" if dry_run else "Corrected"
+    lines = " ".join(result.output.split())
+    assert f"{verb} published values" in lines
+    assert "1 file: nodata comes from the raster header" in lines
+    assert "2 files: the geometry types are under the key for their number" in lines
+
+    if not dry_run:
+        again = run_cli("check", str(old_catalog), "--fix", expect=None)
+        assert "Corrected published values" not in again.output
+
+
 def test_check_fix_repairs_a_list_of_geometry_types(old_catalog: Path, run_cli: RunCli) -> None:
     one, mixed = (old_catalog / name / "collection.json" for name in ("one", "mixed"))
     assert _strict_json(one)["geoparquet:geometry_type"] == ["Polygon"]

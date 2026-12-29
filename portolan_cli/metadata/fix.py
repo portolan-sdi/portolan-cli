@@ -46,6 +46,8 @@ class FixResult:
     action: FixAction
     success: bool
     message: str
+    #: Each kind of published value that the fix corrected.
+    corrections: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""

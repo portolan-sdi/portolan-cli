@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import warnings
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
@@ -1283,6 +1284,8 @@ def _output_fix_human(
         if metadata_fix_report.failure_count > 0:
             error(f"Failed to fix {metadata_fix_report.failure_count} metadata items")
 
+        _print_corrections(metadata_fix_report, dry_run=dry_run)
+
         # Show details if verbose or failures
         if verbose or metadata_fix_report.failure_count > 0:
             for result in metadata_fix_report.results:
@@ -1299,6 +1302,16 @@ def _output_fix_human(
             _print_check_fix_preview(format_fix_report)
         else:
             _print_check_fix_results(format_fix_report, verbose=verbose)
+
+
+def _print_corrections(report: FixReport, *, dry_run: bool) -> None:
+    """Say which published values the repair changes, because the operator publishes them again."""
+    counts = Counter(kind for result in report.results for kind in result.corrections)
+    if not counts:
+        return
+    info_output(f"{'Would correct' if dry_run else 'Corrected'} published values:")
+    for kind, count in counts.items():
+        detail(f"  {count} file{'s' if count != 1 else ''}: {kind}")
 
 
 def _handle_path_not_found(path: Path, use_json: bool) -> None:

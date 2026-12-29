@@ -7,7 +7,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -578,7 +578,8 @@ def repair_header_facts(
             unchecked += not checked
         if changes:
             _write_node(node, dry_run=dry_run)
-            results.append(_updated(node, "Corrected: " + "; ".join(changes)))
+            fixed = _updated(node, "Corrected: " + "; ".join(changes))
+            results.append(replace(fixed, corrections=tuple(changes)))
     if unchecked:
         items = "1 item has" if unchecked == 1 else f"{unchecked} items have"
         emit(
