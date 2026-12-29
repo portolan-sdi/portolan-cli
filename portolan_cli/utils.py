@@ -114,7 +114,7 @@ def redact_credentials(text: str) -> str:
         lambda match: (
             _USERINFO.sub(r"\1", match.group())
             if match.group().startswith("/") and not match["query"]
-            else sanitize_url(match.group())
+            else sanitize_url(_USERINFO.sub(r"\1", match.group()))
         ),
         text,
     )

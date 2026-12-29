@@ -510,7 +510,7 @@ class ArcGISLayerSource:
         layer_slugs = {slugify(info.name) for info in found.layers}
         for info, kind in extractable:
             path, plain = slugify(info.name), None
-            if kind == "table" and path in layer_slugs:
+            while kind == "table" and path in layer_slugs:
                 # The layer keeps its path when a later run adds --include-tables.
                 path = f"{path}_table"
             if service_dir is not None:

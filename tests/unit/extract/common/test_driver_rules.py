@@ -56,7 +56,7 @@ class _FakeSource:
     def discover(self, source: str, options: LayerSourceOptions) -> Discovery:
         return Discovery(source_url=source, layers=self.layers, empty_reason=self.empty_reason)
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
         self.fetched.append(layer.name)
         if layer.name in self.empty:
             raise EmptyLayerError(f"No features returned for {layer.name}")
@@ -221,7 +221,7 @@ class TestFetchRetry:
 
     def test_a_failure_is_retried_and_the_report_counts_the_attempts(self, tmp_path: Path) -> None:
         class _Flaky(_FakeSource):
-            def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+            def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
                 if layer.name == "down" or layer.name not in self.fetched:
                     self.fetched.append(layer.name)
                     raise OSError(f"{layer.name} is down")
@@ -349,8 +349,9 @@ class TestRunState:
 
     def test_a_layer_reports_the_warnings_of_its_rows_and_its_style(self, tmp_path: Path) -> None:
         class WarningSource(_FakeSource):
-            def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:  # type: ignore[override]
-                return LayerFetch(super().fetch(source, layer, dest), warnings=("rows",))
+            def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
+                super().fetch(source, layer, dest)
+                return LayerFetch(2, warnings=("rows",))
 
             def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> list[str]:
                 return ["style"]
@@ -370,7 +371,7 @@ class TestRunState:
         second = LayerRef(0, "Places", path="b/places")
 
         class OnlySecondHasRows(_FakeSource):
-            def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+            def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
                 if layer.path == first.path:
                     raise EmptyLayerError("No features")
                 if self.empty:

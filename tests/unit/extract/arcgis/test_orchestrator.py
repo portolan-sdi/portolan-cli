@@ -2026,3 +2026,19 @@ def test_a_table_with_the_name_of_a_layer_does_not_move_the_layer() -> None:
         assert paths(f"{service}/1") == ["roads_table"]
         assert paths(service, include_tables=True) == ["roads", "roads_table"]
         assert paths(f"{service}/0", include_tables=True) == ["roads"]
+
+
+@pytest.mark.unit
+def test_a_table_does_not_take_the_path_of_another_layer() -> None:
+    names = ["Roads", "Roads table"]
+    found = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=i, name=n, layer_type="Feature Layer") for i, n in enumerate(names)],
+        tables=[LayerInfo(id=2, name="Roads", layer_type="Table")],
+    )
+    source = ArcGISLayerSource(ExtractionOptions(include_tables=True))
+
+    with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
+        refs = source.discover("https://x.example/rest/services/B/MapServer", LayerSourceOptions())
+
+    paths = [ref.path for ref in separate_layers(refs.layers)]
+    assert paths == ["roads", "roads_table", "roads_table_table"]

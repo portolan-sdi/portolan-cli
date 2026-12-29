@@ -253,3 +253,17 @@ def test_a_filter_does_not_change_the_path_of_a_colliding_table(
         return CartoLayerSource().discover("https://x.carto.com", options).layers[0].path
 
     assert path("flood risk") != path("flood_risk")
+
+
+def test_another_table_does_not_change_the_path_of_a_colliding_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portolan_cli.extract.common.source import LayerSourceOptions
+
+    def paths(*names: str) -> dict[str, str | None]:
+        _patch_discovery(monkeypatch, [CartoTableInfo(n, id=i) for i, n in enumerate(names)])
+        layers = CartoLayerSource().discover("https://x.carto.com", LayerSourceOptions()).layers
+        assert {layer.plain_path for layer in layers} <= {"flood_risk", "a"}
+        return {layer.name: layer.path for layer in layers if layer.name != "a"}
+
+    assert paths("a", "flood risk", "flood_risk") == paths("flood risk", "flood_risk")

@@ -24,9 +24,10 @@ from portolan_cli.extract.common.source import (
     LayerRef,
     LayerSourceOptions,
     SourceLink,
+    assign_paths,
     filter_refs,
     run_layer_extraction,
-    separate_layers,
+    slugify,
 )
 from portolan_cli.extract.redacted_logging import redacted_logs
 
@@ -123,10 +124,14 @@ class CartoLayerSource:
         """List and filter the tables, then probe the kept ones for geometry."""
         found = _discover_tables(source, options.layer_filter, self.options)
         sql_api_url = found.service_url
+        # A table ID is a list position, which another table can change. The name is stable.
+        slugs = [slugify(table.name) for table in found.tables]
+        paths = assign_paths([(s, t.name) for s, t in zip(slugs, found.tables, strict=True)])
         refs = filter_refs(
-            separate_layers(
-                [LayerRef(id=table.id, name=table.name, data=table) for table in found.tables]
-            ),
+            [
+                LayerRef(id=table.id, name=table.name, path=path, plain_path=slug, data=table)
+                for table, slug, path in zip(found.tables, slugs, paths, strict=True)
+            ],
             options.layer_filter,
             options.layer_exclude,
         )

@@ -44,7 +44,8 @@ paths:
   of the source. A new paged source calls it and returns a `LayerFetch`.
   `check_rows` returns the check and an optional error. Pass that error as
   `LayerFetch(incomplete=...)`, so the driver can retry, fail, or keep the
-  layer.
+  layer. Both are internal. A plugin returns a `LayerFetch` with its own
+  `RowCheck`, or raises an error for a layer with missing rows.
 
 ## The public surface is a contract
 

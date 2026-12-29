@@ -242,10 +242,17 @@ def test_the_time_of_a_redaction_grows_with_the_length(
     assert growth(redact, part * (length // len(part))) < LINEAR
 
 
-def test_a_login_with_an_at_sign_in_a_url_after_a_path_is_removed() -> None:
-    text = "url: /proxy/https://user:p@ss@h.example/x"
-
-    assert redact_credentials(text) == "url: /proxy/https://h.example/x"
+@pytest.mark.parametrize(
+    "text",
+    [
+        "url: /proxy/https://{}h.example/x",
+        "url: /proxy/https://{}h.example/x?size=1",
+        "url: /proxy?url=https://{}h.example/x",
+        "https://a.example/proxy?url=https://{}h.example/x",
+    ],
+)
+def test_a_login_with_an_at_sign_in_a_nested_url_is_removed(text: str) -> None:
+    assert redact_credentials(text.format("user:p@ss@")) == text.format("")
 
 
 def test_a_path_before_a_path_with_a_query_loses_only_the_credential() -> None:
