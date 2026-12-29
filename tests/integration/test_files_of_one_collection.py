@@ -479,6 +479,22 @@ def test_one_worker_prepares_all_rasters_of_an_item(
     assert bool(overlaps) is flat
 
 
+def test_a_raster_in_the_collection_directory_lists_no_other_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    flat = root / "scenes"
+    for path in item.glob("*.tif"):
+        path.rename(flat / path.name)
+    item.rmdir()
+
+    _add(root, flat, collection_id="scenes")
+
+    for stem in ("s1_nir", "s1_red"):
+        assets = json.loads((flat / f"{stem}.json").read_text("utf-8"))["assets"].values()
+        hrefs = {Path(asset["href"]).name for asset in assets if "data" in asset["roles"]}
+        assert hrefs == {f"{stem}.tif"}
+
+
 def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100, 9000)

@@ -391,6 +391,8 @@ class PreparedItem:
     source_paths: dict[Path, str] = field(default_factory=dict)
     #: The file of the ``data`` asset in the item that this preparation replaced.
     earlier_data: Path | None = None
+    #: Files of the batch that belong to other items, when the item lies in the collection directory.
+    exclude_names: frozenset[str] = frozenset()
 
 
 def _pre_validate_geometry(path: Path) -> None:
@@ -918,6 +920,7 @@ def _earlier_lead(
                 description=item.properties.get("description"),
                 item_id=first.item_id,
                 item_datetime=item.datetime,
+                exclude_sibling_names=first.exclude_names,
                 state=state,
             )
         except Exception:
@@ -954,6 +957,7 @@ def _rescan_assets(
         next(iter(first.source_paths)),
         collection_dir,
         collection_id=first.collection_id,
+        exclude_names=first.exclude_names,
         ignored_patterns=get_ignored_files(catalog_root, state=state),
         state=state,
     )
@@ -1258,6 +1262,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         created_output=created_output,
         source_paths=source_paths,
         earlier_data=earlier_data,
+        exclude_names=exclude_sibling_names,
     )
 
 
