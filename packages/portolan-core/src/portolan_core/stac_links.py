@@ -250,8 +250,12 @@ class ItemFile:
 class ItemIndex:
     """The items of one directory, read once, for many ``item_of`` calls."""
 
-    def __init__(self, directory: Path) -> None:
-        found = (ItemFile.read(path) for path in sorted(directory.glob("*.json")))
+    def __init__(self, directory: Path, *, owns: Callable[[Path], bool] | None = None) -> None:
+        found = (
+            ItemFile.read(path)
+            for path in sorted(directory.glob("*.json"))
+            if owns is None or owns(path)
+        )
         self.items = {item.path.name: item for item in found if item is not None}
         self._by_name: dict[str, list[ItemFile]] = {}
         for item in self.items.values():
@@ -324,7 +328,10 @@ def iter_links(
     if not isinstance(links, list):
         return
     for link in links:
-        if not isinstance(link, dict) or link.get("rel") not in wanted:
+        if not isinstance(link, dict):
+            continue
+        rel = link.get("rel")
+        if not isinstance(rel, str) or rel not in wanted:
             continue
         href = link.get("href")
         if not isinstance(href, str) or not href:
@@ -332,29 +339,55 @@ def iter_links(
         yield link, href, resolve_href(base_dir, href)
 
 
-def owned_item_hrefs(node_json_path: Path) -> list[tuple[str, Path]]:
+def owned_item_hrefs(node_json_path: Path, *, within: Path | None = None) -> list[tuple[str, Path]]:
     """Every (href, path) pair for the items the object at ``node_json_path`` owns."""
-    return _owned_item_hrefs(node_json_path, set())
+    return _owned_item_hrefs(node_json_path, set(), within.resolve() if within else None)
 
 
-def _owned_item_hrefs(node_json_path: Path, active: set[Path]) -> list[tuple[str, Path]]:
+def _owned_item_hrefs(
+    node_json_path: Path, active: set[Path], within: Path | None
+) -> list[tuple[str, Path]]:
     """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
     if not node_json_path.exists():
         return []
+    if within is not None and not node_json_path.resolve().is_relative_to(within):
+        return []
 
-    data = json.loads(node_json_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(node_json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        if within is None:
+            raise
+        return []
+    if within is not None and not isinstance(data, dict):
+        return []
     owned: list[tuple[str, Path]] = []
     key = node_json_path.resolve()
     active.add(key)
 
     for link, href, path in iter_links(data, node_json_path.parent, ("item", "child")):
+        if within is not None and ("://" in href or not path.resolve().is_relative_to(within)):
+            continue
         if link["rel"] == "item":
             owned.append((href, path))
         elif path.name == "catalog.json" and path.resolve() not in active:
-            owned.extend(_owned_item_hrefs(path, active))
+            owned.extend(_owned_item_hrefs(path, active, within))
 
     active.discard(key)
     return owned
+
+
+def catalog_item_paths(root: Path) -> set[Path]:
+    """The resolved paths of items linked from collections in this catalog."""
+    root = root.resolve()
+    paths: set[Path] = set()
+    for collection in _visible_files(root, "collection.json"):
+        try:
+            owned = owned_item_hrefs(collection, within=root)
+            paths.update(path.resolve() for _href, path in owned)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return paths
 
 
 def visible_stac_files(catalog_root: Path) -> list[Path]:

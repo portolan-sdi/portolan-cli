@@ -114,31 +114,20 @@ class _Removal:
         return [*self.named, *self.generated]
 
 
-def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Removal:
+def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Removal:
     """Find what goes with ``target``. This reads the catalog and changes nothing."""
-    from portolan_cli.preparation import is_item_document
-
     named = [target, *_gather_removable_files(target)] if _is_tree(target) else [target]
     above: list[Path] = []
     for directory in target.parents:
-        if directory == catalog_root:
+        if directory == state.catalog_root.resolve():
             break
         above.append(directory)
         if directory == collection_dir:
             break
     # An item that a data provider shipped is a data file. It stays as it is.
-    state = RunState.open(catalog_root)
-    indexes = [ItemIndex(directory) for directory in above]
-    items = [
-        item
-        for index in indexes
-        for item in index.items.values()
-        if is_item_document(item.path, collection_dir, state)
-    ]
-    own = {item.path for item in items}
-    primary_files = {
-        file for index in indexes for file, path in index.primary_files() if path in own
-    }
+    indexes = [ItemIndex(directory, owns=state.owns_item) for directory in above]
+    items = [item for index in indexes for item in index.items.values()]
+    primary_files = {file for index in indexes for file, _path in index.primary_files()}
     gone = set(named)
     lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
     kept = [item.path for item in items if item not in lost]
@@ -196,15 +185,15 @@ def _trees_of(target: Path, root: Path) -> list[Path]:
 
 
 def _remove_target(
-    target: Path, *, catalog_root: Path, keep: bool, dry_run: bool
+    target: Path, *, state: RunState, keep: bool, dry_run: bool
 ) -> tuple[list[Path], list[Path]]:
     """Remove one file or directory. Returns the files that went, and the files it skipped."""
-    root = catalog_root.resolve()
+    root = state.catalog_root.resolve()
     target = _identity(target)
     parts = target.relative_to(root).parts if target.is_relative_to(root) else ()
     if not parts and target == root:
         results = [
-            _remove_target(child, catalog_root=root, keep=keep, dry_run=dry_run)
+            _remove_target(child, state=state, keep=keep, dry_run=dry_run)
             for child in _trees_of(target, root)
         ]
         return [f for done, _ in results for f in done], [f for _, no in results for f in no]
@@ -212,9 +201,11 @@ def _remove_target(
         return [], _gather_removable_files(target)
 
     collection_dir = _resolve_collection_dir(target, root) or root / parts[0]
-    plan = _plan_removal(target, collection_dir, root)
+    plan = _plan_removal(target, collection_dir, state)
     if not target.exists() and not target.is_symlink():
-        return _forget_missing_file(target, collection_dir, plan, keep=keep, dry_run=dry_run)
+        return _forget_missing_file(
+            target, collection_dir, plan, state=state, keep=keep, dry_run=dry_run
+        )
 
     files = [path for path in plan.named if not _is_tree(path)]
     # Without the primary file its sidecars mean nothing, so they leave the version with it.
@@ -231,7 +222,7 @@ def _remove_target(
         for path in [*files, *plan.generated]:
             # missing_ok handles another process that deletes the file first.
             path.unlink(missing_ok=True)
-        _describe_successors(plan, collection_dir, root)
+        _describe_successors(plan, collection_dir, state)
         _prune_empty_directories(target, root)
         _tell_untracked(plan, root)
     return [*files, *plan.generated], []
@@ -257,14 +248,14 @@ def _prune_empty_directories(target: Path, root: Path) -> None:
             directory.rmdir()
 
 
-def _describe_successors(plan: _Removal, collection_dir: Path, root: Path) -> None:
+def _describe_successors(plan: _Removal, collection_dir: Path, state: RunState) -> None:
     """Describe each item that lost its primary file from the next data file that it has."""
     from portolan_cli.preparation import describe_again
 
     for item_path, files in plan.successors.items():
         local = [file for file in files if file.exists()]
-        if not any(describe_again(item_path, file, collection_dir, root) for file in local):
-            name = item_path.relative_to(root).as_posix()
+        if not any(describe_again(item_path, file, collection_dir, state) for file in local):
+            name = item_path.relative_to(state.catalog_root.resolve()).as_posix()
             emit("warn", f"{name} still describes the removed file. Run portolan add --force")
 
 
@@ -278,7 +269,13 @@ def _tell_untracked(plan: _Removal, root: Path) -> None:
 
 
 def _forget_missing_file(
-    target: Path, collection_dir: Path, plan: _Removal, *, keep: bool, dry_run: bool
+    target: Path,
+    collection_dir: Path,
+    plan: _Removal,
+    *,
+    state: RunState,
+    keep: bool,
+    dry_run: bool,
 ) -> tuple[list[Path], list[Path]]:
     """Drop a file that is gone from the metadata. With ``keep``, its item stays as it is."""
     collection_path = collection_dir / "collection.json"
@@ -305,7 +302,7 @@ def _forget_missing_file(
         for path in generated:
             path.unlink(missing_ok=True)
         if not keep:
-            _describe_successors(plan, collection_dir, catalog_root_of(collection_dir))
+            _describe_successors(plan, collection_dir, state)
         if generated:
             _prune_empty_directories(target, catalog_root_of(collection_dir))
         if keep:
@@ -324,7 +321,12 @@ def _loses_its_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -
         return False
     if item.primary is None or item.primary in left:
         return all(_is_thumbnail(asset) for asset in left.values())
-    return not _own_data(item, gone, primary_files)
+    return not _own_data(item, gone, primary_files) and not any(
+        data_asset_key({key: asset}) is not None
+        and isinstance(href := asset.get("href"), str)
+        and "://" in href
+        for key, asset in left.items()
+    )
 
 
 def _own_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -> list[Path]:
@@ -336,7 +338,11 @@ def _own_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -> list
         if data_asset_key({key: asset}) is not None
         and not primary_files & {file.resolve() for file in _local_files(base_dir, [asset])}
     ]
-    return [local_file(base_dir, asset["href"]) for asset in own if asset.get("href")]
+    return [
+        local_file(base_dir, href)
+        for asset in own
+        if isinstance(href := asset.get("href"), str) and href and "://" not in href
+    ]
 
 
 def _is_thumbnail(asset: object) -> bool:
@@ -413,14 +419,16 @@ def remove_files(
     counts = {owner: item_file_count(owner) for owner in owners if owner and not dry_run}
 
     facts = {} if dry_run else _parquet_facts_before(paths)
+    state = RunState.open(catalog_root)
     for path in paths:
-        gone, left = _remove_target(path, catalog_root=catalog_root, keep=keep, dry_run=dry_run)
+        gone, left = _remove_target(path, state=state, keep=keep, dry_run=dry_run)
         removed += gone
         skipped += left
 
     if removed and not dry_run:
         from portolan_cli.finalization import refresh_table_facts
         from portolan_cli.validation.fixers import repair_written_items
+        from portolan_cli.version_ops import commit_run
 
         for directory, before in facts.items():
             try:
@@ -428,11 +436,15 @@ def remove_files(
             except (ValueError, OSError) as exc:
                 logger.warning("Cannot count the features of %s again: %s", directory, exc)
 
-        for result in repair_written_items(catalog_root, removed, dry_run=False):
+        for result in repair_written_items(
+            catalog_root, removed, dry_run=False, state=state, owned_items=state.owned_item_paths()
+        ):
             if not result.success:
                 logger.warning("%s: %s", result.file_path, result.message)
         for owner, count in counts.items():
             lower_file_count(owner, count)
+        if state.staged():
+            commit_run(state)
 
     return removed, skipped
 
@@ -461,21 +473,22 @@ class RemoveResult:
 def untracked_files(target: Path, catalog_root: Path) -> list[Path]:
     """The files that ``rm`` of a directory takes and that no version or STAC document names."""
     root = catalog_root.resolve()
-    return [file for tree in _trees_of(_identity(target), root) for file in _untracked(tree, root)]
+    state = RunState.open(root)
+    return [
+        file
+        for tree in _trees_of(_identity(target), root)
+        for file in _untracked(tree, root, state)
+    ]
 
 
-def _untracked(target: Path, root: Path) -> list[Path]:
-    from portolan_cli.preparation import is_item_document
-
+def _untracked(target: Path, root: Path, state: RunState) -> list[Path]:
     files = [f for f in _gather_removable_files(target) if PORTOLAN_DIR not in f.parts]
     owner = _resolve_collection_dir(target, root)
     documents = {f for f in files if f.name in ("catalog.json", "collection.json")}
-    state = RunState.open(root)
     documents |= {
         item.path
         for directory in {f.parent for f in files}
-        for item in ItemIndex(directory).items.values()
-        if is_item_document(item.path, _resolve_collection_dir(item.path, root) or directory, state)
+        for item in ItemIndex(directory, owns=state.owns_item).items.values()
     }
     known = set(documents) | {f for f in files if f.name in _GENERATED_NAMES}
     if owner is not None:

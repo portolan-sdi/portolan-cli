@@ -90,6 +90,7 @@ from portolan_cli.preparation import (
 )
 from portolan_cli.preparation import (
     _cleanup_orphaned_output,
+    _item_document,
     ignored_by,
     is_rewrite_temp,
 )
@@ -523,7 +524,6 @@ def _collect_files_for_add(
     catalog_root: Path,
     collection_id: str | None,
     skipped: list[Path],
-    setup_collections: set[str],
     *,
     force: bool = False,
     skip_reasons: dict[Path, str] | None = None,
@@ -590,11 +590,6 @@ def _collect_files_for_add(
                 if _unchanged_for_add(file_path, collection_dir, catalog_root, state):
                     skip(file_path, SKIP_UNCHANGED)
                     continue
-
-            # A tabular file can be an item's companion, so phase 1's inferred collection can be an item
-            # directory. Phases 2 and 3 set up the catalogs once they know where the file goes.
-            if file_path.suffix.lower() not in TABULAR_EXTENSIONS:
-                _ensure_nested_catalogs(coll_id, catalog_root, setup_collections)
 
             files_to_process.append((file_path, coll_id))
 
@@ -675,17 +670,36 @@ def _prepare_multilayer_file(
     prepared_list: list[PreparedItem] = []
     failure_list: list[AddFailure] = []
     skips: dict[Path, str] = {}
+    from portolan_core.run_state import RunState
+
+    state = opts.state or RunState.open(opts.catalog_root)
+    collection_dir = state.collection_dir(coll_id)
+
+    def validate_output(output: Path) -> None:
+        item_id, collection_level = _derive_item_id_and_asset_level(output, collection_dir, None)
+        _item_document(
+            output,
+            output.parent,
+            item_id,
+            reuse=not collection_level,
+            collection_level=collection_level,
+            state=state,
+        )
 
     try:
         # The batch resolves the vector settings once. Then convert all layers.
         vector_settings = opts.vector_settings or get_vector_settings(
-            opts.catalog_root, state=opts.state
+            opts.catalog_root, state=state
         )
         # prepare_item sees each layer file after it exists, so it cannot tell
         # a new layer file from an old one. Record the old ones here.
         existing = set(file_path.parent.glob("*.parquet"))
         results = convert_multilayer_file(
-            file_path, file_path.parent, settings=vector_settings, state=opts.state
+            file_path,
+            file_path.parent,
+            settings=vector_settings,
+            state=state,
+            validate_output=validate_output,
         )
 
         for result in results:
@@ -704,7 +718,7 @@ def _prepare_multilayer_file(
                     force=opts.force,
                     reconvert=opts.reconvert,
                     exclude_sibling_names=opts.batch_exclude_names,
-                    state=opts.state,
+                    state=state,
                 )
                 prepared.created_output = result.output not in existing
                 # Apply partitioning to each layer.
@@ -714,7 +728,7 @@ def _prepare_multilayer_file(
                         catalog_root=opts.catalog_root,
                         item_datetime=opts.item_datetime,
                         skip_partitioning=opts.skip_partitioning,
-                        state=opts.state,
+                        state=state,
                     )
                 )
             except AssetKeyCollisionError as err:
@@ -849,15 +863,11 @@ def _record_prepared(
 def _files_for_one_worker(
     files: list[tuple[Path, str]], opts: _PrepareOptions
 ) -> list[list[tuple[Path, str]]]:
-    """Keep the files of one raster item together.
-
-    A raster reads every file of its item, and Windows cannot replace a file that is open.
-    """
+    """Keep inputs that can write the same item together in one worker."""
     items = {
         path.parent
         for path, collection_id in files
-        if path.suffix.lower() in RASTER_EXTENSIONS
-        and not (opts.item_id is None and path.parent == opts.catalog_root / collection_id)
+        if opts.item_id is not None or path.parent != opts.catalog_root / collection_id
     }
     groups: dict[Path, list[tuple[Path, str]]] = {}
     for path, collection_id in files:
@@ -1007,7 +1017,6 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
                 catalog_root,
                 collection_id,
                 skipped,
-                setup_collections,
                 force=force,
                 skip_reasons=reasons,
                 state=run_state,
@@ -1225,7 +1234,8 @@ def run_add(  # noqa: PLR0913 - each add option is a keyword argument
                     state=state,
                 )
         finally:
-            commit_run(state)
+            if not failures or affected or state.staged():
+                commit_run(state)
     return AddOutcome(added, skips, failures, mirrors, tiles)
 
 

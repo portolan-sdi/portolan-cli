@@ -62,8 +62,17 @@ _MIRROR_FILENAME = "items.parquet"
 # --- shared plumbing ---
 
 
-def _graph(root: Path) -> CatalogGraph:
-    return CatalogGraph.load(root)
+def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> CatalogGraph:
+    """Load the catalog tree, restricting item repairs when requested."""
+    graph = CatalogGraph.load(root)
+    if owned_items is not None:
+        graph.nodes = {
+            path: node
+            for path, node in graph.nodes.items()
+            if node.kind != "item"
+            or (not node.abs_path.is_symlink() and node.abs_path.resolve() in owned_items)
+        }
+    return graph
 
 
 def _write_node(node: Node, *, dry_run: bool) -> None:
@@ -146,10 +155,16 @@ def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
     return target.path if target is not None else None
 
 
-def _fix_links(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+def _fix_links(
+    root: Path,
+    dry_run: bool,
+    _state: RunState | None = None,
+    *,
+    owned_items: frozenset[Path] | None = None,
+) -> list[FixResult]:
     """Drop self links, backfill and repoint the structural block, relativize hrefs."""
     results: list[FixResult] = []
-    graph = _graph(root)
+    graph = _graph(root, owned_items)
     # The root self link names the published base, so every match runs before a write drops it.
     plans = [
         (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
@@ -427,12 +442,18 @@ def _fix_media_types(root: Path, dry_run: bool, _state: RunState | None = None) 
 # --- checksum: PTL-AST-003/004, PTL-DAT-001/002 ---
 
 
-def _fix_checksums(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+def _fix_checksums(
+    root: Path,
+    dry_run: bool,
+    _state: RunState | None = None,
+    *,
+    owned_items: frozenset[Path] | None = None,
+) -> list[FixResult]:
     """Recompute file:size and the file:checksum multihash from the asset bytes."""
     from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
-    for node in _graph(root).iter("collection", "item"):
+    for node in _graph(root, owned_items).iter("collection", "item"):
         changed = False
         for asset in _assets_of(node).values():
             path = _local_asset_path(node, asset)
@@ -938,13 +959,22 @@ def repair_written_items(
     *,
     dry_run: bool,
     state: RunState | None = None,
+    owned_items: frozenset[Path] | None = None,
 ) -> list[FixResult]:
     """Bring items a freshness pass just wrote up to the same standard as the rest."""
     changed = list(changed)
+    fixers = (
+        FIXERS
+        if owned_items is None
+        else {
+            "links": partial(_fix_links, owned_items=owned_items),
+            "checksum": partial(_fix_checksums, owned_items=owned_items),
+        }
+    )
     results: list[FixResult] = []
     for key in POST_ITEM_WRITE_FIXERS:
         try:
-            results.extend(FIXERS[key](root, dry_run, state))
+            results.extend(fixers[key](root, dry_run, state))
         except Exception as exc:  # one bad fixer must not strand the rest
             results.append(
                 FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")

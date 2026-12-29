@@ -15,6 +15,7 @@ import yaml
 from portolan_core import config as _config
 from portolan_core.checksums import compute_checksum, compute_dir_checksum
 from portolan_core.constants import MTIME_TOLERANCE_SECONDS
+from portolan_core.stac_links import catalog_item_paths
 from portolan_core.versions import (
     SPEC_VERSION,
     Asset,
@@ -151,6 +152,7 @@ class RunState:
         self._resolved_root = catalog_root.resolve()
         self._lock = threading.Lock()
         self._output_claims: dict[Path, Path] = {}
+        self._item_paths: set[Path] | None = None
         # One event per key that a worker loads now. See _once.
         self._flights: dict[tuple[str, Any, _StatKey, int], tuple[threading.Event, int]] = {}
         self._invalidations: dict[Path, int] = {}
@@ -170,6 +172,27 @@ class RunState:
         return cls(catalog_root)
 
     # ── collections ─────────────────────────────────────────────────────────
+
+    def _owned_items(self) -> set[Path]:
+        """Initialize the incoming-link index once; callers hold the run lock."""
+        if self._item_paths is None:
+            self._item_paths = catalog_item_paths(self.catalog_root)
+        return self._item_paths
+
+    def owns_item(self, path: Path) -> bool:
+        """Whether the catalog links to this item or this run wrote it."""
+        with self._lock:
+            return not path.is_symlink() and path.resolve() in self._owned_items()
+
+    def owned_item_paths(self) -> frozenset[Path]:
+        """The item paths of this run, including items it has written."""
+        with self._lock:
+            return frozenset(self._owned_items())
+
+    def mark_item_written(self, path: Path) -> None:
+        """Include an item that this run wrote before its collection links to it."""
+        with self._lock:
+            self._owned_items().add(path.resolve())
 
     def reserve_output(self, source: Path, output: Path) -> bool:
         """Reserve an output for one source until this run ends; a repeat claim by that source passes.

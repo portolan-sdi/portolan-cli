@@ -57,6 +57,7 @@ from portolan_core.stac_links import (
     in_link_order,
     is_glob_href,
     iter_links,
+    local_file,
 )
 from portolan_core.versions import (
     Asset,
@@ -583,13 +584,19 @@ def _drop_item_documents(
     collection: pystac.Collection, collection_dir: Path, collection_id: str, state: RunState
 ) -> None:
     """Drop the assets that an older release made from the item of another collection."""
-    from portolan_cli.preparation import is_item_document
-
+    by_href: dict[str, set[str]] = {}
+    for name, record in state.tracked_assets(collection_dir).items():
+        by_href.setdefault(record.href, set()).add(name)
     for key, asset in list(collection.assets.items()):
-        path = collection_dir / asset.href
-        if "://" not in asset.href and is_item_document(path, collection_dir, state):
+        if "://" in asset.href:
+            continue
+        path = local_file(collection_dir, asset.href)
+        if state.owns_item(path):
             del collection.assets[key]
-            state.stage(collection_id, removed={versions_asset_key(path, collection_dir)})
+            href = path.resolve().relative_to(state.catalog_root.resolve()).as_posix()
+            removed = by_href.get(href)
+            if removed:
+                state.stage(collection_id, removed=removed)
 
 
 def _collect_parquet_metadata_from_disk(

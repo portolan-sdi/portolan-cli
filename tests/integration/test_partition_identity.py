@@ -705,7 +705,7 @@ def test_add_never_replaces_a_geojson_file(tmp_path: Path, run_cli: RunCli, name
     )
 
     assert (scene / name).read_text(encoding="utf-8") == feature
-    assert ("holds GeoJSON data" in result.output) is taken
+    assert ("holds a file that the catalog does not own" in result.output) is taken
     assert (scene / "scene.json").is_file()
 
 

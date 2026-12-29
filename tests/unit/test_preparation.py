@@ -1348,8 +1348,7 @@ class TestBandStatisticsWriteNoSidecar:
 
 
 @pytest.mark.unit
-def test_a_scan_skips_the_item_that_a_sibling_worker_writes(tmp_path: Path) -> None:
-    """The item of ``a`` is half written, so its content does not tell what it is."""
+def test_a_scan_keeps_an_unlinked_json_with_a_batch_sibling_name(tmp_path: Path) -> None:
     _write(tmp_path, "a.parquet", "b.parquet")
     (tmp_path / "a.json").write_text('{"type": "Fea', encoding="utf-8")
 
@@ -1362,7 +1361,7 @@ def test_a_scan_skips_the_item_that_a_sibling_worker_writes(tmp_path: Path) -> N
         exclude_names=frozenset({"a.parquet", "b.parquet"}),
     )
 
-    assert set(files) == {"b.parquet"}
+    assert set(files) == {"a.json", "b.parquet"}
 
 
 @pytest.mark.unit

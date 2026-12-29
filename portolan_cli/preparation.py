@@ -71,11 +71,13 @@ from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
 from portolan_cli.stac import (
     STEM_RANK_SOURCE,
+    MergeStrategy,
     _require_wgs84,
     add_projection_extension,
     add_raster_extension,
     add_vector_extension,
     create_item,
+    merge_table_columns,
     proj_code,
     projjson_of,
     stem_rank,
@@ -105,15 +107,13 @@ from portolan_core.errors import (
     RewriteFidelityError,
 )
 from portolan_core.format_families import (
-    GEOJSON_TYPES,
     RASTER,
     RASTER_EXTENSIONS,
     VECTOR,
-    is_geojson,
 )
 from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links, owned_item_hrefs
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -197,49 +197,10 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
-def is_item_document(path: Path, collection_dir: Path, state: RunState) -> bool:
-    """Whether a JSON file is an item of this catalog, and not one that a data provider shipped."""
-    if path.suffix.lower() != ".json" or not path.is_file():
-        return False
-    # No collection links to an item yet while the batch that writes it runs.
-    if state.memo(_WRITTEN_ITEM, path, lambda _path: False):
-        return True
-    if _is_linked(path, collection_dir / "collection.json", state):
-        return True
-    with path.open("rb") as file:
-        # A large data file must not be parsed.
-        if b'"stac_version"' not in file.read(4096):
-            return False
-    # The item can belong to a collection above this one.
-    item = state.memo("stac.item", path, ItemFile.read)
-    owner = _collection_of(item) if item is not None else None
-    return owner is not None and _is_linked(path, owner, state)
-
-
 def _collection_of(item: ItemFile) -> Path | None:
     """The collection document that an item links to."""
     links = iter_links(item.item, item.path.parent, ("collection",))
     return next((target for _link, _href, target in links), None)
-
-
-def _is_linked(path: Path, collection: Path, state: RunState) -> bool:
-    """Whether a collection, or a catalog below it, links to an item."""
-    if not collection.is_file():
-        return False
-    return (path.name, path.resolve()) in state.memo("stac.item_links", collection, _linked_items)
-
-
-#: The memo kind that marks an item that this run wrote.
-_WRITTEN_ITEM = "stac.written_item"
-
-
-def _linked_items(document: Path) -> frozenset[tuple[str, Path]]:
-    """The name and the real path of each item below a collection, as its links give them."""
-    try:
-        owned = owned_item_hrefs(document)
-    except (OSError, ValueError, TypeError, AttributeError):
-        return frozenset()
-    return frozenset((target.name, target.resolve()) for _href, target in owned)
 
 
 def _scan_item_assets(
@@ -263,14 +224,8 @@ def _scan_item_assets(
     href_prefix = "./" if collection_level else ""
 
     found = _items_in(item_dir, state) if in_collection_dir else []
-    others = [
-        item
-        for item in found
-        if item.path.stem != item_id and is_item_document(item.path, collection_dir, state)
-    ]
+    others = [item for item in found if collection_level or item.path.stem != item_id]
     stems = _primary_stems(others) | {primary_file.stem}
-    # A worker can write the item of a batch sibling during this scan.
-    batch_items = {item_dir / f"{Path(name).stem}.json" for name in exclude_names if is_flat}
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
     for file_path in sorted(item_dir.iterdir()):
@@ -284,12 +239,7 @@ def _scan_item_assets(
             and _in_batch(file_path.name, exclude_names)
         ):
             continue
-        if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
-            continue
-        # A later pass writes the item of another collection again, so no size stays right.
-        if is_item_document(file_path, collection_dir, state):
-            continue
-        if file_path in batch_items and file_path != primary_file:
+        if file_path.name in IGNORED_FILES or state.owns_item(file_path):
             continue
         if _owned_by(file_path, stems) not in (None, primary_file.stem):
             continue
@@ -327,11 +277,13 @@ def _distinct_stem(source: Path) -> str:
 
 
 def _items_in(directory: Path, state: RunState) -> list[ItemFile]:
-    """The STAC items in ``directory``, without plain GeoJSON. A run reads each item file once."""
+    """The owned items in ``directory``, read once per run."""
     found = [
-        state.memo("stac.item", path, ItemFile.read) for path in sorted(directory.glob("*.json"))
+        state.memo("stac.item", path, ItemFile.read)
+        for path in sorted(directory.glob("*.json"))
+        if state.owns_item(path)
     ]
-    return [item for item in found if item is not None and "stac_version" in item.item]
+    return [item for item in found if item is not None]
 
 
 def _primary_stems(items: list[ItemFile]) -> set[str]:
@@ -690,12 +642,9 @@ def _convert_and_extract_metadata(
     catalog_root: Path | None = None,
     force: bool = False,
     reconvert: bool = False,
-    as_it_is: bool = False,
     state: RunState | None = None,
 ) -> tuple[Path, AllMetadata]:
     """Convert with the format handler and read the metadata."""
-    if as_it_is:
-        return path, cast("AllMetadata", handler.read_metadata(path))
     if target is None:
         target = claim_output(path, handler.output_path(path, item_dir), state=state)
     in_place = target.resolve() == path.resolve()
@@ -828,6 +777,7 @@ def _create_and_save_item(
     metadata: AllMetadata,
     item_json_path: Path,
     data_changed: bool,
+    save: bool = True,
 ) -> tuple[pystac.Item, Path | None]:
     """Create, describe, and save a STAC item. The last value is the data file of the item it replaced.
 
@@ -862,9 +812,9 @@ def _create_and_save_item(
         item.stac_extensions = document["stac_extensions"]
 
     item.set_self_href(str(item_json_path))
-    earlier_data = _data_file_of(item_json_path)
-    item.save_object()
-
+    earlier_data = _data_file_of(item_json_path) if save else None
+    if save:
+        item.save_object()
     return item, earlier_data
 
 
@@ -954,7 +904,7 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
     """
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
-        _drop_written_items(prepared, catalog_root, state)
+        _drop_written_items(prepared, state)
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
@@ -995,19 +945,17 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         for name, measured_file in prepared.asset_files.items():
             changed.setdefault(measured_file[0].parent, {})[name] = measured_file
     for directory, measured in changed.items():
-        collection_dir = catalog_root / Path(*items[0].collection_id.split("/"))
         for other in _items_in(directory, state):
-            if other.path not in groups and is_item_document(other.path, collection_dir, state):
+            if other.path not in groups:
                 _record_again(other, measured, state)
 
 
-def _drop_written_items(prepared: PreparedItem, catalog_root: Path, state: RunState) -> None:
+def _drop_written_items(prepared: PreparedItem, state: RunState) -> None:
     """Drop each asset that this batch replaced with an item after the scan of ``prepared``."""
-    collection_dir = catalog_root / Path(*prepared.collection_id.split("/"))
     item = prepared.stac_item
     assets = (item.assets if item is not None else prepared.stac_assets) or {}
     for name, (file, _checksum, _size) in list(prepared.asset_files.items()):
-        if is_item_document(file, collection_dir, state):
+        if state.owns_item(file):
             del prepared.asset_files[name]
             for key in [k for k, a in assets.items() if PurePosixPath(a.href).name == name]:
                 del assets[key]
@@ -1050,22 +998,23 @@ def _record_again(
         state.stage(owner_dir.relative_to(root).as_posix(), assets=changed)
 
 
-def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root: Path) -> bool:
+def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state: RunState) -> bool:
     """Describe an item from another of its data files. The fields that a person wrote stay."""
+    if not state.owns_item(item_path):
+        return False
+    root = state.catalog_root.resolve()
     before = json.loads(item_path.read_text(encoding="utf-8"))
-    state = RunState.open(root)
     try:
         prepared = prepare_item(
             path=data_file,
             catalog_root=root,
             collection_id=collection_dir.relative_to(root).as_posix(),
             item_id=item_path.stem,
-            as_it_is=True,
+            describe_only=item_path,
             state=state,
         )
     except Exception:
         logger.warning("Cannot describe %s from %s", item_path, data_file, exc_info=True)
-        write_json_atomic(item_path, before)
         return False
     if prepared.stac_item is None:
         return False
@@ -1075,20 +1024,27 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
     assets = dict(before["assets"])
     described = {}
     for key, asset in after["assets"].items():
-        for old in listed.keys_of(item_path.parent / asset["href"]):
+        for old in listed.keys_of(data_file.parent / asset["href"]):
             stated_asset = assets.pop(old, {})
             # The last version has the same file record. An add updates both after a change.
             new = key if key == "data" else old
             described[new] = {**asset, **stated_asset, "roles": asset.get("roles", [])}
     stated = before.get("properties") or {}
+    properties = {
+        **after["properties"],
+        **{key: value for key, value in stated.items() if key not in _FILE_FIELDS},
+    }
+    if isinstance(stated.get("table:columns"), list) and isinstance(
+        prepared.metadata, (GeoParquetMetadata, FlatGeobufMetadata)
+    ):
+        properties["table:columns"] = merge_table_columns(
+            stated["table:columns"], prepared.metadata.schema, MergeStrategy.SMART
+        )
     document = {
         **before,
         "bbox": after["bbox"],
         "geometry": after["geometry"],
-        "properties": {
-            **after["properties"],
-            **{key: value for key, value in stated.items() if not key.startswith(_FILE_FIELDS)},
-        },
+        "properties": properties,
         "assets": {**assets, **described},
         "stac_extensions": sorted(
             {*before.get("stac_extensions", ()), *after.get("stac_extensions", ())}
@@ -1098,8 +1054,31 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
     return True
 
 
-#: The prefixes of the item properties that come from the primary file.
-_FILE_FIELDS = ("proj:", "table:", "vector:", "raster:", "geoparquet:", "flatgeobuf:", "pmtiles:")
+# The item properties derived from the primary file.
+_FILE_FIELDS = frozenset(
+    {
+        "proj:epsg",
+        "proj:code",
+        "proj:projjson",
+        "proj:bbox",
+        "proj:shape",
+        "proj:transform",
+        "table:columns",
+        "table:row_count",
+        "table:column_statistics",
+        "vector:geometry_types",
+        "raster:spatial_resolution",
+        "geoparquet:geometry_type",
+        "geoparquet:feature_count",
+        "flatgeobuf:geometry_type",
+        "flatgeobuf:feature_count",
+        "pmtiles:min_zoom",
+        "pmtiles:max_zoom",
+        "pmtiles:tile_type",
+        "pmtiles:center",
+        "pmtiles:layers",
+    }
+)
 
 
 def _comes_from(output: Path, source: Path, state: RunState) -> bool:
@@ -1336,7 +1315,6 @@ def _item_bbox(
 def _item_document(
     data_file: Path,
     item_dir: Path,
-    collection_dir: Path,
     item_id: str,
     *,
     reuse: bool,
@@ -1348,17 +1326,10 @@ def _item_document(
     if collection_level:
         return path, item_id
     if reuse:
-        # An item that a data provider shipped stays as it is.
-        found = [
-            item
-            for item in _items_in(item_dir, state)
-            if item.path == path or is_item_document(item.path, collection_dir, state)
-        ]
-        item = _item_for(data_file, item_id, found)
+        item = _item_for(data_file, item_id, _items_in(item_dir, state))
     else:
-        item = state.memo("stac.item", path, ItemFile.read) if path.is_file() else None
-    if item is None or item.path == path:
-        _require_free(path)
+        item = ItemFile.read(path) if state.owns_item(path) else None
+    _require_free(item.path if item is not None else path, state)
     if item is None:
         return path, item_id
     found_id = str(item.item.get("id") or item_id) if reuse else item_id
@@ -1368,20 +1339,11 @@ def _item_document(
     return item.path, found_id
 
 
-def _require_free(path: Path) -> None:
-    """Refuse to write an item over a GeoJSON file of the user."""
-    if not path.is_file():
-        return
-    try:
-        document = json.loads(path.read_text(encoding="utf-8-sig"))
-        taken = (
-            isinstance(document, dict)
-            and "stac_version" not in document
-            and document.get("type") in GEOJSON_TYPES
-        )
-    except (OSError, ValueError):
-        taken = is_geojson(path)
-    if taken:
+def _require_free(path: Path, state: RunState | None = None) -> None:
+    """Refuse an item destination occupied by a file the catalog does not own."""
+    if path.name in IGNORED_FILES or path.is_symlink():
+        raise ItemFileTakenError(path.name)
+    if path.exists() and (not path.is_file() or state is None or not state.owns_item(path)):
         raise ItemFileTakenError(path.name)
 
 
@@ -1421,12 +1383,12 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
     force: bool = False,
     reconvert: bool = False,
     exclude_sibling_names: frozenset[str] = frozenset(),
-    as_it_is: bool = False,
+    describe_only: Path | None = None,
     state: RunState | None = None,
 ) -> PreparedItem:
     """Prepare files for addition (convert, extract metadata, create STAC item).
 
-    With ``as_it_is``, the file is read without a conversion, and no file but the item changes.
+    With ``describe_only``, describe the existing item in memory without conversion or writes.
     """
     # Step 1: Validate inputs
     _validate_collection_id(collection_id)
@@ -1464,30 +1426,34 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
 
     # Step 3: Convert and extract metadata. The output never replaces a file
     # that the source did not make (claim_output).
-    output = path if as_it_is else handler.output_path(path, item_dir)
-    target = claim_output(path, output, state=state)
-    item_json_path, item_id_resolved = _item_document(
-        target,
-        item_dir,
-        collection_dir,
-        item_id_resolved,
-        reuse=item_id is None and not is_collection_level_asset,
-        collection_level=collection_level,
-        state=state,
-    )
-    created_output = not target.exists()
-    with in_run(state):
-        output_path, metadata = _convert_and_extract_metadata(
-            path,
+    if describe_only is not None:
+        item_json_path = describe_only
+        target = output_path = path
+        created_output = False
+        with in_run(state):
+            metadata = cast("AllMetadata", handler.read_metadata(path))
+    else:
+        target = claim_output(path, handler.output_path(path, item_dir), state=state)
+        item_json_path, item_id_resolved = _item_document(
+            target,
             item_dir,
-            handler,
-            target=target,
-            catalog_root=catalog_root,
-            force=force,
-            reconvert=reconvert,
-            as_it_is=as_it_is,
+            item_id_resolved,
+            reuse=item_id is None and not is_collection_level_asset,
+            collection_level=collection_level,
             state=state,
         )
+        created_output = not target.exists()
+        with in_run(state):
+            output_path, metadata = _convert_and_extract_metadata(
+                path,
+                item_dir,
+                handler,
+                target=target,
+                catalog_root=catalog_root,
+                force=force,
+                reconvert=reconvert,
+                state=state,
+            )
     created_output = created_output and output_path == target
     source_paths = {output_path: versions_asset_key(path, collection_dir)}
     if isinstance(metadata, GeoParquetMetadata) and output_path.is_file():
@@ -1592,10 +1558,13 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
         ),
         metadata=metadata,
         item_json_path=item_json_path,
-        data_changed=_data_changed(output_path, collection_dir, asset_files, state),
+        data_changed=describe_only is None
+        and _data_changed(output_path, collection_dir, asset_files, state),
+        save=describe_only is None,
     )
 
-    state.remember(_WRITTEN_ITEM, item_json_path, True)
+    if describe_only is None:
+        state.mark_item_written(item_json_path)
     return PreparedItem(
         item_id=item_id_resolved,
         collection_id=collection_id,

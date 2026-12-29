@@ -40,6 +40,27 @@ class TestAddMultilayerIntegration:
     """Integration tests for adding multi-layer files."""
 
     @pytest.mark.integration
+    def test_a_multilayer_item_collision_refuses_before_conversion(
+        self, runner: CliRunner, initialized_catalog: Path
+    ) -> None:
+        directory = initialized_catalog / "geodata" / "state=01"
+        directory.mkdir(parents=True)
+        source = directory / "multilayer.gpkg"
+        shutil.copy(FIXTURES_DIR / "multilayer.gpkg", source)
+        provider = directory / "state=01.json"
+        provider.write_text('{"provider": "keep"}', "utf-8")
+        before = {p: p.read_bytes() for p in initialized_catalog.rglob("*") if p.is_file()}
+
+        result = runner.invoke(
+            cli, ["add", "--portolan-dir", str(initialized_catalog), str(source)]
+        )
+
+        assert result.exit_code == 1
+        assert "state=01.json" in result.output
+        assert {p: p.read_bytes() for p in before} == before
+        assert {p for p in initialized_catalog.rglob("*") if p.is_file()} == before.keys()
+
+    @pytest.mark.integration
     def test_a_layer_whose_asset_key_collides_is_a_skip(
         self, runner: CliRunner, initialized_catalog: Path
     ) -> None:
