@@ -46,10 +46,10 @@ flowchart TD
         PB -->|no| PD[setup_store + fetch remote]
         PD --> PE{conflict and not force?}
         PE -->|yes| PF[raise PushConflictError]
-        PE -->|no| PG[upload local current snapshot minus remote current matches]
+        PE -->|no| PG[plan: stale documents, plus local current snapshot minus remote current matches]
         PG --> PH[upload assets first]
-        PH --> PI[items, collection.json, catalog.json]
-        PI --> PJ[metadata: styles, thumbnails, items.parquet]
+        PH --> PI[stale items, collection.json, catalog.json]
+        PI --> PJ[stale metadata: styles, thumbnails, items.parquet]
         PJ --> PK[versions.json LAST]
         PK --> PL[READMEs; root catalog.json after all collections]
     end
@@ -80,6 +80,24 @@ uploaded.
 - Security excludes in `push.py` (`.env`, `.git/`, `.portolan/`, the
   `_SECURITY_EXCLUDE_PATTERNS`) are always enforced and cannot be overridden by
   user config.
+
+## One rule decides which documents are stale
+
+`_stale_files` in `push.py` is the only test for a file that `versions.json`
+does not track: each STAC document, `README.md`, `AGENTS.md`, style, thumbnail,
+and `items.parquet`. A file is stale when its object is missing or holds other
+bytes than push would write. Push uploads the stale files and no others, with a
+new version, without one, and with `--force`.
+
+- The comparison uses the published bytes. `collection.json` gets its
+  `partition:glob`, and the root `catalog.json` gets the child links of other
+  writers.
+- When push cannot read the object, the file is stale. An extra upload is safe,
+  and a silent skip is not.
+- A push without a new version runs the same phases in the same order (items,
+  `collection.json`, `catalog.json`, metadata, READMEs) and writes no
+  `versions.json`. A failed STAC upload stops the later phases and fails the
+  push.
 
 ## `push` diffs against the remote, it does not re-upload everything
 

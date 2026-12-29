@@ -1351,6 +1351,82 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
     return len(uploaded_keys), errors_list, uploaded_keys, metrics
 
 
+def _published_bytes(catalog_root: Path, destination: str, path: Path) -> bytes:
+    """Return the bytes that push writes for one catalog file."""
+    content = path.read_bytes()
+    if path.name != "collection.json":
+        return content
+    collection_path = path.parent.relative_to(catalog_root).as_posix()
+    return _transform_collection_glob_assets(content, destination, collection_path)
+
+
+async def _stale_files(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    files: list[Path],
+    *,
+    destination: str,
+    concurrency: int,
+) -> list[Path]:
+    """Return the files whose remote object is missing or holds other bytes."""
+    semaphore = asyncio.Semaphore(concurrency)
+    root_catalog = _target_key(catalog_root, prefix, catalog_root / "catalog.json")
+
+    async def is_stale(path: Path) -> bool:
+        key = _target_key(catalog_root, prefix, path)
+        async with semaphore:
+            try:
+                content = _published_bytes(catalog_root, destination, path)
+                remote = await obs.get_async(store, key)
+                if key != root_catalog and remote.meta["size"] != len(content):
+                    return True
+                held = bytes(await remote.bytes_async())
+                if key == root_catalog:
+                    content = _merge_child_links(content, held)
+                return held != content
+            except Exception:
+                # Push cannot prove that the object is current. The upload reports a real fault.
+                return True
+
+    stale = await asyncio.gather(*(is_stale(path) for path in files))
+    return [path for path, wanted in zip(files, stale, strict=True) if wanted]
+
+
+async def _stale_documents(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    collection: str,
+    *,
+    destination: str,
+    include_catalog: bool,
+    concurrency: int,
+    report: Report | None = None,
+) -> tuple[dict[str, list[Path]], list[Path], dict[str, str | None]]:
+    """Return the stale STAC files, the stale metadata files, and the root ETags."""
+    stac_files = _discover_stac_files(
+        catalog_root, collection, include_catalog=include_catalog, report=report
+    )
+    metadata_files = _discover_catalog_files(
+        catalog_root, collection, include_catalog_root=include_catalog, report=report
+    )
+    files = [*metadata_files, *(path for group in stac_files.values() for path in group)]
+    # The root ETags come first, so a write between them and the comparison is refused.
+    keys = [_target_key(catalog_root, prefix, path) for path in files]
+    root_etags = await _root_etags(store, prefix, keys, report=report)
+    stale = set(
+        await _stale_files(
+            store, catalog_root, prefix, files, destination=destination, concurrency=concurrency
+        )
+    )
+    return (
+        {name: [path for path in group if path in stale] for name, group in stac_files.items()},
+        [path for path in metadata_files if path in stale],
+        root_etags,
+    )
+
+
 async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is threaded through each layer
     store: ObjectStore,
     catalog_root: Path,
@@ -1398,20 +1474,9 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
         """Upload a single STAC file with semaphore control."""
         async with semaphore:
             try:
-                rel_path = file_path.relative_to(catalog_root)
                 target_key = _target_key(catalog_root, prefix, file_path)
                 file_size = file_sizes[file_path]
-
-                content = file_path.read_bytes()
-
-                # Transform collection.json to populate partition:glob
-                if file_path.name == "collection.json":
-                    # Extract collection path (e.g., "buildings" from "buildings/collection.json")
-                    collection_path = rel_path.parent.as_posix()
-                    content = _transform_collection_glob_assets(
-                        content, destination, collection_path
-                    )
-
+                content = _published_bytes(catalog_root, destination, file_path)
                 put = await _put_file(store, target_key, content, root_etags, report=report)
                 if put is not None:
                     written[target_key] = put.get("e_tag")
@@ -1445,7 +1510,8 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
 
         async def upload_wave(files: list[Path]) -> None:
             """Upload one wave of files in parallel and record each result."""
-            if not files:
+            # A document must not go live before the documents that it names.
+            if not files or errors:
                 return
             results = await asyncio.gather(*[upload_one(f) for f in files])
             for i, result in enumerate(results):
@@ -1665,8 +1731,15 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
     # include_catalog is True for a standalone push, so the remote is a complete
     # clonable catalog. push_all_collections uploads the root files once at the end.
     try:
-        stac_files = _discover_stac_files(
-            catalog_root, collection, include_catalog=include_catalog, report=report
+        stac_files, metadata_files, root_etags = await _stale_documents(
+            store,
+            catalog_root,
+            prefix,
+            collection,
+            destination=destination,
+            include_catalog=include_catalog,
+            concurrency=concurrency,
+            report=report,
         )
     except FileNotFoundError as e:
         tell(report, "error", str(e))
@@ -1674,16 +1747,10 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
 
     # The plan names every key before the first write. Rollback deletes the keys
     # that were absent and restores the ones that existed.
-    stac_paths = [*stac_files.get("items", []), *stac_files.get("collection", [])]
-    stac_paths += stac_files.get("catalog", [])
-    metadata_files = _discover_catalog_files(
-        catalog_root, collection, include_catalog_root=include_catalog, report=report
-    )
+    stac_paths = [*stac_files["items"], *stac_files["collection"], *stac_files["catalog"]]
     plan_paths = [*assets, *stac_paths, *metadata_files]
     planned = [_target_key(catalog_root, prefix, p) for p in plan_paths]
     list_prefix = f"{prefix}/{collection}".lstrip("/")
-    readmes = [_target_key(catalog_root, prefix, p) for p in stac_files["readmes"]]
-    root_etags = await _root_etags(store, prefix, [*planned, *readmes], report=report)
     sizes = await _existing_keys(store, planned, list_prefix, concurrency, report=report)
     backups = await _back_up(store, sizes, prefix, concurrency, report=report)
     written: dict[str, str | None] = {}
@@ -1847,28 +1914,55 @@ async def _sync_collection_metadata_only(
     prefix: str,
     collection: str,
     *,
+    destination: str,
     include_catalog_root: bool,
     concurrency: int,
     verbose: bool = False,
     report: Report | None = None,
 ) -> PushResult:
-    """Sync a collection's non-versioned metadata when no version changed."""
-    files = _discover_catalog_files(
-        catalog_root, collection, include_catalog_root=include_catalog_root, report=report
-    )
-    if include_catalog_root:
-        files += _discover_intermediate_catalog_files(catalog_root, [collection], report=report)
-    keys = [_target_key(catalog_root, prefix, path) for path in files]
-    metadata_uploaded, metadata_errors = await _upload_metadata_files_async(
+    """Upload the stale documents of a collection when no version changed."""
+    stac_files, metadata_files, root_etags = await _stale_documents(
         store,
         catalog_root,
         prefix,
-        files,
-        root_etags=await _root_etags(store, prefix, keys, report=report),
+        collection,
+        destination=destination,
+        include_catalog=include_catalog_root,
         concurrency=concurrency,
+        report=report,
+    )
+    uploaded, stac_errors, _ = await _upload_stac_files_async(
+        store,
+        catalog_root,
+        prefix,
+        stac_files,
+        destination=destination,
+        concurrency=concurrency,
+        root_etags=root_etags,
         verbose=verbose,
         report=report,
     )
+    if stac_errors:
+        return PushResult(
+            success=False, files_uploaded=uploaded, versions_pushed=0, errors=stac_errors
+        )
+    if uploaded and not verbose:
+        tell(report, "info", f"Synced {uploaded} STAC file(s)")
+    metadata_errors: list[str] = []
+    # The README files go last, as in a push with a new version.
+    for files in (metadata_files, stac_files["readmes"]):
+        count_uploaded, errors = await _upload_metadata_files_async(
+            store,
+            catalog_root,
+            prefix,
+            files,
+            root_etags=root_etags,
+            concurrency=concurrency,
+            verbose=verbose,
+            report=report,
+        )
+        uploaded += count_uploaded
+        metadata_errors += errors
     # Warn with a summary count, the same as the normal upload path.
     if metadata_errors:
         tell(report, "warn", f"{len(metadata_errors)} metadata file(s) failed to upload:")
@@ -1876,11 +1970,9 @@ async def _sync_collection_metadata_only(
             tell(report, "warn", f" {err}")
     return PushResult(
         success=True,
-        files_uploaded=metadata_uploaded,
+        files_uploaded=uploaded,
         versions_pushed=0,
-        conflicts=[],
-        errors=[],
-        metadata_errors=list(metadata_errors),
+        metadata_errors=metadata_errors,
     )
 
 
@@ -1892,6 +1984,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     local_data: dict[str, Any],
     reupload: frozenset[str],
     *,
+    destination: str,
     include_catalog_root: bool,
     concurrency: int,
     chunk_concurrency: int,
@@ -1932,6 +2025,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
         catalog_root,
         prefix,
         collection,
+        destination=destination,
         include_catalog_root=include_catalog_root,
         concurrency=concurrency,
         verbose=verbose,
@@ -2027,8 +2121,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
 
     reupload = frozenset(verified_etags)
 
-    # With --force and no new version, re-upload regenerated metadata. The sha256 diff
-    # still skips each asset whose bytes match the remote current snapshot.
+    # With no new version, upload the stale documents only. The versions.json stays as is.
     if not force and not diff.local_only:
         if reupload:
             # --verify found a mismatch, with no new version and no force. Upload
@@ -2040,6 +2133,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
                 collection,
                 local_data,
                 reupload,
+                destination=destination,
                 include_catalog_root=include_catalog,
                 concurrency=concurrency,
                 chunk_concurrency=chunk_concurrency,
@@ -2055,6 +2149,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
                 catalog_root,
                 prefix,
                 collection,
+                destination=destination,
                 include_catalog_root=include_catalog,
                 concurrency=concurrency,
                 verbose=verbose,
@@ -2361,11 +2456,26 @@ async def _upload_root_files(
     stats: dict[str, Any],
     root_etags: dict[str, str | None] | None = None,
     *,
+    destination: str,
     force: bool = False,
     report: Report | None = None,
 ) -> None:
-    """Upload the root files in manifest-last order."""
+    """Upload the stale root files in manifest-last order."""
     root_etags = root_etags or {}
+    root_files = [catalog_root / name for name in ("README.md", "catalog.json", "versions.json")]
+    present = [path for path in root_files if path.exists()]
+    stale = set(
+        await _stale_files(
+            store,
+            catalog_root,
+            prefix,
+            [*present, *root_metadata, *intermediate_files],
+            destination=destination,
+            concurrency=get_default_concurrency(),
+        )
+    )
+    root_metadata = [path for path in root_metadata if path in stale]
+    intermediate_files = [path for path in intermediate_files if path in stale]
 
     async def put(path: Path) -> None:
         # The key is the catalog-relative path, not the basename. `_assets/brand.png`
@@ -2375,7 +2485,7 @@ async def _upload_root_files(
         stats["total_files"] += 1
 
     root_readme = catalog_root / "README.md"
-    if root_readme.exists():
+    if root_readme in stale:
         await put(root_readme)
         tell(report, "success", "Uploaded README.md")
 
@@ -2385,8 +2495,10 @@ async def _upload_root_files(
     if root_metadata:
         tell(report, "info", f"Synced {len(root_metadata)} root metadata file(s)")
 
-    await put(catalog_root / "catalog.json")
-    tell(report, "success", "Uploaded catalog.json")
+    root_catalog = catalog_root / "catalog.json"
+    if root_catalog in stale:
+        await put(root_catalog)
+        tell(report, "success", "Uploaded catalog.json")
 
     for inter_file in intermediate_files:
         await put(inter_file)
@@ -2395,7 +2507,7 @@ async def _upload_root_files(
         tell(report, "info", f"Uploaded {len(intermediate_files)} intermediate catalog file(s)")
 
     root_versions = catalog_root / "versions.json"
-    if root_versions.exists():
+    if root_versions in stale:
         key = _target_key(catalog_root, prefix, root_versions)
         await _put_manifest(
             store, key, root_versions.read_bytes(), root_etags.get(key), force=force
@@ -2470,6 +2582,7 @@ async def _push_all_upload_root_files(
             intermediate_files,
             stats,
             root_etags,
+            destination=destination,
             force=force,
             report=report,
         )

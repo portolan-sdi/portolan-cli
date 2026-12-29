@@ -1271,6 +1271,10 @@ If not provided, uses 'remote' from PORTOLAN_REMOTE env var or .env file.
 If --collection is specified, pushes that collection only.
 If --collection is omitted, pushes all collections in the catalog.
 
+Push compares each STAC file, README, style, thumbnail, and other metadata
+file with the store. It uploads each one that differs, with or without a
+new version.
+
 Push skips an asset when the remote manifest records the same sha256.
 Push does not read the object for that decision. Use --verify to check
 each skipped asset in the store. Push then sends one HEAD per skipped

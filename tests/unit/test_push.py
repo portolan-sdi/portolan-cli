@@ -502,15 +502,8 @@ class TestPush:
         """Push when local == remote should report nothing to push."""
         from portolan_cli.sync.push import push
 
-        # Read local versions to create matching remote
-        versions_path = local_catalog / "test" / "versions.json"
-        local_data = json.loads(versions_path.read_text())
-
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
-            mock_fetch.return_value = (local_data, "etag-123")
-
+        with memory_remote():
+            assert push(local_catalog, "test", "s3://mybucket/catalog").success
             result = push(
                 catalog_root=local_catalog,
                 collection="test",
@@ -1256,36 +1249,27 @@ class TestForceFlag:
         assert stored_json(remote, "catalog/test/collection.json")["id"] == "test"
 
     @pytest.mark.unit
-    def test_no_force_skips_upload_when_versions_identical(self, tmp_path: Path) -> None:
+    def test_no_force_skips_upload_when_versions_identical(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from portolan_cli.sync.push import push
 
         catalog_dir = self._build_identical_version_catalog(tmp_path)
 
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
-            mock_fetch.return_value = (
-                {
-                    "spec_version": "1.0.0",
-                    "current_version": "1.0.0",
-                    "versions": [{"version": "1.0.0", "created": "2024-01-01T00:00:00Z"}],
-                },
-                "etag-123",
+        with memory_remote():
+            assert push(catalog_dir, "test", "s3://mybucket/catalog").success
+            puts = record_puts(monkeypatch)
+            result = push(
+                catalog_root=catalog_dir,
+                collection="test",
+                destination="s3://mybucket/catalog",
+                force=False,
             )
-            with patch(
-                "portolan_cli.sync.push._upload_stac_files_async", new_callable=AsyncMock
-            ) as mock_upload_stac:
-                result = push(
-                    catalog_root=catalog_dir,
-                    collection="test",
-                    destination="s3://mybucket/catalog",
-                    force=False,
-                )
 
         assert result.success is True
         assert result.files_uploaded == 0
         # No upload phase should run when nothing changed and force is off.
-        mock_upload_stac.assert_not_called()
+        assert puts == []
 
 
 # Orphan Cleanup Tests

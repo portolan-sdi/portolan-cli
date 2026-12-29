@@ -427,7 +427,7 @@ def test_push_one_collection_landed_then_failed_its_cleanup(
         [DESTINATION, "--collection", "points"],
         lambda root: run_push(root, DESTINATION, collection="points", report=silent),
     )
-    assert envelope["data"] == {"landed": True, "files_uploaded": 8, "versions_pushed": 1}
+    assert envelope["data"] == {"landed": True, "files_uploaded": 4, "versions_pushed": 1}
     assert any("injected delete failure" in e["message"] for e in envelope["errors"])
     for remote in remotes.runs:
         assert _remote_current_version(remote, "points") == _local_current_version(root, "points")
@@ -459,7 +459,7 @@ def test_push_all_collections_landed_then_failed_its_cleanup(
     data = envelope["data"]
     assert (data["successful_collections"], data["failed_collections"]) == (0, 2)
     assert data["landed_collections"] == 1
-    assert (data["total_files_uploaded"], data["total_versions_pushed"]) == (5, 1)
+    assert (data["total_files_uploaded"], data["total_versions_pushed"]) == (3, 1)
     for remote in remotes.runs:
         assert _remote_current_version(remote, "points") == _local_current_version(root, "points")
         assert "catalog/lines/versions.json" not in remote.stored()

@@ -798,27 +798,26 @@ class TestPushNoVersionChangeMetadataSync:
         }
         (collection_dir / "versions.json").write_text(json.dumps(versions_data))
 
-        with (
-            memory_remote("prefix") as store,
-            patch(
-                "portolan_cli.sync.push._fetch_remote_versions_async",
-                new=AsyncMock(return_value=(versions_data, "etag-1")),
-            ),
-        ):
-            result = asyncio.run(
-                push_async(
-                    catalog_root=catalog_root,
-                    collection="collection1",
-                    destination="s3://test-bucket/catalog",
-                    # include_catalog=False so root files stay out of this check.
-                    include_catalog=False,
+        with memory_remote("prefix") as store:
+            # include_catalog=False so root files stay out of this check.
+            first, second = (
+                asyncio.run(
+                    push_async(
+                        catalog_root=catalog_root,
+                        collection="collection1",
+                        destination="s3://test-bucket/catalog",
+                        include_catalog=False,
+                    )
                 )
+                for _ in range(2)
             )
 
-        assert result.success is True
-        assert result.versions_pushed == 0
-        assert result.files_uploaded == 0
-        assert stored_keys(store) == set()
+        assert (first.success, first.files_uploaded, first.versions_pushed) == (True, 1, 1)
+        assert (second.success, second.files_uploaded, second.versions_pushed) == (True, 0, 0)
+        assert stored_keys(store) == {
+            "prefix/collection1/collection.json",
+            "prefix/collection1/versions.json",
+        }
 
     @pytest.mark.unit
     def test_metadata_error_reports_summary_without_version_bump(
@@ -835,13 +834,17 @@ class TestPushNoVersionChangeMetadataSync:
         # Remote versions.json is identical to local, so the version diff is empty.
         local_versions = json.loads((collection_dir / "versions.json").read_text())
 
-        async def failing_put_async(store: Any, key: str, content: Any, **kwargs: Any) -> None:
-            raise OSError("permission denied")
+        real_put = obs.put_async
+
+        async def failing_put_async(store: Any, key: str, content: Any, **kwargs: Any) -> Any:
+            if key.endswith("AGENTS.md"):
+                raise OSError("permission denied")
+            return await real_put(store, key, content, **kwargs)
 
         warnings: list[str] = []
 
         with (
-            patch("portolan_cli.sync.push.setup_store", return_value=(MagicMock(), "prefix")),
+            memory_remote("prefix"),
             patch(
                 "portolan_cli.sync.push._fetch_remote_versions_async",
                 new=AsyncMock(return_value=(local_versions, "etag-1")),

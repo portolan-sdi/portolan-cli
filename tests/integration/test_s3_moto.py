@@ -626,13 +626,14 @@ class TestPushS3Integration:
 
     @pytest.mark.integration
     @pytest.mark.usefixtures("_aws_env")
-    def test_force_refreshes_regenerated_collection_json_on_s3(
+    @pytest.mark.parametrize("force", [False, True], ids=["plain", "force"])
+    def test_push_refreshes_regenerated_collection_json_on_s3(
         self,
+        force: bool,
         s3_bucket: tuple[str, str],
         nested_catalog_with_data: Path,
     ) -> None:
-        """--force re-uploads regenerated collection.json with no version delta.
-        Without --force the push says "Nothing to push" and the remote stays unchanged."""
+        """Push uploads a changed collection.json with no version delta."""
         bucket_name, endpoint_url = s3_bucket
 
         from portolan_cli.sync.push import push
@@ -671,25 +672,13 @@ class TestPushS3Integration:
         doc["description"] = "REGENERATED DESCRIPTION"
         coll_json.write_text(json.dumps(doc))
 
-        # No-force push is a no-op: the remote keeps the ORIGINAL bytes.
+        # 3. The next push refreshes metadata even though the version list is identical.
         assert (
             push(
                 catalog_root=nested_catalog_with_data,
                 collection=collection,
                 destination=destination,
-                force=False,
-            ).success
-            is True
-        )
-        assert "REGENERATED DESCRIPTION" not in remote_collection_json()
-
-        # 3. Force push refreshes metadata even though the version list is identical.
-        assert (
-            push(
-                catalog_root=nested_catalog_with_data,
-                collection=collection,
-                destination=destination,
-                force=True,
+                force=force,
             ).success
             is True
         )

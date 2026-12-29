@@ -1,0 +1,362 @@
+"""`portolan push` uploads every published file whose remote object is stale, and no other file."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any
+
+import obstore as obs
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from portolan_cli.sync.push import PushAllResult, PushResult, push_all_collections, push_async
+from tests.memory_remote import memory_remote, record_puts, stored_json, stored_keys
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from obstore.store import MemoryStore
+
+pytestmark = pytest.mark.unit
+
+REMOTE = "s3://bucket/catalog"
+DATA = b"PAR1 data"
+
+
+def write_json(path: Path, document: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+
+def edit_json(path: Path, **fields: Any) -> None:
+    write_json(path, {**json.loads(path.read_text(encoding="utf-8")), **fields})
+
+
+def write_versions(root: Path, *snapshots: dict[str, bytes]) -> None:
+    """Write roads/versions.json with one version per snapshot of root-relative files."""
+    versions = [
+        {
+            "version": f"1.0.{number}",
+            "created": "2026-01-01T00:00:00+00:00",
+            "breaking": False,
+            "changes": sorted(assets),
+            "assets": {
+                href.removeprefix("roads/"): {
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                    "size_bytes": len(content),
+                    "href": href,
+                }
+                for href, content in assets.items()
+            },
+        }
+        for number, assets in enumerate(snapshots)
+    ]
+    write_json(
+        root / "roads" / "versions.json",
+        {
+            "spec_version": "1.0.0",
+            "current_version": versions[-1]["version"],
+            "versions": versions,
+        },
+    )
+
+
+DOCUMENTS = [
+    "roads/collection.json",
+    "roads/north/north.json",
+    "roads/README.md",
+    "roads/AGENTS.md",
+    "roads/styles/default.json",
+    "roads/thumbnail.png",
+    "catalog.json",
+    "README.md",
+    "AGENTS.md",
+]
+
+
+@pytest.fixture
+def catalog(tmp_path: Path) -> Path:
+    """A catalog with one collection that holds an item, a style, a thumbnail, and side files."""
+    return write_catalog(tmp_path / "catalog")
+
+
+def write_catalog(root: Path) -> Path:
+    (root / ".portolan").mkdir(parents=True)
+    (root / ".portolan" / "config.yaml").write_text("version: 1\n")
+    write_json(
+        root / "catalog.json",
+        {
+            "type": "Catalog",
+            "id": "c",
+            "description": "old",
+            "links": [{"rel": "child", "href": "./roads/collection.json"}],
+        },
+    )
+    (root / "README.md").write_text("root old", encoding="utf-8")
+    (root / "AGENTS.md").write_text("root agents old", encoding="utf-8")
+    write_json(root / "versions.json", {"collections": {"roads": "1.0.0"}})
+    roads = root / "roads"
+    write_json(
+        roads / "collection.json",
+        {
+            "type": "Collection",
+            "id": "roads",
+            "description": "old",
+            "links": [{"rel": "item", "href": "./north/north.json"}],
+            "assets": {
+                "tiles": {"href": "./part=*/*.parquet"},
+                "style": {"href": "./styles/default.json"},
+                "thumbnail": {"href": "./thumbnail.png"},
+            },
+        },
+    )
+    write_json(
+        roads / "north" / "north.json",
+        {
+            "type": "Feature",
+            "id": "north",
+            "properties": {"title": "old"},
+            "assets": {"data": {"href": "./north.parquet"}},
+        },
+    )
+    (roads / "north" / "north.parquet").write_bytes(DATA)
+    write_json(roads / "styles" / "default.json", {"version": 8, "name": "old"})
+    (roads / "thumbnail.png").write_bytes(b"png old")
+    (roads / "README.md").write_text("roads old", encoding="utf-8")
+    (roads / "AGENTS.md").write_text("agents old", encoding="utf-8")
+    write_versions(root, {"roads/north/north.parquet": DATA})
+    return root
+
+
+def push_one(root: Path, **options: Any) -> PushResult:
+    return asyncio.run(push_async(root, "roads", REMOTE, **options))
+
+
+def push_all(root: Path, **options: Any) -> PushAllResult:
+    return push_all_collections(root, REMOTE, **options)
+
+
+def stored(store: MemoryStore, key: str) -> bytes:
+    return bytes(obs.get(store, f"catalog/{key}").bytes())
+
+
+PUSHES = pytest.mark.parametrize("push", [push_one, push_all], ids=["collection", "catalog"])
+
+
+@PUSHES
+@pytest.mark.parametrize("key", DOCUMENTS)
+def test_metadata_only_push_uploads_exactly_the_edited_file(
+    catalog: Path, push: Any, key: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with memory_remote() as store:
+        assert push(catalog).success
+        path = catalog / key
+        path.write_bytes(path.read_bytes().replace(b"old", b"new"))
+        puts = record_puts(monkeypatch)
+
+        result = push(catalog)
+
+        assert result.success
+        assert puts == [f"catalog/{key}"]
+        assert b"new" in stored(store, key)
+
+
+@PUSHES
+@pytest.mark.parametrize("force", [False, True], ids=["plain", "force"])
+def test_push_with_no_local_edit_uploads_no_document(
+    catalog: Path, push: Any, force: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with memory_remote():
+        push(catalog)
+        puts = record_puts(monkeypatch)
+
+        result = push(catalog, force=force)
+
+    assert result.success
+    # A force push always writes the collection manifest again.
+    assert puts == (["catalog/roads/versions.json"] if force else [])
+    uploaded = result.files_uploaded if push is push_one else result.total_files_uploaded
+    assert uploaded == 0
+
+
+def test_metadata_only_push_restores_a_deleted_document(catalog: Path) -> None:
+    with memory_remote() as store:
+        push_one(catalog)
+        before = stored_keys(store)
+        obs.delete(store, "catalog/roads/north/north.json")
+
+        assert push_one(catalog).success
+
+        assert stored_keys(store) == before
+
+
+def test_metadata_only_push_resolves_the_partition_glob(catalog: Path) -> None:
+    with memory_remote() as store:
+        push_one(catalog)
+        edit_json(catalog / "roads" / "collection.json", description="new")
+
+        push_one(catalog)
+
+        remote = stored_json(store, "catalog/roads/collection.json")
+    assert remote["description"] == "new"
+    assert remote["assets"]["tiles"]["partition:glob"] == f"{REMOTE}/roads/part=*/*.parquet"
+
+
+def test_root_catalog_with_merged_child_links_is_not_stale(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The remote keeps a child link of another writer, which the local catalog lacks."""
+    other = {"rel": "child", "href": "./rivers/collection.json"}
+    with memory_remote() as store:
+        push_all(catalog)
+        remote = stored_json(store, "catalog/catalog.json")
+        remote["links"].append(other)
+        obs.put(store, "catalog/catalog.json", json.dumps(remote, indent=2).encode())
+        puts = record_puts(monkeypatch)
+
+        push_all(catalog)
+        assert puts == []
+
+        edit_json(catalog / "catalog.json", description="new")
+        push_all(catalog)
+
+        assert puts == ["catalog/catalog.json"]
+        merged = stored_json(store, "catalog/catalog.json")
+        assert merged["description"] == "new"
+        assert other in merged["links"]
+
+
+def test_metadata_only_push_sends_documents_before_what_names_them(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with memory_remote():
+        push_one(catalog)
+        for name in ("catalog.json", "roads/collection.json", "roads/north/north.json"):
+            edit_json(catalog / name, extra="new")
+        (catalog / "roads" / "README.md").write_text("new", encoding="utf-8")
+        puts = record_puts(monkeypatch)
+
+        push_one(catalog)
+
+    assert puts == [
+        "catalog/roads/north/north.json",
+        "catalog/roads/collection.json",
+        "catalog/catalog.json",
+        "catalog/roads/README.md",
+    ]
+
+
+def test_failed_item_upload_fails_the_push_and_keeps_the_old_collection(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail_items(key: str) -> None:
+        if key.endswith("north.json"):
+            raise OSError("injected")
+
+    with memory_remote() as store:
+        push_one(catalog)
+        edit_json(catalog / "roads" / "north" / "north.json", extra="new")
+        edit_json(catalog / "roads" / "collection.json", description="new")
+        record_puts(monkeypatch, before=fail_items)
+
+        result = push_one(catalog)
+
+        assert result.success is False
+        assert "injected" in result.errors[0]
+        assert stored_json(store, "catalog/roads/collection.json")["description"] == "old"
+
+
+def test_unreadable_remote_object_is_uploaded(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Push cannot prove that the object is current, so it uploads the file."""
+    real_get = obs.get_async
+
+    async def deny(store: Any, key: str, **options: Any) -> Any:
+        if key.endswith("roads/README.md"):
+            raise PermissionError("403")
+        return await real_get(store, key, **options)
+
+    with memory_remote():
+        push_one(catalog)
+        monkeypatch.setattr(obs, "get_async", deny)
+        puts = record_puts(monkeypatch)
+
+        push_one(catalog)
+
+    assert puts == ["catalog/roads/README.md"]
+
+
+def test_new_version_uploads_only_the_stale_documents(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    new = DATA + b" more"
+    with memory_remote():
+        push_one(catalog)
+        (catalog / "roads" / "north" / "north.parquet").write_bytes(new)
+        write_versions(
+            catalog, {"roads/north/north.parquet": DATA}, {"roads/north/north.parquet": new}
+        )
+        edit_json(catalog / "roads" / "north" / "north.json", extra="new")
+        puts = record_puts(monkeypatch)
+
+        result = push_one(catalog)
+
+    assert result.versions_pushed == 1
+    assert puts == [
+        "catalog/roads/north/north.parquet",
+        "catalog/roads/north/north.json",
+        "catalog/roads/versions.json",
+    ]
+
+
+@settings(max_examples=40, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    edits=st.dictionaries(
+        st.sampled_from(DOCUMENTS), st.sampled_from(["edit", "delete", "corrupt"]), max_size=6
+    ),
+    push=st.sampled_from([push_one, push_all]),
+)
+def test_push_converges_for_any_mix_of_stale_documents(
+    tmp_path_factory: pytest.TempPathFactory, edits: dict[str, str], push: Any
+) -> None:
+    """After one push, each remote document holds the local bytes, and the next push sends none."""
+    root = write_catalog(tmp_path_factory.mktemp("push") / "catalog")
+    with memory_remote() as store, pytest.MonkeyPatch.context() as patcher:
+        assert push(root).success
+        expected = {key: stored(store, key) for key in DOCUMENTS}
+        changed = set()
+        for key, action in edits.items():
+            if action == "edit":
+                path = root / key
+                path.write_bytes(path.read_bytes().replace(b"old", b"new"))
+                expected[key] = expected[key].replace(b"old", b"new")
+            elif action == "delete":
+                obs.delete(store, f"catalog/{key}")
+            elif key == "catalog.json":
+                # The root catalog.json merges with the remote one, so it stays parseable.
+                obs.put(store, f"catalog/{key}", b"{}")
+            else:
+                obs.put(store, f"catalog/{key}", expected[key][::-1])
+            changed.add(f"catalog/{key}")
+        puts = record_puts(patcher)
+
+        assert push(root).success
+        assert set(puts) == changed
+        assert {key: stored(store, key) for key in DOCUMENTS} == expected
+
+        puts.clear()
+        assert push(root).success
+        assert puts == []
+
+
+def test_push_without_a_collection_json_fails(catalog: Path) -> None:
+    with memory_remote():
+        push_one(catalog)
+        (catalog / "roads" / "collection.json").unlink()
+
+        with pytest.raises(FileNotFoundError, match=r"collection\.json not found for 'roads'"):
+            push_one(catalog)

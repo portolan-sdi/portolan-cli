@@ -11,6 +11,8 @@ from click.testing import CliRunner
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from tests.memory_remote import memory_remote
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
@@ -1123,13 +1125,9 @@ class TestDryRunRealCodePath:
         """
         from portolan_cli.sync.push import push
 
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
-            # Simulate remote having same versions as local (nothing to push)
-            mock_fetch.return_value = _in_sync_remote_versions()
-
-            # Call real push() with dry_run=False
+        with memory_remote():
+            # The first push puts the remote in sync, so the second has nothing to push.
+            assert push(catalog_with_versions, "demographics", "s3://mybucket/catalog").success
             result = push(
                 catalog_root=catalog_with_versions,
                 collection="demographics",
