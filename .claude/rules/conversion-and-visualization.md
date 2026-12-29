@@ -133,6 +133,10 @@ drop layers (that is data loss).
   (EPSG:4258) and NAD83 (EPSG:4269) data and blocks every EU INSPIRE dataset.
 - Re-derive `proj:epsg` from the actual file on **every** add, it goes stale
   after an external reprojection.
+- A raster in degrees can count its longitudes from 0 to 360. `add` accepts it
+  and wraps the bbox, the geometry, and the extent to ±180. It does not change
+  the pixels, `proj:bbox`, or `proj:transform`. West > east means that the bbox
+  crosses the antimeridian, and the geometry is then cut there.
 - A CRS change is a **breaking** version bump (major), per `spec/versions.md`.
 
 ## Thumbnails: one render in EPSG:3857, one draw, both paths

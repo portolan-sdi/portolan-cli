@@ -146,7 +146,7 @@ def transform_bbox_to_wgs84(
 
     # The longitudes of a rotated-pole grid are not from Greenwich, so any turn is valid.
     if _is_in_degrees(src_crs) and not src_crs.is_derived:
-        bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
+        bbox = _snapped_degrees(bbox, cell_size)
         if not _is_on_the_globe(bbox, _overshoot(cell_size)[0], -_FULL_TURN):
             _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
 
@@ -185,6 +185,18 @@ def _is_on_the_globe(
     )
 
 
+def _snapped_degrees(
+    bbox: tuple[float, float, float, float], cell_size: tuple[float, float] | None
+) -> tuple[float, float, float, float]:
+    """Pull a grid of the globe onto its limits. A whole turn runs from -180 to 180."""
+    west, east = bbox[0], bbox[2]
+    snapped = _snapped(bbox, _edge_tolerance(bbox, cell_size))
+    whole = (west, snapped[1], east, snapped[3])
+    if east - west >= _WHOLE_TURN and _is_on_the_globe(whole, _overshoot(cell_size)[0]):
+        return (LON_MIN, snapped[1], LON_MAX, snapped[3])
+    return snapped
+
+
 def _wgs84_range(
     bbox: tuple[float, float, float, float],
     declared: str,
@@ -192,12 +204,10 @@ def _wgs84_range(
     allow_guess: bool,
 ) -> tuple[float, float, float, float]:
     """Bring a bbox in WGS84 degrees into ±180 and ±90. West > east crosses the antimeridian."""
-    west, south, east, north = bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
+    west, south, east, north = bbox = _snapped_degrees(bbox, cell_size)
     if east <= LON_MAX or not _is_on_the_globe(bbox, _overshoot(cell_size)[0]):
         _reject_non_wgs84_magnitudes(bbox, declared, allow_guess)
         return bbox
-    if east - west >= _WHOLE_TURN:
-        return (LON_MIN, south, LON_MAX, north)
     if west >= LON_MAX - WGS84_EDGE_TOLERANCE:
         west = max(west - _FULL_TURN, LON_MIN)
     return (west, south, east - _FULL_TURN, north)
@@ -293,12 +303,13 @@ def _transform_and_compute_bbox(
     transformer = Transformer.from_crs(src_crs, WGS84, always_xy=True)
 
     poles = _pole_points(transformer, bbox, src_crs.is_geographic)
-    ring = _edge_points(bbox, [place for _pole, _is_inside, place in poles])
+    places = [place for _pole, _is_inside, place in poles]
+    ring = _edge_points(bbox, places)
     start, end = ring, np.roll(ring, -1, axis=1)
 
     domain = _ProjectionDomain.of(src_crs, max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
     if domain is not None and not domain.contains(ring[0], ring[1]).all():
-        start, end = _segments_in_domain(bbox, domain)
+        start, end = _segments_in_domain(bbox, domain, places)
 
     # The rows are the start and end of each segment.
     lon, lat = transformer.transform(np.stack([start[0], end[0]]), np.stack([start[1], end[1]]))
@@ -317,31 +328,43 @@ def _transform_and_compute_bbox(
             holds_a_pole = True
             south, north = min(south, pole), max(north, pole)
         # A pole has no longitude of its own, so it takes the one at the other end.
-        lon = np.where(np.abs(lat - pole) <= WGS84_EDGE_TOLERANCE, lon[::-1], lon)
+        at_pole = np.abs(lat - pole) <= WGS84_EDGE_TOLERANCE
+        lon = np.where(at_pole, lon[::-1], lon)
+        if not at_pole.all():
+            # A segment with both ends at a pole has no longitude at all.
+            lon, lat = lon[:, ~at_pole.all(axis=0)], lat[:, ~at_pole.all(axis=0)]
     # Every meridian meets at a pole.
     west, east = (LON_MIN, LON_MAX) if holds_a_pole else _longitude_range(lon[0], lon[1])
     return (west, south, east, north)
 
 
-def _edge_points(bbox: tuple[float, float, float, float], poles: list[tuple[float, float]]) -> Any:
-    """Points along the four edges, with the point of each edge that is closest to a pole."""
+def _axes(
+    bbox: tuple[float, float, float, float], samples: int, poles: list[tuple[float, float]]
+) -> tuple[Any, Any]:
+    """Sample x and y over ``bbox``, and at the values that are closest to each pole."""
     import numpy as np
 
-    minx, miny, maxx, maxy = bbox
     xs, ys = (
-        np.unique(
-            np.clip(
-                [*np.linspace(low, high, EDGE_SAMPLE_POINTS), *(p[axis] for p in poles)], low, high
-            )
-        )
-        for axis, (low, high) in enumerate(((minx, maxx), (miny, maxy)))
+        np.unique(np.clip([*np.linspace(low, high, samples), *(p[i] for p in poles)], low, high))
+        for i, (low, high) in enumerate(((bbox[0], bbox[2]), (bbox[1], bbox[3])))
     )
-    return np.stack(
+    return xs, ys
+
+
+def _edge_points(bbox: tuple[float, float, float, float], poles: list[tuple[float, float]]) -> Any:
+    """Points along the four edges, counterclockwise, each corner once."""
+    import numpy as np
+
+    xs, ys = _axes(bbox, EDGE_SAMPLE_POINTS, poles)
+    ring = np.stack(
         [
-            np.concatenate([xs, np.full_like(ys, maxx), xs[::-1], np.full_like(ys, minx)]),
-            np.concatenate([np.full_like(xs, miny), ys, np.full_like(xs, maxy), ys[::-1]]),
+            np.concatenate([xs, np.full_like(ys, xs[-1]), xs[::-1], np.full_like(ys, xs[0])]),
+            np.concatenate([np.full_like(xs, ys[0]), ys, np.full_like(xs, ys[-1]), ys[::-1]]),
         ]
     )
+    repeated = (ring == np.roll(ring, 1, axis=1)).all(axis=0)
+    # Every point repeats when the bbox is a point.
+    return ring[:, :1] if repeated.all() else ring[:, ~repeated]
 
 
 @dataclass(frozen=True)
@@ -404,17 +427,14 @@ def _repeats_the_globe(transformer: Transformer) -> bool:
 
 
 def _segments_in_domain(
-    bbox: tuple[float, float, float, float], domain: _ProjectionDomain
+    bbox: tuple[float, float, float, float],
+    domain: _ProjectionDomain,
+    poles: list[tuple[float, float]],
 ) -> tuple[Any, Any]:
     """Segments over the part of ``bbox`` that lies in the domain of its projection."""
     import numpy as np
 
-    minx, miny, maxx, maxy = bbox
-    grid = np.stack(
-        np.meshgrid(
-            np.linspace(minx, maxx, _DOMAIN_SAMPLES), np.linspace(miny, maxy, _DOMAIN_SAMPLES)
-        )
-    )
+    grid = np.stack(np.meshgrid(*_axes(bbox, _DOMAIN_SAMPLES, poles)))
     inside = domain.contains(grid[0], grid[1])
     if not inside.any():
         raise ValueError(f"every point of {bbox} is outside the domain of the projection")
@@ -435,6 +455,8 @@ def _pole_points(
         if in_degrees:
             # One pole can come back as both -180 and 180.
             x = x[0] + np.mod(x - x[0] + _HALF_TURN, _FULL_TURN) - _HALF_TURN
+            # A rotated grid can count its longitudes from 0 to 360.
+            x += _FULL_TURN * np.round(((bbox[0] + bbox[2]) / 2 - x.mean()) / _FULL_TURN)
         finite = np.isfinite(x).all() and np.isfinite(y).all()
         if finite and max(np.ptp(x), np.ptp(y)) < limit:
             place = (float(x.mean()), float(y.mean()))
@@ -448,11 +470,8 @@ def _holds_pole(
     """Whether a pole drawn at ``xs`` and ``y`` is inside ``bbox``, clear of its side edges."""
     minx, miny, maxx, maxy = bbox
     x, spread = float(xs.mean()), float(xs.max() - xs.min())
-    if in_degrees:
-        if maxx - minx >= _WHOLE_TURN:
-            return miny < y < maxy
-        # A rotated grid can count its longitudes from 0 to 360.
-        x = minx + (x - minx) % (_FULL_TURN)
+    if in_degrees and maxx - minx >= _WHOLE_TURN:
+        return miny < y < maxy
     return minx + spread < x < maxx - spread and miny < y < maxy
 
 

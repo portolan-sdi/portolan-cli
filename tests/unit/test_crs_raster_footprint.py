@@ -150,6 +150,10 @@ def test_an_overshoot_past_the_tolerance_fails(cell: float, extra: float) -> Non
         # Polar grids stay on the globe, so they take the edge path.
         ((-3e6, -3e6, 3e6, 3e6), "EPSG:3031", (-180, -90, 180, -52.3171)),
         ((1e5, 1e5, 3e6, 3e6), "EPSG:3031", (1.9092, -88.6985, 88.0908, -52.3171)),
+        # The pole is a corner, so it has no longitude of its own.
+        ((0, 0, 100_000, 100_000), "EPSG:3413", (45, 88.6946, 135, 90)),
+        # The south edge passes the pole at 7 km, and the far corner is outside the domain.
+        ((-9.1e6, 7e3, 9.4e6, 9.4e6), "EPSG:6931", (90.0427, -90, -90.0441, 89.9373)),
         # The corners of an EASE-Grid 2.0 hemisphere pass the far pole.
         ((-9.1e6, -9.1e6, 9.1e6, 9.1e6), "EPSG:6931", (-180, -90, 180, 90)),
         # Web Mercator repeats the globe, so a raster can cross the antimeridian.
@@ -260,6 +264,7 @@ GEOGRAPHIC = ["EPSG:4326", "EPSG:4269", "EPSG:4258", "EPSG:4167", "EPSG:4283"]
         # Half a cell off, and one meridian twice.
         (-0.5, 359.5, (-180.0, 180.0)),
         (-0.5, 360.5, (-180.0, 180.0)),
+        (-179.5, 180.5, (-180.0, 180.0)),
         (200.0, 300.0, (-160.0, -60.0)),
         (180.0, 360.0, (-180.0, 0.0)),
         (100.0, 260.0, (100.0, -100.0)),
@@ -335,6 +340,14 @@ def test_a_rotated_pole_grid_over_the_pole_holds_it(start: float, rotation: int)
     bbox = transform_bbox_to_wgs84((start, -22.75, start + 45.5, 22.75), rotated)
 
     assert bbox == pytest.approx((-180.0, 53.2, 180.0, 90.0), abs=0.1)
+
+
+@pytest.mark.parametrize("start", [-22.75, 337.25])
+def test_an_edge_beside_a_rotated_pole_takes_the_closest_point(start: float) -> None:
+    rotated = _ROTATED_POLE.format(south_pole_lat=0, axis_rotation=0)
+    _west, _south, _east, north = transform_bbox_to_wgs84((start, 0.05, start + 45.5, 20), rotated)
+
+    assert north == pytest.approx(89.95, abs=1e-4)
 
 
 def test_a_global_rotated_pole_grid_holds_both_poles() -> None:
