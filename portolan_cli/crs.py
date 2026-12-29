@@ -192,7 +192,8 @@ def _snapped_degrees(
     west, east = bbox[0], bbox[2]
     snapped = _snapped(bbox, _edge_tolerance(bbox, cell_size))
     whole = (west, snapped[1], east, snapped[3])
-    if east - west >= _WHOLE_TURN and _is_on_the_globe(whole, _overshoot(cell_size)[0]):
+    past = _overshoot(cell_size)[0]
+    if east - west >= _WHOLE_TURN and _is_on_the_globe(whole, past, LON_MIN - past):
         return (LON_MIN, snapped[1], LON_MAX, snapped[3])
     return snapped
 
