@@ -121,6 +121,17 @@ def add_extracted_files(
     return added
 
 
+def _has_sld(collection_dir: Path) -> bool:
+    """Say whether the collection holds an SLD, as a file or as an asset."""
+    if any((collection_dir / "styles").glob("*.sld")):
+        return True
+    path = collection_dir / "collection.json"
+    if not path.exists():
+        return False
+    assets = json.loads(path.read_text(encoding="utf-8")).get("assets", {})
+    return any(key.startswith("styles/") and key.endswith(".sld") for key in assets)
+
+
 def register_collection_styles(
     output_dir: Path,
     report: ExtractionReport,
@@ -143,7 +154,8 @@ def register_collection_styles(
         collection_dir = output_dir / Path(result.output_path).parent
 
         styles = discover_styles(collection_dir)
-        if styles:
+        # An SLD can be there without a style, and its asset can outlive the file.
+        if styles or _has_sld(collection_dir):
             with reporting(on_message):
                 register_style_assets(collection_dir, styles)
             logger.debug("Registered %d style(s) for %s", len(styles), result.name)
