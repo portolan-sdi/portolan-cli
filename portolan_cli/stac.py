@@ -471,6 +471,9 @@ def _move_displaced_aside(
     return restored
 
 
+_AUTHORITY_CODE = re.compile(r"[A-Za-z]+:\w+")
+
+
 def proj_code(metadata: object) -> str | None:
     """The ``proj:code`` that the metadata of one file gives, or None for an unnamed CRS."""
     epsg = _get_stac_properties(metadata).get("proj:epsg")
@@ -479,8 +482,8 @@ def proj_code(metadata: object) -> str | None:
     crs = getattr(metadata, "crs", None)
     if isinstance(crs, dict):
         return _projjson_code(crs)
-    # The GeoParquet default CRS has no EPSG code.
-    return "OGC:CRS84" if crs == "OGC:CRS84" else None
+    # Another authority can name it, such as OGC:CRS84 or ESRI:102003.
+    return crs if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs) else None
 
 
 def add_collection_properties_from_metadata(
