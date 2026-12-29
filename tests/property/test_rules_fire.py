@@ -177,3 +177,41 @@ def test_fix_preserves_external_links_with_local_suffixes(base: Base, hosts: lis
         items = [link for link in json.loads(path.read_text())["links"] if link["rel"] == "item"]
         assert items[: len(external) + 1] == [*external, local[0]]
         assert items[-1]["href"] == "./scene-b/scene-b.json"
+
+
+@settings(max_examples=EXAMPLES)
+@given(width=st.integers(min_value=24, max_value=96), dry_run=st.booleans())
+def test_fix_changes_no_file_in_a_collection_outside_the_root(
+    base: Base, width: int, dry_run: bool
+) -> None:
+    source, _ = base("core")
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        root = home / "catalog"
+        shutil.copytree(source, root)
+        outside = home / "outside"
+        (root / "imagery").rename(outside)
+        (root / "imagery").symlink_to(outside, target_is_directory=True)
+        breakers._rewrite_raster(outside / "scene-a" / "rgb.tif", width=width)
+        before = _tree(outside)
+        mtimes = {path: path.stat().st_mtime_ns for path in outside.rglob("*") if path.is_file()}
+        catalog = root / "catalog.json"
+        child = next(
+            link
+            for link in json.loads(catalog.read_text())["links"]
+            if link["href"] == "./imagery/collection.json"
+        )
+        args = ["--dry-run"] if dry_run else []
+
+        result = CliHarness(home)(
+            "check", str(root), "--fix", "--metadata", "--no-data", *args, expect=None
+        )
+
+        assert _changed(before, outside) == set()
+        assert {
+            path: path.stat().st_mtime_ns for path in outside.rglob("*") if path.is_file()
+        } == mtimes
+        assert child in json.loads(catalog.read_text())["links"]
+        assert (
+            " ".join(result.output.split()).count("Skipped paths outside the catalog: imagery") == 1
+        )

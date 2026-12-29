@@ -48,11 +48,14 @@ from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
 from portolan_core.stac_links import (
+    contained_asset_path,
     contained_link_target,
+    contained_path,
     file_href,
     in_link_order,
     is_glob_href,
     iter_links,
+    owned_item_hrefs,
 )
 from portolan_core.versions import (
     Asset,
@@ -322,16 +325,19 @@ def _item_member(item: pystac.Item) -> CollectionMember:
     )
 
 
-def _asset_member_path(collection_dir: Path, asset: pystac.Asset) -> Path | None:
+def _asset_member_path(
+    collection_dir: Path, asset: pystac.Asset, catalog_root: Path
+) -> Path | None:
     """The local file a collection-level data asset names, or None."""
     roles = set(asset.roles or [])
     if "data" not in roles or roles & _NON_MEMBER_ROLES:
         return None
-    href = asset.get_absolute_href() or asset.href
-    if "://" in href or "*" in href:
+    href = asset.href
+    if is_glob_href(href):
         return None
-    path = Path(href)
-    return path if path.is_absolute() else collection_dir / href.removeprefix("./")
+    if Path(href).is_absolute():
+        return contained_path(catalog_root, Path(href))
+    return contained_asset_path(catalog_root, collection_dir, href)
 
 
 def _read_wgs84_bbox(
@@ -375,6 +381,15 @@ def _linked_items(collection: pystac.Collection) -> list[pystac.Item]:
     return items
 
 
+def _local_items(path: Path, catalog_root: Path) -> Iterable[pystac.Item]:
+    """Read the same locally owned items the mirror uses, without resolving their links."""
+    for _href, item_path in owned_item_hrefs(path, catalog_root=catalog_root):
+        try:
+            yield pystac.Item.from_dict(json.loads(item_path.read_text(encoding="utf-8")))
+        except Exception:
+            logger.debug("Skipping unreadable item %s", item_path, exc_info=True)
+
+
 def collection_members(
     collection: pystac.Collection,
     collection_dir: Path,
@@ -382,12 +397,15 @@ def collection_members(
     catalog_root: Path | None = None,
     known_bboxes: dict[str, list[float]] | None = None,
     state: RunState | None = None,
+    items: Iterable[pystac.Item] | None = None,
 ) -> list[CollectionMember]:
     """Every item and collection-level data asset of a collection, from disk."""
     known = known_bboxes or {}
-    members = [_item_member(item) for item in _linked_items(collection)]
+    members = [
+        _item_member(item) for item in (items if items is not None else _linked_items(collection))
+    ]
     for asset in collection.assets.values():
-        path = _asset_member_path(collection_dir, asset)
+        path = _asset_member_path(collection_dir, asset, catalog_root or collection_dir)
         if path is None:
             continue
         bbox = known.get(str(path.resolve()))
@@ -426,23 +444,29 @@ def refresh_collection_fields(
 ) -> bool:
     """Derive the fields of a saved collection again, after its members changed."""
     path = collection_dir / "collection.json"
-    if not path.is_file():
+    if contained_path(catalog_root, path) is None or not path.is_file():
         return False
     try:
-        collection = _load_collection(path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        collection = pystac.Collection.from_dict(data)
     except (pystac.STACError, pystac.STACTypeError, ValueError, OSError):
         # Not a collection pystac can read: nothing to derive, and check
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
         return False
-    members = collection_members(collection, collection_dir, catalog_root=catalog_root)
+    members = collection_members(
+        collection,
+        collection_dir,
+        catalog_root=catalog_root,
+        state=state,
+        items=_local_items(path, catalog_root),
+    )
     own = (
         state.metadata(collection_dir, inherit=False)
         if state is not None
         else load_own_metadata(collection_dir)
     )
     fields = derive_collection_fields(members, own)
-    data = json.loads(path.read_text(encoding="utf-8"))
     before = json.dumps(data, sort_keys=True)
     apply_collection_fields_to_dict(data, fields)
     if json.dumps(data, sort_keys=True) == before:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from typing import TYPE_CHECKING, Any
 
 import geopandas
@@ -525,7 +526,7 @@ def test_check_fix_survives_an_item_with_a_null_field(scene: Path, name: str) ->
 
     assert isinstance(result.exception, SystemExit | None), result.exception
     assert "NoneType" not in result.output
-    assert "grid/items.parquet was not written" in " ".join(result.output.split())
+    assert "grid/items.parquet could not be refreshed" in " ".join(result.output.split())
     assert "which items.parquet needs: scene" in " ".join(result.output.split())
     assert _json(second / "other.json")["properties"]["proj:transform"] == fresh
 
@@ -621,7 +622,7 @@ def test_the_terminal_names_each_mirror_that_is_not_written(
     )
 
     assert [result.reason for result in results if result.reason] == [
-        "2024/imagery/items.parquet was not written: no geometry: b"
+        "2024/imagery/items.parquet could not be refreshed: no geometry: b"
     ]
 
 
@@ -644,13 +645,10 @@ def test_the_terminal_says_once_why_a_restored_item_gets_no_mirror(scene: Path) 
     result = CliRunner().invoke(cli, ["check", str(root), "--fix"])
 
     assert (lost / "lost.json").exists()
-    assert " ".join(result.output.split()).count("grid/items.parquet was not written") == 1
+    assert " ".join(result.output.split()).count("grid/items.parquet could not be refreshed") == 1
 
 
-def test_a_collection_outside_the_root_gives_a_reason(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A symlink puts the collection in the catalog."""
+def test_a_collection_outside_the_root_gives_a_reason(tmp_path: Path) -> None:
     root, real = tmp_path / "cat", tmp_path / "real"
     (real / "a").mkdir(parents=True)
     root.mkdir()
@@ -659,14 +657,10 @@ def test_a_collection_outside_the_root_gives_a_reason(
     (real / "items.parquet").touch()
     (root / "linked").symlink_to(real, target_is_directory=True)
 
-    def refuse(*_args: Any) -> None:
-        raise ValueError("outside")
-
-    monkeypatch.setattr(fixers, "_write_mirror", refuse)
     results = repair_written_items(root, [root / "linked" / "a" / "a.json"], dry_run=False)
 
     assert [result.reason for result in results if result.reason] == [
-        f"{(real / 'items.parquet').as_posix()} was not written: outside"
+        "Skipped paths outside the catalog: linked/a/a.json"
     ]
 
 
@@ -735,3 +729,128 @@ def test_an_item_with_null_extensions_does_not_stop_the_run(scene: Path) -> None
     declared = "\n".join(_json(scene / "scene.json")["stac_extensions"])
     assert "/projection/" in declared
     assert "/raster/" in declared
+
+
+@pytest.mark.parametrize("kind", ["encoded", "symlink"])
+def test_check_fix_does_not_stamp_an_asset_outside_the_root(scene: Path, kind: str) -> None:
+    _add(scene, UTM, UTM)
+    root = scene.parents[1]
+    outside = root.parent / "outside.txt"
+    outside.write_bytes(b"outside the catalog")
+    href = "%2e%2e/%2e%2e/%2e%2e/outside.txt"
+    if kind == "symlink":
+        (scene / "outside.txt").symlink_to(outside)
+        href = "./outside.txt"
+    path = scene / "scene.json"
+    item = _json(path)
+    item["assets"]["outside"] = {"href": href, "type": "text/plain", "roles": ["metadata"]}
+    del item["assets"][next(iter(item["assets"]))]["file:checksum"]
+    path.write_text(json.dumps(item))
+
+    _portolan("check", str(root), "--fix", "--metadata", "--no-data", passes=False)
+
+    assert _json(path)["assets"]["outside"] == item["assets"]["outside"]
+    assert outside.read_bytes() == b"outside the catalog"
+
+
+def test_offline_fix_refreshes_the_local_extent_and_mirror(
+    scene: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pystac.stac_io import DefaultStacIO
+
+    _add(scene, UTM, DEGREES)
+    root = scene.parents[1]
+    path = scene.parent / "collection.json"
+    collection = _json(path)
+    external = {
+        "rel": "item",
+        "href": "https://outside.invalid/remote.json",
+        "type": "application/geo+json",
+    }
+    collection["links"] = [link for link in collection["links"] if link["rel"] != "parent"] + [
+        external
+    ]
+    path.write_text(json.dumps(collection))
+    mirror = scene.parent / "items.parquet"
+    before = mirror.read_bytes()
+    _raster(scene / "b.tif", MOVED)
+    requests = []
+    read = DefaultStacIO.read_text_from_href
+
+    def no_network(self: DefaultStacIO, href: str) -> str:
+        if href.startswith("https://"):
+            requests.append(href)
+            raise OSError("network disabled")
+        return read(self, href)
+
+    monkeypatch.setattr(DefaultStacIO, "read_text_from_href", no_network)
+    _portolan("check", str(root), "--fix", "--metadata", "--no-data", passes=False)
+
+    bbox = _json(scene / "scene.json")["bbox"]
+    assert not requests
+    assert mirror.read_bytes() != before
+    assert _json(path)["extent"]["spatial"]["bbox"] == [bbox]
+    assert external in _json(path)["links"]
+    assert pq.read_table(mirror)["bbox"].to_pylist() == [
+        dict(zip(("xmin", "ymin", "xmax", "ymax"), bbox, strict=True))
+    ]
+
+
+def test_check_fix_does_not_write_a_mirror_symlink(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+    root = scene.parents[1]
+    mirror = scene.parent / "items.parquet"
+    outside = root.parent / "outside.parquet"
+    shutil.move(mirror, outside)
+    mirror.symlink_to(outside)
+    before = outside.read_bytes(), outside.stat().st_mtime_ns
+    _raster(scene / "a.tif", MOVED)
+
+    output = _portolan("check", str(root), "--fix", "--metadata", "--no-data", passes=False)
+
+    assert (outside.read_bytes(), outside.stat().st_mtime_ns) == before
+    assert "outside the catalog" in output
+
+
+def test_check_survives_an_encoded_nul_in_an_asset_href(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+    path = scene / "scene.json"
+    item = _json(path)
+    item["assets"]["malformed"] = {"href": "./bad%00.tif", "roles": ["data"], "type": "image/tiff"}
+    path.write_text(json.dumps(item))
+
+    _portolan("check", str(scene.parents[1]), "--fix", "--metadata", "--no-data", passes=False)
+
+    assert _json(path)["assets"]["malformed"] == item["assets"]["malformed"]
+
+
+def test_a_corrupt_items_parquet_is_stale(scene: Path) -> None:
+    from portolan_cli.metadata.models import MetadataStatus
+    from portolan_cli.metadata.scan import scan_catalog_metadata
+
+    _add(scene, UTM, UTM)
+    root = scene.parents[1]
+    mirror = scene.parent / "items.parquet"
+    mirror.write_bytes(b"not a parquet footer")
+
+    report = scan_catalog_metadata(root)
+    assert [result.status for result in report.results if result.file_path == mirror] == [
+        MetadataStatus.STALE
+    ]
+    _portolan("check", str(root), "--metadata", "--no-data", passes=False)
+    _portolan("check", str(root), "--fix", "--metadata", "--no-data", passes=False)
+    assert pq.read_table(mirror)["id"].to_pylist() == ["scene"]
+
+
+def test_fix_with_an_untracked_preview_is_a_no_op_on_the_second_run(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+    _picture(scene)
+    root = scene.parents[1]
+    args = ("check", str(root), "--fix", "--metadata", "--no-data")
+    _portolan(*args, passes=False)
+    files = (scene / "scene.json", scene.parent / "items.parquet")
+    before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
+
+    _portolan(*args, passes=False)
+
+    assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in files] == before

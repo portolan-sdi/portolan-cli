@@ -1869,3 +1869,15 @@ class TestMediaTypes:
         assert results == []
         assert _snapshot(tmp_path) == before
         assert "Cannot read a.png to type it: [Errno 13] Permission denied" in caplog.text
+
+
+def test_required_file_repair_skips_dangling_symlinks_outside_the_root(tmp_path: Path) -> None:
+    root = tmp_path / "catalog"
+    collection = _tiny_catalog(root)
+    outside = [tmp_path / name for name in ("README.md", "AGENTS.md")]
+    for path in outside:
+        (collection / path.name).symlink_to(path)
+
+    FIXERS["required_files"](root, False)
+
+    assert not any(path.exists() for path in outside)

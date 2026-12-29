@@ -376,6 +376,22 @@ class TestOwnedItemHrefs:
         assert all(path.exists() for _, path in owned)
 
     @pytest.mark.unit
+    def test_a_network_path_reference_does_not_name_a_local_item(
+        self, collection_with_items: Path
+    ) -> None:
+        from portolan_core.stac_links import owned_item_hrefs
+
+        path = collection_with_items / "collection.json"
+        before = owned_item_hrefs(path)
+        collection = json.loads(path.read_text())
+        collection["links"].append(
+            {"rel": "item", "href": "//" + before[0][1].as_posix().lstrip("/")}
+        )
+        path.write_text(json.dumps(collection))
+
+        assert owned_item_hrefs(path) == before
+
+    @pytest.mark.unit
     def test_descends_organizing_catalogs(self, collection_with_organizing_catalogs: Path) -> None:
         """Items behind an organizing catalog still belong to the collection."""
         from portolan_core.stac_links import owned_item_hrefs
@@ -1709,6 +1725,24 @@ class TestRestampCollectionAssets:
         # The item names no selected file, so the pass leaves it as it was. A
         # write there would also leave items.parquet behind the item.
         assert item_json.read_bytes() == item_bytes
+
+    @pytest.mark.unit
+    def test_an_item_can_name_an_asset_in_its_collection(self, tmp_path: Path) -> None:
+        from portolan_cli.stac_parquet import restamp_collection_assets
+        from portolan_core.checksums import file_fields
+
+        collection_dir = _stale_collection(tmp_path)
+        item_json = collection_dir / "scene" / "scene.json"
+        item = json.loads(item_json.read_text())
+        item["assets"]["data"]["href"] = "../README.md"
+        item_json.write_text(json.dumps(item))
+
+        restamp_collection_assets(collection_dir)
+
+        assert (
+            file_fields(collection_dir / "README.md").items()
+            <= json.loads(item_json.read_text())["assets"]["data"].items()
+        )
 
 
 class TestWriteReadme:

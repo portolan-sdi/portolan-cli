@@ -623,7 +623,7 @@ def _check_hrefs(cat: _Catalog, node: _Node) -> list[Violation]:
             continue
         # A partition asset names its files with a glob, which resolves when it
         # matches at least one file.
-        if any(c in href for c in "*?["):
+        if kind == "asset" and any(c in href for c in "*?["):
             if next(node.path.parent.glob(href.removeprefix("./")), None) is None:
                 found.append(
                     Violation(

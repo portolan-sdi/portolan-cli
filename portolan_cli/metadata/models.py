@@ -157,6 +157,7 @@ class MetadataReport:
     # The partition patterns, as absolute paths, that match no file.
     unmatched_patterns: list[Path] = field(default_factory=list)
     shared_files: dict[Path, list[Path]] = field(default_factory=dict)
+    outside_paths: set[Path] = field(default_factory=set)
 
     @property
     def total_count(self) -> int:

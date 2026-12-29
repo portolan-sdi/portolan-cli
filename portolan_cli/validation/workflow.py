@@ -308,12 +308,11 @@ def _reoptimize_targets(
     root: Path, findings: list[Any], state: RunState | None = None
 ) -> tuple[frozenset[Path], frozenset[Path]]:
     """The files that AUTO ``convert`` findings name, then the mirrors. Settings that cannot help warn."""
-    from rashid_core.api import is_absolute_href
-
     from portolan_cli.conversion_config import get_cog_settings, get_vector_settings
     from portolan_cli.report import emit
     from portolan_cli.stac_parquet import PARQUET_FILENAME
     from portolan_cli.validation.remediation import Bucket, remediation_of
+    from portolan_core.stac_links import contained_asset_path, contained_path
 
     named: dict[Path, set[str]] = {}
     for finding in findings:
@@ -326,12 +325,17 @@ def _reoptimize_targets(
             case _:
                 continue
         node = root / finding.path
+        if contained_path(root, node) is None:
+            continue
         try:
             href = json.loads(node.read_text(encoding="utf-8"))["assets"][key]["href"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if isinstance(href, str) and not is_absolute_href(href):
-            named.setdefault((node.parent / href).resolve(), set()).add(finding.rule_id)
+        if (
+            isinstance(href, str)
+            and (path := contained_asset_path(root, node.parent, href)) is not None
+        ):
+            named.setdefault(path, set()).add(finding.rule_id)
 
     vector, cog = get_vector_settings(root, state=state), get_cog_settings(root, state=state)
     targets: set[Path] = set()

@@ -202,3 +202,22 @@ def test_check_fix_restores_the_item_links(group: Path, run_cli: RunCli) -> None
     run_cli("check", str(group.parent), "--fix", expect=None)
 
     _assert_items_are_linked(group)
+
+
+def test_check_fix_keeps_a_relative_query_and_authored_link_title(
+    group: Path, run_cli: RunCli
+) -> None:
+    path = group / "collection.json"
+    collection = _json(path)
+    authored = next(link for link in collection["links"] if link["href"] == "./b/b.json")
+    authored.update(href="./b/b.json?rev=old#part", title="Publisher label")
+    collection["links"] = [link for link in collection["links"] if link["rel"] != "parent"]
+    path.write_text(json.dumps(collection))
+    root = group.parent / "catalog.json"
+    catalog = _json(root)
+    catalog.pop("title", None)
+    root.write_text(json.dumps(catalog))
+
+    run_cli("check", str(group.parent), "--fix", "--metadata", "--no-data", expect=None)
+
+    assert authored in _json(path)["links"]

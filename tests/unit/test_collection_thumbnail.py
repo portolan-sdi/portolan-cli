@@ -677,3 +677,49 @@ class TestOneAddIsOneVersion:
         versions = json.loads((collection_dir / "versions.json").read_text(encoding="utf-8"))
         assert [v["version"] for v in versions["versions"]] == ["1.0.0", "1.0.1"]
         assert sorted(versions["versions"][0]["assets"]) == ["roads.parquet"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["parent", "symlink"])
+def test_thumbnail_repair_does_not_read_an_asset_outside_the_root(
+    tmp_path: Path, kind: str
+) -> None:
+    root = tmp_path / "catalog"
+    collection = _vector_collection(root)
+    outside = tmp_path / "outside.parquet"
+    local = collection / "roads.parquet"
+    local.rename(outside)
+    href = "../../outside.parquet"
+    if kind == "symlink":
+        local.symlink_to(outside)
+        href = "./roads.parquet"
+    assets = _read_assets(collection)
+    assets["roads"]["href"] = href
+    _write_collection(collection, assets)
+
+    with (
+        patch("portolan_cli.collection_thumbnail.is_geoparquet", return_value=True) as read,
+        patch(
+            "portolan_cli.collection_thumbnail.generate_vector_thumbnail", return_value=None
+        ) as render,
+    ):
+        ensure_collection_thumbnails(root, {"roads"})
+
+    read.assert_not_called()
+    render.assert_not_called()
+
+
+@pytest.mark.unit
+def test_thumbnail_repair_does_not_render_through_a_dangling_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "catalog"
+    collection = _vector_collection(root)
+    outside = tmp_path / "outside.jpg"
+    (collection / "roads.thumb.jpg").symlink_to(outside)
+
+    with patch(
+        "portolan_cli.collection_thumbnail.generate_vector_thumbnail", return_value=None
+    ) as render:
+        ensure_collection_thumbnails(root, {"roads"})
+
+    render.assert_not_called()
+    assert not outside.exists()

@@ -13,6 +13,7 @@ from portolan_core import extension_registry as _reg
 from portolan_core.checksums import compute_checksum, multihash_sha256
 from portolan_core.constants import ROLE_THUMBNAIL
 from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import contained_asset_path, contained_path, owned_item_hrefs
 from portolan_core.trace import span
 from portolan_core.versions import track_generated_assets
 
@@ -26,6 +27,7 @@ from portolan_cli.viz.thumbnail import (
     generate_vector_thumbnail,
     get_thumbnail_config,
     is_generated_thumbnail,
+    thumbnail_path_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,10 +53,15 @@ _ADOPTABLE_STEMS = ("thumbnail", "preview")
 _SPATIAL_SUFFIXES = (".pmtiles", ".fgb", ".gpkg", ".shp", ".gdb", ".tif", ".tiff", ".copc.laz")
 
 
-def _load_collection(collection_path: Path) -> dict[str, Any] | None:
+def _load_collection(
+    collection_path: Path, catalog_root: Path | None = None
+) -> dict[str, Any] | None:
     """Read collection.json, or None when it is absent or unreadable."""
     collection_json = collection_path / "collection.json"
-    if not collection_json.exists():
+    if (
+        contained_path(catalog_root or collection_path, collection_json) is None
+        or not collection_json.exists()
+    ):
         return None
     try:
         data: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
@@ -77,7 +84,7 @@ def register_collection_thumbnail(
 ) -> bool:
     """Register ``thumbnail_path`` as the collection's thumbnail asset."""
     collection_json = collection_path / "collection.json"
-    data = _load_collection(collection_path)
+    data = _load_collection(collection_path, state.catalog_root if state is not None else None)
     if data is None:
         return False
 
@@ -152,6 +159,7 @@ def _find_adoptable_image(
         p
         for p in collection_path.iterdir()
         if p.is_file()
+        and contained_path(collection_path, p) is not None
         and _is_adoptable(p)
         and not (skip_generated and _is_generated(p))
         and PurePath(p.relative_to(collection_path)).as_posix() not in claimed
@@ -159,39 +167,36 @@ def _find_adoptable_image(
     return candidates[0] if candidates else None
 
 
-def _item_paths(collection_path: Path, data: dict[str, Any]) -> list[Path]:
-    """Resolve the collection's item links to paths on disk."""
-    items: list[Path] = []
-    for link in data.get("links", []):
-        if link.get("rel") != "item":
-            continue
-        href = link.get("href", "")
-        if not href:
-            continue
-        candidate = (collection_path / href.removeprefix("./")).resolve()
-        if candidate.exists():
-            items.append(candidate)
-    return items
+def _item_paths(collection_path: Path) -> list[Path]:
+    """The local item documents of a collection."""
+    try:
+        return [
+            path
+            for _href, path in owned_item_hrefs(collection_path / "collection.json")
+            if path.is_file()
+        ]
+    except (OSError, ValueError):
+        return []
 
 
-def _item_files(
-    collection_path: Path, data: dict[str, Any]
-) -> Iterator[tuple[Path, dict[str, Any]]]:
+def _item_files(collection_path: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Each asset file on disk of the collection's items, with its asset."""
-    for item_json in _item_paths(collection_path, data):
+    for item_json in _item_paths(collection_path):
         try:
             item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
         for asset in (item.get("assets") or {}).values():
-            candidate = item_json.parent / str(asset.get("href", "")).removeprefix("./")
-            if candidate.exists():
+            candidate = contained_asset_path(
+                collection_path, item_json.parent, str(asset.get("href", ""))
+            )
+            if candidate is not None and candidate.is_file():
                 yield candidate, asset
 
 
-def _find_item_thumbnail(collection_path: Path, data: dict[str, Any]) -> Path | None:
+def _find_item_thumbnail(collection_path: Path) -> Path | None:
     """The sidecar `add` already writes beside a converted COG."""
-    for candidate, asset in _item_files(collection_path, data):
+    for candidate, asset in _item_files(collection_path):
         if ROLE_THUMBNAIL in asset.get("roles", []):
             return candidate
     return None
@@ -206,8 +211,8 @@ def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list
         href = asset.get("href", "").removeprefix("./")
         if not href:
             continue
-        candidate = collection_path / href
-        if candidate.exists():
+        candidate = contained_asset_path(collection_path, collection_path, href)
+        if candidate is not None and candidate.is_file():
             paths.append(candidate)
     return paths
 
@@ -217,7 +222,7 @@ def _find_geoparquet(collection_path: Path, data: dict[str, Any]) -> Path | None
     for path in _collection_data_assets(collection_path, data):
         if path.suffix.lower() == ".parquet" and is_geoparquet(path):
             return path
-    for candidate, _asset in _item_files(collection_path, data):
+    for candidate, _asset in _item_files(collection_path):
         if candidate.suffix.lower() == ".parquet" and is_geoparquet(candidate):
             return candidate
     return None
@@ -232,7 +237,7 @@ def _is_geospatial(collection_path: Path, data: dict[str, Any]) -> bool:
                 return True
         elif suffix in _SPATIAL_SUFFIXES:
             return True
-    for item_json in _item_paths(collection_path, data):
+    for item_json in _item_paths(collection_path):
         try:
             item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -250,12 +255,15 @@ def _find_source(
     if adopted is not None:
         return adopted, "adopt"
 
-    item_thumb = _find_item_thumbnail(collection_path, data)
+    item_thumb = _find_item_thumbnail(collection_path)
     if item_thumb is not None:
         return item_thumb, "item"
 
     geoparquet = _find_geoparquet(collection_path, data)
-    if geoparquet is None:
+    if (
+        geoparquet is None
+        or contained_path(collection_path, thumbnail_path_for(geoparquet)) is None
+    ):
         return None
     return geoparquet, "render"
 
@@ -278,11 +286,12 @@ def _resolve_for_collection(
 
     from portolan_cli.viz.pmtiles import _discover_style_for_thumbnail
 
+    style = _discover_style_for_thumbnail(collection_path)
     rendered = generate_vector_thumbnail(
         pmtiles_path=None,
         geoparquet_path=path,
         config=get_thumbnail_config(catalog_root, state=state),
-        style_path=_discover_style_for_thumbnail(collection_path),
+        style_path=contained_path(catalog_root, style) if style is not None else None,
     )
     if rendered is None:
         emit("warn", f"No thumbnail for {collection_path.name}: {path.name} did not render")
@@ -312,7 +321,7 @@ def would_generate_thumbnail(
     """
     if not _thumbnails_wanted(catalog_root, generate, state):
         return False
-    data = _load_collection(collection_path)
+    data = _load_collection(collection_path, catalog_root)
     if data is None or _has_thumbnail_asset(data):
         return False
     if not _is_geospatial(collection_path, data):
@@ -332,8 +341,8 @@ def ensure_collection_thumbnail(
     """Give one collection a thumbnail asset, if it needs and can have one."""
     if not _thumbnails_wanted(catalog_root, generate, state):
         return None
-    data = _load_collection(collection_path)
-    if data is None:
+    data = _load_collection(collection_path, catalog_root)
+    if data is None or contained_path(catalog_root, collection_path / "versions.json") is None:
         return None
     if _has_thumbnail_asset(data) and not force:
         return None

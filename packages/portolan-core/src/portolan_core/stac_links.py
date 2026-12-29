@@ -5,13 +5,12 @@ from __future__ import annotations
 import itertools
 import json
 import posixpath
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
-    from pathlib import Path
 
 
 #: Link order for a written catalog, collection, or item: the order the links
@@ -32,12 +31,13 @@ def carry_link_fields(
     existing: Iterable[object],
     *,
     resolve: Callable[[str], Hashable | None] | None = None,
+    preserve_requests: bool = False,
 ) -> list[dict[str, Any]]:
     """Return each made link with the other fields of the input link with its rel and target.
 
     ``resolve`` gives an href's target, by default a relative href against ``document``.
     """
-    from rashid_core.api import resolve_local_href
+    from rashid_core.api import is_absolute_href, resolve_local_href
 
     def local(href: str) -> Hashable | None:
         return resolve_local_href(document, href)
@@ -55,14 +55,21 @@ def carry_link_fields(
     for link in made:
         target = target_of(link["href"])
         old = index.get((link["rel"], target), {}) if target is not None else {}
+        fields = {**old, **link}
+        old_href = old.get("href")
+        if (
+            preserve_requests
+            and isinstance(old_href, str)
+            and not is_absolute_href(old_href)
+            and ("?" in old_href or "#" in old_href)
+        ):
+            fields["href"] = old_href
         title = old.get("title")
         if isinstance(title, str) and title.strip():
-            merged.append({**old, **link, "title": title})
-        else:
-            fields = {**old, **link}
-            if "title" not in link:
-                fields.pop("title", None)
-            merged.append(fields)
+            fields["title"] = title
+        elif "title" not in link:
+            fields.pop("title", None)
+        merged.append(fields)
     return merged
 
 
@@ -158,15 +165,35 @@ def file_href(path: str) -> str:
     return quote(path, safe="/!$&'()*+,;=:@")
 
 
-def contained_link_target(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
-    """Return the file that a link href names, or None when it lies outside the catalog.
-
-    Symlinks resolve before the check, so no href or symlink leads out of the catalog.
-    """
-    if "://" in href:
+def contained_path(catalog_root: Path, path: Path) -> Path | None:
+    """Resolve a path, including symlinks, only if it stays inside the catalog."""
+    try:
+        target = path.resolve()
+        return target if target.is_relative_to(catalog_root.resolve()) else None
+    except (OSError, RuntimeError, ValueError):
         return None
-    target = resolve_href(base_dir, href).resolve()
-    return target if catalog_root.resolve() in target.parents else None
+
+
+def _local_link_path(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
+    """Resolve an href against the tree, before following any symlinks in its target."""
+    from rashid_core.api import is_absolute_href, resolve_local_href
+
+    if href.startswith("//"):
+        return None
+    if is_absolute_href(href):
+        return Path(href) if Path(href).is_absolute() else None
+    base = contained_path(catalog_root, base_dir)
+    if base is None:
+        return None
+    document = (base.relative_to(catalog_root.resolve()) / "_").as_posix()
+    target = resolve_local_href(document, href)
+    return catalog_root / target if target is not None else None
+
+
+def contained_link_target(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
+    """Return the local file that a link names, or None for a malformed or off-tree href."""
+    path = _local_link_path(catalog_root, base_dir, href)
+    return contained_path(catalog_root, path) if path is not None else None
 
 
 def is_glob_href(href: str) -> bool:
@@ -184,11 +211,31 @@ def local_file(base_dir: Path, href: str) -> Path:
     return path.parent.resolve() / path.name
 
 
+def contained_asset_path(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
+    """Resolve a local asset safely, keeping its file name as written when it exists."""
+    from rashid_core.api import is_absolute_href
+
+    if is_absolute_href(href):
+        return None
+    literal = base_dir / href
+    if contained_path(catalog_root, literal) is not None and literal.exists():
+        return literal.parent.resolve() / literal.name
+    if "\x00" in unquote(href):
+        return None
+    path = _local_link_path(catalog_root, base_dir, href)
+    if path is None or contained_path(catalog_root, path) is None:
+        return None
+    return path.parent.resolve() / path.name
+
+
 def _file_names(base_dir: Path, href: object) -> set[str]:
     """The file names that an href can stand for, as written and decoded."""
-    if not isinstance(href, str) or not href:
+    if not isinstance(href, str) or not href or "\x00" in href:
         return set()
-    return {href.rpartition("/")[2], resolve_href(base_dir, href).name}
+    names = {href.rpartition("/")[2]}
+    if "\x00" not in unquote(href):
+        names.add(resolve_href(base_dir, href).name)
+    return names
 
 
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
@@ -197,7 +244,9 @@ def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
     if not isinstance(href, str) or file_path.name not in _file_names(base_dir, href):
         return False
     target = file_path.resolve()
-    return target in ((base_dir / href).resolve(), resolve_href(base_dir, href).resolve())
+    return target == (base_dir / href).resolve() or (
+        "\x00" not in unquote(href) and target == resolve_href(base_dir, href).resolve()
+    )
 
 
 def data_asset_key(assets: dict[str, Any]) -> str | None:
@@ -250,8 +299,12 @@ class ItemFile:
 class ItemIndex:
     """The items of one directory, read once, for many ``item_of`` calls."""
 
-    def __init__(self, directory: Path) -> None:
-        found = (ItemFile.read(path) for path in sorted(directory.glob("*.json")))
+    def __init__(self, directory: Path, *, catalog_root: Path | None = None) -> None:
+        found = (
+            ItemFile.read(path)
+            for path in sorted(directory.glob("*.json"))
+            if catalog_root is None or contained_path(catalog_root, path) is not None
+        )
         self.items = {item.path.name: item for item in found if item is not None}
         self._by_name: dict[str, list[ItemFile]] = {}
         for item in self.items.values():
@@ -263,12 +316,16 @@ class ItemIndex:
         yield from (self.items[path.name] for path in likely if path.name in self.items)
         yield from self._by_name.get(file_path.name, ())
 
-    def primary_files(self) -> Iterator[tuple[Path, Path]]:
+    def primary_files(self, catalog_root: Path | None = None) -> Iterator[tuple[Path, Path]]:
         """Each local file that is the primary data of an item, with the path of that item."""
         for item in self.items.values():
             href = item.assets[item.primary].get("href") if item.primary else None
-            if isinstance(href, str) and href and "://" not in href:
-                yield local_file(item.path.parent, href).resolve(), item.path
+            if isinstance(href, str) and href:
+                path = contained_asset_path(
+                    catalog_root or item.path.parent, item.path.parent, href
+                )
+                if path is not None:
+                    yield path.resolve(), item.path
 
 
 def _read_candidates(directory: Path, likely: list[Path]) -> Iterator[ItemFile]:
@@ -327,19 +384,27 @@ def iter_links(
         if not isinstance(link, dict) or link.get("rel") not in wanted:
             continue
         href = link.get("href")
-        if not isinstance(href, str) or not href:
+        if not isinstance(href, str) or not href or "\x00" in unquote(href):
             continue
-        yield link, href, resolve_href(base_dir, href)
+        try:
+            path = resolve_href(base_dir, href)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        yield link, href, path
 
 
-def owned_item_hrefs(node_json_path: Path) -> list[tuple[str, Path]]:
-    """Every (href, path) pair for the items the object at ``node_json_path`` owns."""
-    return _owned_item_hrefs(node_json_path, set())
+def owned_item_hrefs(
+    node_json_path: Path, *, catalog_root: Path | None = None
+) -> list[tuple[str, Path]]:
+    """Every (href, path) for local items the object owns, including missing local files."""
+    return _owned_item_hrefs(node_json_path, set(), catalog_root or node_json_path.parent)
 
 
-def _owned_item_hrefs(node_json_path: Path, active: set[Path]) -> list[tuple[str, Path]]:
+def _owned_item_hrefs(
+    node_json_path: Path, active: set[Path], catalog_root: Path
+) -> list[tuple[str, Path]]:
     """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
-    if not node_json_path.exists():
+    if contained_path(catalog_root, node_json_path) is None or not node_json_path.exists():
         return []
 
     data = json.loads(node_json_path.read_text(encoding="utf-8"))
@@ -347,11 +412,14 @@ def _owned_item_hrefs(node_json_path: Path, active: set[Path]) -> list[tuple[str
     key = node_json_path.resolve()
     active.add(key)
 
-    for link, href, path in iter_links(data, node_json_path.parent, ("item", "child")):
+    for link, href, _ in iter_links(data, node_json_path.parent, ("item", "child")):
+        path = contained_link_target(catalog_root, node_json_path.parent, href)
+        if path is None:
+            continue
         if link["rel"] == "item":
             owned.append((href, path))
-        elif path.name == "catalog.json" and path.resolve() not in active:
-            owned.extend(_owned_item_hrefs(path, active))
+        elif path.name == "catalog.json" and path not in active:
+            owned.extend(_owned_item_hrefs(path, active, catalog_root))
 
     active.discard(key)
     return owned
@@ -370,7 +438,10 @@ def _visible_files(catalog_root: Path, name: str) -> list[Path]:
     found: list[Path] = []
     for path in sorted(catalog_root.rglob(name), key=lambda p: p.as_posix()):
         rel_parts = path.parent.relative_to(catalog_root).parts
-        if any(part.startswith(".") for part in rel_parts):
+        if (
+            any(part.startswith(".") for part in rel_parts)
+            or contained_path(catalog_root, path) is None
+        ):
             continue
         found.append(path)
     return found

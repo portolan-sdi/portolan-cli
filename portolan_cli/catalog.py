@@ -692,6 +692,9 @@ def ensure_link_titles(catalog_root: Path, *, repair: bool = False) -> bool:
                 )
                 file_changed = True
 
+            existing_title = link.get("title")
+            if repair and isinstance(existing_title, str) and existing_title.strip():
+                continue
             title = _link_title_from_target(stac_file, link, catalog_root)
             if title and link.get("title") != title:
                 link["title"] = title

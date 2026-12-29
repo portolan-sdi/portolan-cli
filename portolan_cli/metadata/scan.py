@@ -24,7 +24,7 @@ from portolan_cli.metadata.models import (
 from portolan_cli.partitioning import unmatched_patterns
 from portolan_cli.scan.detect import is_hive_partition_dir
 from portolan_core.run_state import RunState, stat_matches
-from portolan_core.stac_links import ItemIndex, is_glob_href, local_file
+from portolan_core.stac_links import ItemIndex, contained_asset_path, contained_path, is_glob_href
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -72,20 +72,31 @@ def _scan_node(node_dir: Path, report: MetadataReport, state: RunState) -> None:
         return
     if (node_dir / "catalog.json").exists():
         # Each child of a catalog is a sub-catalog or a collection; recurse.
-        for child in _iter_significant_subdirs(node_dir):
+        for child in _iter_significant_subdirs(node_dir, report, state):
             _scan_node(child, report, state)
 
 
-def _iter_significant_subdirs(directory: Path) -> Iterator[Path]:
+def _iter_significant_subdirs(
+    directory: Path, report: MetadataReport, state: RunState
+) -> Iterator[Path]:
     for sub in sorted(directory.iterdir()):
         if not sub.is_dir():
             continue
         if sub.name.startswith("."):
             continue
+        if contained_path(state.catalog_root, sub) is None:
+            report.outside_paths.add(sub)
+            continue
         yield sub
 
 
 def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunState) -> None:
+    if any(
+        contained_path(state.catalog_root, collection_dir / name) is None
+        for name in ("collection.json", "versions.json")
+    ):
+        report.outside_paths.add(collection_dir)
+        return
     registered: set[Path] = set()
     claims: dict[Path, list[Path]] = {}
 
@@ -97,7 +108,10 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
         if _is_non_local_asset(asset):
             # The asset is not a local file (scheme-qualified href or backend-managed media type).
             continue
-        asset_path = local_file(collection_dir, href).resolve()
+        asset_path = contained_asset_path(state.catalog_root, collection_dir, href)
+        if asset_path is None:
+            continue
+        asset_path = asset_path.resolve()
         if is_glob_href(href) and not asset_path.exists():
             # A file pattern names no single file; unmatched_patterns reports an empty one.
             continue
@@ -125,7 +139,7 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
         )
     )
 
-    for sub in _iter_significant_subdirs(collection_dir):
+    for sub in _iter_significant_subdirs(collection_dir, report, state):
         _scan_collection_child(sub, collection_dir, registered, claims, report, state)
     for file_path, item_paths in claims.items():
         if len(item_paths) > 1:
@@ -144,7 +158,7 @@ def _scan_collection_child(
 ) -> None:
     if (child / "catalog.json").exists():
         # The collection stays the data-owning unit for versions.json and item assets.
-        for grandchild in _iter_significant_subdirs(child):
+        for grandchild in _iter_significant_subdirs(child, report, state):
             _scan_collection_child(grandchild, collection_dir, registered, claims, report, state)
         _emit_orphans(child, registered, report)
         return
@@ -154,8 +168,8 @@ def _scan_collection_child(
         _scan_collection(child, report, state)
         return
 
-    items = ItemIndex(child)
-    for file_path, item_path in items.primary_files():
+    items = ItemIndex(child, catalog_root=state.catalog_root)
+    for file_path, item_path in items.primary_files(state.catalog_root):
         claims.setdefault(file_path, []).append(item_path)
 
     item_id = child.name
@@ -167,6 +181,9 @@ def _scan_collection_child(
         if isinstance(entry.item.get("stac_version"), str)
     ]
     if item_json_path.exists() and item_json_path not in item_paths:
+        if contained_path(state.catalog_root, item_json_path) is None:
+            report.outside_paths.add(item_json_path)
+            return
         item_paths.append(item_json_path)
     if item_paths:
         checked: set[Path] = set()
@@ -178,7 +195,7 @@ def _scan_collection_child(
 
     if is_hive_partition_dir(child.name) is not None:
         # A multi-level partition holds its items below: year=2024/month=01/.
-        for grandchild in _iter_significant_subdirs(child):
+        for grandchild in _iter_significant_subdirs(child, report, state):
             _scan_collection_child(grandchild, collection_dir, registered, claims, report, state)
 
     # A subdir needs an item JSON only if it holds a data file named like the dir; else its files are ORPHANED.
@@ -189,6 +206,9 @@ def _scan_collection_child(
         return
 
     for data_path in matching:
+        if contained_path(state.catalog_root, data_path) is None:
+            report.outside_paths.add(data_path)
+            continue
         registered.add(data_path.resolve())
         report.results.append(
             MetadataCheckResult(
@@ -225,7 +245,9 @@ def _scan_item(
             # Scheme-qualified or extension/backend-managed (e.g.
             # application/x-iceberg) asset: not a local file on disk.
             continue
-        asset_path = local_file(item_dir, href)
+        asset_path = contained_asset_path(state.catalog_root, item_dir, href)
+        if asset_path is None:
+            continue
         if asset_path.resolve() in checked:
             # Another item of the directory named the file, so it has its result.
             continue
@@ -301,7 +323,19 @@ def _check_collection_level_asset(
         )
     resized = stored_size is not None and st.st_size != stored_size
 
-    current = get_current_metadata(asset_path, state=state)
+    from pyarrow import ArrowInvalid
+
+    try:
+        current = get_current_metadata(asset_path, state=state)
+    except (ArrowInvalid, OSError):
+        if asset_path.name != "items.parquet":
+            raise
+        return MetadataCheckResult(
+            asset_path,
+            MetadataStatus.STALE,
+            "Unreadable items.parquet footer",
+            fix_hint="Run 'portolan check --fix' to rebuild the mirror",
+        )
     stored_schema_fingerprint = stored.get("schema_fingerprint")
     file_state = FileMetadataState(
         file_path=asset_path,

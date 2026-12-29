@@ -19,7 +19,7 @@ from portolan_core.collection_facts import (
 from portolan_core.config import load_merged_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import visible_stac_files
+from portolan_core.stac_links import contained_path, visible_stac_files
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -199,6 +199,13 @@ def ensure_agents_md(
 
     A new collection file states the facts of the STAC. ``catalog_root`` gives them a URL.
     """
+    root = catalog_root or stac_json.parent
+    # An explicitly selected collection may live behind a symlink.
+    if contained_path(root, stac_json.parent) is None:
+        root = stac_json.parent
+    agents_path = stac_json.parent / AGENTS_MD_FILENAME
+    if any(contained_path(root, path) is None for path in (stac_json, agents_path)):
+        return False
     try:
         data = json.loads(stac_json.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -207,7 +214,6 @@ def ensure_agents_md(
     changed = False
 
     # 1. Scaffold AGENTS.md next to the STAC object if it does not exist.
-    agents_path = stac_json.parent / AGENTS_MD_FILENAME
     if not agents_path.exists():
         is_catalog = data.get("type") == "Catalog"
         facts = {}

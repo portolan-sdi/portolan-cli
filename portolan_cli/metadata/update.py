@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
-from portolan_core.stac_links import data_asset_key, href_names, local_file
+from portolan_core.stac_links import contained_asset_path, data_asset_key, href_names
 from portolan_core.versions import (
     Asset,
     read_versions,
@@ -52,6 +52,7 @@ def update_item_metadata(
     # Load the raw item as the source of truth so nothing outside the refresh's
     # scope is dropped.
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
+    before = json.dumps(item_data, sort_keys=True)
 
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
     properties = item_data["properties"] = item_data.get("properties") or {}
@@ -84,7 +85,7 @@ def update_item_metadata(
 
     # A preview or another file that is not data says nothing about the item.
     is_data = key == data_key or is_data_asset(data_asset)
-    files = _data_files(item_data, item_path.parent) if is_data else None
+    files = _data_files(item_data, item_path.parent, state) if is_data else None
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
         raster = _raster_metadata(file_path)
         _refresh_raster_bands(data_asset, file_path, raster, state)
@@ -98,7 +99,8 @@ def update_item_metadata(
         _refresh_extent(item_data, file_path, key, files, is_first=key == data_key)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
-    write_json_atomic(item_path, item_data)
+    if json.dumps(item_data, sort_keys=True) != before:
+        write_json_atomic(item_path, item_data)
 
     return ItemModel.from_dict(item_data)
 
@@ -143,10 +145,8 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
         extensions.remove(url)
 
 
-def _data_files(item_data: dict[str, Any], item_dir: Path) -> DataFiles:
+def _data_files(item_data: dict[str, Any], item_dir: Path, state: ConfigSource | None) -> DataFiles:
     """Read each local data file of an item."""
-    from rashid_core.api import is_absolute_href
-
     from portolan_cli.catalog import find_catalog_root
     from portolan_cli.raster_assets import DataFiles, is_data_asset
 
@@ -155,12 +155,13 @@ def _data_files(item_data: dict[str, Any], item_dir: Path) -> DataFiles:
         for key, asset in item_data["assets"].items()
         if is_data_asset(asset)
     }
+    root = state.catalog_root if state is not None else find_catalog_root(item_dir)
     paths = {
-        key: None if is_absolute_href(href) or not file.is_file() else file
+        key: file if file is not None and file.is_file() else None
         for key, href in hrefs.items()
-        for file in (local_file(item_dir, href),)
+        for file in (contained_asset_path(root or item_dir, item_dir, href),)
     }
-    return DataFiles.read(paths, find_catalog_root(item_dir), None)
+    return DataFiles.read(paths, root, None)
 
 
 def _refresh_extent(

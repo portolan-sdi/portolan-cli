@@ -16,7 +16,11 @@ from portolan_core.checksums import file_fields, file_fields_from
 from portolan_core.constants import ROLE_COLLECTION_MIRROR
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.schema import nodata_from_json
-from portolan_core.stac_links import owned_item_hrefs, resolve_href
+from portolan_core.stac_links import (
+    contained_asset_path,
+    contained_path,
+    owned_item_hrefs,
+)
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -187,7 +191,12 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
 
     run = state if state is not None else RunState.open(collection_path.parent)
     output_path = collection_path / PARQUET_FILENAME
-    owned = owned_item_hrefs(collection_path / "collection.json")
+    collection_json = collection_path / "collection.json"
+    if any(
+        contained_path(run.catalog_root, path) is None for path in (collection_json, output_path)
+    ):
+        raise ValueError(f"{collection_path} or its mirror resolves outside the catalog")
+    owned = owned_item_hrefs(collection_json, catalog_root=run.catalog_root)
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
         items = _load_item_dicts(collection_path, owned)
@@ -228,14 +237,22 @@ def _is_relative_href(href: object) -> TypeGuard[str]:
 
 
 def stamp_file_fields(
-    asset: dict[str, Any], base_dir: Path, *, state: RunState | None = None
+    asset: dict[str, Any],
+    base_dir: Path,
+    *,
+    state: RunState | None = None,
+    catalog_root: Path | None = None,
 ) -> bool:
     """Refresh ``file:size``/``file:checksum`` from the bytes the asset points at."""
     href = asset.get("href")
     if not _is_relative_href(href):
         return False
 
-    path = resolve_href(base_dir, href)
+    path = contained_asset_path(
+        state.catalog_root if state is not None else catalog_root or base_dir, base_dir, href
+    )
+    if path is None:
+        return False
     if not path.exists():
         return _strip_file_fields(asset)
     if not path.is_file():
@@ -329,14 +346,17 @@ def declare_extensions_in_use(document: dict[str, Any]) -> bool:
     return bool(missing)
 
 
-def _is_selected(asset: dict[str, Any], base_dir: Path, only: AbstractSet[Path] | None) -> bool:
+def _is_selected(
+    asset: dict[str, Any], base_dir: Path, only: AbstractSet[Path] | None, catalog_root: Path
+) -> bool:
     """Whether ``asset`` points at one of the resolved ``only``. All are when it is None."""
     if only is None:
         return True
     href = asset.get("href")
     if not _is_relative_href(href):
         return False
-    return resolve_href(base_dir, href).resolve() in only
+    path = contained_asset_path(catalog_root, base_dir, href)
+    return path is not None and path.resolve() in only
 
 
 def restamp_collection_assets(
@@ -344,7 +364,7 @@ def restamp_collection_assets(
 ) -> bool:
     """Stamp ``file:size``/``file:checksum`` on the local assets of a collection."""
     collection_json = collection_dir / "collection.json"
-    if not collection_json.is_file():
+    if contained_path(collection_dir, collection_json) is None or not collection_json.is_file():
         return False
     documents = [collection_json, *(path for _href, path in owned_item_hrefs(collection_json))]
     if only is not None:
@@ -361,13 +381,15 @@ def restamp_collection_assets(
         selected = [
             asset
             for asset in assets.values()
-            if isinstance(asset, dict) and _is_selected(asset, path.parent, only)
+            if isinstance(asset, dict) and _is_selected(asset, path.parent, only, collection_dir)
         ]
         if not selected:
             # A document that names no selected file is not this writer's.
             continue
         # A list, not a generator: any() would stop at the first stamp.
-        stamped = [stamp_file_fields(asset, path.parent) for asset in selected]
+        stamped = [
+            stamp_file_fields(asset, path.parent, catalog_root=collection_dir) for asset in selected
+        ]
         changed = any(stamped)
         if path == collection_json:
             changed = sync_file_extension(data, assets, collection_json) or changed

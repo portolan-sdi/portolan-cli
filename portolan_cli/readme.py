@@ -36,7 +36,7 @@ from portolan_core.extension_registry import field_map
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import ABSENT, is_url, summarize, table, table_cell, tidy
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import iter_links
+from portolan_core.stac_links import contained_path, iter_links
 from portolan_core.stac_links import visible_stac_files as _visible_stac_files
 
 if TYPE_CHECKING:
@@ -960,6 +960,8 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
 
         directory = stac_file.parent
         readme_path = directory / README_FILENAME
+        if contained_path(catalog_root, readme_path) is None:
+            continue
         if not readme_path.exists():
             content = (
                 generate_readme_for_collection(directory, catalog_root, state=state)
