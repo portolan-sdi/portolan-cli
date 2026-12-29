@@ -385,7 +385,7 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
     assert removed == [scenes / target]
     items = {path.name: _load(path) for path in scenes.glob("?.json")}
     assert sorted(items) == (["b.json"] if target == "a.parquet" else ["a.json", "b.json"])
-    hrefs = {asset["href"] for item in items.values() for asset in item["assets"].values()}
+    hrefs = {asset.get("href") for item in items.values() for asset in item["assets"].values()}
     assert f"./{target}" not in hrefs
     latest = _load(scenes / "versions.json")["versions"][-1]["assets"]
     assert sorted(latest) == sorted({"a.parquet", "b.parquet", "notes.xml"} - {target})
