@@ -577,6 +577,31 @@ def test_parallel_styles_run_on_workers_and_move_with_the_data(
     assert not (out / ".portolan" / "staging").exists()
 
 
+class _UnconvertedSource(_StyledSource):
+    """Write a source SLD that gives no style."""
+
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
+        (collection_dir / "styles").mkdir(parents=True)
+        (collection_dir / "styles" / "default.sld").write_text("<x/>", encoding="utf-8")
+
+
+def test_an_older_style_beside_an_unconverted_sld_stays_and_is_reported(
+    fixtures_dir: Path, tmp_path: Path
+) -> None:
+    """The older style can be the work of a person, so the run does not delete it."""
+    out = tmp_path / "out"
+    new = _UnconvertedSource(fixtures_dir)
+    first = run_layer_extraction(new, "src", out, _options(raw=True))
+    run_layer_extraction(_StyledSource(fixtures_dir), "src", out, _options(raw=True))
+
+    second = run_layer_extraction(new, "src", out, _options(raw=True))
+
+    loss = "styles/default.json is from before this run, and the new SLD is not converted"
+    assert [layer.warnings for layer in first.layers] == [[], []]
+    assert [layer.warnings for layer in second.layers] == [[loss], [loss]]
+    assert (out / "points" / "styles" / "default.json").read_text(encoding="utf-8") == "{}"
+
+
 def test_timeout_scan_skips_a_layer_that_finished(
     fixtures_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

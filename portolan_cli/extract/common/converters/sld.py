@@ -1,856 +1,895 @@
-"""OGC SLD XML to Mapbox GL converter."""
+"""OGC SLD XML to MapLibre GL converter."""
 
 from __future__ import annotations
 
-import dataclasses
-import logging
-from dataclasses import dataclass
+import math
+import re
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import defusedxml.ElementTree as ET
 
-if TYPE_CHECKING:
-    from xml.etree.ElementTree import Element  # type annotation only
-
-import contextlib
-
 from portolan_cli.extract.common.converters.base import (
-    make_circle_layer,
-    make_fill_layer,
-    make_line_layer,
+    LABEL_FONT,
+    Expression,
+    hex_to_rgba,
     make_mapbox_style,
     make_match_expression,
-    make_symbol_layer,
+    make_step_expression,
+)
+from portolan_cli.extract.common.converters.sld_filter import (
+    FilterReader,
+    RangeTest,
+    UnsupportedError,
+    ValueTest,
+    is_number,
+    json_number,
+    parse_number,
 )
 
-_ANCHOR_LOW = 0.33
-_ANCHOR_HIGH = 0.66
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+    from collections.abc import Set as AbstractSet
+    from xml.etree.ElementTree import Element  # type annotation only
 
-logger = logging.getLogger(__name__)
+    Warn = Callable[[str], None]
+
+# The scale denominator of MapLibre zoom 0: one 512 px world tile at 0.28 mm per pixel.
+_ZOOM_0_SCALE = 40075016.68557849 / 512 / 0.00028
+_MAX_ZOOM = 24.0
+
+# The SLD defaults for a paint that names no colour, and for a mark with no Size.
+_DEFAULT_FILL = "#808080"
+_DEFAULT_STROKE = "#000000"
+_DEFAULT_MARK_SIZE = 6.0
+_DEFAULT_FONT_SIZE = 12.0
+
+_HEX_COLOR = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
+_CONCAT_FUNCTIONS = frozenset({"strConcat", "Concatenate"})
+
+_LAYOUT_PROPERTIES = frozenset(
+    {
+        "line-cap",
+        "line-join",
+        "symbol-placement",
+        "text-anchor",
+        "text-field",
+        "text-font",
+        "text-offset",
+        "text-rotate",
+        "text-size",
+    }
+)
+
+# What MapLibre draws when a class leaves the property out.
+_PAINT_DEFAULTS: dict[str, Any] = {
+    "fill-opacity": 1,
+    "line-opacity": 1,
+    "circle-opacity": 1,
+    "circle-stroke-color": "#000000",
+    "circle-stroke-opacity": 1,
+    "circle-stroke-width": 0,
+    "text-halo-color": "rgba(0, 0, 0, 0)",
+    "text-halo-width": 0,
+    "text-opacity": 1,
+}
+
+_STROKE_PARAMETERS = frozenset(
+    {
+        "stroke",
+        "stroke-width",
+        "stroke-opacity",
+        "stroke-linejoin",
+        "stroke-linecap",
+        "stroke-dasharray",
+    }
+)
+_SHAPE_ELEMENTS = frozenset(
+    {"Fill", "Stroke", "CssParameter", "SvgParameter", "Geometry", "Name", "Description"}
+)
+# The elements and CSS parameters that each symbolizer reads. The loss report lists any other.
+_SUPPORTED: dict[str, frozenset[str]] = {
+    "PolygonSymbolizer": _SHAPE_ELEMENTS | _STROKE_PARAMETERS | {"fill", "fill-opacity"},
+    "LineSymbolizer": _SHAPE_ELEMENTS | _STROKE_PARAMETERS,
+    "PointSymbolizer": _SHAPE_ELEMENTS
+    | {"Graphic", "Mark", "WellKnownName", "Size", "Opacity", "Rotation"}
+    | {"fill", "fill-opacity", "stroke", "stroke-width", "stroke-opacity", "stroke-linejoin"},
+    "TextSymbolizer": _SHAPE_ELEMENTS
+    | {"Label", "Font", "Halo", "Radius", "LabelPlacement", "PointPlacement", "LinePlacement"}
+    | {"AnchorPoint", "AnchorPointX", "AnchorPointY", "Rotation"}
+    | {"Displacement", "DisplacementX", "DisplacementY"}
+    | {"fill", "fill-opacity", "font-family", "font-size", "font-style", "font-weight"},
+}
 
 
 class SLDConverterError(Exception):
     """Error during SLD conversion."""
 
 
-# XML namespaces used in SLD
-NAMESPACES = {
-    "sld": "http://www.opengis.net/sld",
-    "ogc": "http://www.opengis.net/ogc",
-    "gml": "http://www.opengis.net/gml",
-    "se": "http://www.opengis.net/se",
-}
-
-
-def _find_with_ns(element: Element, path: str) -> Element | None:
-    """Find element with namespace-aware path."""
-    return element.find(path, NAMESPACES)
-
-
-def _findall_with_ns(element: Element, path: str) -> list[Element]:
-    """Find all elements with namespace-aware path."""
-    return element.findall(path, NAMESPACES)
-
-
-def _find_symbolizer(element: Element, symbolizer_type: str) -> Element | None:
-    """Find symbolizer with SLD or SE namespace fallback."""
-    # Try SLD namespace first
-    result = _find_with_ns(element, f".//sld:{symbolizer_type}Symbolizer")
-    if result is not None:
-        return result
-    # Fallback to SE namespace (SLD 1.1)
-    return _find_with_ns(element, f".//se:{symbolizer_type}Symbolizer")
-
-
-def _findall_symbolizers(element: Element, symbolizer_type: str) -> list[Element]:
-    """Find all symbolizers with SLD or SE namespace fallback."""
-    # Try SLD namespace first
-    results = _findall_with_ns(element, f".//sld:{symbolizer_type}Symbolizer")
-    if results:
-        return results
-    # Fallback to SE namespace (SLD 1.1)
-    return _findall_with_ns(element, f".//se:{symbolizer_type}Symbolizer")
-
-
-def _find_sld_or_se(element: Element, local_name: str) -> Element | None:
-    """Find element with SLD namespace, falling back to SE namespace."""
-    result = _find_with_ns(element, f"sld:{local_name}")
-    if result is not None:
-        return result
-    return _find_with_ns(element, f"se:{local_name}")
-
-
-def _get_css_parameter(element: Element, name: str) -> str | None:
-    """Extract CssParameter/SvgParameter value by name attribute.
-
-    Handles both SLD 1.0 (CssParameter) and SLD 1.1 (SvgParameter).
-    """
-    # Try SLD 1.0 CssParameter
-    for param in _findall_with_ns(element, ".//sld:CssParameter"):
-        if param.get("name") == name:
-            return param.text
-    # Try SLD 1.1 SvgParameter
-    for param in _findall_with_ns(element, ".//se:SvgParameter"):
-        if param.get("name") == name:
-            return param.text
-    return None
-
-
-def parse_filter_to_value(filter_xml: str | Element) -> tuple[str, Any]:
-    """Extract field name and value from OGC Filter."""
-    if isinstance(filter_xml, str):
-        # Parse as fragment - need to handle namespace
-        try:
-            root = ET.fromstring(filter_xml)
-        except ET.ParseError as e:
-            raise SLDConverterError(f"Invalid filter XML: {e}") from e
-    else:
-        root = filter_xml
-
-    # Look for PropertyIsEqualTo
-    prop_eq = _find_with_ns(root, ".//ogc:PropertyIsEqualTo")
-    if prop_eq is None:
-        # Try without namespace prefix (some SLDs don't use it)
-        prop_eq = root.find(".//{http://www.opengis.net/ogc}PropertyIsEqualTo")
-
-    if prop_eq is not None:
-        prop_name = _find_with_ns(prop_eq, "ogc:PropertyName")
-        literal = _find_with_ns(prop_eq, "ogc:Literal")
-
-        if prop_name is not None and literal is not None:
-            field = prop_name.text or ""
-            value_str = literal.text or ""
-
-            # Try to coerce to number if it looks numeric
-            try:
-                if "." in value_str:
-                    value: Any = float(value_str)
-                else:
-                    value = int(value_str)
-            except ValueError:
-                value = value_str
-
-            return field, value
-
-    raise SLDConverterError("Could not extract field/value from filter")
-
-
-def parse_polygon_symbolizer(symbolizer_xml: str | Element) -> dict[str, Any]:
-    """Extract fill and stroke properties from PolygonSymbolizer."""
-    if isinstance(symbolizer_xml, str):
-        try:
-            root = ET.fromstring(symbolizer_xml)
-        except ET.ParseError as e:
-            raise SLDConverterError(f"Invalid symbolizer XML: {e}") from e
-    else:
-        root = symbolizer_xml
-
-    result: dict[str, Any] = {
-        "fill_color": "#888888",
-        "fill_opacity": 1.0,
-        "stroke_color": None,
-        "stroke_width": None,
-    }
-
-    # Extract Fill (SLD 1.0 or SE)
-    fill = _find_with_ns(root, ".//sld:Fill")
-    if fill is None:
-        fill = _find_with_ns(root, ".//se:Fill")
-    if fill is not None:
-        fill_color = _get_css_parameter(fill, "fill")
-        if fill_color:
-            result["fill_color"] = fill_color
-
-        fill_opacity = _get_css_parameter(fill, "fill-opacity")
-        if fill_opacity:
-            with contextlib.suppress(ValueError):
-                result["fill_opacity"] = float(fill_opacity)
-
-    # Extract Stroke (SLD 1.0 or SE)
-    stroke = _find_with_ns(root, ".//sld:Stroke")
-    if stroke is None:
-        stroke = _find_with_ns(root, ".//se:Stroke")
-    if stroke is not None:
-        stroke_color = _get_css_parameter(stroke, "stroke")
-        if stroke_color:
-            result["stroke_color"] = stroke_color
-
-        stroke_width = _get_css_parameter(stroke, "stroke-width")
-        if stroke_width:
-            with contextlib.suppress(ValueError):
-                result["stroke_width"] = float(stroke_width)
-
-    return result
-
-
-def parse_point_symbolizer(symbolizer_xml: str | Element) -> dict[str, Any]:
-    """Extract point marker properties from PointSymbolizer."""
-    if isinstance(symbolizer_xml, str):
-        try:
-            root = ET.fromstring(symbolizer_xml)
-        except ET.ParseError as e:
-            raise SLDConverterError(f"Invalid symbolizer XML: {e}") from e
-    else:
-        root = symbolizer_xml
-
-    result: dict[str, Any] = {
-        "type": "circle",
-        "fill_color": "#888888",
-        "size": 10,
-    }
-
-    # Get WellKnownName (SLD 1.0 or SE)
-    wkn = _find_with_ns(root, ".//sld:WellKnownName")
-    if wkn is None:
-        wkn = _find_with_ns(root, ".//se:WellKnownName")
-    if wkn is not None and wkn.text:
-        wkn_text = wkn.text.lower()
-        if wkn_text.startswith("ttf://"):
-            result["warning"] = f"TTF glyph '{wkn.text}' not supported; using circle"
-        elif wkn_text not in ("circle", "square"):
-            result["warning"] = f"WellKnownName '{wkn.text}' mapped to circle"
-
-    # Get fill color from Mark (SLD 1.0 or SE)
-    mark = _find_with_ns(root, ".//sld:Mark")
-    if mark is None:
-        mark = _find_with_ns(root, ".//se:Mark")
-    if mark is not None:
-        fill = _find_with_ns(mark, "sld:Fill")
-        if fill is None:
-            fill = _find_with_ns(mark, "se:Fill")
-        if fill is not None:
-            fill_color = _get_css_parameter(fill, "fill")
-            if fill_color:
-                result["fill_color"] = fill_color
-
-    # Get size (SLD 1.0 or SE)
-    size_elem = _find_with_ns(root, ".//sld:Size")
-    if size_elem is None:
-        size_elem = _find_with_ns(root, ".//se:Size")
-    if size_elem is not None and size_elem.text:
-        with contextlib.suppress(ValueError):
-            result["size"] = float(size_elem.text)
-
-    return result
-
-
-def parse_line_symbolizer(symbolizer_xml: str | Element) -> dict[str, Any]:
-    """Extract line properties from LineSymbolizer."""
-    if isinstance(symbolizer_xml, str):
-        try:
-            root = ET.fromstring(symbolizer_xml)
-        except ET.ParseError as e:
-            raise SLDConverterError(f"Invalid symbolizer XML: {e}") from e
-    else:
-        root = symbolizer_xml
-
-    result: dict[str, Any] = {
-        "line_color": "#888888",
-        "line_width": 1,
-        "line_opacity": 1.0,
-    }
-
-    stroke = _find_with_ns(root, ".//sld:Stroke")
-    if stroke is None:
-        stroke = _find_with_ns(root, ".//se:Stroke")
-    if stroke is not None:
-        color = _get_css_parameter(stroke, "stroke")
-        if color:
-            result["line_color"] = color
-
-        width = _get_css_parameter(stroke, "stroke-width")
-        if width:
-            with contextlib.suppress(ValueError):
-                result["line_width"] = float(width)
-
-        opacity = _get_css_parameter(stroke, "stroke-opacity")
-        if opacity:
-            with contextlib.suppress(ValueError):
-                result["line_opacity"] = float(opacity)
-
-    return result
-
-
-def _sld_anchor_to_mapbox(anchor_x: float, anchor_y: float) -> str:
-    """Convert SLD anchor point coordinates to Mapbox GL text-anchor."""
-    # Map to horizontal position
-    if anchor_x < _ANCHOR_LOW:
-        h = "left"
-    elif anchor_x > _ANCHOR_HIGH:
-        h = "right"
-    else:
-        h = ""
-
-    # Map to vertical position
-    if anchor_y < _ANCHOR_LOW:
-        v = "top"
-    elif anchor_y > _ANCHOR_HIGH:
-        v = "bottom"
-    else:
-        v = ""
-
-    # Combine into Mapbox anchor name
-    if h and v:
-        return f"{v}-{h}"
-    if h:
-        return h
-    if v:
-        return v
-    return "center"
-
-
-def _parse_text_label(root: Element) -> list[str]:
-    """Extract Label/PropertyName from TextSymbolizer."""
-    label = _find_with_ns(root, ".//sld:Label")
-    if label is None:
-        label = _find_with_ns(root, ".//se:Label")
-    if label is not None:
-        prop_name = _find_with_ns(label, "ogc:PropertyName")
-        if prop_name is not None and prop_name.text:
-            return ["get", prop_name.text]
-    return ["get", ""]
-
-
-def _parse_text_font(root: Element) -> tuple[float, list[str]]:
-    """Extract Font properties from TextSymbolizer."""
-    text_size = 12.0
-    text_font = ["Noto Sans Regular"]
-
-    font = _find_with_ns(root, ".//sld:Font")
-    if font is None:
-        font = _find_with_ns(root, ".//se:Font")
-    if font is None:
-        return text_size, text_font
-
-    font_size = _get_css_parameter(font, "font-size")
-    if font_size:
-        with contextlib.suppress(ValueError):
-            text_size = float(font_size)
-
-    font_family = _get_css_parameter(font, "font-family")
-    if font_family:
-        logger.debug("Font '%s' mapped to Noto Sans Regular", font_family)
-
-    return text_size, text_font
-
-
-def _parse_text_fill(root: Element) -> str:
-    """Extract direct Fill color from TextSymbolizer (not Halo fill)."""
-    for fill in _findall_with_ns(root, "sld:Fill"):
-        fill_color = _get_css_parameter(fill, "fill")
-        if fill_color:
-            return fill_color
-    for fill in _findall_with_ns(root, "se:Fill"):
-        fill_color = _get_css_parameter(fill, "fill")
-        if fill_color:
-            return fill_color
-    return "#000000"
-
-
-def _parse_text_halo(root: Element) -> tuple[str | None, float | None]:
-    """Extract Halo properties from TextSymbolizer."""
-    halo = _find_with_ns(root, ".//sld:Halo")
-    if halo is None:
-        halo = _find_with_ns(root, ".//se:Halo")
-    if halo is None:
-        return None, None
-
-    halo_width: float | None = None
-    radius = _find_sld_or_se(halo, "Radius")
-    if radius is not None and radius.text:
-        with contextlib.suppress(ValueError):
-            halo_width = float(radius.text)
-
-    halo_color: str | None = None
-    halo_fill = _find_sld_or_se(halo, "Fill")
-    if halo_fill is not None:
-        color = _get_css_parameter(halo_fill, "fill")
-        if color:
-            halo_color = color
-
-    return halo_color, halo_width
-
-
-def _parse_text_anchor(root: Element) -> str:
-    """Extract LabelPlacement/AnchorPoint from TextSymbolizer."""
-    anchor_point = _find_with_ns(root, ".//sld:AnchorPoint")
-    if anchor_point is None:
-        anchor_point = _find_with_ns(root, ".//se:AnchorPoint")
-    if anchor_point is None:
-        return "center"
-
-    anchor_x_elem = _find_sld_or_se(anchor_point, "AnchorPointX")
-    anchor_y_elem = _find_sld_or_se(anchor_point, "AnchorPointY")
-
-    anchor_x, anchor_y = 0.5, 0.5
-    if anchor_x_elem is not None and anchor_x_elem.text:
-        with contextlib.suppress(ValueError):
-            anchor_x = float(anchor_x_elem.text)
-    if anchor_y_elem is not None and anchor_y_elem.text:
-        with contextlib.suppress(ValueError):
-            anchor_y = float(anchor_y_elem.text)
-
-    return _sld_anchor_to_mapbox(anchor_x, anchor_y)
-
-
-def parse_text_symbolizer(symbolizer_xml: str | Element) -> dict[str, Any]:
-    """Extract text label properties from TextSymbolizer."""
-    if isinstance(symbolizer_xml, str):
-        try:
-            root = ET.fromstring(symbolizer_xml)
-        except ET.ParseError as e:
-            raise SLDConverterError(f"Invalid symbolizer XML: {e}") from e
-    else:
-        root = symbolizer_xml
-
-    text_size, text_font = _parse_text_font(root)
-    halo_color, halo_width = _parse_text_halo(root)
-
-    return {
-        "text_field": _parse_text_label(root),
-        "text_color": _parse_text_fill(root),
-        "text_size": text_size,
-        "text_font": text_font,
-        "text_anchor": _parse_text_anchor(root),
-        "text_halo_color": halo_color,
-        "text_halo_width": halo_width,
-    }
-
-
-def _extract_rules(root: Element) -> list[Element]:
-    """Extract all Rule elements from SLD document."""
-    rules = _findall_with_ns(root, ".//sld:Rule")
-    if not rules:
-        # Try SE namespace (SLD 1.1)
-        rules = root.findall(".//{http://www.opengis.net/se}Rule")
-    return rules
-
-
-def _determine_style_type(rules: list[Element]) -> str:
-    """Determine if style is categorical (has filters) or simple."""
-    for rule in rules:
-        filter_elem = _find_with_ns(rule, "ogc:Filter")
-        if filter_elem is not None:
-            return "categorical"
-    return "simple"
-
-
-def _determine_geometry_type(rules: list[Element]) -> str:
-    """Determine geometry type from symbolizer types."""
-    for rule in rules:
-        if _find_symbolizer(rule, "Polygon") is not None:
-            return "polygon"
-        if _find_symbolizer(rule, "Point") is not None:
-            return "point"
-        if _find_symbolizer(rule, "Line") is not None:
-            return "line"
-    return "polygon"  # Default
-
-
-def _extract_style_name(root: Element) -> str:
-    """Extract style name from SLD document."""
-    # Try UserStyle Name
-    name_elem = _find_with_ns(root, ".//sld:UserStyle/sld:Name")
-    if name_elem is not None and name_elem.text:
-        return name_elem.text
-
-    # Try NamedLayer Name
-    name_elem = _find_with_ns(root, ".//sld:NamedLayer/sld:Name")
-    if name_elem is not None and name_elem.text:
-        # Remove namespace prefix like "geonode:"
-        name = name_elem.text
-        if ":" in name:
-            name = name.split(":")[-1]
-        return name
-
-    return "Converted Style"
-
-
-def _build_categorical_fill(
-    field: str,
-    color_cases: list[tuple[Any, str]],
-    opacity_cases: list[tuple[Any, float]],
-    stroke_color_cases: list[tuple[Any, str | None]],
-    stroke_width_cases: list[tuple[Any, float | None]],
-    source_layer: str,
-    warnings: list[str],
-) -> list[dict[str, Any]]:
-    """Build categorical fill layer with per-rule property support."""
-    color_expr = make_match_expression(field, color_cases, default="#cccccc")
-
-    # Opacity: use expression if values vary, else uniform
-    unique_opacities = {op for _, op in opacity_cases}
-    opacity_value: float | list[Any]
-    if len(unique_opacities) == 1:
-        opacity_value = next(iter(unique_opacities))
-    else:
-        opacity_value = make_match_expression(field, opacity_cases, default=1.0)
-
-    # Stroke color: filter out None values, build expression if non-empty and varying
-    stroke_color_defined = [(v, c) for v, c in stroke_color_cases if c is not None]
-    stroke_color_value: str | list[Any] | None = None
-    if stroke_color_defined:
-        unique_stroke_colors = {c for _, c in stroke_color_defined}
-        if len(unique_stroke_colors) == 1:
-            stroke_color_value = next(iter(unique_stroke_colors))
-        elif len(stroke_color_defined) < len(stroke_color_cases):
-            warnings.append("Some rules missing stroke-color; using default for unspecified")
-            stroke_color_value = make_match_expression(
-                field, stroke_color_defined, default="#000000"
-            )
-        else:
-            stroke_color_value = make_match_expression(
-                field, stroke_color_defined, default="#000000"
-            )
-
-    # Stroke width: filter out None values, build expression if non-empty and varying
-    stroke_width_defined = [(v, w) for v, w in stroke_width_cases if w is not None]
-    stroke_width_value: float | list[Any] | None = None
-    if stroke_width_defined:
-        unique_stroke_widths = {w for _, w in stroke_width_defined}
-        if len(unique_stroke_widths) == 1:
-            stroke_width_value = next(iter(unique_stroke_widths))
-        elif len(stroke_width_defined) < len(stroke_width_cases):
-            warnings.append("Some rules missing stroke-width; using default for unspecified")
-            stroke_width_value = make_match_expression(field, stroke_width_defined, default=1.0)
-        else:
-            stroke_width_value = make_match_expression(field, stroke_width_defined, default=1.0)
-
-    # Build base layer with computed expressions
-    layer = make_fill_layer(
-        "categorical-fill",
-        source_layer,
-        color_expr,
-        opacity_value,
-        stroke_color_value,
-    )
-
-    # fill-outline takes no width, so a stroke width needs a separate line layer.
-    if stroke_width_value is not None:
-        warnings.append(
-            "Mapbox fill layers only support outline color, not width; "
-            "stroke-width ignored for categorical fills"
-        )
-
-    return [layer]
-
-
-def _build_categorical_circle(
-    field: str,
-    color_cases: list[tuple[Any, str]],
-    size_cases: list[tuple[Any, float]],
-    source_layer: str,
-) -> list[dict[str, Any]]:
-    """Build categorical circle layer for point data."""
-    color_expr = make_match_expression(field, color_cases, default="#cccccc")
-    unique_sizes = {s for _, s in size_cases}
-    size_value: float | list[Any]
-    if len(unique_sizes) == 1:
-        size_value = next(iter(unique_sizes))
-    else:
-        size_value = make_match_expression(field, size_cases, default=5.0)
-    return [
-        make_circle_layer("categorical-circle", source_layer, color_expr, circle_radius=size_value)
-    ]
-
-
-def _build_categorical_line(
-    field: str,
-    color_cases: list[tuple[Any, str]],
-    opacity_cases: list[tuple[Any, float]],
-    width_cases: list[tuple[Any, float]],
-    source_layer: str,
-) -> list[dict[str, Any]]:
-    """Build categorical line layer with per-rule width and opacity."""
-    color_expr = make_match_expression(field, color_cases, default="#cccccc")
-
-    unique_widths = {w for _, w in width_cases}
-    width_value: float | list[Any]
-    if len(unique_widths) == 1:
-        width_value = next(iter(unique_widths))
-    else:
-        width_value = make_match_expression(field, width_cases, default=1.0)
-
-    unique_opacities = {op for _, op in opacity_cases}
-    opacity_value: float | list[Any]
-    if len(unique_opacities) == 1:
-        opacity_value = next(iter(unique_opacities))
-    else:
-        opacity_value = make_match_expression(field, opacity_cases, default=1.0)
-
-    return [
-        make_line_layer(
-            "categorical-line",
-            source_layer,
-            color_expr,
-            line_width=width_value,
-            line_opacity=opacity_value,
-        )
-    ]
+@dataclass(frozen=True)
+class _Part:
+    """One MapLibre layer of one symbolizer. The ``fixed`` properties cannot vary by class."""
+
+    type: str
+    paint: dict[str, Any]
+    fixed: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def kind(self) -> tuple[str, dict[str, Any]]:
+        """What two parts have to share to be drawn by one layer."""
+        return self.type, self.fixed
+
+    def value(self, name: str) -> Any:
+        """Return a property, or what MapLibre draws without it."""
+        default = self.paint.get("fill-color") if name == "fill-outline-color" else None
+        return self.paint.get(name, _PAINT_DEFAULTS.get(name, default))
+
+
+@dataclass(frozen=True)
+class _Rule:
+    """One SLD rule: what it draws, for which features, and at which zooms."""
+
+    parts: list[_Part]
+    when: Expression | None
+    selects: ValueTest | RangeTest | None
+    zoom: tuple[float, float]
 
 
 @dataclass
-class _CategoricalCases:
-    """The per-value style cases that filtered SLD rules produce."""
+class _Group:
+    """Rules that one set of data-driven layers can draw, because no feature matches two."""
 
-    field: str | None = None
-    text_symbolizer: Element | None = None
-    color: list[tuple[Any, str]] = dataclasses.field(default_factory=list)
-    opacity: list[tuple[Any, float]] = dataclasses.field(default_factory=list)
-    stroke_color: list[tuple[Any, str | None]] = dataclasses.field(default_factory=list)
-    stroke_width: list[tuple[Any, float | None]] = dataclasses.field(default_factory=list)
-    size: list[tuple[Any, float]] = dataclasses.field(default_factory=list)
-    line_width: list[tuple[Any, float]] = dataclasses.field(default_factory=list)
+    rules: list[_Rule]
+    otherwise: _Rule | None = None
+
+    @property
+    def zoom(self) -> tuple[float, float]:
+        return self.rules[0].zoom
+
+    @property
+    def longest(self) -> list[_Part]:
+        """The parts of the rule that draws the most. Each other rule draws some of these layers."""
+        members = [*self.rules, *([self.otherwise] if self.otherwise else [])]
+        return max((rule.parts for rule in members), key=len)
 
 
-def _collect_rule_cases(
-    rule: Element,
-    geom_type: str,
-    cases: _CategoricalCases,
-    warnings: list[str],
-) -> None:
-    """Read one SLD rule into the collected cases."""
-    # A TextSymbolizer may sit on a filtered rule or an unfiltered one.
-    rule_text_sym = _find_symbolizer(rule, "Text")
-    if rule_text_sym is not None:
-        cases.text_symbolizer = rule_text_sym
+# Reading values
 
-    filter_elem = _find_with_ns(rule, "ogc:Filter")
-    if filter_elem is None:
-        return
+
+def _constant(element: Element) -> str | None:
+    """Return the text of a value, or None when the value depends on the feature."""
+    pieces = [element.text or ""]
+    for child in element:
+        is_concat = child.tag == "Function" and child.get("name") in _CONCAT_FUNCTIONS
+        value = _constant(child) if child.tag == "Literal" or is_concat else None
+        if value is None:
+            return None
+        pieces += [value, child.tail or ""]
+    return "".join(piece.strip() for piece in pieces)
+
+
+def _read(element: Element | None, name: str, warn: Warn) -> str | None:
+    """Return the constant text of an optional element. Report a value that is not constant."""
+    if element is None:
+        return None
+    value = _constant(element)
+    if value is None:
+        warn(f"{name} is computed per feature; the default is used")
+    return value or None
+
+
+def _number(element: Element | None, name: str, default: float, warn: Warn) -> float:
+    text = _read(element, name, warn)
+    if text is None:
+        return default
+    number = parse_number(text)
+    if number is None:
+        warn(f"{name} '{text}' is not a number; the default is used")
+        return default
+    return number
+
+
+def _css(element: Element | None, name: str) -> Element | None:
+    """Return the CssParameter (SLD 1.0) or SvgParameter (SLD 1.1) with this name."""
+    if element is None:
+        return None
+    parameters = element.findall("CssParameter") + element.findall("SvgParameter")
+    return next((parameter for parameter in parameters if parameter.get("name") == name), None)
+
+
+def _color(element: Element | None, name: str, default: str, warn: Warn) -> str:
+    text = _read(_css(element, name), name, warn)
+    if text is None:
+        return default
+    if not _HEX_COLOR.fullmatch(text):
+        warn(f"{name} '{text}' is not a hex colour; the default is used")
+        return default
+    return text if len(text) == len("#rrggbb") else "#" + "".join(digit * 2 for digit in text[1:])
+
+
+def _css_number(element: Element | None, name: str, default: float, warn: Warn) -> float:
+    return max(0.0, _number(_css(element, name), name, default, warn))
+
+
+def _opacity(element: Element | None, name: str, warn: Warn) -> float:
+    return min(1.0, _css_number(element, name, 1.0, warn))
+
+
+# Reading symbolizers
+
+
+def _unsupported(element: Element) -> str:
+    name = element.get("name")
+    return f"{element.tag} '{name}' is not supported" if name else f"{element.tag} is not supported"
+
+
+def _report_unsupported(element: Element, supported: frozenset[str], warn: Warn) -> None:
+    """Report each element and CSS parameter below ``element`` that no layer carries."""
+    for child in element:
+        name = child.get("name") or ""
+        if child.tag in ("CssParameter", "SvgParameter"):
+            # A zero parameter, such as a dash offset of 0, changes nothing.
+            if name not in supported and parse_number(child.text) != 0:
+                warn(f"{name} is not supported")
+        elif child.tag not in supported:
+            warn(_unsupported(child))
+        elif child.tag == "Geometry":
+            if child.find(".//Function") is not None:
+                warn("a geometry transformation is not supported")
+        elif child.tag != "Label":
+            _report_unsupported(child, supported, warn)
+
+
+def _with_opacity(paint: dict[str, Any], name: str, opacity: float) -> dict[str, Any]:
+    return paint if opacity == 1 else {**paint, name: json_number(opacity)}
+
+
+def _stroke_line(stroke: Element, layer_type: str, warn: Warn) -> _Part:
+    """Read a Stroke as a line layer."""
+    width = _css_number(stroke, "stroke-width", 1.0, warn)
+    paint: dict[str, Any] = {
+        "line-color": _color(stroke, "stroke", _DEFAULT_STROKE, warn),
+        "line-width": json_number(width),
+    }
+    fixed: dict[str, Any] = {}
+    dashes = _read(_css(stroke, "stroke-dasharray"), "stroke-dasharray", warn)
+    lengths = [parse_number(length) for length in re.split(r"[\s,]+", dashes or "") if length]
+    if any(length is None or length < 0 for length in lengths):
+        warn(f"stroke-dasharray '{dashes}' is not a list of lengths; the line is solid")
+    elif any(lengths) and width:
+        # MapLibre measures a dash in line widths, SLD in pixels.
+        fixed["line-dasharray"] = [
+            json_number(round(length / width, 4)) for length in lengths if length is not None
+        ]
+    cap = _read(_css(stroke, "stroke-linecap"), "stroke-linecap", warn)
+    if cap in ("round", "square"):
+        fixed["line-cap"] = cap
+    join = _read(_css(stroke, "stroke-linejoin"), "stroke-linejoin", warn)
+    if join in ("round", "bevel"):
+        fixed["line-join"] = join
+    return _Part(
+        layer_type,
+        _with_opacity(paint, "line-opacity", _opacity(stroke, "stroke-opacity", warn)),
+        fixed,
+    )
+
+
+def _hatch_color(fill: Element, warn: Warn) -> str:
+    """Return the colour of a GraphicFill mark, for a solid fill in its place."""
+    for tag, name in (("Stroke", "stroke"), ("Fill", "fill")):
+        paint = fill.find(f"GraphicFill/Graphic/Mark/{tag}")
+        if _css(paint, name) is not None:
+            return _color(paint, name, _DEFAULT_FILL, warn)
+    return _DEFAULT_FILL
+
+
+def _polygon_parts(symbolizer: Element, warn: Warn) -> list[_Part]:
+    """Read a fill and its outline."""
+    fill, stroke = symbolizer.find("Fill"), symbolizer.find("Stroke")
+    outline = None if stroke is None else _stroke_line(stroke, "outline", warn)
+    if outline is not None and not outline.paint["line-width"]:
+        outline = None
+    if fill is None:
+        return [outline] if outline else []
+    opacity = _opacity(fill, "fill-opacity", warn)
+    paint = {"fill-color": _color(fill, "fill", _hatch_color(fill, warn), warn)}
+    paint = _with_opacity(paint, "fill-opacity", opacity)
+    if outline is None:
+        return [_Part("fill", paint)]
+    # A fill draws its own outline, one pixel wide and at the opacity of the fill.
+    hairline = outline.paint["line-width"] == 1 and "line-dasharray" not in outline.fixed
+    if hairline and outline.value("line-opacity") == opacity:
+        return [_Part("fill", {**paint, "fill-outline-color": outline.paint["line-color"]})]
+    return [_Part("fill", paint), outline]
+
+
+def _line_parts(symbolizer: Element, warn: Warn) -> list[_Part]:
+    stroke = symbolizer.find("Stroke")
+    return [] if stroke is None else [_stroke_line(stroke, "line", warn)]
+
+
+def _point_parts(symbolizer: Element, warn: Warn) -> list[_Part]:
+    """Read a graphic as a circle. SLD ``Size`` is its diameter."""
+    graphic = symbolizer.find("Graphic")
+    mark = graphic.find("Mark") if graphic is not None else None
+    if graphic is None or mark is None:
+        warn("a graphic with no Mark is drawn as a circle")
+    else:
+        # SLD draws a square for a mark with no name.
+        name = _read(mark.find("WellKnownName"), "WellKnownName", warn) or "square"
+        if name.lower() != "circle":
+            warn(f"mark '{name}' is drawn as a circle")
+    fill = mark.find("Fill") if mark is not None else None
+    stroke = mark.find("Stroke") if mark is not None else None
+    size = _number(_find(graphic, "Size"), "Size", _DEFAULT_MARK_SIZE, warn)
+    whole = min(1.0, max(0.0, _number(_find(graphic, "Opacity"), "Opacity", 1.0, warn)))
+    # A mark with only a Stroke is hollow.
+    filled = fill is not None or stroke is None
+    paint: dict[str, Any] = {
+        "circle-color": _color(fill, "fill", _DEFAULT_FILL, warn),
+        "circle-radius": json_number(max(0.0, size) / 2),
+    }
+    opacity = whole * _opacity(fill, "fill-opacity", warn) if filled else 0.0
+    paint = _with_opacity(paint, "circle-opacity", opacity)
+    if stroke is not None:
+        paint["circle-stroke-color"] = _color(stroke, "stroke", _DEFAULT_STROKE, warn)
+        paint["circle-stroke-width"] = json_number(_css_number(stroke, "stroke-width", 1.0, warn))
+        stroke_opacity = whole * _opacity(stroke, "stroke-opacity", warn)
+        paint = _with_opacity(paint, "circle-stroke-opacity", stroke_opacity)
+    return [_Part("circle", paint)]
+
+
+def _find(element: Element | None, path: str) -> Element | None:
+    return None if element is None else element.find(path)
+
+
+def _label_pieces(element: Element) -> list[Any]:
+    """Return the text and column pieces of a Label, or raise for a function."""
+
+    def text(value: str | None) -> list[Any]:
+        # A line break marks the indent of the XML, not a part of the label.
+        value = value or ""
+        value = value.strip() if "\n" in value else value
+        return [value] if value else []
+
+    pieces = text(element.text)
+    for child in element:
+        if child.tag == "PropertyName":
+            pieces.append(["get", (child.text or "").strip()])
+        elif child.tag == "Literal":
+            pieces += [child.text] if child.text else []
+        elif child.tag == "Function" and child.get("name") in _CONCAT_FUNCTIONS:
+            pieces += _label_pieces(child)
+        else:
+            raise UnsupportedError(f"{child.tag} '{child.get('name', '')}'")
+        pieces += text(child.tail)
+    return pieces
+
+
+def _anchor(point: Element | None, warn: Warn) -> str:
+    """Return the MapLibre anchor nearest to an SLD AnchorPoint."""
+
+    def side(axis: str, default: float, low: str, high: str) -> str:
+        position = _number(_find(point, f"AnchorPoint{axis}"), f"AnchorPoint{axis}", default, warn)
+        return low if position < 1 / 3 else high if position > 2 / 3 else ""
+
+    # SLD counts the anchor up from the bottom of the text. The defaults are those of GeoServer:
+    # https://github.com/geotools/geotools/blob/main/modules/library/main/src/main/java/org/geotools/styling/PointPlacementImpl.java
+    sides = [side("Y", 0.5, "bottom", "top"), side("X", 0.0, "left", "right")]
+    return "-".join(filter(None, sides)) or "center"
+
+
+def _text_parts(symbolizer: Element, warn: Warn) -> list[_Part]:
+    """Read a label as a symbol layer."""
+    label = symbolizer.find("Label")
     try:
-        rule_field, value = parse_filter_to_value(filter_elem)
-    except SLDConverterError:
-        return
-    if cases.field is None:
-        cases.field = rule_field
-
-    symbolizer_type = {"polygon": "Polygon", "point": "Point", "line": "Line"}.get(geom_type)
-    symbolizer = _find_symbolizer(rule, symbolizer_type) if symbolizer_type else None
-    if symbolizer is None:
-        return
-
-    if geom_type == "polygon":
-        props = parse_polygon_symbolizer(symbolizer)
-        cases.color.append((value, props["fill_color"]))
-        cases.opacity.append((value, props["fill_opacity"]))
-        cases.stroke_color.append((value, props.get("stroke_color")))
-        cases.stroke_width.append((value, props.get("stroke_width")))
-    elif geom_type == "point":
-        props = parse_point_symbolizer(symbolizer)
-        cases.color.append((value, props["fill_color"]))
-        cases.size.append((value, props["size"]))
-        if props.get("warning"):
-            warnings.append(props["warning"])
-    elif geom_type == "line":
-        props = parse_line_symbolizer(symbolizer)
-        cases.color.append((value, props["line_color"]))
-        cases.opacity.append((value, props["line_opacity"]))
-        cases.line_width.append((value, props["line_width"]))
-
-
-def _build_categorical_geom_layers(
-    cases: _CategoricalCases,
-    field_name: str,
-    geom_type: str,
-    source_layer: str,
-    warnings: list[str],
-) -> tuple[list[dict[str, Any]], str]:
-    """Build the geometry layers for one geometry type."""
-    if geom_type == "polygon":
-        return (
-            _build_categorical_fill(
-                field_name,
-                cases.color,
-                cases.opacity,
-                cases.stroke_color,
-                cases.stroke_width,
-                source_layer,
-                warnings,
-            ),
-            "categorical-fill",
-        )
-    if geom_type == "point":
-        return (
-            _build_categorical_circle(field_name, cases.color, cases.size, source_layer),
-            "categorical-circle",
-        )
-    if geom_type == "line":
-        return (
-            _build_categorical_line(
-                field_name, cases.color, cases.opacity, cases.line_width, source_layer
-            ),
-            "categorical-line",
-        )
-    return ([], "")
-
-
-def _build_categorical_layers(
-    rules: list[Element],
-    geom_type: str,
-    source_layer: str,
-    warnings: list[str],
-) -> list[dict[str, Any]]:
-    """Build layers for categorical (filtered) SLD rules."""
-    cases = _CategoricalCases()
-    for rule in rules:
-        _collect_rule_cases(rule, geom_type, cases, warnings)
-
-    if not cases.field or not cases.color:
+        pieces = _label_pieces(label) if label is not None else []
+    except UnsupportedError as error:
+        warn(f"the label is not drawn, because it uses {error}")
+        return []
+    if not pieces:
+        warn("the label is not drawn, because it has no text")
         return []
 
-    layers, geom_layer_id = _build_categorical_geom_layers(
-        cases, cases.field, geom_type, source_layer, warnings
+    font = symbolizer.find("Font")
+    size = _css_number(font, "font-size", _DEFAULT_FONT_SIZE, warn) or _DEFAULT_FONT_SIZE
+    names = (
+        _read(_css(font, name), name, warn) for name in ("font-family", "font-weight", "font-style")
     )
-    text_symbolizer = cases.text_symbolizer
+    source_font = " ".join(name for name in names if name and name != "normal")
+    if source_font and source_font != "Noto Sans":
+        warn(f"font '{source_font}' is drawn as {LABEL_FONT}")
 
-    # Add label layer if TextSymbolizer was found
-    if text_symbolizer is not None and layers:
-        text_props = parse_text_symbolizer(text_symbolizer)
-        label_layer_id = f"{geom_layer_id}-labels"
-        layers.append(
-            make_symbol_layer(
-                label_layer_id,
-                source_layer,
-                text_field=text_props["text_field"],
-                text_color=text_props["text_color"],
-                text_size=text_props["text_size"],
-                text_font=text_props["text_font"],
-                text_halo_color=text_props.get("text_halo_color"),
-                text_halo_width=text_props.get("text_halo_width") or 1.0,
-                text_anchor=text_props["text_anchor"],
-            )
-        )
+    fixed: dict[str, Any] = {
+        "text-field": pieces[0] if len(pieces) == 1 else ["concat", *pieces],
+        "text-font": [LABEL_FONT],
+    }
+    placement = symbolizer.find("LabelPlacement/PointPlacement")
+    if symbolizer.find("LabelPlacement/LinePlacement") is not None:
+        fixed |= {"symbol-placement": "line", "text-anchor": "center"}
+    else:
+        fixed["text-anchor"] = _anchor(_find(placement, "AnchorPoint"), warn)
+    # MapLibre offsets a label in ems with y down, SLD in pixels with y up.
+    right, up = (
+        _number(_find(placement, f"Displacement/{name}"), name, 0.0, warn)
+        for name in ("DisplacementX", "DisplacementY")
+    )
+    if right or up:
+        fixed["text-offset"] = [
+            json_number(round(right / size, 4)),
+            json_number(round(-up / size, 4)),
+        ]
+    rotation = _number(_find(placement, "Rotation"), "Rotation", 0.0, warn)
+    if rotation:
+        fixed["text-rotate"] = json_number(rotation)
 
-    return layers
+    fill = symbolizer.find("Fill")
+    paint: dict[str, Any] = {
+        "text-size": json_number(size),
+        "text-color": _color(fill, "fill", "#000000", warn),
+    }
+    paint = _with_opacity(paint, "text-opacity", _opacity(fill, "fill-opacity", warn))
+    halo = symbolizer.find("Halo")
+    if halo is not None:
+        halo_fill = halo.find("Fill")
+        halo_color = _color(halo_fill, "fill", "#ffffff", warn)
+        opacity = _opacity(halo_fill, "fill-opacity", warn)
+        paint["text-halo-color"] = halo_color if opacity == 1 else hex_to_rgba(halo_color, opacity)
+        radius = max(0.0, _number(halo.find("Radius"), "Radius", 1.0, warn))
+        paint["text-halo-width"] = json_number(radius)
+    return [_Part("symbol", paint, fixed)]
 
 
-def _build_simple_layers(
-    rules: list[Element],
-    geom_type: str,
-    source_layer: str,
-    warnings: list[str],
-) -> list[dict[str, Any]]:
-    """Build layers for simple (non-filtered) SLD rules."""
-    layers: list[dict[str, Any]] = []
+_SYMBOLIZERS: dict[str, Callable[[Element, Warn], list[_Part]]] = {
+    "PolygonSymbolizer": _polygon_parts,
+    "LineSymbolizer": _line_parts,
+    "PointSymbolizer": _point_parts,
+    "TextSymbolizer": _text_parts,
+}
 
+
+def _rule_parts(rule: Element, warn: Warn) -> list[_Part]:
+    """Read every symbolizer of a rule, in drawing order."""
+    parts: list[_Part] = []
+    for symbolizer in rule:
+        if symbolizer.tag == "VendorOption":
+            warn(_unsupported(symbolizer))
+        if not symbolizer.tag.endswith("Symbolizer"):
+            continue
+        read = _SYMBOLIZERS.get(symbolizer.tag)
+        if read is None:
+            warn(_unsupported(symbolizer))
+            continue
+
+        def report(message: str, tag: str = symbolizer.tag) -> None:
+            warn(f"{tag}: {message}")
+
+        _report_unsupported(symbolizer, _SUPPORTED[symbolizer.tag], report)
+        if not (symbolizer.get("uom") or "pixel").endswith("pixel"):
+            report(f"sizes in {symbolizer.get('uom')} are read as pixels")
+        parts += read(symbolizer, report)
+    return parts
+
+
+# Reading rules
+
+
+def _zoom_range(rule: Element, warn: Warn) -> tuple[float, float] | None:
+    """Return the zooms of a rule's scale range, or None when no zoom shows it."""
+
+    def zoom(tag: str, open_end: float) -> float:
+        scale = _number(rule.find(tag), tag, 0.0, warn)
+        if scale <= 0:
+            return open_end
+        return min(_MAX_ZOOM, max(0.0, round(math.log2(_ZOOM_0_SCALE / scale), 2)))
+
+    # The largest denominator is the smallest zoom.
+    lowest, highest = zoom("MaxScaleDenominator", 0.0), zoom("MinScaleDenominator", _MAX_ZOOM)
+    if lowest >= highest:
+        warn("not drawn, because its scale range is outside zoom 0 to 24")
+        return None
+    return lowest, highest
+
+
+def _read_rules(
+    style: Element, columns: Mapping[str, type], warn: Warn
+) -> tuple[list[_Rule], list[_Rule]]:
+    """Read the rules and the else rules of a FeatureTypeStyle."""
+    rules: list[_Rule] = []
+    fallbacks: list[_Rule] = []
+    lost: list[tuple[float, float]] = []
+    for number, element in enumerate(style.findall("Rule"), start=1):
+        name = element.findtext("Title") or element.findtext("Name") or str(number)
+
+        def report(message: str, name: str = name) -> None:
+            warn(f"rule '{name}': {message}")
+
+        zoom = _zoom_range(element, report)
+        if zoom is None:
+            continue
+        rule = _Rule(_rule_parts(element, report), None, None, zoom)
+        if element.find("ElseFilter") is not None:
+            fallbacks.append(rule)
+            continue
+        tests = element.find("Filter")
+        if tests is not None:
+            reader = FilterReader(columns, report)
+            try:
+                if len(tests) != 1:
+                    raise UnsupportedError("a filter without exactly one test")
+                when, selects = reader.expression(tests[0]), reader.selects(tests[0])
+            except UnsupportedError as error:
+                report(f"not drawn, because MapLibre has no expression for {error}")
+                lost.append(zoom)
+                continue
+            rule = replace(rule, when=when, selects=selects)
+        rules.append(rule)
+    return rules, [part for rule in fallbacks for part in _split_else(rule, rules, lost, warn)]
+
+
+def _split_else(
+    fallback: _Rule, rules: list[_Rule], lost: list[tuple[float, float]], warn: Warn
+) -> list[_Rule]:
+    """Limit an else rule to the features that no other rule draws, zoom range by zoom range.
+
+    ``lost`` holds the zooms of the rules whose filter has no expression.
+    """
+    low, high = fallback.zoom
+    ends = [end for zoom in [*(rule.zoom for rule in rules), *lost] for end in zoom]
+    split: list[_Rule] = []
+    for zoom in pairwise(sorted({low, high, *(end for end in ends if low < end < high)})):
+        if any(start <= zoom[0] and zoom[1] <= end for start, end in lost):
+            warn("the else rule is not drawn where the filter of another rule is lost")
+            continue
+        tests = [rule.when for rule in _active(rules, zoom)]
+        if None not in tests:
+            when = ["!", ["any", *tests]] if tests else None
+            split.append(replace(fallback, when=when, zoom=zoom))
+    return split
+
+
+def _active(rules: list[_Rule], zoom: tuple[float, float]) -> list[_Rule]:
+    return [rule for rule in rules if rule.zoom[0] <= zoom[0] and zoom[1] <= rule.zoom[1]]
+
+
+# Grouping rules into data-driven layers
+
+
+def _hides(top: _Part, under: _Part) -> bool:
+    """Say whether nothing of ``under`` shows below ``top``."""
+    name = "line" if top.type == "outline" else top.type
+    if name != ("line" if under.type == "outline" else under.type):
+        return False
+    if name == "symbol":
+        # MapLibre and a WMS both drop a label that another label covers.
+        return True
+    if top.value(f"{name}-opacity") != 1 or "line-dasharray" in top.fixed:
+        return False
+    if name == "line":
+        return bool(top.paint["line-width"] >= under.paint["line-width"])
+    # A stroke that lets the colour below through hides nothing, and still shows itself.
+    stroke = top.value("circle-stroke-width") if top.value("circle-stroke-opacity") == 1 else 0
+    drawn = under.value("circle-stroke-width")
+    return name == "fill" or bool(
+        top.paint["circle-radius"] + stroke >= under.paint["circle-radius"] + drawn
+    )
+
+
+def _covers(later: _Rule, earlier: _Rule) -> bool:
+    """Say whether a feature of both rules looks as if only the later rule drew it."""
+    return _align(earlier.parts, later.parts) is not None and all(
+        any(_hides(top, part) for top in later.parts) for part in earlier.parts
+    )
+
+
+def _exclusive(first: _Rule, second: _Rule) -> bool:
+    """Say whether two rules classify one column, and one of them alone draws each feature."""
+    one, two = first.selects, second.selects
+    if isinstance(one, ValueTest) and isinstance(two, ValueTest):
+        return one.input == two.input and not set(one.labels) & set(two.labels)
+    if isinstance(one, RangeTest) and isinstance(two, RangeTest):
+        low, high = sorted((one, two), key=lambda interval: interval.lower)
+        apart = low.lower[0] < low.upper[0] <= high.lower[0] < high.upper[0]
+        # Two classes can hold one shared bound. The rule that draws last wins it.
+        shared = low.upper > high.lower
+        return one.input == two.input and apart and (not shared or _covers(second, first))
+    return False
+
+
+def _align(parts: list[_Part], layers: list[_Part]) -> dict[int, _Part] | None:
+    """Give each part a layer of its kind in drawing order, or return None when one has none."""
+    slots: dict[int, _Part] = {}
+    position = 0
+    for part in parts:
+        while position < len(layers) and layers[position].kind != part.kind:
+            position += 1
+        if position == len(layers):
+            return None
+        slots[position] = part
+        position += 1
+    return slots
+
+
+def _fits(group: _Group, rule: _Rule) -> bool:
+    """Say whether the rule draws at the zooms of the group, with layers that line up."""
+    return group.zoom == rule.zoom and (
+        _align(rule.parts, group.longest) is not None
+        or _align(group.longest, rule.parts) is not None
+    )
+
+
+def _overlap(group: _Group, rule: _Rule) -> bool:
+    return group.zoom[0] < rule.zoom[1] and rule.zoom[0] < group.zoom[1]
+
+
+def _group_rules(rules: list[_Rule], fallbacks: list[_Rule]) -> list[_Group]:
+    """Collect the rules that can share layers, and keep the drawing order of the rest."""
+    groups: list[_Group] = []
     for rule in rules:
-        geom_layer_id: str | None = None
+        if not rule.parts:
+            continue
+        for group in reversed(groups):
+            if _fits(group, rule) and all(_exclusive(member, rule) for member in group.rules):
+                group.rules.append(rule)
+                break
+            if _overlap(group, rule):
+                groups.append(_Group([rule]))
+                break
+        else:
+            groups.append(_Group([rule]))
+    count = len(groups)
+    for fallback in fallbacks:
+        if not fallback.parts:
+            continue
+        # A second else rule draws over the first one.
+        covers = any(_overlap(group, fallback) for group in groups[count:])
+        for group in [] if covers else groups[:count]:
+            # The default of a ``match`` draws every feature that no rule of the group selects.
+            if (
+                isinstance(group.rules[0].selects, ValueTest)
+                and group.otherwise is None
+                and group.rules == _active(rules, fallback.zoom)
+                and _fits(group, fallback)
+            ):
+                group.otherwise = fallback
+                break
+        else:
+            groups.append(_Group([fallback]))
+    return groups
 
-        if geom_type == "polygon":
-            symbolizer = _find_symbolizer(rule, "Polygon")
-            if symbolizer is not None:
-                props = parse_polygon_symbolizer(symbolizer)
-                geom_layer_id = f"fill-{len(layers)}"
-                layers.append(
-                    make_fill_layer(
-                        geom_layer_id,
-                        source_layer,
-                        props["fill_color"],
-                        props["fill_opacity"],
-                        props.get("stroke_color"),
-                    )
-                )
-        elif geom_type == "point":
-            for symbolizer in _findall_symbolizers(rule, "Point"):
-                props = parse_point_symbolizer(symbolizer)
-                geom_layer_id = f"circle-{len(layers)}"
-                layers.append(
-                    make_circle_layer(
-                        geom_layer_id,
-                        source_layer,
-                        props["fill_color"],
-                        props["size"] / 2,
-                    )
-                )
-                if props.get("warning"):
-                    warnings.append(props["warning"])
-        elif geom_type == "line":
-            symbolizer = _find_symbolizer(rule, "Line")
-            if symbolizer is not None:
-                props = parse_line_symbolizer(symbolizer)
-                geom_layer_id = f"line-{len(layers)}"
-                layers.append(
-                    make_line_layer(
-                        geom_layer_id,
-                        source_layer,
-                        props["line_color"],
-                        props["line_width"],
-                    )
-                )
 
-        # Check for TextSymbolizer and add label layer
-        text_symbolizer = _find_symbolizer(rule, "Text")
-        if text_symbolizer is not None and geom_layer_id is not None:
-            text_props = parse_text_symbolizer(text_symbolizer)
-            label_layer_id = f"{geom_layer_id}-labels"
-            layers.append(
-                make_symbol_layer(
-                    label_layer_id,
-                    source_layer,
-                    text_field=text_props["text_field"],
-                    text_color=text_props["text_color"],
-                    text_size=text_props["text_size"],
-                    text_font=text_props["text_font"],
-                    text_halo_color=text_props.get("text_halo_color"),
-                    text_halo_width=text_props.get("text_halo_width") or 1.0,
-                    text_anchor=text_props["text_anchor"],
-                )
+# Writing layers
+
+
+def _write_values(
+    rules: list[_Rule], members: list[tuple[ValueTest, _Part]], other: _Part | None
+) -> tuple[Expression | None, Callable[[str], Any]]:
+    """Return the filter and the ``match`` writer of a categorical layer."""
+    every = [rule.selects for rule in rules if isinstance(rule.selects, ValueTest)]
+    source = every[0].input
+    drawn = [label for values, _ in members for label in values.labels]
+    missing = [label for values in every for label in values.labels if label not in drawn]
+
+    def listed(labels: list[Any]) -> Expression:
+        return ["in", source, ["literal", labels]]
+
+    def write(name: str) -> Expression:
+        cases = [(label, part.value(name)) for values, part in members for label in values.labels]
+        # Without an else rule the layer filter drops every other value, so any default is right.
+        return make_match_expression(source, cases, (other or members[-1][1]).value(name))
+
+    if other is None:
+        return listed(drawn), write
+    return ["!", listed(missing)] if missing else None, write
+
+
+def _range_test(interval: RangeTest) -> Expression:
+    """Return the filter of one range, with the operators of the SLD."""
+    source = interval.input
+    tests = is_number(source)
+    (low, above), (high, through) = interval.lower, interval.upper
+    if math.isfinite(low):
+        tests.append([">" if above else ">=", source, json_number(low)])
+    if math.isfinite(high):
+        tests.append(["<=" if through else "<", source, json_number(high)])
+    return ["all", *tests]
+
+
+def _write_ranges(
+    members: list[tuple[RangeTest, _Part]],
+) -> tuple[Expression, Callable[[str], Any]]:
+    """Return the filter and the ``step`` writer of a graduated layer."""
+    classes: dict[float, _Part] = {}
+    segments: list[RangeTest] = []
+    last_order = -1
+    for order, (interval, part) in sorted(enumerate(members), key=lambda item: item[1][0].lower):
+        start = interval.first_after(interval.lower)
+        if segments and segments[-1].upper > interval.lower and order < last_order:
+            # Both classes hold the shared bound, and the later rule covers the earlier one.
+            start = interval.first_after(segments[-1].upper)
+        # A class with no value of its own shares its start with the next one, which replaces it.
+        classes[start] = part
+        last_order = order
+        if segments and start <= interval.first_after(segments[-1].upper):
+            segments[-1] = replace(segments[-1], upper=interval.upper)
+        else:
+            segments.append(interval)
+
+    def write(name: str) -> Any:
+        breaks = [(json_number(start), part.value(name)) for start, part in classes.items()]
+        return make_step_expression(members[0][0].input, breaks)
+
+    tests = [_range_test(segment) for segment in segments]
+    return tests[0] if len(tests) == 1 else ["any", *tests], write
+
+
+def _group_layers(group: _Group, source_layer: str) -> list[dict[str, Any]]:
+    """Write one layer for each symbolizer position of a group."""
+    template = group.longest
+    slots = [(rule, _align(rule.parts, template) or {}) for rule in group.rules]
+    fallback = (_align(group.otherwise.parts, template) or {}) if group.otherwise else {}
+    layers: list[dict[str, Any]] = []
+    for position, shape in enumerate(template):
+        members = [(rule.selects, parts[position]) for rule, parts in slots if position in parts]
+        other = fallback.get(position)
+        parts = [part for _, part in members] + ([other] if other else [])
+        when = group.rules[0].when
+        write: Callable[[str], Any] | None = None
+        if len(group.rules) > 1 or group.otherwise:
+            values = [(test, part) for test, part in members if isinstance(test, ValueTest)]
+            ranges = [(test, part) for test, part in members if isinstance(test, RangeTest)]
+            when, write = (
+                _write_ranges(ranges) if ranges else _write_values(group.rules, values, other)
             )
 
+        layer: dict[str, Any] = {
+            "id": "",
+            "type": "line" if shape.type == "outline" else shape.type,
+            "source": "data",
+            "source-layer": source_layer,
+        }
+        if group.zoom[0] > 0:
+            layer["minzoom"] = json_number(group.zoom[0])
+        if group.zoom[1] < _MAX_ZOOM:
+            layer["maxzoom"] = json_number(group.zoom[1])
+        if when is not None:
+            layer["filter"] = when
+        properties = dict(shape.fixed)
+        for name in dict.fromkeys(name for part in parts for name in part.paint):
+            outputs = [part.value(name) for part in parts]
+            varies = any(output != outputs[0] for output in outputs)
+            properties[name] = write(name) if write and varies else outputs[0]
+        for section, is_layout in (("layout", True), ("paint", False)):
+            chosen = {
+                name: value
+                for name, value in properties.items()
+                if (name in _LAYOUT_PROPERTIES) is is_layout
+            }
+            if chosen:
+                layer[section] = chosen
+        layers.append(layer)
     return layers
+
+
+def _fit_geometry(
+    layers: list[dict[str, Any]], geometries: AbstractSet[str], warn: Warn
+) -> list[dict[str, Any]]:
+    """Keep each layer to the features that it draws as the SLD does, and report the others.
+
+    MapLibre draws a circle on each vertex of a line or polygon. An SLD draws one mark.
+    """
+    # The parts of a collection can be of any kind, so no layer is left out for one.
+    mixed, geometries = "GeometryCollection" in geometries, geometries - {"GeometryCollection"}
+    types = {layer["type"] for layer in layers}
+    others = geometries - {"Point"} if geometries else types & {"line", "fill"}
+    if "circle" in types and others:
+        warn("PointSymbolizer draws on point features only, and not on lines or polygons")
+        for layer in layers:
+            if layer["type"] == "circle":
+                test = ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]]
+                layer["filter"] = ["all", test, layer["filter"]] if "filter" in layer else test
+    if not geometries:
+        return layers
+    if "fill" in types and geometries != {"Polygon"}:
+        warn("PolygonSymbolizer fills polygon features only, and not lines or points")
+    if "LineString" in geometries and any("fill-outline-color" in la["paint"] for la in layers):
+        warn("a thin polygon outline is not drawn on lines")
+    along = any(layer.get("layout", {}).get("symbol-placement") == "line" for layer in layers)
+    if along and "Point" in geometries:
+        warn("a label along a line is not drawn on point features")
+    if "line" in types and geometries == {"Point"}:
+        warn("lines and outlines do not draw on point features")
+    needs = {"circle": {"Point"}, "fill": {"Polygon"}, "line": {"LineString", "Polygon"}}
+
+    def draws(layer: dict[str, Any]) -> bool:
+        placement = layer.get("layout", {}).get("symbol-placement")
+        return bool(needs.get(placement or layer["type"], geometries) & geometries)
+
+    return [layer for layer in layers if mixed or draws(layer)]
+
+
+def _pick_user_style(root: Element, warn: Warn) -> Element | None:
+    """Return the default UserStyle, or the first. A layer can offer several to choose from."""
+    styles = list(root.iter("UserStyle"))
+    default = [s for s in styles if (s.findtext("IsDefault") or "").strip() in ("1", "true")]
+    chosen = next(iter(default or styles), None)
+    others = [style.findtext("Name") or "unnamed" for style in styles if style is not chosen]
+    if others:
+        warn(f"the SLD has other styles that are not converted: {', '.join(others)}")
+    return chosen
+
+
+def _style_name(root: Element, user_style: Element) -> str:
+    layer_name = (root.findtext("NamedLayer/Name") or "").rsplit(":", maxsplit=1)[-1]
+    return user_style.findtext("Name") or layer_name or "Converted Style"
 
 
 @overload
 def convert_sld(
-    sld_xml: str,
+    sld_xml: str | bytes,
     source_layer: str,
     *,
+    columns: Mapping[str, type] | None = None,
+    geometries: AbstractSet[str] = ...,
     return_warnings: Literal[False] = False,
 ) -> dict[str, Any]: ...
 
 
 @overload
 def convert_sld(
-    sld_xml: str,
+    sld_xml: str | bytes,
     source_layer: str,
     *,
+    columns: Mapping[str, type] | None = None,
+    geometries: AbstractSet[str] = ...,
     return_warnings: Literal[True],
 ) -> tuple[dict[str, Any], list[str]]: ...
 
 
 def convert_sld(
-    sld_xml: str,
+    sld_xml: str | bytes,
     source_layer: str,
     *,
+    columns: Mapping[str, type] | None = None,
+    geometries: AbstractSet[str] = frozenset(),
     return_warnings: bool = False,
 ) -> dict[str, Any] | tuple[dict[str, Any], list[str]]:
-    """Convert SLD XML to Mapbox GL style."""
-    warnings: list[str] = []
+    """Convert SLD XML to a MapLibre GL style, with one warning for each lost construct.
 
+    ``columns`` types the data columns. ``geometries`` holds its kinds, such as ``Polygon``.
+    """
     try:
         root = ET.fromstring(sld_xml)
-    except ET.ParseError as e:
+    except (ET.ParseError, ValueError) as e:
         raise SLDConverterError(f"Invalid SLD XML: {e}") from e
+    # SLD 1.0 and 1.1 use the same element names in different namespaces.
+    for element in root.iter():
+        element.tag = element.tag.rsplit("}", maxsplit=1)[-1]
 
-    rules = _extract_rules(root)
-    if not rules:
+    warnings: list[str] = []
+    user_style = _pick_user_style(root, warnings.append)
+    if user_style is None or user_style.find("FeatureTypeStyle/Rule") is None:
         raise SLDConverterError("No rules found in SLD document")
 
-    style_type = _determine_style_type(rules)
-    geom_type = _determine_geometry_type(rules)
-    style_name = _extract_style_name(root)
-
-    if style_type == "categorical":
-        layers = _build_categorical_layers(rules, geom_type, source_layer, warnings)
-    else:
-        layers = _build_simple_layers(rules, geom_type, source_layer, warnings)
-
+    layers: list[dict[str, Any]] = []
+    for style in user_style.findall("FeatureTypeStyle"):
+        options = [*style.findall("Transformation"), *style.findall("VendorOption")]
+        warnings += [_unsupported(option) for option in options]
+        rules, fallbacks = _read_rules(style, columns or {}, warnings.append)
+        for group in _group_rules(rules, fallbacks):
+            layers += _group_layers(group, source_layer)
+    if root.find(".//LayerFeatureConstraints//Filter") is not None:
+        warnings.append("the filter in LayerFeatureConstraints is not supported")
+    layers = _fit_geometry(layers, geometries, warnings.append)
+    warnings = list(dict.fromkeys(warnings))
     if not layers:
-        raise SLDConverterError("No valid symbolizers found in SLD rules")
+        raise SLDConverterError("; ".join(["No valid symbolizers found in SLD rules", *warnings]))
 
-    style = make_mapbox_style(style_name, layers)
+    # A WMS draws every label over every shape.
+    layers.sort(key=lambda layer: layer["type"] == "symbol")
+    for index, layer in enumerate(layers):
+        layer["id"] = f"{layer['type']}-{index}"
 
-    if return_warnings:
-        return style, warnings
-    return style
+    result = make_mapbox_style(_style_name(root, user_style), layers)
+    return (result, warnings) if return_warnings else result

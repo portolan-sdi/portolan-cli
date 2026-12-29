@@ -6,23 +6,37 @@ Tests the high-level API for extracting styles from WMS and ESRI endpoints.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import httpx
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from portolan_cli.extract.common.styles import (
+    ExtractedStyle,
     StyleExtractionError,
     _build_wms_getstyles_url,
+    _write_source_sld,
     extract_esri_style,
     extract_wms_style,
 )
 
+from .converters.sld_builders import both, document, equal, line, rule
+
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.unit
+
+
+def _as_references(text: str) -> str:
+    return "".join(f"&#{ord(character)};" for character in text)
 
 
 class TestWMSErrorsKeepNoKey:
@@ -224,7 +238,7 @@ class TestExtractWMSStyle:
         collection_path.mkdir()
 
         with patch("portolan_cli.extract.common.styles._fetch_wms_style") as mock_fetch:
-            mock_fetch.return_value = sample_sld
+            mock_fetch.return_value = sample_sld.encode()
 
             result = extract_wms_style(
                 wfs_url="https://example.com/geoserver/wfs",
@@ -233,6 +247,7 @@ class TestExtractWMSStyle:
             )
 
         assert result is not None
+        assert result.path is not None
         assert result.path.exists()
         assert result.source_format == "sld"
 
@@ -252,7 +267,7 @@ class TestExtractWMSStyle:
             caplog.at_level("DEBUG", logger="portolan_cli.extract.common.styles"),
             patch("portolan_cli.extract.common.styles._fetch_wms_style") as mock_fetch,
         ):
-            mock_fetch.return_value = sample_sld
+            mock_fetch.return_value = sample_sld.encode()
 
             extract_wms_style(
                 wfs_url="https://example.com/geoserver/wfs?apikey=SECRET123",
@@ -284,7 +299,7 @@ class TestExtractWMSStyle:
         collection_path.mkdir()
 
         with patch("portolan_cli.extract.common.styles._fetch_wms_style") as mock_fetch:
-            mock_fetch.return_value = sample_sld
+            mock_fetch.return_value = sample_sld.encode()
 
             result = extract_wms_style(
                 wfs_url="https://example.com/geoserver/wfs",
@@ -293,9 +308,274 @@ class TestExtractWMSStyle:
             )
 
         assert result is not None
+        assert result.path is not None
         style = json.loads(result.path.read_text())
         # source-layer should be "mylayer" (stripped prefix), not "geonode:mylayer"
         assert style["layers"][0]["source-layer"] == "mylayer"
+
+
+class TestSourceSLD:
+    """The publisher's SLD stays beside the converted style, and each loss is listed."""
+
+    URL = "https://example.com/geoserver/wfs"
+
+    @staticmethod
+    def _extract(collection: Path, sld: bytes, monkeypatch: pytest.MonkeyPatch) -> ExtractedStyle:
+        monkeypatch.setattr(
+            "portolan_cli.extract.common.styles._guarded_get",
+            lambda url, timeout: httpx.Response(
+                200, content=sld, headers={"content-type": "application/vnd.ogc.sld+xml"}
+            ),
+        )
+        result = extract_wms_style(TestSourceSLD.URL, "ws:roads", collection)
+        assert result is not None
+        return result
+
+    def test_keeps_the_bytes_of_the_sld(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = '<?xml version="1.0" encoding="ISO-8859-1"?>' + document(
+            rule(line("#ff0000"), equal("uso", "año"))
+        )
+
+        result = self._extract(tmp_path, sld.encode("latin-1"), monkeypatch)
+
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld.encode("latin-1")
+        assert result.path is not None
+        style = json.loads(result.path.read_text(encoding="utf-8"))
+        assert style["layers"][0]["filter"] == ["==", ["to-string", ["get", "uso"]], "año"]
+        assert "metadata" not in style
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+    @pytest.mark.parametrize(
+        ("query", "kept"),
+        [
+            ("?apikey=SECRET", "?apikey=***"),
+            ("?size=2&amp;apikey=SECRET", "?size=2&amp;apikey=***"),
+            ("?apikey=SECRET&amp;size=2&#38;Token=SECRET", "?apikey=***&amp;size=2&#38;Token=***"),
+            ("?size=2&#x26;a=b", "?size=2&#x26;a=b"),
+            ("?apikey=SEC]RET&amp;size=2", "?apikey=***&amp;size=2"),
+            ("?apikey=SECRET&lt;/a&gt;", "?apikey=***&lt;/a&gt;"),
+            ("?apikey=&#83;EC&#82;ET&amp;size=2", "?apikey=***&amp;size=2"),
+            ("?apikey=SEC&#x52;ET&#38;size=2", "?apikey=***&#38;size=2"),
+            ("?apikey=SECRET&#224;&#xE0;&#x3C;b", "?apikey=***&#x3C;b"),
+            ("?api&#107;ey&#61;SECRET", "?api&#107;ey&#61;***"),
+            ("?apikey=SECRET&#93;&#93;>", "?apikey=***&#93;&#93;>"),
+            ("?apikey=SEC&#160;RET&#32;b", "?apikey=***&#32;b"),
+            ("?size=&#50;&amp;a=b", "?size=&#50;&amp;a=b"),
+        ],
+    )
+    def test_drops_a_credential_from_a_url_in_the_sld(
+        self, query: str, kept: str, encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def sld(query: str) -> bytes:
+            icon = f'<ExternalGraphic><OnlineResource href="https://h.example/i.png{query}"/>'
+            body = f"<PointSymbolizer><Graphic>{icon}</ExternalGraphic></Graphic></PointSymbolizer>"
+            return document(rule(body)).encode(encoding)
+
+        self._extract(tmp_path, sld(query), monkeypatch)
+
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
+
+    @pytest.mark.parametrize(
+        "login",
+        [
+            "u:SEC&#82;ET@",
+            "u:SECR&#224;ET@",
+            "u:SEC&#39;RE&#x26;T@",
+            "u:SEC&#160;R&#60;ET@",
+            "u&#58;SECRET&#64;",
+        ],
+    )
+    def test_drops_a_login_with_a_character_reference(self, login: str, tmp_path: Path) -> None:
+        kept = _write_source_sld(f"<a>https://{login}h.example/x</a>".encode(), tmp_path, "default")
+
+        assert kept == b"<a>https://h.example/x</a>"
+
+    @pytest.mark.parametrize(
+        ("encoding", "mark"),
+        [
+            ("utf-8", ""),
+            ("latin-1", ""),
+            ("utf-16", ""),
+            ("UTF-16BE", "\N{BOM}"),
+            ("UTF-16LE", "\N{BOM}"),
+            ("UTF-16BE", ""),
+            ("UTF-16LE", ""),
+        ],
+    )
+    def test_a_mask_does_not_cut_a_character(
+        self, encoding: str, mark: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The UTF-8 of a no-break space and of an accent can hold a byte that reads as a space."""
+
+        def sld(login: str, value: str) -> bytes:
+            title = f"<Title>https://{login}h.example/x?key={value} \N{NO-BREAK SPACE}año</Title>"
+            head = f'<?xml version="1.0" encoding="{encoding}"?>'
+            return (mark + head + document(rule(title + line("#ff0000")))).encode(encoding)
+
+        result = self._extract(tmp_path, sld("u:p\u00e0ss@", "SEC\u00e0RET"), monkeypatch)
+
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld("", "***")
+        assert result.path is not None
+
+    @given(
+        before=st.dictionaries(st.sampled_from("abc"), st.text("xyz019", min_size=1)),
+        private=st.text("SECRT]._-:@\u00e0\u00c5", min_size=1).map(lambda text: f"SECRET{text}"),
+        after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
+        ampersand=st.sampled_from(["&", "&amp;", "&#38;", "&amp;amp;"]),
+        spell=st.sampled_from([str, _as_references]),
+        wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!--{}-->", '<a href="{}"/>']),
+    )
+    def test_only_the_credential_changes_in_the_kept_sld(
+        self,
+        before: dict[str, str],
+        private: str,
+        after: dict[str, str],
+        ampersand: str,
+        spell: Callable[[str], str],
+        wrap: str,
+    ) -> None:
+        """This holds for text, CDATA, comments, and attributes, however the ampersand is written."""
+
+        def sld(login: str, value: str) -> bytes:
+            parameters = {**before, "token": value, **after}
+            query = ampersand.join(f"{name}={text}" for name, text in parameters.items())
+            return wrap.format(f"https://{login}h.example/i.png?{query}").encode()
+
+        with TemporaryDirectory() as folder:
+            _write_source_sld(
+                sld(f"{spell(f'me:{private}')}@", spell(private)), Path(folder), "default"
+            )
+            kept = (Path(folder) / "styles" / "default.sld").read_bytes()
+
+        assert kept == sld("", "***")
+
+    def test_the_style_and_its_warnings_hold_no_credential(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A warning quotes the title of a rule, and the style file lists the warning."""
+        title = "<Title>https://u:SECRET@h.example/x?a=1&amp;token=SECRET</Title>"
+        sld = document(rule(title + "<RasterSymbolizer/>" + line("#ff0000")))
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        assert result.path is not None
+        assert len(result.warnings) == 1
+        assert "https://h.example/x" in result.warnings[0]
+        assert "SECRET" not in result.path.read_text() + str(result.warnings) + caplog.text
+
+    @pytest.mark.parametrize(
+        ("kinds", "lossy"),
+        [
+            (["Point"], False),
+            (["Point Z", "MultiPolygon"], True),
+            (["Point", "MultiPolygon", "GeometryCollection"], True),
+            (["GeometryCollection"], False),
+            ([], False),
+        ],
+    )
+    def test_a_mark_on_polygons_in_the_data_is_reported(
+        self, kinds: list[str], lossy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        geo = {"primary_column": "geometry", "columns": {"geometry": {"geometry_types": kinds}}}
+        table = pa.table({"geometry": pa.array([b""])})
+        table = table.replace_schema_metadata({"geo": json.dumps(geo)})
+        pq.write_table(table, tmp_path / "roads.parquet")
+        mark = "<Mark><WellKnownName>circle</WellKnownName></Mark>"
+        sld = document(rule(f"<PointSymbolizer><Graphic>{mark}</Graphic></PointSymbolizer>"))
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        loss = "PointSymbolizer draws on point features only, and not on lines or polygons"
+        assert result.warnings == [loss] * lossy
+
+    def test_a_filter_on_a_timestamp_in_the_data_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        table = pa.table({"t": pa.array([0], pa.timestamp("ms")), "d": pa.array([0], pa.date32())})
+        pq.write_table(table, tmp_path / "roads.parquet")
+        test = both(equal("t", "2020-01-01T00:00:00Z"), equal("d", "2020-01-01"))
+
+        result = self._extract(
+            tmp_path, document(rule(line("#ff0000"), test)).encode(), monkeypatch
+        )
+
+        loss = "rule '1': the filter compares the time in column 't' as text, and can miss"
+        assert result.warnings == [loss]
+
+    def test_labels_follow_the_types_of_the_extracted_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        table = pa.table({"code": pa.array(["227"]), "size": pa.array([1], pa.int64())})
+        pq.write_table(table, tmp_path / "roads.parquet")
+        sld = document(
+            rule(line("#ff0000"), equal("code", 227)), rule(line("#ff0000"), equal("size", 1))
+        )
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        assert result.path is not None
+        layers = json.loads(result.path.read_text())["layers"]
+        assert [layer["filter"] for layer in layers] == [
+            ["==", ["get", "code"], "227"],
+            ["==", ["get", "size"], 1],
+        ]
+
+    def test_the_style_lists_what_it_lost(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = document(rule(line("#ff0000") + "<RasterSymbolizer/>"))
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        assert result.path is not None
+        losses = ["rule '1': RasterSymbolizer is not supported"]
+        assert result.warnings == losses
+        metadata = json.loads(result.path.read_text())["metadata"]
+        assert metadata == {"portolan:conversion_warnings": losses}
+
+    def test_an_sld_that_nothing_converts_is_kept_and_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = document(rule("<RasterSymbolizer/>")).encode()
+
+        result = self._extract(tmp_path, sld, monkeypatch)
+
+        assert result.path is None
+        assert result.warnings == [
+            "The style is not converted: No valid symbolizers found in SLD rules; "
+            "rule '1': RasterSymbolizer is not supported"
+        ]
+        assert [path.name for path in (tmp_path / "styles").iterdir()] == ["default.sld"]
+
+    def test_an_sld_can_name_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = document(rule("<Title>ServiceException</Title>" + line("#ff0000")))
+
+        assert self._extract(tmp_path, sld.encode(), monkeypatch).path is not None
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            b"<ServiceExceptionReport><ServiceException/></ServiceExceptionReport>",
+            b"<ogc:ServiceExceptionReport/>",
+            b'<ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows"/>',
+        ],
+    )
+    def test_an_xml_error_page_is_not_a_style(
+        self, page: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "portolan_cli.extract.common.styles._guarded_get",
+            lambda url, timeout: httpx.Response(
+                200, content=page, headers={"content-type": "application/xml"}
+            ),
+        )
+
+        assert extract_wms_style(self.URL, "roads", tmp_path) is None
+        assert not (tmp_path / "styles").exists()
 
 
 class TestExtractESRIStyle:
@@ -328,6 +608,7 @@ class TestExtractESRIStyle:
         result = extract_esri_style(sample_layer_json, collection_path)
 
         assert result is not None
+        assert result.path is not None
         assert result.path.exists()
         assert result.source_format == "esri"
 
@@ -356,6 +637,7 @@ class TestExtractESRIStyle:
         result = extract_esri_style(sample_layer_json, collection_path)
 
         assert result is not None
+        assert result.path is not None
         style = json.loads(result.path.read_text())
         assert style["layers"][0]["source-layer"] == "TestLayer"
 
@@ -404,6 +686,7 @@ class TestStyleFileOutput:
         result = extract_esri_style(_BLUE_FILL_LAYER, collection_path, style_name="original")
 
         assert result is not None
+        assert result.path is not None
         assert result.path.name == "original.json"
 
 
@@ -555,6 +838,7 @@ class TestExtractWMSLegend:
             )
 
         assert result is not None
+        assert result.path is not None
         assert result.path.exists()
         assert result.path.suffix == ".png"
         assert result.media_type == "image/png"
@@ -603,6 +887,7 @@ class TestExtractWMSLegend:
             )
 
         assert result is not None
+        assert result.path is not None
         assert result.path.name == "original.png"
         assert result.name == "original"
 

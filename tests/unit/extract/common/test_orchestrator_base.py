@@ -424,6 +424,21 @@ class TestRegisterCollectionStyles:
         register_collection_styles(tmp_path, report, include_legends=True)
         assert legend_calls == [tmp_path / "a"]
 
+    def test_a_deleted_sld_loses_its_asset(self, tmp_path: Path) -> None:
+        report = _report([_layer(0, "a", output_path="a/a.parquet")])
+        sld = tmp_path / "a" / "styles" / "default.sld"
+        sld.parent.mkdir(parents=True)
+        sld.write_text("<StyledLayerDescriptor/>")
+        collection = tmp_path / "a" / "collection.json"
+        collection.write_text(json.dumps({"type": "Collection", "id": "a", "assets": {}}))
+
+        register_collection_styles(tmp_path, report)
+        assert list(json.loads(collection.read_text())["assets"]) == ["styles/default.sld"]
+
+        sld.unlink()
+        register_collection_styles(tmp_path, report)
+        assert json.loads(collection.read_text())["assets"] == {}
+
     def test_prints_the_default_style_notice(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

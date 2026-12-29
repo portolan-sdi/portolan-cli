@@ -19,3 +19,4 @@ PYSEC-2024-277  2026-12-31  joblib NumpyArrayWrapper.read_array — vendor-dispu
 PYSEC-2026-4403 2027-01-10  orjson: no fixed release (3.13.0 is latest); transitive via rashid-core; re-check when orjson ships a fix
 PYSEC-2026-4405 2027-01-10  orjson: no fixed release (3.13.0 is latest); transitive via rashid-core; re-check when orjson ships a fix
 PYSEC-2026-4406 2027-01-10  orjson: no fixed release (3.13.0 is latest); transitive via rashid-core; re-check when orjson ships a fix
+CVE-2026-137940 2027-01-22  pillow ImageMath crash on INT32_MIN / -1 (GHSA-rr9w-vmjp-9cg9, local, availability only); no fixed release (13.0.0 is latest); Portolan imports only PIL.Image for thumbnails and never ImageMath

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlparse, urlunparse
 
@@ -19,7 +23,7 @@ from portolan_cli.extract.common.urls import (
     merge_query,
     redact_credentials,
 )
-from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
+from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS, mask_credentials
 from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
@@ -27,6 +31,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# An element of a WMS or an OWS error, with or without a namespace prefix.
+_ERROR_PAGE = re.compile(r"<(?:[\w.-]+:)?(?:Service)?Exception(?:Report)?[\s/>]")
 
 
 class StyleExtractionError(Exception):
@@ -37,7 +44,7 @@ class StyleExtractionError(Exception):
 class ExtractedStyle:
     """Result of style extraction."""
 
-    path: Path
+    path: Path | None  # None when nothing in the source style can be drawn
     name: str
     source_format: str
     warnings: list[str]
@@ -154,7 +161,7 @@ def _build_wms_getlegendgraphic_url(wfs_url: str, layer_name: str) -> str:
     return merge_query(urlunparse(parsed._replace(path=path)), params, drop=WFS_REQUEST_PARAMS)
 
 
-def _fetch_wms_style(url: str, timeout: float = 30.0) -> str:
+def _fetch_wms_style(url: str, timeout: float = 30.0) -> bytes:
     """Fetch SLD XML from WMS GetStyles request."""
     _reject_credential_bearing_http_url(url)
 
@@ -162,16 +169,16 @@ def _fetch_wms_style(url: str, timeout: float = 30.0) -> str:
         response = _guarded_get(url, timeout)
         content_type = response.headers.get("content-type", "")
 
-        # Check for XML response (SLD)
-        if "xml" in content_type or response.text.strip().startswith("<?xml"):
-            return response.text
-
-        # Check for error response
-        if "ServiceException" in response.text:
+        # A server can send an error page as XML, so look for the error first.
+        if _ERROR_PAGE.search(response.text):
             # An error page can quote the request URL with its key.
             raise StyleExtractionError(
                 redact_credentials(f"WMS GetStyles returned error: {response.text[:200]}")
             )
+
+        # The bytes keep the encoding that the XML declares.
+        if "xml" in content_type or response.text.strip().startswith("<?xml"):
+            return response.content
 
         raise StyleExtractionError(f"Unexpected content type from WMS GetStyles: {content_type}")
 
@@ -187,8 +194,12 @@ def _write_style_file(
     style_dict: dict[str, Any],
     collection_path: Path,
     name: str,
+    warnings: list[str],
 ) -> Path:
-    """Write Mapbox GL style to collection's styles directory."""
+    """Write a style to the styles directory, with the list of what the conversion lost."""
+    if warnings:
+        # MapLibre ignores the root ``metadata`` of a style.
+        style_dict = {**style_dict, "metadata": {"portolan:conversion_warnings": warnings}}
     styles_dir = collection_path / "styles"
     styles_dir.mkdir(parents=True, exist_ok=True)
 
@@ -196,6 +207,56 @@ def _write_style_file(
     write_json_atomic(style_path, style_dict)
 
     return style_path
+
+
+def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> bytes:
+    """Keep the publisher's SLD beside the converted style, and return it without credentials."""
+    sld_path = collection_path / "styles" / f"{name}.sld"
+    sld_path.parent.mkdir(parents=True, exist_ok=True)
+    # These codecs keep a byte order mark as a character. Without one, the first character is "<".
+    marks = {BOM_UTF16_LE: "utf-16-le", BOM_UTF16_BE: "utf-16-be"}
+    marks |= {"<".encode(codec): codec for codec in marks.values()}
+    encoding = marks.get(sld_xml[:2], "utf-8")
+    # A byte that is not UTF-8 comes back as it was, in a file of any other encoding.
+    text = mask_credentials(sld_xml.decode(encoding, "surrogateescape"))
+    kept = text.encode(encoding, "surrogateescape")
+    sld_path.write_bytes(kept)
+    return kept
+
+
+def _read_schema(collection_path: Path) -> tuple[dict[str, type], set[str]]:
+    """Return the column types and the kinds of geometry of the extracted data, when known."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_core.trace import count
+
+    data_file = next(iter(sorted(collection_path.glob("*.parquet"))), None)
+    if data_file is None:
+        return {}, set()
+    count("parquet.opens")
+
+    def python_type(kind: pa.DataType) -> type:
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+            return str
+        if pa.types.is_integer(kind):
+            return int
+        if pa.types.is_floating(kind) or pa.types.is_decimal(kind):
+            return float
+        if pa.types.is_timestamp(kind):
+            return datetime
+        if pa.types.is_date(kind):
+            return date
+        return bool if pa.types.is_boolean(kind) else object
+
+    schema = pq.read_schema(data_file)
+    geo = json.loads((schema.metadata or {}).get(b"geo", b"{}"))
+    column = geo.get("columns", {}).get(geo.get("primary_column"), {})
+    # Such as ``MultiPolygon Z``.
+    kinds = {kind.split()[0].removeprefix("Multi") for kind in column.get("geometry_types", [])}
+    return {field.name: python_type(field.type) for field in schema}, kinds
 
 
 def extract_wms_style(
@@ -207,7 +268,10 @@ def extract_wms_style(
     style_name: str = "default",
     timeout: float = 30.0,
 ) -> ExtractedStyle | None:
-    """Extract style from WMS GetStyles and write as Mapbox GL JSON."""
+    """Convert the WMS GetStyles SLD of a layer to a MapLibre style, and keep the SLD.
+
+    Returns None when the service gives no SLD.
+    """
     # Build source layer name
     if source_layer is None:
         # Strip workspace prefix like "geonode:"
@@ -223,18 +287,21 @@ def extract_wms_style(
         logger.warning("Could not fetch WMS style for %s: %s", layer_name, e)
         return None
 
-    # Convert SLD to Mapbox GL
+    # The style and its warnings quote the SLD, so they come from the copy without credentials.
+    sld_xml = _write_source_sld(sld_xml, collection_path, style_name)
+    columns, geometries = _read_schema(collection_path)
     try:
-        style, warnings = convert_sld(sld_xml, source_layer, return_warnings=True)
+        style, warnings = convert_sld(
+            sld_xml, source_layer, columns=columns, geometries=geometries, return_warnings=True
+        )
     except SLDConverterError as e:
         logger.warning("Could not convert SLD for %s: %s", layer_name, e)
-        return None
+        return ExtractedStyle(None, style_name, "sld", [f"The style is not converted: {e}"])
 
     for warning in warnings:
         logger.warning("SLD conversion warning for %s: %s", layer_name, warning)
 
-    # Write style file
-    style_path = _write_style_file(style, collection_path, style_name)
+    style_path = _write_style_file(style, collection_path, style_name, warnings)
     logger.info("Wrote style to %s", style_path)
 
     return ExtractedStyle(
@@ -276,7 +343,7 @@ def extract_esri_style(
         logger.warning("ESRI conversion warning: %s", warning)
 
     # Write style file
-    style_path = _write_style_file(style, collection_path, style_name)
+    style_path = _write_style_file(style, collection_path, style_name, warnings)
     logger.info("Wrote style to %s", style_path)
 
     return ExtractedStyle(

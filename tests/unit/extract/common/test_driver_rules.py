@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from portolan_cli.extract.common.source import (
     Discovery,
     EmptyLayerError,
+    LayerFetch,
     LayerMetadata,
     LayerRef,
     LayerSourceOptions,
@@ -65,7 +66,7 @@ class _FakeSource:
     def layer_metadata(self, source: str, layer: LayerRef) -> LayerMetadata | None:
         return None
 
-    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> list[str] | None:
         return None
 
     def source_link(self, source: str, layer: LayerRef) -> SourceLink | None:
@@ -345,6 +346,20 @@ class TestRunState:
         assert not (tmp_path / ".portolan" / "staging").exists()
         assert report.summary.wall_duration_seconds is not None
         assert 0 <= report.summary.wall_duration_seconds < 60
+
+    def test_a_layer_reports_the_warnings_of_its_rows_and_its_style(self, tmp_path: Path) -> None:
+        class WarningSource(_FakeSource):
+            def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:  # type: ignore[override]
+                return LayerFetch(super().fetch(source, layer, dest), warnings=("rows",))
+
+            def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> list[str]:
+                return ["style"]
+
+        report = run_layer_extraction(
+            WarningSource(_refs(["a"])), "https://h.example", tmp_path, _options()
+        )
+
+        assert report.layers[0].warnings == ["rows", "style"]
 
     @pytest.mark.parametrize("same_run", [True, False])
     def test_an_empty_layer_does_not_hide_its_namesake(

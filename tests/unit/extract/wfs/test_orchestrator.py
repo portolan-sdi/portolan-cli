@@ -20,6 +20,7 @@ from portolan_cli.extract.common.source import (
     seed_collections,
     slugify,
 )
+from portolan_cli.extract.common.styles import ExtractedStyle
 from portolan_cli.extract.wfs.discovery import LayerInfo
 from portolan_cli.extract.wfs.orchestrator import (
     ExtractionOptions,
@@ -645,3 +646,17 @@ def test_failed_version_negotiation_logs_no_key(caplog: pytest.LogCaptureFixture
             "Could not connect to WFS service: https://h.example/geoserver/wfs"
         )
     ]
+
+
+def test_a_legend_that_cannot_be_written_keeps_the_style_warnings(tmp_path: Path) -> None:
+    style = ExtractedStyle(None, "default", "sld", ["the style lost a font"])
+    module = "portolan_cli.extract.wfs.orchestrator"
+    with (
+        patch(f"{module}.extract_wms_style", return_value=style),
+        patch(f"{module}.extract_wms_legend", side_effect=OSError("disk full")),
+    ):
+        warnings = WFSLayerSource().styles(
+            "https://h.example/wfs", LayerRef(id=0, name="roads", data=None), tmp_path
+        )
+
+    assert warnings == ["the style lost a font", "The legend is not written: disk full"]

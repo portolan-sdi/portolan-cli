@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
+from decimal import Decimal
+from functools import cached_property
 from pathlib import Path
 from typing import Any
+
+from portolan_cli.extract.common.converters.sld_filter import number_text
 
 _MATCH_MIN_LEN = 4
 _GET_EXPR_LEN = 2
@@ -26,6 +31,11 @@ class ThumbnailStyle:
     color_field: str | None = None
     color_map: dict[Any, str] | None = None
 
+    @cached_property
+    def colors(self) -> dict[str, str]:
+        """The color of each class, by the label that MapLibre compares."""
+        return {_label(value): color for value, color in (self.color_map or {}).items()}
+
 
 def parse_match_expression(
     expr: Any,
@@ -37,8 +47,10 @@ def parse_match_expression(
     if expr[0] != "match":
         return None
 
-    # expr[1] should be ["get", "field_name"]
+    # expr[1] should be ["get", "field_name"], as it is or inside ["to-string", ...]
     get_expr = expr[1]
+    if isinstance(get_expr, list) and len(get_expr) == _GET_EXPR_LEN and get_expr[0] == "to-string":
+        get_expr = get_expr[1]
     if not isinstance(get_expr, list) or len(get_expr) != _GET_EXPR_LEN or get_expr[0] != "get":
         return None
 
@@ -60,7 +72,9 @@ def parse_match_expression(
     for i in range(0, len(pairs), 2):
         value = pairs[i]
         color = pairs[i + 1]
-        color_map[value] = color
+        # One color can stand for a list of labels.
+        for label in value if isinstance(value, list) else [value]:
+            color_map[label] = color
 
     return field_name, color_map, default_color
 
@@ -135,6 +149,17 @@ def _extract_first_color_from_interpolate(expr: list[Any]) -> str:
     return "#3388ff"
 
 
+def _label(value: Any) -> str:
+    """Write a value as MapLibre compares it, such as ``1`` for 1.0 and ``true`` for True."""
+    if hasattr(value, "item"):
+        value = value.item()  # a numpy scalar
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, float | Decimal) and math.isfinite(value):
+        return number_text(float(value))
+    return str(value)
+
+
 def resolve_colors_for_gdf(
     gdf: Any,
     style: ThumbnailStyle,
@@ -157,11 +182,8 @@ def resolve_colors_for_gdf(
     # Map field values to colors, using the fallback as default
     values = gdf[actual_field]
 
-    # Convert color_map keys to strings for consistent matching
-    # (GDF values might be strings, color_map keys might be from JSON)
-    str_color_map = {str(k): v for k, v in style.color_map.items()}
-
-    return values.astype(str).map(str_color_map).fillna(default)
+    colors = values.astype(object).map(lambda value: style.colors.get(_label(value), default))
+    return colors.where(values.notna(), default)
 
 
 def _find_column_case_insensitive(
@@ -199,11 +221,4 @@ def resolve_color_for_properties(
     if value is None:
         return default
 
-    # Look up in color_map (try both original and string representation)
-    color = style.color_map.get(value)
-    if color is None:
-        color = style.color_map.get(str(value))
-    if color is None:
-        color = default
-
-    return color
+    return style.colors.get(_label(value), default)
