@@ -74,6 +74,9 @@ _METRES_PER_DEGREE = 111_000.0
 # A segment that turns further than this in degrees went the short way over the antimeridian.
 _HALF_TURN = 180.0
 
+# A bbox at least this wide in degrees holds every meridian of its CRS.
+_WHOLE_TURN = 2 * _HALF_TURN - WGS84_EDGE_TOLERANCE
+
 
 def describe_crs(crs: str | dict[str, Any] | None) -> str:
     """Return a short label for a CRS, for use in a message."""
@@ -147,8 +150,7 @@ def transform_bbox_to_wgs84(
     # A longitude past ±180 wraps in the transform, which would swap west and east.
     if src_crs.is_geographic and src_crs.axis_info[0].unit_name == "degree":
         bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
-        whole_turn = bbox[2] - bbox[0] >= 2 * _HALF_TURN - WGS84_EDGE_TOLERANCE
-        if whole_turn and not allow_guess:
+        if bbox[2] - bbox[0] >= _WHOLE_TURN and not allow_guess:
             # A 0-360 grid fails here as it does in EPSG:4326.
             _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
 
@@ -258,11 +260,8 @@ def _transform_and_compute_bbox(
 
     south, north = float(lat.min()), float(lat.max())
     holds_a_pole = False
-    for pole, x, y, spread in _pole_points(transformer, src_crs.is_geographic):
-        if src_crs.is_geographic:
-            # A rotated grid can count its longitudes from 0 to 360.
-            x = minx + (x - minx) % (2 * _HALF_TURN)  # noqa: PLW2901 - the same point
-        if minx + spread < x < maxx - spread and miny < y < maxy:
+    for pole, is_inside in _pole_points(transformer, bbox, src_crs.is_geographic):
+        if is_inside:
             holds_a_pole = True
             south, north = min(south, pole), max(north, pole)
         # A pole has no longitude of its own, so it takes the one at the other end.
@@ -350,9 +349,9 @@ def _segments_in_domain(
 
 
 def _pole_points(
-    transformer: Transformer, in_degrees: bool
-) -> list[tuple[float, float, float, float]]:
-    """Latitude, x, y, and x spread of each pole that a projection draws as a point, not a line."""
+    transformer: Transformer, bbox: tuple[float, float, float, float], in_degrees: bool
+) -> list[tuple[float, bool]]:
+    """Each pole that a CRS draws as a point, not a line, and whether ``bbox`` holds it."""
     import numpy as np
 
     lon = np.array([-90.0, 0.0, 90.0, 180.0])
@@ -365,8 +364,22 @@ def _pole_points(
             x = x[0] + np.mod(x - x[0] + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
         finite = np.isfinite(x).all() and np.isfinite(y).all()
         if finite and max(np.ptp(x), np.ptp(y)) < limit:
-            found.append((pole, float(x.mean()), float(y.mean()), float(np.ptp(x))))
+            found.append((pole, _holds_pole(bbox, x, float(y.mean()), in_degrees)))
     return found
+
+
+def _holds_pole(
+    bbox: tuple[float, float, float, float], xs: Any, y: float, in_degrees: bool
+) -> bool:
+    """Whether a pole drawn at ``xs`` and ``y`` is inside ``bbox``, clear of its side edges."""
+    minx, miny, maxx, maxy = bbox
+    x, spread = float(xs.mean()), float(xs.max() - xs.min())
+    if in_degrees:
+        if maxx - minx >= _WHOLE_TURN:
+            return miny < y < maxy
+        # A rotated grid can count its longitudes from 0 to 360.
+        x = minx + (x - minx) % (2 * _HALF_TURN)
+    return minx + spread < x < maxx - spread and miny < y < maxy
 
 
 def _segments_inside(grid: Any, inside: Any, domain: _ProjectionDomain) -> tuple[Any, Any]:

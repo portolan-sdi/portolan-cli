@@ -281,6 +281,15 @@ def test_a_rotated_pole_grid_over_the_pole_holds_it(start: float, rotation: int)
     assert bbox == pytest.approx((-180.0, 53.2, 180.0, 90.0), abs=0.1)
 
 
+def test_a_global_rotated_pole_grid_holds_both_poles() -> None:
+    """One pole is on the ±180 seam of the grid."""
+    rotated = _ROTATED_POLE.format(south_pole_lat=-6.55, axis_rotation=0)
+
+    bbox = transform_bbox_to_wgs84((-180.0, -90.0, 180.0, 90.0), rotated)
+
+    assert bbox == (-180.0, -90.0, 180.0, 90.0)
+
+
 def test_a_bbox_wholly_outside_the_domain_fails() -> None:
     with pytest.raises(CRSTransformError, match="outside the domain"):
         transform_bbox_to_wgs84((-18_041_000, 8e6, -17_041_000, 9e6), MOLLWEIDE)
