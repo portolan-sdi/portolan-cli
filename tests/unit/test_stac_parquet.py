@@ -81,11 +81,19 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
         "blank_href",
         "query_only_href",
         "fragment_only_href",
+        "directory_href",
+        "encoded_directory_href",
+        "dot_href",
+        "dot_dot_href",
+        "encoded_dot_href",
+        "existing_directory_href",
         "starting_null_href",
         "starting_padded_rel",
         "organizer_nul_item",
         "organizer_query_item",
         "organizer_fragment_item",
+        "organizer_directory_item",
+        "organizer_existing_directory_item",
     ],
 )
 def test_document_generation_does_not_make_mirror_traversal_tolerant(
@@ -138,6 +146,12 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         "blank_href",
         "query_only_href",
         "fragment_only_href",
+        "directory_href",
+        "encoded_directory_href",
+        "dot_href",
+        "dot_dot_href",
+        "encoded_dot_href",
+        "existing_directory_href",
     }:
         data["links"][0]["href"] = {
             "nul": "broken/%00/catalog.json",
@@ -149,6 +163,12 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
             "blank_href": "  ",
             "query_only_href": "?version=1",
             "fragment_only_href": "#section",
+            "directory_href": "broken/?version=1",
+            "encoded_directory_href": "broken%2F#section",
+            "dot_href": "./.",
+            "dot_dot_href": "broken/..",
+            "encoded_dot_href": "broken/%2E",
+            "existing_directory_href": "broken",
         }[damage]
         document.write_text(json.dumps(data))
     elif damage.startswith("starting_"):
@@ -162,6 +182,8 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
             "organizer_nul_item": "../scene-004/%00.json",
             "organizer_query_item": "?version=1",
             "organizer_fragment_item": "#section",
+            "organizer_directory_item": "../scene-004%2F?version=1",
+            "organizer_existing_directory_item": "../scene-004",
         }[damage]
         bad.write_text(json.dumps(organizer_data))
     else:
@@ -202,9 +224,16 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         "blank_href": r"collection\.json",
         "query_only_href": r"collection\.json",
         "fragment_only_href": r"collection\.json",
+        "directory_href": r"collection\.json",
+        "encoded_directory_href": r"collection\.json",
+        "dot_href": r"collection\.json",
+        "dot_dot_href": r"collection\.json",
+        "encoded_dot_href": r"collection\.json",
+        "existing_directory_href": r"broken",
         "starting_null_href": r"collection\.json",
         "starting_padded_rel": r"collection\.json",
         "organizer_nul_item": r"%00",
+        "organizer_existing_directory_item": r"scene-004",
     }.get(damage, r"broken[/\\].*catalog\.json")
     with pytest.raises((ValueError, FileNotFoundError, InvalidStacObjectError), match=match):
         generate_items_parquet(collection)
@@ -310,6 +339,10 @@ def test_mirror_follows_a_percent_encoded_literal_item_name(
     item.rename(item.with_name("scene-2024.json "))
     data = json.loads(organizer.read_text())
     data["links"][-1]["href"] += "%20"
+    data["links"] += [
+        {"rel": "child", "href": "https://example.org/catalog/?view=1"},
+        {"rel": "item", "href": "//example.org/items/#section"},
+    ]
     organizer.write_text(json.dumps(data))
 
     assert pq.read_table(generate_items_parquet(collection)).num_rows == 2

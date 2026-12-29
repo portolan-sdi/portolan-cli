@@ -511,7 +511,11 @@ def _valid_link(link: object) -> TypeGuard[dict[str, Any]]:
     if not (isinstance(rel, str) and rel and rel == rel.strip() and isinstance(href, str) and href):
         return False
     path = _href_path(href)
-    if rel in ("child", "item") and not path:
+    if (
+        rel in ("child", "item")
+        and _is_local_link(href)
+        and unquote(path).replace(os.sep, "/").rsplit("/", 1)[-1] in ("", ".", "..")
+    ):
         return False
     return rel not in TREE_RELS or (href == href.strip() and path == path.strip())
 
@@ -646,10 +650,16 @@ def _owned_item_hrefs(
         if "\x00" in unquote(_href_path(href)):
             path = None
         elif link["rel"] == "child" and not _local_organizer(href):
+            if not tolerate_invalid:
+                target = contained_link_target(
+                    catalog_root, node_json_path.parent, href, logical=True
+                )
+                if target is not None and target.is_dir():
+                    raise InvalidStacObjectError(href, "structural link names a directory")
             continue
         else:
             path = contained_link_target(catalog_root, node_json_path.parent, href, logical=True)
-        if path is None:
+        if path is None or (link["rel"] == "item" and path.is_dir()):
             if not tolerate_invalid:
                 raise InvalidStacObjectError(href, "invalid or uncontained local structural link")
             continue

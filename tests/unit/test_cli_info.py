@@ -337,7 +337,9 @@ class TestInfoCommandCollection:
 
         assert result.exit_code == 0
         assert "managed catalog root for collection targets" in " ".join(result.output.split())
-        assert "current directory otherwise" in " ".join(result.output.split())
+        assert "collection directory for unmanaged collections outside it" in " ".join(
+            result.output.split()
+        )
 
     @pytest.mark.unit
     @pytest.mark.parametrize(("managed", "inside"), [(True, False), (False, False), (True, True)])

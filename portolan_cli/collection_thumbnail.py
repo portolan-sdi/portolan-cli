@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path, PurePath
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.formats import is_geoparquet, run_scope
@@ -25,6 +25,7 @@ from portolan_core.versions import track_generated_assets
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
@@ -43,10 +44,10 @@ logger = logging.getLogger(__name__)
 #: convention in ``preparation._ROLE_KEYS``.
 THUMBNAIL_ASSET_KEY = ROLE_THUMBNAIL
 
-#: Extensions that may serve as a thumbnail, per rashid's ``_THUMBNAIL_TYPES``.
+#: Media types that may serve as a thumbnail, per rashid's ``_THUMBNAIL_TYPES``.
 #: Sourced from the extension registry so media types stay single-sourced.
 _MEDIA_TYPE_MAP: dict[str, str] = _reg.field_map("media_type")
-_THUMBNAIL_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+_THUMBNAIL_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 #: Filenames we are willing to adopt. Deliberately a short list of conventions
 #: rather than "any image": a legend or a logo dropped in a collection directory
@@ -73,7 +74,9 @@ def _load_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any
     data = read_object(target) if target is not None else None
     if data is None:
         return None
-    assets = data.setdefault("assets", {})
+    assets = data.get("assets")
+    if assets is None:
+        assets = data["assets"] = {}
     if not isinstance(assets, dict):
         return None
     if THUMBNAIL_ASSET_KEY in assets:
@@ -82,7 +85,7 @@ def _load_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any
             not isinstance(existing, dict)
             or not isinstance(existing.get("href"), str)
             or not existing["href"]
-            or _asset_roles(existing) is None
+            or not _is_thumbnail_asset(existing)
         ):
             return None
     return data
@@ -118,13 +121,12 @@ def register_collection_thumbnail(
     if data is None:
         return False
 
-    # Resolve both sides so a symlinked catalog (macOS /var) passes the containment check.
-    try:
-        target = thumbnail_path.resolve()
-        href = file_href(target.relative_to(collection_path.resolve()).as_posix())
-    except (OSError, RuntimeError, ValueError):
-        logger.debug("%s is outside %s; not registering", thumbnail_path, collection_path)
+    target = _thumbnail_target(
+        collection_path, thumbnail_path, _claimed_targets(collection_path, data)
+    )
+    if target is None:
         return False
+    href = file_href(target.relative_to(collection_path.resolve()).as_posix())
 
     asset: dict[str, Any] = {
         "href": f"./{href}",
@@ -153,14 +155,36 @@ def _has_thumbnail_asset(data: dict[str, Any]) -> bool:
     return any(_is_thumbnail_asset(asset) for asset in _collection_assets(data))
 
 
-def _claimed_hrefs(data: dict[str, Any]) -> set[str]:
-    """Every href spoken for by a non-thumbnail asset, collection-relative."""
-    claimed: set[str] = set()
+def _claimed_targets(collection_path: Path, data: dict[str, Any]) -> set[Path]:
+    """Physical files named by non-thumbnail collection assets."""
+    claimed: set[Path] = set()
     for asset in _collection_assets(data):
         if _is_thumbnail_asset(asset):
             continue
-        claimed.add(PurePath(asset["href"].removeprefix("./")).as_posix())
+        path = contained_asset_path(collection_path, collection_path, asset["href"])
+        target = contained_path(collection_path, path) if path is not None else None
+        if target is not None:
+            claimed.add(target)
     return claimed
+
+
+def _thumbnail_target(
+    collection_path: Path, path: Path, claimed: set[Path], *, render: bool = False
+) -> Path | None:
+    """A supported, unclaimed physical file or safe future render target."""
+    target = contained_path(collection_path, path)
+    if target is None or target in claimed or _media_type_for(target) not in _THUMBNAIL_MEDIA_TYPES:
+        return None
+    if not target.is_file() and (not render or target.exists()):
+        return None
+    if render and path.is_symlink():
+        return None
+    # A literal filename containing escapes can shadow the encoded href.
+    href = file_href(target.relative_to(collection_path.resolve()).as_posix())
+    named = contained_asset_path(collection_path, collection_path, f"./{href}")
+    return (
+        target if named is not None and contained_path(collection_path, named) == target else None
+    )
 
 
 def _is_generated(path: Path) -> bool:
@@ -170,28 +194,22 @@ def _is_generated(path: Path) -> bool:
 
 def _is_adoptable(path: Path) -> bool:
     """True for the filenames the CLI, a human, or the MapLibre skill produce."""
-    if path.suffix.lower() not in _THUMBNAIL_SUFFIXES:
-        return False
     if _is_generated(path):
         return True
     return path.stem.lower() in _ADOPTABLE_STEMS
 
 
 def _find_adoptable_image(
-    collection_path: Path, data: dict[str, Any], *, skip_generated: bool = False
+    collection_path: Path, claimed: set[Path], *, skip_generated: bool = False
 ) -> Path | None:
     """The conventionally named image to adopt, if the collection holds one."""
-    claimed = _claimed_hrefs(data)
-    candidates = sorted(
-        p
-        for p in collection_path.iterdir()
-        if p.is_file()
-        and contained_path(collection_path, p) is not None
-        and _is_adoptable(p)
-        and not (skip_generated and _is_generated(p))
-        and PurePath(p.relative_to(collection_path)).as_posix() not in claimed
-    )
-    return candidates[0] if candidates else None
+    for path in sorted(collection_path.iterdir()):
+        if not _is_adoptable(path) or (skip_generated and _is_generated(path)):
+            continue
+        target = _thumbnail_target(collection_path, path, claimed)
+        if target is not None:
+            return target
+    return None
 
 
 def _item_paths(collection_path: Path, catalog_root: Path) -> list[Path]:
@@ -232,11 +250,15 @@ def _item_files(collection_path: Path, catalog_root: Path) -> Iterator[tuple[Pat
                 yield candidate, asset
 
 
-def _find_item_thumbnail(collection_path: Path, catalog_root: Path) -> Path | None:
+def _find_item_thumbnail(
+    collection_path: Path, catalog_root: Path, claimed: set[Path]
+) -> Path | None:
     """The sidecar `add` already writes beside a converted COG."""
     for candidate, asset in _item_files(collection_path, catalog_root):
         if _is_thumbnail_asset(asset):
-            return candidate
+            target = _thumbnail_target(collection_path, candidate, claimed)
+            if target is not None:
+                return target
     return None
 
 
@@ -253,15 +275,21 @@ def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list
 
 
 def _find_geoparquet(
-    collection_path: Path, catalog_root: Path, data: dict[str, Any]
+    collection_path: Path, catalog_root: Path, data: dict[str, Any], claimed: set[Path]
 ) -> Path | None:
     """The GeoParquet to draw, preferring a collection-level asset over an item."""
-    for path in _collection_data_assets(collection_path, data):
-        if path.suffix.lower() == ".parquet" and is_geoparquet(path):
+    paths = chain(
+        _collection_data_assets(collection_path, data),
+        (path for path, _asset in _item_files(collection_path, catalog_root)),
+    )
+    for path in paths:
+        if (
+            path.suffix.lower() == ".parquet"
+            and _thumbnail_target(collection_path, thumbnail_path_for(path), claimed, render=True)
+            is not None
+            and is_geoparquet(path)
+        ):
             return path
-    for candidate, _asset in _item_files(collection_path, catalog_root):
-        if candidate.suffix.lower() == ".parquet" and is_geoparquet(candidate):
-            return candidate
     return None
 
 
@@ -285,19 +313,17 @@ def _find_source(
     collection_path: Path, catalog_root: Path, data: dict[str, Any], *, force: bool = False
 ) -> tuple[Path, str] | None:
     """Pick the thumbnail source without drawing anything."""
-    adopted = _find_adoptable_image(collection_path, data, skip_generated=force)
+    claimed = _claimed_targets(collection_path, data)
+    adopted = _find_adoptable_image(collection_path, claimed, skip_generated=force)
     if adopted is not None:
         return adopted, "adopt"
 
-    item_thumb = _find_item_thumbnail(collection_path, catalog_root)
+    item_thumb = _find_item_thumbnail(collection_path, catalog_root, claimed)
     if item_thumb is not None:
         return item_thumb, "item"
 
-    geoparquet = _find_geoparquet(collection_path, catalog_root, data)
-    if (
-        geoparquet is None
-        or contained_path(collection_path, thumbnail_path_for(geoparquet)) is None
-    ):
+    geoparquet = _find_geoparquet(collection_path, catalog_root, data, claimed)
+    if geoparquet is None:
         return None
     return geoparquet, "render"
 

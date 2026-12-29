@@ -136,6 +136,30 @@ def test_item_readme_files_stay_grouped_and_stable() -> None:
     assert _files(stac) == rows
 
 
+def test_grouped_guides_do_not_hide_other_document_file_fields() -> None:
+    stac = _tiled(30)
+    for item in stac["items"]:
+        item["assets"]["documentation"] = _asset(
+            f"{item['id']}/report.pdf", "documentation", type="application/pdf"
+        )
+    guide = _asset("other/README.md", "documentation", type="text/markdown")
+    stac["items"][0]["assets"]["documentation"] = guide
+    pdf = stac["items"][1]["assets"]["documentation"]
+    pdf.pop("file:size")
+    pdf.pop("file:checksum")
+
+    rows = [row for row in _files(stac) if "asset `documentation`" in row]
+    assert rows == [
+        "| `other/README.md` (1 files, asset `documentation`) | documentation | MD "
+        "| in [items.parquet](items.parquet) | in [items.parquet](items.parquet) |",
+        "| `{item}/report.pdf` (29 files, asset `documentation`) | documentation | PDF "
+        "| 28.0 KB total (1 without a size) | in [items.parquet](items.parquet), 1 missing |",
+    ]
+    guide["file:size"] = 2000
+    guide.pop("file:checksum")
+    assert [row for row in _files(stac) if "asset `documentation`" in row] == rows
+
+
 def test_missing_sizes_and_checksums_are_labelled() -> None:
     stac = _tiled(30)
     for item in stac["items"]:

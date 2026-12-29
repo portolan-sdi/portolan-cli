@@ -18,7 +18,7 @@ from rasterio.transform import Affine
 from shapely.geometry import box
 
 from portolan_cli.cli import cli
-from portolan_cli.collection_thumbnail import ensure_collection_thumbnail
+from portolan_cli.collection_thumbnail import ensure_collection_thumbnail, would_generate_thumbnail
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import update_item_metadata
 from portolan_cli.raster_assets import raster_footprint
@@ -555,6 +555,9 @@ def test_the_thumbnail_search_passes_an_item_with_null_assets(
     for path, change in ((scene / "scene.json", None), (grid / "collection.json", own)):
         path.write_text(json.dumps(_json(path) | {"assets": change}), encoding="utf-8")
 
+    before = (grid / "collection.json").read_bytes()
+    assert would_generate_thumbnail(grid, scene.parents[1], generate=True)
+    assert (grid / "collection.json").read_bytes() == before
     thumbnail = ensure_collection_thumbnail(grid, scene.parents[1], generate=True)
 
     assert thumbnail == second / "o.thumb.jpg"

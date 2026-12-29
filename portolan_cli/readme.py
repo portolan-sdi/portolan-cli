@@ -329,7 +329,7 @@ def _href_pattern(files: Sequence[AssetFile]) -> str:
     return f"*{backwards[cut.start() :]}" if cut else "*"
 
 
-def _group_row(kind: str, files: list[AssetFile], index: str) -> list[str]:
+def _group_row(kind: str, files: list[AssetFile], index: str, *, guide: bool) -> list[str]:
     """One row for the files that the items hold under one asset key."""
     keys = f"asset `{kind}`" if kind else "each under its own asset key"
     sizes = [file.size for file in files if file.size is not None]
@@ -340,7 +340,7 @@ def _group_row(kind: str, files: list[AssetFile], index: str) -> list[str]:
     checksum = f"in {index}"
     if missing:
         checksum = "not recorded" if missing == len(files) else f"{checksum}, {missing:,} missing"
-    if any(_is_guide_reference(file) for file in files):
+    if guide:
         size = checksum = f"in {index}"
     return [
         table_cell(f"`{_href_pattern(files)}` ({len(files):,} files, {keys})"),
@@ -353,20 +353,28 @@ def _group_row(kind: str, files: list[AssetFile], index: str) -> list[str]:
 
 def _file_rows(files: list[AssetFile], site: Site, index: str, *, grouped: bool) -> list[list[str]]:
     """The rows for ``files``, by purpose. ``grouped`` joins the item files of one kind."""
-    kinds = Counter((file.kind, file.family) for file in files if file.item is not None)
+    kinds = Counter(
+        (file.kind, file.family, _is_guide_reference(file))
+        for file in files
+        if file.item is not None
+    )
     # Too many one-off keys would give a row per item, so they share one row per format.
     crowded = list(kinds.values()).count(1) > MAX_ITEMS_LISTED
-    groups: dict[tuple[str | None, str | None], list[AssetFile]] = {}
+    groups: dict[tuple[str | None, str | None, bool], list[AssetFile]] = {}
     for file in files:
-        group: tuple[str | None, str | None] = (None, file.href)
+        guide = _is_guide_reference(file)
+        group: tuple[str | None, str | None, bool] = (None, file.href, guide)
         if grouped and file.item is not None:
-            alone = crowded and kinds[file.kind, file.family] == 1
-            group = ("", _format_name(file)) if alone else (file.kind, file.family)
+            kind = (file.kind, file.family, guide)
+            alone = crowded and kinds[kind] == 1
+            group = ("", _format_name(file), guide) if alone else kind
         groups.setdefault(group, []).append(file)
     ordered = sorted(groups.items(), key=lambda pair: _role_rank(pair[1]))
     return [
-        _file_row(members[0], site) if kind is None else _group_row(kind, members, index)
-        for (kind, _), members in ordered
+        _file_row(members[0], site)
+        if kind is None
+        else _group_row(kind, members, index, guide=guide)
+        for (kind, _, guide), members in ordered
     ]
 
 

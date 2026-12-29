@@ -317,7 +317,6 @@ def test_malformed_collection_asset_does_not_prevent_thumbnail(tmp_path: Path, b
 @pytest.mark.parametrize(
     "assets",
     [
-        None,
         [],
         [1],
         "invalid",
@@ -979,3 +978,182 @@ def test_thumbnail_registration_requires_an_owned_collection_document(
     assert not register_collection_thumbnail(collection, thumbnail, state=state)
     assert document.is_symlink()
     assert provider.read_bytes() == before
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["unsupported_item_thumbnail", "claimed_item_thumbnail"])
+def test_skips_an_ineligible_item_thumbnail(tmp_path: Path, kind: str) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = tmp_path / "imagery"
+    assets = {}
+    document = _write_collection(collection)
+    item_dir = collection / "scene1"
+    item_dir.mkdir()
+    target = item_dir / "scene1.thumb.jpg"
+    target.write_bytes(JPEG_BYTES)
+    bad = item_dir / "bad.png"
+    if kind == "unsupported_item_thumbnail":
+        logo = item_dir / "logo.svg"
+        logo.write_text("<svg/>")
+        bad.symlink_to(logo)
+    else:
+        bad.write_bytes(PNG_BYTES)
+        assets["legend"] = {"href": "./scene1/bad.png", "roles": ["legend"]}
+    (item_dir / "scene1.json").write_text(
+        json.dumps(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [0, 0]},
+                "assets": {
+                    "bad": {"href": "./bad.png", "roles": ["thumbnail"]},
+                    "thumbnail": {"href": "./scene1.thumb.jpg", "roles": ["thumbnail"]},
+                },
+            }
+        )
+    )
+    data = json.loads(document.read_text())
+    data["assets"] = assets
+    data["links"] = [{"rel": "item", "href": "./scene1/scene1.json"}]
+    document.write_text(json.dumps(data))
+
+    assert would_generate_thumbnail(collection, tmp_path, generate=True)
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True) == target
+    assert _read_assets(collection)["thumbnail"]["href"] == "./scene1/scene1.thumb.jpg"
+    assert {key: _read_assets(collection)[key] for key in assets} == assets
+
+
+@pytest.mark.unit
+def test_thumbnail_key_claimed_by_data_is_preserved(tmp_path: Path) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = _vector_collection(tmp_path, "thumbnail")
+    preview = collection / "preview.png"
+    preview.write_bytes(PNG_BYTES)
+    document = collection / "collection.json"
+    before = document.read_bytes()
+
+    assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True) is None
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True, force=True) is None
+    assert not register_collection_thumbnail(collection, preview)
+    assert document.read_bytes() == before
+    assert not (collection / "versions.json").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "kind",
+    ["encoded_claim", "literal_claim", "symlink_claim", "unsupported", "missing", "directory"],
+)
+def test_thumbnail_target_eligibility_agrees_across_entrypoints(tmp_path: Path, kind: str) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = tmp_path / "imagery"
+    assets = {"data": {"href": "./dem.tif", "roles": ["data"]}}
+    document = _write_collection(collection, assets)
+    (collection / "dem.tif").write_bytes(b"II*\x00")
+    candidate = collection / "scene#1.thumb.jpg"
+    if kind in {"encoded_claim", "literal_claim"}:
+        candidate.write_bytes(JPEG_BYTES)
+        if kind == "literal_claim":
+            (collection / "scene%231.thumb.jpg").write_bytes(JPEG_BYTES + b"literal")
+        assets["legend"] = {"href": "./scene%231.thumb.jpg", "roles": ["legend"]}
+    elif kind in {"missing", "directory"}:
+        candidate = collection / "preview.png"
+        if kind == "directory":
+            candidate.mkdir()
+    else:
+        target = collection / ("legend.jpg" if kind == "symlink_claim" else "logo.svg")
+        target.write_bytes(JPEG_BYTES if kind == "symlink_claim" else b"<svg/>")
+        candidate = collection / "preview.png"
+        candidate.symlink_to(target)
+        if kind == "symlink_claim":
+            assets["legend"] = {"href": "./legend.jpg", "roles": ["legend"]}
+    _write_collection(collection, assets)
+    before = document.read_bytes()
+
+    assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True) is None
+    assert not register_collection_thumbnail(collection, candidate)
+    assert document.read_bytes() == before
+
+    alternative = collection / "thumbnail.jpg"
+    alternative.write_bytes(JPEG_BYTES)
+    assert would_generate_thumbnail(collection, tmp_path, generate=True)
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True) == alternative
+    result = _read_assets(collection)
+    assert result["thumbnail"]["href"] == "./thumbnail.jpg"
+    assert result["thumbnail"]["type"] == "image/jpeg"
+    assert {key: result[key] for key in assets} == assets
+
+
+@pytest.mark.unit
+def test_render_skips_claimed_output_and_uses_another_source(tmp_path: Path) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = _vector_collection(tmp_path)
+    claimed = collection / "roads.thumb.jpg"
+    claimed.write_bytes(JPEG_BYTES)
+    assets = _read_assets(collection) | {
+        "legend": {"href": "./roads.thumb.jpg", "roles": ["legend"]},
+    }
+    _write_collection(collection, assets)
+    with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail") as generator:
+        assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+        assert ensure_collection_thumbnail(collection, tmp_path, generate=True) is None
+    generator.assert_not_called()
+
+    other = collection / "other.parquet"
+    shutil.copy(GEOPARQUET_FIXTURE, other)
+    assets["other"] = {"href": "./other.parquet", "roles": ["data"]}
+    _write_collection(collection, assets)
+    rendered = collection / "other.thumb.jpg"
+
+    def render(**kwargs: Any) -> Path:
+        assert kwargs["geoparquet_path"] == other
+        rendered.write_bytes(JPEG_BYTES + b"alternative")
+        return rendered
+
+    with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail", side_effect=render):
+        assert would_generate_thumbnail(collection, tmp_path, generate=True)
+        assert ensure_collection_thumbnail(collection, tmp_path, generate=True) == rendered
+
+    assert claimed.read_bytes() == JPEG_BYTES
+    result = _read_assets(collection)
+    assert result["thumbnail"]["href"] == "./other.thumb.jpg"
+    assert result["legend"] == assets["legend"]
+
+
+@pytest.mark.unit
+def test_adopts_conventional_alias_using_the_actual_media_type(tmp_path: Path) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = _vector_collection(tmp_path)
+    target = collection / "image.jpg"
+    target.write_bytes(JPEG_BYTES)
+    (collection / "preview.svg").symlink_to(target)
+
+    with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail") as render:
+        assert would_generate_thumbnail(collection, tmp_path, generate=True)
+        assert ensure_collection_thumbnail(collection, tmp_path, generate=True) == target
+
+    render.assert_not_called()
+    thumbnail = _thumbnail_assets(collection)["thumbnail"]
+    assert thumbnail["href"] == "./image.jpg"
+    assert thumbnail["type"] == "image/jpeg"
