@@ -413,11 +413,12 @@ def test_every_crs_of_a_mixed_collection_is_listed() -> None:
 
 
 def test_a_file_without_a_crs_is_named_beside_the_others() -> None:
-    plain = {"table:columns": [{"name": "id", "type": "int64"}]}
     assets = {
         "nl": _asset("nl.parquet", PARQUET, "data", **{"proj:code": "EPSG:28992"}),
-        "unknown": _asset("unknown.parquet", PARQUET, "data"),
-        "plain": _asset("plain.parquet", PARQUET, "data", **plain),
+        "unknown": _asset(
+            "unknown.fgb", "application/vnd.flatgeobuf", "data", **{"proj:code": None}
+        ),
+        "plain": _asset("plain.parquet", PARQUET, "data"),
         "parts": _asset("./cell=*/*.parquet", PARQUET, "data"),
     }
     stac = {"table:primary_geometry": "geometry", "assets": assets}

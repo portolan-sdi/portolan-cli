@@ -39,6 +39,7 @@ from portolan_cli.stac import (
     create_collection,
     declare_file_extension,
     derive_collection_fields,
+    summarize_tables,
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
@@ -1058,6 +1059,16 @@ def refresh_table_facts(collection_dir: Path) -> bool:
     except (pystac.STACError, pystac.STACTypeError) as exc:
         raise ValueError(f"{path} is not a STAC collection: {exc}") from exc
     metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    counted = {
+        asset.href.removeprefix("./")
+        for asset in collection.assets.values()
+        if asset.href.lower().endswith(".parquet")
+        and not {"collection-mirror", "stac-items"} & set(asset.roles or [])
+        and ("://" not in asset.href or "data" in (asset.roles or []))
+    }
+    if len(metadata) < len(counted):
+        logger.warning("%s keeps its counts, because some files are not here", path)
+        return False
     if not any(m.has_geo for m in metadata):
         # Beside spatial files, a plain table holds its columns on its own asset.
         for key in [k for k, a in collection.assets.items() if "table:columns" in a.extra_fields]:
@@ -1066,10 +1077,8 @@ def refresh_table_facts(collection_dir: Path) -> bool:
     fresh = pystac.Collection("fresh", "", collection.extent)
     if metadata:
         fresh.extra_fields["table:columns"] = data.get("table:columns", [])
-        add_table_extension(fresh, aggregate_table_metadata(metadata))
+        add_table_extension(fresh, summarize_tables(metadata))
         add_geoparquet_facts(fresh, metadata)
-        if not any(m.has_geo for m in metadata):
-            del fresh.extra_fields["table:primary_geometry"]
     updated = {k: v for k, v in data.items() if k not in stated} | fresh.extra_fields
     if updated == data:
         return False

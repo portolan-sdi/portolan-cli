@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
-from portolan_cli.add import add_files
+from portolan_cli.add import add, add_files
 from portolan_cli.finalization import finalize_items
 from portolan_cli.metadata.fix import fix_metadata
 from portolan_cli.metadata.scan import scan_catalog_metadata
@@ -121,6 +121,22 @@ def test_a_damaged_sibling_does_not_stop_an_add(tmp_path: Path) -> None:
     assert _collection(root)["assets"]["dutch"]["proj:code"] == "EPSG:28992"
 
 
+def test_a_null_crs_is_null_and_a_plain_table_has_no_crs_field(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    dutch, unknown = root / "v" / "dutch.parquet", root / "v" / "unknown.parquet"
+    _write_vector(dutch)
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)]).to_parquet(unknown)
+    pq.write_table(pa.table({"code": [1]}), root / "v" / "plain.parquet")
+
+    _add(root, dutch, unknown)
+
+    stac = _collection(root)
+    assert stac["assets"]["unknown"]["proj:code"] is None
+    assert "proj:code" not in stac["assets"]["plain"]
+    line = "- **Native CRS**: EPSG:28992 (1 file states no CRS code)"
+    assert line in spatial_lines(stac)
+
+
 def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     points, line = root / "v" / "points.parquet", root / "v" / "line.parquet"
@@ -175,6 +191,42 @@ def test_a_removal_updates_the_table_facts(tmp_path: Path) -> None:
 
     assert not [key for key in stac if key.startswith(("geoparquet:", "table:"))]
     assert stac["assets"]["plain"]["table:row_count"] == 4
+
+
+def test_a_removal_leaves_the_facts_of_a_plain_table(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    (root / ".portolan" / "config.yaml").write_text("tabular:\n  enabled: true\n", encoding="utf-8")
+    plain, points = root / "v" / "plain.parquet", root / "v" / "points.parquet"
+    plain.parent.mkdir()
+    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), plain)
+    _add(root, plain)
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(points)
+    _add(root, points)
+
+    remove_files(paths=[points], catalog_root=root)
+
+    stac = _collection(root)
+    assert [column["name"] for column in stac["table:columns"]] == ["code"]
+    assert stac["table:row_count"] == 4
+    assert "table:primary_geometry" not in stac
+    assert not [key for key in stac if key.startswith("geoparquet:")]
+
+
+def test_a_removal_beside_an_absent_file_keeps_the_facts(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    paths = [root / "v" / f"{name}.parquet" for name in CODES]
+    for path in paths:
+        _write_vector(path)
+    _add(root, *paths)
+    before = _collection(root)
+    paths[1].unlink()
+
+    remove_files(paths=[paths[0]], catalog_root=root)
+
+    stac = _collection(root)
+    assert paths[0].stem not in stac["assets"]
+    assert stac["table:columns"] == before["table:columns"]
+    assert stac["geoparquet:feature_count"] == 3
 
 
 def test_a_removal_keeps_the_columns_of_the_last_plain_table(tmp_path: Path) -> None:
@@ -329,6 +381,39 @@ def test_a_second_add_describes_every_raster(
         assert asset["file:checksum"].endswith(sha256((item / name).read_bytes()).hexdigest())
 
 
+def test_an_ignored_data_raster_leaves_the_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    (root / ".portolan" / "config.yaml").write_text(
+        "ignored_files: ['*_nir.tif']\n", encoding="utf-8"
+    )
+    _scene(root, None, 800)
+
+    _add(root, item)
+
+    assert _highest(item) == {"s1_red.tif": 800}
+
+
+def test_the_title_of_an_added_raster_reaches_the_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+
+    add(
+        path=item / "s1_red.tif",
+        catalog_root=root,
+        collection_id="scenes",
+        title="Scene one",
+        description="Two bands",
+        force=True,
+    )
+
+    properties = json.loads((item / "s1.json").read_text("utf-8"))["properties"]
+    assert (properties["title"], properties["description"]) == ("Scene one", "Two bands")
+    assert _data_file(item) == "s1_nir.tif"
+
+
 @pytest.mark.parametrize(("name", "changed"), [("nir", (800,)), ("red", (None, 800))])
 def test_check_fix_refreshes_a_changed_raster(
     tmp_path: Path, name: str, changed: tuple[int | None, ...]
@@ -339,7 +424,10 @@ def test_check_fix_refreshes_a_changed_raster(
     item = _scene(root, 100, 9000)
     _add(root, item)
     path = item / f"s1_{name}.tif"
+    before = json.loads((item / "s1.json").read_text("utf-8"))["bbox"]
     _scene(root, *changed)
+    with rasterio.open(path, "r+") as raster:
+        raster.transform = from_origin(7, 53, 0.001, 0.001)
     # The changed file is a COG already, so only its metadata is stale.
     rasterio.shutil.copy(path, tmp_path / "new.tif", driver="COG")
     (tmp_path / "new.tif").replace(path)
@@ -348,6 +436,9 @@ def test_check_fix_refreshes_a_changed_raster(
 
     assert [(r.file_path.name, r.success) for r in results] == [(path.name, True)]
     assert _highest(item) == {"s1_nir.tif": 100, "s1_red.tif": 9000} | {path.name: 800}
+    bbox = json.loads((item / "s1.json").read_text("utf-8"))["bbox"]
+    # The data asset gives the item its footprint.
+    assert (bbox == before) is (name != "nir")
     assert _data_file(item) == "s1_nir.tif"
 
 

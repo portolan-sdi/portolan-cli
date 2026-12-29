@@ -968,6 +968,20 @@ def _warn_on_mismatches(metadata_list: Sequence[object]) -> None:
         )
 
 
+def summarize_tables(metadata_list: Sequence[GeoParquetMetadata]) -> GeoParquetMetadata:
+    """The rows, columns, and geometry column of files that need no bbox, such as plain tables."""
+    from portolan_cli.metadata.geoparquet import GeoParquetMetadata
+
+    return GeoParquetMetadata(
+        bbox=None,
+        crs=None,
+        geometry_type=None,
+        geometry_column=next((m.geometry_column for m in metadata_list if m.has_geo), None),
+        feature_count=sum(m.feature_count for m in metadata_list),
+        schema=_merge_schemas(metadata_list)[0],
+    )
+
+
 def aggregate_table_metadata(metadata_list: Sequence[object]) -> GeoParquetMetadata:
     """Aggregate table metadata from multiple vector items for collection-level extension."""
     import warnings

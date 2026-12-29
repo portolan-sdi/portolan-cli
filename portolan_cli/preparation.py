@@ -848,13 +848,16 @@ def _earlier_lead(
         for prepared, _item in group
         if prepared.earlier_data is not None and prepared.earlier_data not in batch
     }
+    ignored = get_ignored_files(catalog_root, state=state)
     first, item = group[0]
-    for path in sorted(earlier):
+    for path in sorted(p for p in earlier if not ignored_by(p, ignored)):
         try:
             lead = prepare_item(
                 path=path,
                 catalog_root=catalog_root,
                 collection_id=first.collection_id,
+                title=item.properties.get("title"),
+                description=item.properties.get("description"),
                 item_id=first.item_id,
                 item_datetime=item.datetime,
                 state=state,
@@ -981,6 +984,9 @@ def _with_own_proj_codes(
         code = proj_code(own)
         if code is not None:
             asset.extra_fields["proj:code"] = code
+        elif getattr(own, "has_geo", own is not None) and getattr(own, "crs", None) is None:
+            # The projection extension gives null to a file whose CRS is unknown.
+            asset.extra_fields["proj:code"] = None
     return assets
 
 

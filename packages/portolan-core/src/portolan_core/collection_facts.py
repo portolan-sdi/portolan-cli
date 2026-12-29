@@ -307,17 +307,6 @@ def _crs_codes(stac: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(str(value) for value in values if value))
 
 
-def _files_without_a_crs(stac: dict[str, Any]) -> int:
-    """How many GeoParquet assets give no ``proj:code``. A plain table lists its own columns."""
-    files = [
-        f for f in asset_files(stac) if f.item is None and "data" in f.roles and "*" not in f.path
-    ]
-    return sum(
-        f.family == "parquet" and not f.asset.get("proj:code") and _has_geometry(stac, f)
-        for f in files
-    )
-
-
 def _geometry_text(stac: dict[str, Any]) -> str | None:
     """The primary geometry column with its geometry types and storage type."""
     name = stac.get("table:primary_geometry")
@@ -391,7 +380,9 @@ def spatial_lines(stac: dict[str, Any]) -> list[str]:
         # In GeoParquet, both of these codes mean longitude, then latitude on WGS 84.
         differ = len(codes) > 1 and bool(set(codes) - {"OGC:CRS84", "EPSG:4326"})
         notes = ["the files differ"] if differ else []
-        if codes and (count := _files_without_a_crs(stac)):
+        # The projection extension gives null to a file whose CRS is unknown.
+        count = sum(a.get("proj:code", "") is None for a in _data_assets(stac))
+        if codes and count:
             notes.append(f"{count} {'file states' if count == 1 else 'files state'} no CRS code")
         if notes:
             text += f" ({', and '.join(notes)})"
@@ -482,7 +473,7 @@ def _python_string(text: str) -> str:
 
 def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
     """False only when STAC describes the columns of the file and none holds a geometry."""
-    if file.asset.get("table:primary_geometry") or file.asset.get("proj:code"):
+    if file.asset.get("table:primary_geometry") or "proj:code" in file.asset:
         return True
     primary = stac.get("table:primary_geometry")
     columns = _columns_of(file.asset)
