@@ -566,15 +566,14 @@ def _hides(top: _Part, under: _Part) -> bool:
         return True
     if top.value(f"{name}-opacity") != 1 or "line-dasharray" in top.fixed:
         return False
-    return name == "fill" or _extent(top, name) >= _extent(under, name)
-
-
-def _extent(part: _Part, name: str) -> float:
-    """Return the width of a line, or the radius of a circle with its stroke."""
     if name == "line":
-        return float(part.paint["line-width"])
-    stroke = part.value("circle-stroke-width") if part.value("circle-stroke-opacity") == 1 else 0
-    return float(part.paint["circle-radius"] + stroke)
+        return bool(top.paint["line-width"] >= under.paint["line-width"])
+    # A stroke that lets the colour below through hides nothing, and still shows itself.
+    stroke = top.value("circle-stroke-width") if top.value("circle-stroke-opacity") == 1 else 0
+    drawn = under.value("circle-stroke-width")
+    return name == "fill" or bool(
+        top.paint["circle-radius"] + stroke >= under.paint["circle-radius"] + drawn
+    )
 
 
 def _covers(later: _Rule, earlier: _Rule) -> bool:

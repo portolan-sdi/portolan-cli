@@ -38,6 +38,13 @@ THICK = polygon(RED, css(stroke=BLUE, stroke_width=3))
 ALONG = text("a", "<LabelPlacement><LinePlacement/></LabelPlacement>")
 
 
+def _ring(opacity: float) -> str:
+    """Return a circle of radius 4 with a stroke of 4."""
+    stroke = css(stroke=GREY, stroke_width=4, stroke_opacity=opacity)
+    mark = f"<WellKnownName>circle</WellKnownName><Fill/><Stroke>{stroke}</Stroke>"
+    return point(mark, "<Size>8</Size>")
+
+
 def convert(*styles: str, **columns: type) -> tuple[list[dict[str, Any]], list[str]]:
     """Convert one FeatureTypeStyle for each argument. Return the layers and the losses."""
     style, warnings = convert_sld(
@@ -392,6 +399,10 @@ class TestGraduated:
             (polygon(RED, css(stroke=GREY, stroke_width=4)), polygon(BLUE), 3),
             (point("circle", "<Size>4</Size>"), point("circle", "<Size>8</Size>"), 1),
             (point("circle", "<Size>8</Size>"), point("circle", "<Size>4</Size>"), 2),
+            (_ring(0.5), point("circle", "<Size>8</Size>"), 2),
+            (_ring(1), point("circle", "<Size>9</Size>"), 2),
+            (point("circle", "<Size>9</Size>"), _ring(0.5), 2),
+            (point("circle", "<Size>9</Size>"), _ring(1), 1),
         ],
     )
     def test_classes_share_a_layer_when_the_later_one_covers_the_shared_bound(
