@@ -573,6 +573,23 @@ class TestUpdateItemMetadata:
         assert properties["raster:spatial_resolution"] == pytest.approx(pixel)
 
     @pytest.mark.unit
+    def test_update_item_metadata_keeps_a_crs_that_a_person_wrote(self, tmp_path: Path) -> None:
+        """Portolan writes no proj: field for a raster with no CRS, so a lone code is not its own."""
+        item_path, data_file = _raster_item(tmp_path, ONE_BAND_RASTER)
+        with rasterio.open(data_file) as src:
+            profile, pixels = src.profile, src.read()
+        with rasterio.open(data_file, "w", **(profile | {"crs": None})) as dst:
+            dst.write(pixels)
+        item = json.loads(item_path.read_text(encoding="utf-8"))
+        item["properties"] = {"datetime": None, "proj:code": "EPSG:4326"}
+        item_path.write_text(json.dumps(item), encoding="utf-8")
+
+        update_item_metadata(item_path, data_file)
+
+        properties = json.loads(item_path.read_text(encoding="utf-8"))["properties"]
+        assert properties["proj:code"] == "EPSG:4326"
+
+    @pytest.mark.unit
     def test_update_item_metadata_drops_the_grid_of_a_raster_with_no_crs(
         self, tmp_path: Path
     ) -> None:

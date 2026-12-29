@@ -105,10 +105,13 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
     properties = item_data["properties"]
     if "raster:spatial_resolution" in properties:
         properties["raster:spatial_resolution"] = sum(raster.resolution) / 2
-    # The old fields go first, because a raster without a CRS gives none.
-    for name in ("code", "projjson", "bbox", "shape", "transform"):
-        properties.pop(f"proj:{name}", None)
-    properties.update(projection_properties(raster))
+    fields = projection_properties(raster)
+    # Portolan writes the shape beside the CRS. A CRS on its own is from a person, so it stays
+    # when the raster has none.
+    if fields or "proj:shape" in properties or "proj:transform" in properties:
+        for name in ("code", "projjson", "bbox", "shape", "transform"):
+            properties.pop(f"proj:{name}", None)
+    properties.update(fields)
 
     url = EXTENSION_URLS["projection"]
     extensions = item_data.setdefault("stac_extensions", [])
