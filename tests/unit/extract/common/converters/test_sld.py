@@ -34,6 +34,7 @@ RED, BLUE, GREY = "#e31a1c", "#1f78b4", "#747474"
 MARK = "PointSymbolizer draws on point features only, and not on lines or polygons"
 FILL = "PolygonSymbolizer fills polygon features only, and not lines or points"
 LABEL = "a label along a line is not drawn on point features"
+THICK = polygon(RED, css(stroke=BLUE, stroke_width=3))
 ALONG = text("a", "<LabelPlacement><LinePlacement/></LabelPlacement>")
 
 
@@ -510,9 +511,21 @@ class TestPaint:
         assert [loss for loss in warnings if loss in {MARK, FILL, LABEL}] == losses
         assert ("filter" in style["layers"][0]) == (drawn_types[0] == "circle" and bool(losses))
 
-    def test_a_mark_on_polygon_data_leaves_nothing_to_draw(self) -> None:
-        with pytest.raises(SLDConverterError, match="PointSymbolizer draws on point features only"):
-            convert_sld(document(rule(point("circle"))), "x", geometries={"Polygon"})
+    @pytest.mark.parametrize(
+        ("body", "geometry", "loss"),
+        [
+            (point("circle"), "Polygon", "PointSymbolizer draws on point features only"),
+            (polygon(RED), "LineString", "PolygonSymbolizer fills polygon features only"),
+            (line(RED), "Point", "lines and outlines do not draw on point features"),
+            (THICK, "Point", "lines and outlines do not draw on point features"),
+            (ALONG, "Point", "a label along a line is not drawn on point features"),
+        ],
+    )
+    def test_a_style_that_fits_no_feature_is_an_error(
+        self, body: str, geometry: str, loss: str
+    ) -> None:
+        with pytest.raises(SLDConverterError, match=loss):
+            convert_sld(document(rule(body)), "x", geometries={geometry})
 
     def test_a_mark_with_only_a_stroke_is_hollow(self) -> None:
         layers, _ = convert(rule(point(f"<Stroke>{css(stroke=BLUE)}</Stroke>")))
@@ -704,6 +717,8 @@ class TestLabels:
 
 
 class TestDocuments:
+    """Whole documents that are broken, empty, or in SLD 1.1."""
+
     @pytest.mark.parametrize("filtered", [True, False])
     def test_a_filter_on_the_whole_layer_is_reported(self, filtered: bool) -> None:
         test = f"<ogc:Filter>{equal('a', 1)}</ogc:Filter>" * filtered
@@ -715,8 +730,6 @@ class TestDocuments:
         _, warnings = convert_sld(sld, "x", return_warnings=True)
 
         assert warnings == ["the filter in LayerFeatureConstraints is not supported"] * filtered
-
-    """Whole documents that are broken, empty, or in SLD 1.1."""
 
     @pytest.mark.parametrize("sld", ["not valid xml", b"\xff\xfe\x00"])
     def test_invalid_xml(self, sld: str | bytes) -> None:

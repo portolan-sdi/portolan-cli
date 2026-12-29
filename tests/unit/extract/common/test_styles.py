@@ -363,9 +363,25 @@ class TestSourceSLD:
 
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "utf-16"])
+    def test_a_mask_does_not_cut_a_character(
+        self, encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The UTF-8 of a no-break space and of an accent can hold a byte that reads as a space."""
+
+        def sld(login: str, value: str) -> bytes:
+            title = f"<Title>https://{login}h.example/x?key={value} \N{NO-BREAK SPACE}año</Title>"
+            head = f'<?xml version="1.0" encoding="{encoding}"?>'
+            return (head + document(rule(title + line("#ff0000")))).encode(encoding)
+
+        result = self._extract(tmp_path, sld("u:p\u00e0ss@", "SEC\u00e0RET"), monkeypatch)
+
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld("", "***")
+        assert result.path is not None
+
     @given(
         before=st.dictionaries(st.sampled_from("abc"), st.text("xyz019", min_size=1)),
-        secret=st.text("SECRT]._-:@", min_size=1).map(lambda text: f"SECRET{text}"),
+        secret=st.text("SECRT]._-:@\u00e0\u00c5", min_size=1).map(lambda text: f"SECRET{text}"),
         after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
         ampersand=st.sampled_from(["&", "&amp;", "&#38;", "&amp;amp;"]),
         wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!--{}-->", '<a href="{}"/>']),

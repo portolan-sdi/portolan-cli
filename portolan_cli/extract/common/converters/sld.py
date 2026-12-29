@@ -767,8 +767,15 @@ def _fit_geometry(
     along = any(layer.get("layout", {}).get("symbol-placement") == "line" for layer in layers)
     if along and "Point" in geometries:
         warn("a label along a line is not drawn on point features")
-    needs = {"circle": "Point", "fill": "Polygon"}
-    return [layer for layer in layers if needs.get(layer["type"]) in {None, *geometries}]
+    if "line" in types and geometries == {"Point"}:
+        warn("lines and outlines do not draw on point features")
+    needs = {"circle": {"Point"}, "fill": {"Polygon"}, "line": {"LineString", "Polygon"}}
+
+    def draws(layer: dict[str, Any]) -> bool:
+        placement = layer.get("layout", {}).get("symbol-placement")
+        return bool(needs.get(placement or layer["type"], geometries) & geometries)
+
+    return [layer for layer in layers if draws(layer)]
 
 
 def _pick_user_style(root: Element, warn: Warn) -> Element | None:

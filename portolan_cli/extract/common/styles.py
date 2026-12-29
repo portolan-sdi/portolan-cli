@@ -209,9 +209,10 @@ def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> bytes
     """Keep the publisher's SLD beside the converted style, and return it without credentials."""
     sld_path = collection_path / "styles" / f"{name}.sld"
     sld_path.parent.mkdir(parents=True, exist_ok=True)
-    # Latin-1 maps each byte to one character, so every other byte stays as it was.
-    encoding = "utf-16" if sld_xml.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "latin-1"
-    kept = mask_credentials(sld_xml.decode(encoding)).encode(encoding)
+    encoding = "utf-16" if sld_xml.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "utf-8"
+    # A byte that is not UTF-8 comes back as it was, in a file of any other encoding.
+    text = mask_credentials(sld_xml.decode(encoding, "surrogateescape"))
+    kept = text.encode(encoding, "surrogateescape")
     sld_path.write_bytes(kept)
     return kept
 
