@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import configparser
 import hashlib
 import mimetypes
@@ -12,6 +13,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -689,24 +691,37 @@ def _is_style_key(path: PurePosixPath) -> bool:
     )
 
 
-def content_type_for(key: str) -> str:
-    """Return the Content-Type for an object key. A text type states UTF-8."""
+def _is_utf8(data: bytes | Path) -> bool:
+    """Report whether all bytes decode as UTF-8, in 1 MiB chunks."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    with BytesIO(data) if isinstance(data, bytes) else data.open("rb") as stream:
+        try:
+            while chunk := stream.read(1 << 20):
+                decoder.decode(chunk)
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return False
+    return True
+
+
+def content_type_for(key: str, data: bytes | Path) -> str:
+    """Return the Content-Type of an object. A text type states UTF-8 when the bytes are UTF-8."""
     path = PurePosixPath(key)
     if _is_style_key(path):
         return _STYLE_CONTENT_TYPE
     guessed = _CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(key)[0]
-    if guessed is not None and guessed.startswith("text/"):
+    if guessed is not None and guessed.startswith("text/") and _is_utf8(data):
         return f"{guessed}; charset=utf-8"
     return guessed or "application/octet-stream"
 
 
-def content_type_drifted(key: str, served: str | None) -> bool:
+def content_type_drifted(key: str, data: bytes | Path, served: str | None) -> bool:
     """Report whether a store serves another Content-Type than a put writes. No type is no drift."""
 
     def parts(value: str) -> set[str]:
         return {part.strip().lower() for part in value.split(";")}
 
-    return served is not None and parts(served) != parts(content_type_for(key))
+    return served is not None and parts(served) != parts(content_type_for(key, data))
 
 
 def multipart_chunk_size(size: int) -> int:
@@ -754,7 +769,7 @@ def _put_kwargs(
     else:
         size, sha256 = len(data), hashlib.sha256(data).hexdigest()
     kwargs: dict[str, Any] = {
-        "attributes": {"Content-Type": content_type_for(key), SHA256_ATTRIBUTE: sha256},
+        "attributes": {"Content-Type": content_type_for(key, data), SHA256_ATTRIBUTE: sha256},
         "chunk_size": multipart_chunk_size(size),
     }
     if mode is not None:

@@ -61,7 +61,7 @@ class TestGoldenCatalog:
         assert puts["catalog.json"].media_type == "application/json"
         assert puts["boundaries/collection.json"].media_type == "application/json"
         assert puts[f"{SOUTH}/Estación Sur.json"].media_type == "application/geo+json"
-        assert puts["README.md"].media_type == "text/markdown"
+        assert puts["README.md"].media_type == "text/markdown; charset=utf-8"
 
     def test_each_object_is_written_after_every_object_it_links_down_to(self) -> None:
         keys = [op.key for op in _plan().operations]

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import obstore as obs
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from obstore.store import MemoryStore
 
@@ -1806,7 +1806,7 @@ class TestPutObject:
 
         monkeypatch.setattr(mimetypes, "guess_type", lambda key: ("text/xml", None))
 
-        assert content_type_for("col/scene/rgb.tif.aux.xml") == "application/xml"
+        assert content_type_for("col/scene/rgb.tif.aux.xml", b"") == "application/xml"
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -1890,6 +1890,29 @@ class TestPutObject:
         assert stat.etag == obs.head(store, "a")["e_tag"]
 
     @pytest.mark.unit
+    @given(content=st.one_of(st.binary(max_size=8), st.text(max_size=8).map(str.encode)))
+    @example(content="Métropole".encode("latin-1"))
+    @example(content="é".encode()[:1])
+    def test_charset_is_stated_for_utf8_bytes_only(self, content: bytes) -> None:
+        """A wrong charset stops the browser from detecting the real one."""
+        from portolan_cli.sync.upload import content_type_for
+
+        try:
+            content.decode("utf-8")
+            expected = "text/html; charset=utf-8"
+        except UnicodeDecodeError:
+            expected = "text/html"
+        assert content_type_for("a.html", content) == expected
+
+    @pytest.mark.unit
+    def test_character_across_two_chunks_is_utf8(self, tmp_path: Path) -> None:
+        from portolan_cli.sync.upload import content_type_for
+
+        path = tmp_path / "a.csv"
+        path.write_bytes(b"x" * (MIB - 1) + "é".encode())
+        assert content_type_for("a.csv", path) == "text/csv; charset=utf-8"
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         ("served", "drifted"),
         [
@@ -1903,7 +1926,7 @@ class TestPutObject:
     def test_content_type_drift(self, served: str | None, drifted: bool) -> None:
         from portolan_cli.sync.upload import content_type_drifted
 
-        assert content_type_drifted("README.md", served) is drifted
+        assert content_type_drifted("README.md", b"", served) is drifted
 
     @pytest.mark.unit
     async def test_async_put_passes_the_mode(self) -> None:

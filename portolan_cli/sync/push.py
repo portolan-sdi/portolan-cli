@@ -1361,7 +1361,7 @@ async def _stale_files(
             try:
                 content = _published_bytes(catalog_root, destination, path)
                 remote_stat = await stat_object_async(store, key)
-                if content_type_drifted(key, remote_stat.content_type):
+                if content_type_drifted(key, content, remote_stat.content_type):
                     return True
                 if key != root_catalog:
                     if remote_stat.size != len(content):
