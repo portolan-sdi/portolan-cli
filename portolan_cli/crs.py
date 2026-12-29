@@ -62,6 +62,9 @@ _DOMAIN_EDGE_STEPS = 30
 # A round trip further off than this share of the bbox means the point is outside the domain.
 _ROUND_TRIP_SHARE = 1e-3
 
+# PROJ iterates to a Mollweide pole, which spreads the meridians of one point by about 100 metres.
+_POLE_POINT_SPREAD = 1000.0
+
 # Sampled longitudes with no gap this wide, in degrees, cover the globe.
 _FULL_CIRCLE_GAP = 10.0
 
@@ -224,8 +227,9 @@ def _transform_and_compute_bbox(
     src_y = [p[1] for p in edge_points]
     wgs84_x, wgs84_y = transformer.transform(src_x, src_y)
 
-    if not _in_projection_domain(src_x, src_y, transformer, max(maxx - minx, maxy - miny)).all():
-        return _bbox_inside_domain(bbox, transformer)
+    domain = _ProjectionDomain.of(src_crs, max(maxx - minx, maxy - miny))
+    if domain is not None and not domain.contains(src_x, src_y).all():
+        return _bbox_inside_domain(bbox, transformer, domain)
 
     # Build a polygon from the transformed points (closed ring)
     ring = list(zip(wgs84_x, wgs84_y, strict=True))
@@ -245,96 +249,137 @@ def _transform_and_compute_bbox(
     return (bbox_list[0], bbox_list[1], bbox_list[2], bbox_list[3])
 
 
-def _in_projection_domain(xs: Any, ys: Any, transformer: Transformer, extent: float) -> Any:
-    """Flag the points that a projection maps to the globe and back to themselves."""
+@dataclass(frozen=True)
+class _ProjectionDomain:
+    """The points that a projection maps to the globe and back to themselves."""
+
+    transformer: Transformer
+    tolerance: float
+    repeats: bool
+
+    @classmethod
+    def of(cls, crs: CRS, extent: float) -> _ProjectionDomain | None:
+        """The domain of a projected CRS, for a bbox ``extent`` wide. None for any other CRS."""
+        projected = crs.source_crs if crs.is_bound and crs.source_crs is not None else crs
+        geodetic = projected.geodetic_crs
+        if not projected.is_projected or geodetic is None:
+            return None
+        # The projection's own datum, because PROJ can pick another datum shift for the way back.
+        transformer = Transformer.from_crs(projected, geodetic, always_xy=True)
+        return cls(transformer, _ROUND_TRIP_SHARE * extent, _repeats_the_globe(transformer))
+
+    def contains(self, xs: Any, ys: Any) -> Any:
+        """Flag each point that is in the domain."""
+        import numpy as np
+
+        xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+        lon, lat = self.transformer.transform(xs, ys)
+        back_x, back_y = self.transformer.transform(lon, lat, direction="INVERSE")
+        finite = np.isfinite(back_x) & np.isfinite(back_y) & np.isfinite(lon) & np.isfinite(lat)
+        with np.errstate(invalid="ignore"):
+            same_y = finite & (np.abs(back_y - ys) <= self.tolerance)
+            return same_y & (self.repeats | (np.abs(back_x - xs) <= self.tolerance))
+
+
+def _repeats_the_globe(transformer: Transformer) -> bool:
+    """Whether a projection is cylindrical: each parallel is as wide as the equator."""
     import numpy as np
 
-    xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
-    lon, lat = transformer.transform(xs, ys)
-    back_x, back_y = transformer.transform(lon, lat, direction="INVERSE")
-    finite = np.isfinite(back_x) & np.isfinite(back_y) & np.isfinite(lon) & np.isfinite(lat)
-    tolerance = _ROUND_TRIP_SHARE * extent
-    with np.errstate(invalid="ignore"):
-        shift = np.abs(back_x - xs)
-        same_y = finite & (np.abs(back_y - ys) <= tolerance)
-    moved = same_y & (shift > tolerance)
-    # A cylindrical projection repeats the globe at one constant distance, so a repeat is valid.
-    if moved.any() and np.ptp(shift[moved]) <= tolerance:
-        return same_y
-    return same_y & ~moved
+    lon = np.linspace(LON_MIN, LON_MAX, 73)
+    widths = []
+    for parallel in (0.0, 45.0):
+        x, _ = transformer.transform(lon, np.full_like(lon, parallel), direction="INVERSE")
+        if not np.isfinite(x).all():
+            return False
+        widths.append(float(np.ptp(x)))
+    return abs(widths[0] - widths[1]) <= 1e-6 * widths[0]
 
 
 def _bbox_inside_domain(
-    bbox: tuple[float, float, float, float], transformer: Transformer
+    bbox: tuple[float, float, float, float], transformer: Transformer, domain: _ProjectionDomain
 ) -> tuple[float, float, float, float]:
     """The WGS84 bbox of the part of ``bbox`` that lies in the domain of its projection."""
     import numpy as np
 
     minx, miny, maxx, maxy = bbox
-    extent = max(maxx - minx, maxy - miny)
     xs, ys = np.meshgrid(
         np.linspace(minx, maxx, _DOMAIN_SAMPLES), np.linspace(miny, maxy, _DOMAIN_SAMPLES)
     )
-    inside = _in_projection_domain(xs, ys, transformer, extent)
+    inside = domain.contains(xs, ys)
     if not inside.any():
         raise ValueError(f"every point of {bbox} is outside the domain of the projection")
 
-    grid = np.stack([xs, ys])
-    points = np.concatenate(
-        [grid[:, inside], _domain_edge_points(grid, inside, transformer, extent)], axis=1
-    )
-    lon, lat = transformer.transform(*points)
+    start, end = _segments_inside(np.stack([xs, ys]), inside, domain)
+    # The rows are the start and end of each segment.
+    lon, lat = transformer.transform(np.stack([start[0], end[0]]), np.stack([start[1], end[1]]))
 
     south, north = float(lat.min()), float(lat.max())
-    # At a pole each longitude is arbitrary, and a pole inside the bbox touches all of them.
-    off_pole = lon[np.abs(lat) < LAT_MAX - WGS84_EDGE_TOLERANCE]
-    west, east = _longitude_arc(off_pole) if off_pole.size else (LON_MIN, LON_MAX)
-    if poles := _poles_inside(bbox, transformer):
-        west, east = LON_MIN, LON_MAX
-        south, north = min(south, *poles), max(north, *poles)
+    has_longitude = np.ones(lon.shape[1], dtype=bool)
+    for pole, x, y, spread in _pole_points(transformer):
+        if minx + spread < x < maxx - spread and miny < y < maxy:
+            # Every meridian meets at a pole inside the bbox.
+            return (LON_MIN, min(south, pole), LON_MAX, max(north, pole))
+        has_longitude &= (np.abs(lat - pole) > WGS84_EDGE_TOLERANCE).all(axis=0)
+    west, east = _longitude_arc(*lon[:, has_longitude])
     return (west, south, east, north)
 
 
-def _poles_inside(bbox: tuple[float, float, float, float], transformer: Transformer) -> list[float]:
-    """The latitude of each pole that lies strictly inside a projected bbox."""
-    minx, miny, maxx, maxy = bbox
+def _pole_points(transformer: Transformer) -> list[tuple[float, float, float, float]]:
+    """Latitude, x, y, and x spread of each pole that a projection draws as a point, not a line."""
+    import numpy as np
+
+    lon = np.array([-90.0, 0.0, 90.0, 180.0])
     found = []
     for pole in (LAT_MIN, LAT_MAX):
-        x, y = transformer.transform(0.0, pole, direction="INVERSE")
-        if minx < x < maxx and miny < y < maxy:
-            found.append(pole)
+        x, y = transformer.transform(lon, np.full_like(lon, pole), direction="INVERSE")
+        finite = np.isfinite(x).all() and np.isfinite(y).all()
+        if finite and max(np.ptp(x), np.ptp(y)) < _POLE_POINT_SPREAD:
+            found.append((pole, float(x.mean()), float(y.mean()), float(np.ptp(x))))
     return found
 
 
-def _domain_edge_points(grid: Any, inside: Any, transformer: Transformer, extent: float) -> Any:
-    """Bisect between each inside sample and an outside neighbour, and return the last inside."""
+def _segments_inside(grid: Any, inside: Any, domain: _ProjectionDomain) -> tuple[Any, Any]:
+    """Join each pair of neighbour samples, cut at the domain edge when one is outside."""
     import numpy as np
 
-    pairs = []
+    whole, cut = [], []
     for near, far in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        both = inside[near] & inside[far]
+        whole.append((grid[:, *near][:, both], grid[:, *far][:, both]))
         for a, b in ((near, far), (far, near)):
             leaves = inside[a] & ~inside[b]
-            pairs.append((grid[:, *a][:, leaves], grid[:, *b][:, leaves]))
-    start, end = (np.concatenate(side, axis=1) for side in zip(*pairs, strict=True))
+            cut.append((grid[:, *a][:, leaves], grid[:, *b][:, leaves]))
+    start, outer = (np.concatenate(side, axis=1) for side in zip(*cut, strict=True))
+    end = start
     for _ in range(_DOMAIN_EDGE_STEPS):
-        middle = (start + end) / 2
-        inside = _in_projection_domain(middle[0], middle[1], transformer, extent)
-        start, end = np.where(inside, middle, start), np.where(inside, end, middle)
-    return start
+        middle = (end + outer) / 2
+        held = domain.contains(middle[0], middle[1])
+        end, outer = np.where(held, middle, end), np.where(held, outer, middle)
+    whole.append((start, end))
+    first, last = (np.concatenate(side, axis=1) for side in zip(*whole, strict=True))
+    return first, last
 
 
-def _longitude_arc(lon: Any) -> tuple[float, float]:
-    """The shortest west-to-east arc that holds every longitude, or the full circle."""
+def _longitude_arc(start: Any, end: Any) -> tuple[float, float]:
+    """The shortest west-to-east arc that holds every segment, or the full circle."""
     import numpy as np
 
-    ordered = np.unique(np.mod(lon, 360.0))
+    # Near a pole a short segment turns far, so fill each one with steps under the gap.
+    turn = np.mod(end - start + 180.0, 360.0) - 180.0
+    wide = np.abs(turn) >= _FULL_CIRCLE_GAP / 2
+    steps = np.linspace(0.0, 1.0, 1 + int(2 * 180.0 / _FULL_CIRCLE_GAP))
+    filled = start[wide, None] + turn[wide, None] * steps
+    ordered = np.unique(np.mod(np.concatenate([start, end, filled.ravel()]), 360.0))
     gaps = np.diff(ordered, append=ordered[0] + 360.0)
     widest = int(gaps.argmax())
     if gaps[widest] < _FULL_CIRCLE_GAP:
         return (LON_MIN, LON_MAX)
     west = float(ordered[(widest + 1) % ordered.size])
     east = float(ordered[widest])
-    return (west - 360.0 if west >= LON_MAX else west, east - 360.0 if east > LON_MAX else east)
+    # Bisection stops just short of the antimeridian, on either side of it.
+    west = west - 360.0 if west >= LON_MAX - WGS84_EDGE_TOLERANCE else west
+    east = east - 360.0 if east > LON_MAX + WGS84_EDGE_TOLERANCE else east
+    return (max(west, LON_MIN), min(east, LON_MAX))
 
 
 def validate_bbox_crs(

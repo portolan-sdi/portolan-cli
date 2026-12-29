@@ -89,6 +89,10 @@ def test_an_overshoot_past_the_tolerance_fails(cell: float, extra: float) -> Non
         # A tile over the pole holds every longitude. A tile beside it does not.
         ((-1e6, 8e6, 1e6, 9.1e6), MOLLWEIDE, (-180, 72.7715, 180, 90)),
         ((0, 8e6, 9e6, 9.1e6), MOLLWEIDE, (0, 72.7715, 180, 90)),
+        # Equal Earth draws the pole as a line, so a polar tile keeps its own longitudes.
+        ((-1e6, 8e6, 1e6, 8.5e6), "EPSG:8857", (-17.62, 75.3362, 17.62, 90)),
+        # One corner of this MODIS tile is outside the domain.
+        ((-18_903_158.5, 1_111_950.5, -17_791_208, 2_223_901), SINUSOIDAL, (-180, 10.0551, -162.2977, 20.1042)),
         # Polar grids stay on the globe, so they take the edge path.
         ((-3e6, -3e6, 3e6, 3e6), "EPSG:3031", (-180, -90, 180, -52.3171)),
         ((1e5, 1e5, 3e6, 3e6), "EPSG:3031", (1.9092, -88.6985, 88.0908, -52.3171)),
@@ -104,6 +108,17 @@ def test_projected_footprint(
     expected: tuple[float, float, float, float],
 ) -> None:
     assert transform_bbox_to_wgs84(bbox, crs) == pytest.approx(expected, abs=2e-2)
+
+
+@pytest.mark.parametrize("side", [100.0, 1_000.0, 10_000.0])
+def test_a_datum_with_several_shifts_stays_in_the_domain(side: float) -> None:
+    """PROJ can pick one NAD27 shift for the way out and another for the way back."""
+    x, y = 490_000.0, 5_455_000.0
+
+    west, south, east, north = transform_bbox_to_wgs84((x, y, x + side, y + side), "EPSG:26710")
+
+    assert -123.2 < west < east < -122.9
+    assert 49.2 < south < north < 49.4
 
 
 def test_a_bbox_wholly_outside_the_domain_fails() -> None:
@@ -122,6 +137,8 @@ _TO_MOLLWEIDE = Transformer.from_crs("EPSG:4326", MOLLWEIDE, always_xy=True)
     east=st.floats(5e4, 5e6),
     north=st.floats(5e4, 5e6),
 )
+# The north edge is 210 metres short of the pole, where one step turns 80 degrees.
+@example(lon=0.0, lat=72.0, west=114331.0, south=270713.0, east=448785.0, north=1081464.0)
 def test_the_footprint_holds_a_point_of_the_raster(
     lon: float, lat: float, west: float, south: float, east: float, north: float
 ) -> None:
