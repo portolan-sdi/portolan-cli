@@ -423,6 +423,11 @@ def test_push_works_when_one_collection_holds_another(
     for rel in published:
         assert text(bucket, rel)
 
+    assert "Not pushed" not in push(root, "-c", "col/sub")
+    (root / "col" / "sub" / "versions.json").unlink()
+    assert "col/sub/e.parquet" in push(root)
+    run_cli("add", ".", "--force", cwd=root)
+
 
 def test_first_push_of_one_collection_links_only_that_one(
     fault_catalog: Path, bucket: Bucket, push: Callable[..., str]

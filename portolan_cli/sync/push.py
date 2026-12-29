@@ -1110,7 +1110,7 @@ def _named_only(
     def in_nested_collection(path: Path) -> bool:
         """The push of a collection below this one uploads its own files."""
         between = (folder for folder in path.parents if base in folder.parents)
-        return any((folder / "collection.json").is_file() for folder in between)
+        return any((folder / "versions.json").is_file() for folder in between)
 
     others = [f for f in files if f not in kept and not in_nested_collection(f)]
     strays = sorted(f.relative_to(catalog_root).as_posix() for f in others)
@@ -2756,8 +2756,7 @@ def _discover_intermediate_catalog_files(
         sub_dir = catalog_root / sub
         # _should_exclude_from_push skips these two names, because other phases
         # upload them at the root and collection levels. Here this phase does.
-        holds_collection = sub in collections
-        for name in ("catalog.json",) if holds_collection else ("catalog.json", "README.md"):
+        for name in ("catalog.json",) if sub in collections else ("catalog.json", "README.md"):
             path = sub_dir / name
             if path.exists():
                 files.append(path)
@@ -2770,7 +2769,7 @@ def _discover_intermediate_catalog_files(
             and item.is_file()
             and not _should_exclude_from_push(item, catalog_root, ctx)
         ]
-        if holds_collection:
+        if (sub_dir / "versions.json").is_file():
             # The push of that collection uploads the files that its collection.json names.
             own = published_tree(catalog_root, [f"{sub}/collection.json"])
             named = published_tree(catalog_root, [f"{sub}/catalog.json"]) - own
