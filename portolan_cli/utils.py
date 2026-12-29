@@ -136,8 +136,14 @@ def mask_credentials(text: str) -> str:
     ):
         # One character for each entry, so a position in ``plain`` is a position in the list.
         plain = "".join(_read_reference(character, inner) for character in characters)
-        for match in reversed(list(pattern.finditer(plain))):
-            characters[match.end(1) : match.end()] = mask
+        # Building a new list keeps the time linear. Each replacement in place moves the rest.
+        kept: list[str] = []
+        end = 0
+        for match in pattern.finditer(plain):
+            kept += characters[end : match.end(1)]
+            kept += mask
+            end = match.end()
+        characters = kept + characters[end:]
     return "".join(characters)
 
 

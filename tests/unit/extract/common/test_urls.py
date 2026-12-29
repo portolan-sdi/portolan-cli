@@ -220,12 +220,24 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
 
 @pytest.mark.parametrize("redact", [redact_credentials, mask_credentials])
 @pytest.mark.parametrize(
-    "part", ["ab12", "=/", "(/", "%3A%2F%2Fu", "%3A//u%40", "%25", "?token=a", "a://b:", "&#38;"]
+    "part",
+    [
+        "ab12",
+        "=/",
+        "(/",
+        "%3A%2F%2Fu",
+        "%3A//u%40",
+        "%25",
+        "?token=a&",
+        "a://b:",
+        "a://b@/",
+        "&#38;",
+    ],
 )
 def test_the_time_of_a_redaction_grows_with_the_length(
     redact: Callable[[str], str], part: str
 ) -> None:
-    assert growth(redact, part * (10_000 // len(part))) < 8
+    assert growth(redact, part * (40_000 // len(part))) < 4
 
 
 def test_a_login_with_an_at_sign_in_a_url_after_a_path_is_removed() -> None:
