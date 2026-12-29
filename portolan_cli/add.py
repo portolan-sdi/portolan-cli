@@ -491,7 +491,11 @@ def _plan_add_input(
     handler = handler_for(file_path, catalog_root, state=state)
     if handler is None:
         return None, None
-    output = handler.output_path(file_path, file_path.parent)
+    output: object = handler.output_path(file_path, file_path.parent)
+    if not isinstance(output, Path):
+        raise ConversionError(
+            f"Cannot plan output for {file_path}: expected a Path, got {type(output).__name__}"
+        )
     pattern = ignored_by(output, patterns)
     if pattern is None:
         return None, output

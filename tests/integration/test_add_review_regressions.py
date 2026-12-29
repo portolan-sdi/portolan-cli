@@ -211,10 +211,13 @@ def test_phase_two_pool_continues_after_one_failed_file(
 
 
 @pytest.mark.parametrize("uri_prefix", ["file://", "file://localhost", "file:"])
+@pytest.mark.parametrize("item_name", ["old item.json", "old%20item.json"])
+@pytest.mark.parametrize("child_name", ["old child.json", "old#child.json"])
 def test_add_reads_and_saves_decoded_file_uri_child(
-    conformant_catalog: Path, valid_rgb_cog: Path, uri_prefix: str
+    conformant_catalog: Path, valid_rgb_cog: Path, uri_prefix: str, item_name: str, child_name: str
 ) -> None:
     from portolan_cli.stac import create_collection, create_item
+    from portolan_core.stac_links import file_href, resolve_href
 
     root = conformant_catalog
     raster = root / "tiles/tile_0_0/tile_0_0.tif"
@@ -222,13 +225,19 @@ def test_add_reads_and_saves_decoded_file_uri_child(
     raster.write_bytes(valid_rgb_cog.read_bytes())
     child_dir = root / "old"
     child_dir.mkdir()
-    item = child_dir / "old item.json"
+
+    item = child_dir / item_name
     item.write_text(json.dumps(create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()))
+    other_item = child_dir / (
+        "old%20item.json" if item_name == "old item.json" else "old item.json"
+    )
+    other_item.write_text(json.dumps(create_item(item_id="other", bbox=[2, 2, 3, 3]).to_dict()))
+    other_original = other_item.read_bytes()
     child = create_collection(collection_id="old", description="Old").to_dict()
-    child["links"].append({"rel": "item", "href": "old%20item.json"})
-    decoded = child_dir / "old child.json"
+    child["links"].append({"rel": "item", "href": file_href(item_name)})
+    decoded = child_dir / child_name
     decoded.write_text(json.dumps(child))
-    decoy = child_dir / "old%20child.json"
+    decoy = child_dir / file_href(child_name)
     decoy.write_text(
         json.dumps(create_collection(collection_id="decoy", description="Decoy").to_dict())
     )
@@ -244,7 +253,11 @@ def test_add_reads_and_saves_decoded_file_uri_child(
     assert failures == []
     assert [info.collection_id for info in added] == ["tiles"]
     assert decoy.read_bytes() == original
+    assert other_item.read_bytes() == other_original
     assert any(link["rel"] == "parent" for link in json.loads(item.read_text())["links"])
     saved = json.loads(decoded.read_text())
     assert saved["id"] == "old"
     assert any(link["rel"] == "parent" for link in saved["links"])
+    assert [
+        resolve_href(child_dir, link["href"]) for link in saved["links"] if link["rel"] == "item"
+    ] == [item]

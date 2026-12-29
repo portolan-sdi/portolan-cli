@@ -2740,6 +2740,30 @@ async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
+async def test_extraction_rejects_malformed_version_link_before_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    small_extent_metadata: ImageServerMetadata,
+) -> None:
+    import json
+
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection
+
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["stac_extensions"] = ["https://stac-extensions.github.io/version/v1.2.0/schema.json"]
+    collection["links"].append({"rel": "latest-version", "href": "file://[invalid/child.json"})
+    (tiles / "collection.json").write_text(json.dumps(collection))
+    fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
+    with pytest.raises(InputValidationError, match="Malformed STAC URI"):
+        await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
+    fetch.assert_not_awaited()
+
+
+@pytest.mark.unit
 def test_catalog_preflight_accepts_shared_children_and_backlinks(tmp_path: Path) -> None:
     import json
 

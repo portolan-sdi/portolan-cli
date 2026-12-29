@@ -597,3 +597,41 @@ def test_scan_cross_directory_pmtiles_match_add(
         with pytest.raises(NestedCollectionError) as error:
             add_files(paths=[source, tiles], catalog_root=tmp_path)
         assert [issue.message for issue in issues] == [error.value.message]
+
+
+@pytest.mark.parametrize("kind", ["string", "none"])
+def test_scan_invalid_output_plan_reports_file_and_checks_other_branch(
+    register_plugin: Callable[..., None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    from unittest.mock import Mock
+
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC0-1.0")
+    set_setting(tmp_path, "ignored_files", [])
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    source = _touch(bad, "roads.xyz")
+    _touch(bad, "roads.pmtiles")
+    good = tmp_path / "good"
+    (good / "sub").mkdir(parents=True)
+    for directory in (good, good / "sub"):
+        (directory / "points.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    handler = StubHandler("bad-output", frozenset({".xyz"}))
+    output_path = Mock(return_value=str(bad / "roads.parquet") if kind == "string" else None)
+    monkeypatch.setattr(handler, "output_path", output_path)
+    register_plugin(_Plugin(handler), "bad-output-plugin")
+
+    result = scan_directory(tmp_path)
+    issues = [issue for issue in result.issues if issue.issue_type == IssueType.FORMAT_HANDLER]
+    assert [issue.path for issue in issues] == [source]
+    assert "Path" in issues[0].message
+    output_path.assert_called_once()
+    assert any(
+        issue.issue_type == IssueType.NESTED_COLLECTION
+        and "'good/sub'" in issue.message
+        and "'good'" in issue.message
+        for issue in result.issues
+    )

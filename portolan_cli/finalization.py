@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import pystac
 from pystac.layout import AsIsLayoutStrategy
@@ -217,7 +218,8 @@ class _HoldCollectionIO(LocalStacIO):
         if path is not None and path.resolve() == self._target:
             self.held = json_dict
             return
-        if path is not None:
+        # URI-backed objects already have URI-encoded tree links.
+        if href is not None and path is not None and urlparse(href).scheme != "file":
             _encode_tree_links(json_dict, path.parent)
         super().save_json(dest, json_dict, *args, **kwargs)
 

@@ -49,6 +49,26 @@ def _parse_href(href: str) -> ParseResult:
         raise InputValidationError("Malformed STAC URI") from error
 
 
+def _extension_object_links(document: dict[str, Any]) -> list[str]:
+    """Get PySTAC's applicable object relations without parsing link destinations."""
+    object_type = document.get("type")
+    if not document.get("stac_extensions") or not isinstance(object_type, str):
+        return []
+    classes: dict[str, type[pystac.STACObject]] = {
+        "Catalog": pystac.Catalog,
+        "Collection": pystac.Collection,
+        "Feature": pystac.Item,
+    }
+    object_class = classes.get(object_type)
+    if object_class is None:
+        return []
+    try:
+        obj = object_class.from_dict({**document, "links": []})
+    except (KeyError, TypeError, ValueError, pystac.STACError, pystac.STACTypeError):
+        return []
+    return list(pystac.EXTENSION_HOOKS.get_extended_object_links(obj))
+
+
 class LocalStacIO(DefaultStacIO):
     """Resolve local STAC links and guard actual extraction reads and writes."""
 
@@ -104,11 +124,18 @@ class LocalStacIO(DefaultStacIO):
 
     def read_json(self, source: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
         document = super().read_json(source, *args, **kwargs)
-        path = self.local_path(os.fspath(source))
+        source_href = os.fspath(source)
+        path = self.local_path(source_href)
         if path is None or not isinstance(document, dict):
             return document
         base = path.parent
-        for link, href, path in iter_links(document, base, LOCAL_STAC_LINK_RELS):
+        uri_source = _parse_href(source_href).scheme == "file"
+        rels = (
+            (*LOCAL_STAC_LINK_RELS, *_extension_object_links(document))
+            if self._root is not None
+            else LOCAL_STAC_LINK_RELS
+        )
+        for link, href, path in iter_links(document, base, rels):
             parsed = _parse_href(href)
             if parsed.scheme == "file":
                 target = self.local_path(href)
@@ -129,6 +156,9 @@ class LocalStacIO(DefaultStacIO):
                     resolved_href = str(target)
                 elif link["rel"] in ("item", "child"):
                     raise InputValidationError("Cannot resolve remote STAC child during extraction")
+            elif uri_source and parsed.scheme == "":
+                # URI owners need URI-encoded descendants for PySTAC's resolution.
+                resolved_href = (base / resolved_href).absolute().as_uri()
             link["href"] = resolved_href
         return document
 
