@@ -1392,7 +1392,8 @@ def convert_raster(
         emit(
             "warn",
             f"{source.name} has no overviews (PTL-DAT-011). Portolan keeps it as it is, "
-            "because its strips use lossy compression and a rewrite would re-encode them.",
+            "because its strips use lossy compression and a rewrite would re-encode them. "
+            "'portolan check --fix' adds the overviews with the configured compression.",
         )
     if embedded == "lossy":
         emit(
