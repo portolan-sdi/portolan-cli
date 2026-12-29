@@ -7,7 +7,7 @@ import fnmatch
 import functools
 import logging
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -16,6 +16,7 @@ from pyproj import CRS
 
 from portolan_cli.collection_id import normalize_collection_id, validate_collection_id
 from portolan_cli.conversion_config import (
+    AUTO,
     CogSettings,
     VectorSettings,
     get_cog_settings,
@@ -1380,21 +1381,22 @@ def convert_raster(
         embedded = embedded_statistics(src)
         # Read before the rewrite. It computes statistics that src then holds.
         read = read_cog(src)
-        needs_pyramid = _is_large_striped(src)
-        lossy = needs_pyramid and is_lossy(src)
+        striped = _is_striped(src)
+        bare = _lacks_overviews(src, striped)
+        needs_pyramid = bare and striped and not is_lossy(src)
         if embedded == "missing" and not needs_pyramid:
             scratch = _embed_statistics(src, source, output_path)
-    if needs_pyramid and not lossy:
-        return write_cog(source, dest_dir, get_cog_settings(catalog_root), target=output_path)
-    if scratch is not None and _warn_on_failure(source, lambda: place_cog(scratch, output_path)):
-        return output_path
-    if lossy:
+    if needs_pyramid:
+        settings = _lossless(get_cog_settings(catalog_root))
+        return write_cog(source, dest_dir, settings, target=output_path)
+    if bare:
         emit(
             "warn",
-            f"{source.name} has no overviews (PTL-DAT-011). Portolan keeps it as it is, "
-            "because its strips use lossy compression and a rewrite would re-encode them. "
-            "'portolan check --fix' adds the overviews with the configured compression.",
+            f"{source.name} has no overviews (PTL-DAT-011). 'portolan check --fix' adds them, "
+            "and rewrites the file with the configured compression.",
         )
+    if scratch is not None and _warn_on_failure(source, lambda: place_cog(scratch, output_path)):
+        return output_path
     if embedded == "lossy":
         emit(
             "warn",
@@ -1418,15 +1420,22 @@ _LOSSLESS_COG_CODECS = frozenset({"DEFLATE", "LZW", "ZSTD", "LZMA", "NONE"})
 _COG_PREDICTOR_NAMES = {"1": "NO", "2": "STANDARD", "3": "FLOATING_POINT"}
 
 
-def _is_large_striped(src: Any) -> bool:
-    """Whether a raster over one tile has neither tiles nor overviews.
-
-    rio-cogeo accepts such a file as a COG when its shorter side is 512 pixels or less.
-    """
+def _is_striped(src: Any) -> bool:
+    """Whether a raster has no tiles. rasterio reports a raster one tile wide as striped too."""
     block_height, block_width = src.block_shapes[0]
-    # rasterio reports a raster one tile wide as striped, but its blocks are square.
-    striped = block_width == src.width and block_height != block_width
-    return striped and max(src.width, src.height) > CogSettings.tile_size and not src.overviews(1)
+    return bool(block_width == src.width and block_height != block_width)
+
+
+def _lacks_overviews(src: Any, striped: bool) -> bool:
+    """Whether a raster over one tile has no overviews, which PTL-DAT-011 rejects."""
+    tile = CogSettings.tile_size if striped else max(src.block_shapes[0])
+    return max(src.width, src.height) > tile and not src.overviews(1)
+
+
+def _lossless(settings: CogSettings) -> CogSettings:
+    """The settings for a rewrite nobody asked for: it must keep each pixel of any data type."""
+    codec = settings.compression if settings.compression in _LOSSLESS_COG_CODECS else "DEFLATE"
+    return replace(settings, compression=codec, quality=None, predictor=AUTO)
 
 
 def _embed_statistics(src: Any, source: Path, output: Path) -> Path | None:

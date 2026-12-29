@@ -25,6 +25,16 @@ pytestmark = pytest.mark.integration
 SIZES = [(512, 512), (513, 512), (720, 360), (1023, 10), (1025, 1025), (1025, 1), (360, 2049)]
 
 
+@pytest.fixture
+def warned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The messages that ``add`` prints while it prepares a raster."""
+    messages: list[str] = []
+    monkeypatch.setattr(
+        "portolan_cli.preparation.emit", lambda _level, message: messages.append(message)
+    )
+    return messages
+
+
 def _raster(path: Path, width: int, height: int) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     pixels = np.random.default_rng(0).integers(0, 255, (1, height, width), dtype="uint8")
@@ -106,23 +116,68 @@ def test_add_keeps_a_lossy_cog_one_tile_wide(tmp_path: Path) -> None:
     assert cog.read_bytes() == before
 
 
-def test_add_keeps_a_lossy_striped_raster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_add_keeps_a_lossy_striped_raster(tmp_path: Path, warned: list[str]) -> None:
     from rasterio.shutil import copy
 
-    from portolan_cli import preparation
+    from portolan_cli.preparation import convert_raster
 
-    warnings: list[str] = []
-    monkeypatch.setattr(preparation, "emit", lambda _level, message: warnings.append(message))
     source = _raster(tmp_path / "src" / "a.tif", 720, 360)
     striped = tmp_path / "grid" / "a.tif"
     striped.parent.mkdir()
     copy(str(source), str(striped), driver="GTiff", compress="JPEG")
     before = striped.read_bytes()
 
-    preparation.convert_raster(striped, striped.parent, tmp_path)
+    convert_raster(striped, striped.parent, tmp_path)
 
     assert striped.read_bytes() == before
-    assert any("PTL-DAT-011" in warning for warning in warnings)
+    assert any("PTL-DAT-011" in warning for warning in warned)
+
+
+@pytest.mark.parametrize("codec", ["JPEG", "WEBP", "LERC"])
+@pytest.mark.parametrize("dtype", ["uint8", "float32"])
+def test_add_keeps_each_pixel_of_a_lossless_striped_raster(
+    tmp_path: Path, codec: str, dtype: str
+) -> None:
+    """The configured codec can lose pixels, or reject the data type."""
+    from portolan_cli.preparation import convert_raster
+
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text(
+        f"conversion:\n  cog:\n    compression: {codec}\n    quality: 50\n", encoding="utf-8"
+    )
+    raster = tmp_path / "grid" / "a.tif"
+    raster.parent.mkdir()
+    pixels = np.random.default_rng(0).integers(0, 255, (1, 3000, 400)).astype(dtype)
+    with rasterio.open(
+        raster, "w", driver="GTiff", width=400, height=3000, count=1, dtype=dtype,
+        crs="EPSG:32618", transform=from_origin(5e5, 4.4e6, 1, 1),
+    ) as dst:  # fmt: skip
+        dst.write(pixels)
+
+    convert_raster(raster, raster.parent, tmp_path)
+
+    with rasterio.open(raster) as src:
+        assert np.array_equal(src.read(), pixels)
+        assert src.overviews(1) == [2, 4, 8]
+
+
+def test_add_names_the_cure_for_a_tiled_cog_without_overviews(
+    tmp_path: Path, warned: list[str]
+) -> None:
+    from rasterio.shutil import copy
+
+    from portolan_cli.preparation import convert_raster
+
+    source = _raster(tmp_path / "src" / "a.tif", 720, 360)
+    (tmp_path / "grid").mkdir()
+    for name, overviews in (("bare", "NONE"), ("full", "AUTO")):
+        cog = tmp_path / "grid" / f"{name}.tif"
+        copy(str(source), str(cog), driver="COG", blocksize=512, overviews=overviews)
+        convert_raster(cog, cog.parent, tmp_path)
+
+    [warning] = [text for text in warned if "PTL-DAT-011" in text]
+    assert "bare.tif" in warning
+    assert "check --fix" in warning
 
 
 @given(

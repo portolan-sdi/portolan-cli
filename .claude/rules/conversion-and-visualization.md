@@ -27,6 +27,8 @@ reimplement geometry or raster math.
 - `conversion_config.overview_levels` counts the COG overviews for every writer.
   rio-cogeo and rasterio count from the shorter side, which fails PTL-DAT-011 on
   a raster that is over one tile on one side.
+- `add` rewrites a valid COG only without loss (`preparation._lossless`), whatever
+  `conversion.cog.compression` says. The source is often the only copy.
 - `geoparquet-io` crashes on edge inputs: multilayer conversion **aborts on
   macOS**, malformed input **segfaults on Windows**. The tests that hit those
   paths are `skipif`-guarded by platform, do not remove the guards. The skip
@@ -121,6 +123,7 @@ drop layers (that is data loss).
 
 - `transform_bbox_to_wgs84` takes the raster `cell_size`. A global grid in
   degrees may pass ±180 or ±90 by 1.5 cells, and the bbox snaps to the globe.
+  A local grid gets no tolerance: an overshoot there is data or a wrong CRS.
 - A projected raster can hold cells outside the domain of its projection (a
   global Mollweide grid). PROJ returns infinity or a wrapped longitude there, so
   test each point with a round trip, not with `isfinite` alone.
