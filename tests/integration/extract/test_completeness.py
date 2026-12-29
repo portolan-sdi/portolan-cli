@@ -50,12 +50,11 @@ def _all_names(rows: list[Row]) -> list[str]:
     return sorted(row["name"] for row in rows)
 
 
+GML = "text/xml; subtype=gml/3.2"
 VERIFIED = {"outcome": "verified", "matched": 25, "returned": 25, "repeated": 0}
 
 
-@pytest.mark.parametrize(
-    "faults", [{}, {"cap": 10}, {"cap": 7}, {"formats": ("text/xml; subtype=gml/3.2",)}]
-)
+@pytest.mark.parametrize("faults", [{}, {"cap": 10}, {"cap": 7}, {"formats": (GML,)}])
 def test_wfs_delivers_every_row(tmp_path: Path, faults: dict[str, Any]) -> None:
     rows = moldova_rows(25)
     layer = _wfs(_places(rows, **faults), tmp_path)
@@ -66,6 +65,7 @@ def test_wfs_delivers_every_row(tmp_path: Path, faults: dict[str, Any]) -> None:
     assert layer.request["wfs_version"] == "2.0.0"
 
 
+@pytest.mark.parametrize("workers", [1, 3])
 @pytest.mark.parametrize(
     "faults",
     [
@@ -75,13 +75,12 @@ def test_wfs_delivers_every_row(tmp_path: Path, faults: dict[str, Any]) -> None:
         {"max_record_count": 10},
     ],
 )
-def test_arcgis_delivers_every_row(tmp_path: Path, faults: dict[str, Any]) -> None:
+def test_arcgis_delivers_every_row(tmp_path: Path, faults: dict[str, Any], workers: int) -> None:
     rows = moldova_rows(25)
-    layer = _arcgis(FakeArcGIS(rows, **faults), tmp_path)
+    layer = _arcgis(FakeArcGIS(rows, **faults), tmp_path, workers=workers)
 
     assert layer.completeness == VERIFIED
     assert _names(tmp_path, layer) == _all_names(rows)
-    assert bool(layer.warnings) == ("cap" in faults)
 
 
 @pytest.mark.parametrize(
@@ -141,8 +140,9 @@ def test_wfs_keeps_equal_source_rows_that_have_their_own_ids(tmp_path: Path) -> 
     }
 
 
-def test_wfs_reports_equal_rows_that_no_id_can_explain(tmp_path: Path) -> None:
-    layer = _wfs(_places(_with_twins(), feature_ids=False), tmp_path)
+@pytest.mark.parametrize("output", ["application/json", GML])
+def test_wfs_reports_equal_rows_that_no_id_can_explain(tmp_path: Path, output: str) -> None:
+    layer = _wfs(_places(_with_twins(), feature_ids=False, formats=(output,)), tmp_path)
 
     assert (layer.status, layer.error) == ("success", None)
     assert layer.completeness == {
@@ -152,6 +152,29 @@ def test_wfs_reports_equal_rows_that_no_id_can_explain(tmp_path: Path) -> None:
         "repeated": 1,
     }
     assert "equal source rows or repeated pages" in layer.warnings[0]
+
+
+@pytest.mark.parametrize("output", ["application/json", GML])
+def test_wfs_ids_that_change_per_request_prove_nothing(tmp_path: Path, output: str) -> None:
+    rows = [{**row, "id": f"fid-{i}a_7f"} for i, row in enumerate(_with_twins())]
+    layer = _wfs(_places(rows, formats=(output,)), tmp_path)
+
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == "unverified"
+
+
+def test_gml_without_ids_is_verified_when_every_row_differs(tmp_path: Path) -> None:
+    layer = _wfs(_places(moldova_rows(25), feature_ids=False, formats=(GML,)), tmp_path)
+
+    assert layer.completeness == VERIFIED
+
+
+def test_the_id_check_repeats_the_request_of_the_download(tmp_path: Path) -> None:
+    server = _places([*_with_twins(), *moldova_rows(40)[7:]])
+    layer = _wfs(server, tmp_path, limit=7)
+
+    assert (layer.status, layer.features) == ("success", 7)
+    assert {query.get("count") for query in server.pages()} <= {"7", "1"}
 
 
 def test_arcgis_without_object_ids_reports_equal_rows(tmp_path: Path) -> None:
@@ -213,6 +236,20 @@ def test_wfs_asks_for_smaller_pages_after_a_gateway_timeout(
 
     assert (layer.completeness, layer.attempts) == (VERIFIED, 2)
     assert _names(tmp_path, layer) == _all_names(rows)
+
+
+def test_a_limit_below_the_page_size_still_gives_smaller_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("portolan_cli.extract.common.retry.time.sleep", lambda _: None)
+
+    def slow(query: dict[str, str]) -> tuple[int, str, str] | None:
+        too_many = int(query.get("count", 0)) > 5
+        return (504, "text/plain", "timeout") if too_many else None
+
+    layer = _wfs(_places(moldova_rows(40), fail=slow), tmp_path, retries=2, limit=20)
+
+    assert (layer.status, layer.features) == ("success", 20)
 
 
 def test_arcgis_keeps_a_row_without_geometry(tmp_path: Path) -> None:

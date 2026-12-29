@@ -117,16 +117,21 @@ def has_column(path: Path, name: str | None) -> bool:
     return name is not None and name in pq.read_schema(path).names
 
 
-def repeated_rows(path: Path, key: str | None = None) -> int:
-    """Count the rows of a Parquet file that repeat another row, by ``key`` or by all columns."""
+def repeated_rows(path: Path, key: str | None = None, *, ignore: str | None = None) -> int:
+    """Count the rows that repeat another row, by ``key`` or by all columns but ``ignore``."""
     import duckdb
 
-    unique = '"' + key.replace('"', '""') + '"' if key else "hash(_portolan_row)"
+    def quoted(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+
+    unique = quoted(key) if key else "hash(_portolan_row)"
+    columns = f"* EXCLUDE ({quoted(ignore)})" if ignore else "*"
     with duckdb.connect() as con:
         # The geometry stays WKB, so the read needs no spatial extension.
         con.execute("SET enable_geoparquet_conversion = false")
         row = con.execute(
-            f"SELECT count({unique}) - count(DISTINCT {unique}) FROM read_parquet(?) AS _portolan_row",  # noqa: S608 - quoted column name
+            f"SELECT count({unique}) - count(DISTINCT {unique}) "  # noqa: S608 - quoted column names
+            f"FROM (SELECT {columns} FROM read_parquet(?)) AS _portolan_row",
             [str(path)],
         ).fetchone()
     return int(row[0]) if row else 0

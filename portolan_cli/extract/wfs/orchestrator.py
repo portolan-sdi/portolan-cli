@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.common.completeness import check_rows, has_column, repeated_rows
+from portolan_cli.extract.common.completeness import check_rows
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
 from portolan_cli.extract.common.source import (
@@ -23,12 +22,11 @@ from portolan_cli.extract.common.source import (
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, discover_layers
+from portolan_cli.extract.wfs.query import WFSQuery, negotiate_crs
 from portolan_core.licensing import license_url_from_text
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pyarrow as pa
 
     from portolan_cli.extract.common.progress import (
         LayerProgressCallback,
@@ -69,103 +67,6 @@ class WFSLayer:
 
     info: LayerInfo
     version: str
-
-
-def _unstable_id(feature_id: object) -> bool:
-    """Check for a missing id, or one that GeoServer makes up per request (``layer.fid-1a_2b``)."""
-    return not feature_id or ".fid-" in f".{feature_id}"
-
-
-@dataclass(frozen=True)
-class WFSQuery:
-    """The one set of predicates that the count and the download of a layer share."""
-
-    source: str
-    typename: str
-    version: str
-    crs: str
-    bbox: tuple[float, float, float, float] | None
-    page_size: int
-
-    @classmethod
-    def of(cls, source: str, layer: WFSLayer, options: ExtractionOptions) -> WFSQuery:
-        """Build the query with the request CRS that geoparquet-io picks for the layer."""
-        from geoparquet_io.core.wfs import _negotiate_crs
-
-        offered = layer.info.crs_list
-        advertised = SimpleNamespace(crs_list=offered, default_crs=offered[0] if offered else None)
-        crs = _negotiate_crs(advertised, options.output_crs)
-        return cls(source, layer.info.typename, layer.version, crs, options.bbox, options.page_size)
-
-    def count(self) -> int | None:
-        """Return the server's row count, or None. WFS 2.0.0 first, as geoparquet-io does."""
-        from geoparquet_io.core.wfs import _get_feature_count
-
-        for version in dict.fromkeys(("2.0.0", self.version)):
-            if version == "1.0.0":  # It has no resultType=hits.
-                continue
-            found = _get_feature_count(
-                self.source,
-                self.typename,
-                version,
-                bbox=self.bbox,
-                crs=self.crs,
-                warn_on_failure=False,
-            )
-            if found is not None:
-                return int(found)
-        return None
-
-    def repeated(self, path: Path, rows: int) -> tuple[int, bool]:
-        """Count the repeated rows of a download, and tell if the feature ids prove it."""
-        import pyarrow.parquet as pq
-
-        if has_column(path, "gml_id"):
-            return repeated_rows(path, "gml_id"), True
-        equal = repeated_rows(path)
-        if not equal:
-            return 0, True
-        # GeoJSON output has no feature id. Two source rows can be equal, so read the ids.
-        try:
-            again = self._with_ids(rows)
-        except Exception as err:  # gpio cannot read features that have no id
-            logger.debug("No feature ids for %s: %s", self.typename, redact_credentials(str(err)))
-            return equal, False
-        ids = again.column("_wfs_fid") if "_wfs_fid" in again.column_names else None
-        if ids is None or again.num_rows != rows or any(_unstable_id(i) for i in ids.to_pylist()):
-            return equal, False
-        plain = path.with_name(f"{path.stem}.ids.parquet")
-        try:
-            pq.write_table(again, plain)
-            repeated = repeated_rows(plain, "_wfs_fid")
-            pq.write_table(again.drop_columns(["_wfs_fid"]), plain)
-            # A clean second read does not clear a first read with more equal rows.
-            return repeated or max(equal - repeated_rows(plain), 0), True
-        finally:
-            plain.unlink(missing_ok=True)
-
-    def _with_ids(self, rows: int) -> pa.Table:
-        """Read the layer again with the request of the download, and keep the feature ids."""
-        from geoparquet_io.core.wfs import (
-            _detect_best_output_format,
-            fetch_all_features_duckdb,
-            get_layer_info,
-        )
-
-        info = get_layer_info(self.source, self.typename, self.version)
-        table: pa.Table = fetch_all_features_duckdb(
-            self.source,
-            self.typename,
-            self.version,
-            bbox=self.bbox,
-            crs=self.crs,
-            page_size=self.page_size,
-            extract_fid=True,
-            sort_by=info.sortable_attribute if self.version != "1.0.0" else None,
-            total_count=rows,
-            output_format=_detect_best_output_format(info.available_formats),
-        )
-        return table
 
 
 class WFSLayerSource:
@@ -213,18 +114,17 @@ class WFSLayerSource:
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
         """Write the layer, and compare the rows with the server's count."""
         wfs_layer: WFSLayer = layer.data
-        limit = self.options.limit
-        query = WFSQuery.of(source, wfs_layer, self.options)
+        query = self._query(source, wfs_layer)
         before = query.count()
         try:
-            rows = self._convert(source, wfs_layer, dest)
+            rows = self._convert(query, dest)
         except EmptyLayerError:
             if not before:
                 raise
             rows = 0
         except Exception as err:
             if _is_timeout(err):
-                self._shrink_pages(wfs_layer.info.typename, before)
+                self._shrink_pages(query, before)
             raise
         after = query.count()
         repeated, proven = query.repeated(dest, rows) if rows else (0, True)
@@ -235,36 +135,50 @@ class WFSLayerSource:
             returned=rows,
             repeated=repeated,
             proven=proven,
-            limit=limit,
+            limit=query.limit,
         )
         return LayerFetch(rows, check, {"wfs_version": wfs_layer.version}, check.warnings)
 
-    def _shrink_pages(self, typename: str, rows: int | None) -> None:
+    def _query(self, source: str, layer: WFSLayer) -> WFSQuery:
+        """Build the query with the request CRS that geoparquet-io picks for the layer."""
+        options = self.options
+        typename = layer.info.typename
+        return WFSQuery(
+            source=source,
+            typename=typename,
+            version=layer.version,
+            crs=negotiate_crs(layer.info.crs_list, options.output_crs),
+            bbox=options.bbox,
+            limit=options.limit,
+            page_size=self._page_sizes.get(typename, options.page_size),
+        )
+
+    def _shrink_pages(self, query: WFSQuery, rows: int | None) -> None:
         """Ask for a quarter of the rows per request in the next attempt."""
-        current = self._page_sizes.get(typename, self.options.page_size)
-        smaller = max(min(current, rows or current) // 4, 1)
-        self._page_sizes[typename] = smaller
+        sizes = (query.page_size, rows, query.limit)
+        smaller = max(min(size for size in sizes if size) // 4, 1)
+        self._page_sizes[query.typename] = smaller
         logger.warning(
             "The request for %s timed out. The next attempt asks for %d rows per page.",
-            typename,
+            query.typename,
             smaller,
         )
 
-    def _convert(self, source: str, wfs_layer: WFSLayer, dest: Path) -> int:
+    def _convert(self, query: WFSQuery, dest: Path) -> int:
         """Write the layer with geoparquet-io's ``convert_wfs_to_geoparquet``."""
         from geoparquet_io.core.wfs import convert_wfs_to_geoparquet
 
         options = self.options
         try:
             convert_wfs_to_geoparquet(
-                service_url=source,
-                typename=wfs_layer.info.typename,
+                service_url=query.source,
+                typename=query.typename,
                 output_file=str(dest),
-                version=wfs_layer.version,
-                bbox=options.bbox,
+                version=query.version,
+                bbox=query.bbox,
                 output_crs=options.output_crs,
-                limit=options.limit,
-                page_size=self._page_sizes.get(wfs_layer.info.typename, options.page_size),
+                limit=query.limit,
+                page_size=query.page_size,
                 auto_tile=options.auto_tile,
                 overwrite=True,  # Resume decides what to fetch again
             )

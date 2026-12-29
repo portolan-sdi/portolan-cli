@@ -371,6 +371,17 @@ def _layer_count(url: str, options: ExtractionOptions) -> _LayerCount:
     return _LayerCount(info.total_count, max(info.max_record_count, 1), oid)
 
 
+def _page_rows(url: str, page_size: int, options: ExtractionOptions) -> int:
+    """Measure how many rows the server puts in one page of ``page_size``."""
+    from geoparquet_io.core.arcgis import fetch_features_page
+
+    # A WKID selects the JSON format, which every ArcGIS server has.
+    page = fetch_features_page(
+        url, 0, page_size, token=options.token, timeout=options.timeout, output_wkid=_WGS84_EPSG
+    )
+    return max(len(page.get("features", [])), 1)
+
+
 class ArcGISLayerSource:
     """ArcGIS FeatureServer and MapServer layers as a ``LayerSource``."""
 
@@ -565,8 +576,8 @@ class ArcGISLayerSource:
         warnings: tuple[str, ...] = ()
         if rows < before.rows:
             # The pages held fewer rows than asked, and gpio skips by the size it asked for.
-            # Pages of the average size that came back fit under the server's own cap.
-            size = max(rows // -(-before.rows // before.page_size), 1)
+            with _named_error(layer):
+                size = _page_rows(url, before.page_size, self.options)
             warnings = (
                 f"The server returned {rows:,} of {before.rows:,} rows, so the layer was read "
                 f"again with {size:,} rows per page.",
