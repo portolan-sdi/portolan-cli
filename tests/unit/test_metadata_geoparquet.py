@@ -720,10 +720,9 @@ class TestGeometryTypes:
         metadata = extract_geoparquet_metadata(path)
 
         assert metadata.geometry_type == ["Point", "LineString"]
-        assert metadata.to_stac_properties()["geoparquet:geometry_type"] == [
-            "Point",
-            "LineString",
-        ]
+        props = metadata.to_stac_properties()
+        assert props["geoparquet:geometry_types"] == ["LineString", "Point"]
+        assert "geoparquet:geometry_type" not in props
 
     @pytest.mark.unit
     def test_duplicates_drop_and_order_stays(self, tmp_path: Path) -> None:

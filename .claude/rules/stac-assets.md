@@ -184,6 +184,14 @@ pystac fights this in two ways.
   `constants.py` (models read it through `models/_stac_version.py`)
   everywhere. **Never hardcode `"1.0.0"`**
   in serialization.
+- `COGMetadata.transform` and `proj:transform` hold the first two rows of the
+  affine matrix (`[a, b, c, d, e, f]`), not the GDAL GeoTransform order.
+- STAC writes a non-finite nodata as `"nan"`, `"inf"`, or `"-inf"`. Use
+  `nodata_to_json` and `nodata_from_json` (`portolan_core/models/schema.py`).
+  `items.parquet` holds each nodata as a float, because an Arrow column has one type.
+- One declared geometry type goes in `geoparquet:geometry_type` as a string.
+  Several go in `geoparquet:geometry_types` as a sorted list, without the
+  singular key. Published catalogs can hold a list under the singular key.
 - Raster band metadata (`bands`, not `raster:bands`) goes on the **data
   asset**, never on `item.properties`. Declare the raster extension (v2.0.0)
   only when a `raster:`-prefixed field was actually written — v2.0.0 requires
