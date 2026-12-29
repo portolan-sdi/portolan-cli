@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from portolan_cli.extract.wfs.discovery import (
     LayerInfo,
     WFSDiscoveryError,
+    _output_formats,
     discover_layers,
     list_layers,
 )
@@ -208,6 +210,24 @@ class TestWFSDiscoveryError:
         assert str(error) == "Connection failed"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "operation",
+    [
+        SimpleNamespace(name="GetFeature", formatOptions=["{http://www.opengis.net/wfs}GML2"]),
+        SimpleNamespace(
+            name="GetFeature",
+            formatOptions=["text/xml"],
+            parameters={"outputFormat": {"values": ["GML2"]}},
+        ),
+    ],
+)
+def test_output_formats_of_each_wfs_version(operation: SimpleNamespace) -> None:
+    wfs = SimpleNamespace(operations=[SimpleNamespace(name="GetCapabilities"), operation])
+
+    assert _output_formats(wfs) == ["GML2"]
+
+
 class TestDiscoveryErrorKeepsNoCredential:
     """A failed discovery names the service and drops its key."""
 
@@ -230,7 +250,10 @@ class TestDiscoveryErrorKeepsNoCredential:
         ):
             discover_layers(self.URL)
 
-        assert str(caught.value) == f"Failed to discover WFS layers: {self.CLEAN}"
+        assert str(caught.value) == (
+            "Failed to discover WFS layers at https://h.example/geoserver/wfs with WFS 1.1.0: "
+            f"{self.CLEAN} Try --wfs-version 2.0.0, or the endpoint of one workspace."
+        )
 
     def test_list_layers(self) -> None:
         from geoparquet_io.core.wfs import WFSError

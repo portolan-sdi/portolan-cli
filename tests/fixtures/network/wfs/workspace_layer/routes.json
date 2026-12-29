@@ -61,6 +61,22 @@
       "request": "GetFeature",
       "typeNames": "topp:tasmania_roads",
       "outputFormat": "application/json",
+      "count": "1",
+      "startIndex": "2",
+      "srsName": "urn:ogc:def:crs:EPSG::4326"
+    },
+    "content_type": "application/json;charset=UTF-8",
+    "body_file": "GetFeature_end.json"
+  },
+  {
+    "method": "GET",
+    "path": "/geoserver/wfs",
+    "query_subset": {
+      "service": "WFS",
+      "version": "2.0.0",
+      "request": "GetFeature",
+      "typeNames": "topp:tasmania_roads",
+      "outputFormat": "application/json",
       "srsName": "urn:ogc:def:crs:EPSG::4326"
     },
     "content_type": "application/json;charset=UTF-8",
@@ -132,6 +148,22 @@
     },
     "content_type": "application/json;charset=UTF-8",
     "body_file": "GetFeature_start50001_gs_us_states.json"
+  },
+  {
+    "method": "GET",
+    "path": "/geoserver/wfs",
+    "query_subset": {
+      "service": "WFS",
+      "version": "2.0.0",
+      "request": "GetFeature",
+      "typeNames": "gs:us_states",
+      "outputFormat": "application/json",
+      "count": "1",
+      "startIndex": "2",
+      "srsName": "urn:ogc:def:crs:EPSG::4326"
+    },
+    "content_type": "application/json;charset=UTF-8",
+    "body_file": "GetFeature_end.json"
   },
   {
     "method": "GET",

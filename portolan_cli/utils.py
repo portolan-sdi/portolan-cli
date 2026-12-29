@@ -8,8 +8,11 @@ from __future__ import annotations
 import posixpath
 import re
 from pathlib import Path, PurePath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _KIB = 1024
 
@@ -77,30 +80,47 @@ CREDENTIAL_QUERY_PARAMS = frozenset(
     }
 )
 
-# A credential parameter anywhere in a text, also in a URL with no scheme,
-# such as "phl.carto.com/api/v2/sql?api_key=K". XML ends an ampersand with ";".
+# A credential parameter in a text, also with no scheme ("h.example/sql?api_key=K") or in a
+# percent-encoded URL ("next=%2Fwfs%3Ftoken%3DK"). XML ends an ampersand with ";".
 _CREDENTIAL_VALUE = re.compile(
-    r"([?&;](?:"
+    r"((?:[?&;]|%(?:25)*(?:3F|26|3B))(?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")=)(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
+    # An encoded "&" ends the value only when the "=" has the same encoding.
+    + r")(?:=|%(?P<depth>(?:25)*)3D))(?:(?!\]\]>|-->)(?(depth)(?!%(?P=depth)26))[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
 _URL_IN_TEXT = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+"
+    # The query is optional, so the scan of a path with no query does not start again inside it.
+    r"|(?<![^\s(:=])/[^\s<>\"'`?]*(?P<query>\?[^\s<>\"'`]+)?"
 )
 
 
-# The userinfo of a URL: the text between "://" and the last "@" before the path.
-_USERINFO = re.compile(r"(://)[^/?#\s<>]*@")
-# A URL with userinfo, with the quote before it. A scheme has at most 64
-# characters, so a long run of letters costs linear time.
-_QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
+# A bounded scheme scan and a forward scan of each intervening segment keep the time linear.
+_SCHEME = re.compile(r"(['\"`]?)[A-Za-z][A-Za-z0-9+.-]{0,63}://")
+_QUERY_CONTEXT = re.compile(r"[?&][^?&=/\s<>\"'`]*=|[\s<>\"'`]")
+_AUTHORITY_END = re.compile(r"[/?#\s<>]")
+_NESTED_AUTHORITY_END = re.compile(r"[/?#&\s<>]")
+# The same in a percent-encoded URL. Each mark has the encoding of the first ":", or is "/".
+_ENCODED_USERINFO = re.compile(
+    r"(%(?P<depth>(?:25)*)3A(?:/|%(?P=depth)2F){2})"
+    r"(?:(?!%(?P=depth)(?:2F|3F|23))[^\s/?#@&<>\"'`])*?%(?P=depth)40",
+    re.IGNORECASE,
+)
 
 
 def redact_credentials(text: str) -> str:
     """Return ``text`` with no credential in any URL that it quotes."""
-    text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
-    text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
+    text = _drop_userinfo(text)
+    text = _ENCODED_USERINFO.sub(r"\1", text)
+    text = _URL_IN_TEXT.sub(
+        lambda match: (
+            match.group()
+            if match.group().startswith("/") and not match["query"]
+            else sanitize_url(match.group())
+        ),
+        text,
+    )
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
@@ -112,11 +132,26 @@ def mask_credentials(text: str) -> str:
     """Remove each credential in place, so an XML text or a CDATA section stays well-formed."""
     characters = _XML_CHARACTER.findall(text)
     # A bracket ends the value of a parameter, but not a login.
-    for pattern, mask, inner in ((_USERINFO, "", "<>"), (_CREDENTIAL_VALUE, "***", "")):
+    for pattern, mask, inner in (
+        (None, "", "<>"),
+        (_ENCODED_USERINFO, "", "<>"),
+        (_CREDENTIAL_VALUE, "***", ""),
+    ):
         # One character for each entry, so a position in ``plain`` is a position in the list.
         plain = "".join(_read_reference(character, inner) for character in characters)
-        for match in reversed(list(pattern.finditer(plain))):
-            characters[match.end(1) : match.end()] = mask
+        # Building a new list keeps the time linear. Each replacement in place moves the rest.
+        spans = (
+            _userinfo_ranges(plain)
+            if pattern is None
+            else ((match.end(1), match.end()) for match in pattern.finditer(plain))
+        )
+        kept: list[str] = []
+        end = 0
+        for start, stop in spans:
+            kept += characters[end:start]
+            kept += mask
+            end = stop
+        characters = kept + characters[end:]
     return "".join(characters)
 
 
@@ -130,14 +165,57 @@ def _read_reference(character: str, inner: str) -> str:
     return chr(code) if ends else "\N{REPLACEMENT CHARACTER}"
 
 
-def _drop_userinfo(match: re.Match[str]) -> str:
-    """Return the match with no userinfo, unless the quote before the URL ends it first."""
-    quote, scheme, userinfo = match.groups()
-    _, found, rest = userinfo.partition(quote) if quote else ("", "", "")
-    # The quote closes the URL in a list, so a comma follows it, and no ":" marks a password.
-    if found and ":" not in userinfo and rest.startswith(","):
-        return match.group()
-    return quote + scheme
+def _quoted_end(text: str, quote: str, start: int, stop: int) -> int:
+    """Keep a separate email that follows a quoted URL in a list."""
+    closing = text.rfind(quote + ",", start, stop)
+    if closing < start:
+        return stop
+    prefix = text[start:closing]
+    if "@" not in prefix:
+        at = text.rfind("@", closing, stop)
+        return closing if at >= closing and ":" not in text[start:at] else stop
+    if stop < len(text) and text[stop] in "/?#":
+        return stop
+    email = text[closing + 2 : stop]
+    marks = ("'", '"', "`")
+    if email[:1] in marks and email[:1] == email[-1:]:
+        email = email[1:-1]
+    # A separate email is a complete field, with no dangling quote or URL path.
+    if (
+        email.count("@") == 1
+        and ":" not in email
+        and not email.startswith(marks)
+        and not email.endswith(marks)
+    ):
+        return closing
+    return stop
+
+
+def _userinfo_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """Find complete logins without scanning across an outer query field delimiter."""
+    nested, pos = False, 0
+    for scheme in _SCHEME.finditer(text):
+        for marker in _QUERY_CONTEXT.finditer(text, pos, scheme.start()):
+            nested = marker.group().startswith(("?", "&"))
+        pos = scheme.end()
+        boundary = (_NESTED_AUTHORITY_END if nested else _AUTHORITY_END).search(text, pos)
+        stop = boundary.start() if boundary else len(text)
+        if scheme[1] and not nested:
+            stop = _quoted_end(text, scheme[1], pos, stop)
+        end = text.rfind("@", pos, stop) + 1
+        if end > pos:
+            yield pos, end
+            pos = end
+
+
+def _drop_userinfo(text: str) -> str:
+    """Remove the logins, keeping all other text."""
+    kept = []
+    end = 0
+    for start, stop in _userinfo_ranges(text):
+        kept.append(text[end:start])
+        end = stop
+    return "".join([*kept, text[end:]])
 
 
 def sanitize_url(text: str) -> str:
@@ -150,7 +228,7 @@ def sanitize_url(text: str) -> str:
         parsed = urlparse(url)
         changed = parsed.username is not None or parsed.password is not None
     except ValueError:
-        return _USERINFO.sub(r"\1", text)
+        return _drop_userinfo(text)
     if changed:
         parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[1])
     pairs = parse_qsl(parsed.query, keep_blank_values=True)

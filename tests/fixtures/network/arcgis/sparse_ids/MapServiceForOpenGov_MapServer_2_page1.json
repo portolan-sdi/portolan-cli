@@ -1,0 +1,1 @@
+{"displayFieldName":"Descrip","fieldAliases":{"OBJECTID":"OBJECTID","Descrip":"Descrip"},"geometryType":"esriGeometryPolyline","spatialReference":{"wkid":102718,"latestWkid":2263},"fields":[{"name":"OBJECTID","type":"esriFieldTypeOID","alias":"OBJECTID"},{"name":"Descrip","type":"esriFieldTypeString","alias":"Descrip","length":75}],"features":[]}

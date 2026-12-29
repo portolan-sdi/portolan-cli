@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,11 @@ from portolan_core.json_io import write_json_atomic
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+
+def source_options_digest(options: dict[str, Any]) -> str:
+    """Fingerprint effective extraction options without storing their values."""
+    return hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass
@@ -27,6 +33,10 @@ class LayerResult:
     warnings: list[str]
     error: str | None
     attempts: int
+    completeness: dict[str, Any] | None = None
+    request: dict[str, Any] | None = None
+    source_identity: tuple[str, str] | None = None
+    source_options_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -38,22 +48,29 @@ class LayerResult:
             "attempts": self.attempts,
         }
 
-        if self.features is not None:
-            result["features"] = self.features
-        if self.size_bytes is not None:
-            result["size_bytes"] = self.size_bytes
-        if self.duration_seconds is not None:
-            result["duration_seconds"] = self.duration_seconds
-        if self.output_path is not None:
-            result["output_path"] = self.output_path
-        if self.error is not None:
-            result["error"] = self.error
-
+        optional = {
+            "features": self.features,
+            "size_bytes": self.size_bytes,
+            "duration_seconds": self.duration_seconds,
+            "output_path": self.output_path,
+            "error": self.error,
+            "completeness": self.completeness,
+            "request": self.request,
+            "source_identity": list(self.source_identity) if self.source_identity else None,
+            "source_options_sha256": self.source_options_sha256,
+        }
+        result |= {name: value for name, value in optional.items() if value is not None}
         return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LayerResult:
         """Create LayerResult from dict."""
+        identity: tuple[str, str] | None
+        match data.get("source_identity"):
+            case [str(service), str(layer_id)]:
+                identity = (service, layer_id)
+            case _:
+                identity = None
         return cls(
             id=data["id"],
             name=data["name"],
@@ -65,6 +82,10 @@ class LayerResult:
             warnings=data.get("warnings", []),
             error=data.get("error"),
             attempts=data.get("attempts", 1),
+            completeness=data.get("completeness"),
+            request=data.get("request"),
+            source_identity=identity,
+            source_options_sha256=data.get("source_options_sha256"),
         )
 
 
@@ -269,6 +290,8 @@ class ExtractRunResult:
                     "features": layer.features,
                     "output_path": layer.output_path,
                     "error": layer.error,
+                    "warnings": layer.warnings,
+                    "completeness": layer.completeness,
                 }
                 for layer in self.report.layers
             ],

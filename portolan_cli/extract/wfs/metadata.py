@@ -48,6 +48,23 @@ def is_boilerplate_description(text: str | None) -> bool:
     return any(phrase in lower for phrase in _BOILERPLATE_PHRASES)
 
 
+# Keywords that a server adds by default. They say nothing about the data.
+_SOFTWARE_KEYWORDS = {"features", "geoserver", "mapserver", "qgis server", "deegree", "wfs", "wms"}
+
+
+def public_keywords(keywords: list[str] | None, typenames: list[str]) -> list[str] | None:
+    """Drop software defaults, layer names, and database identifiers such as ``SDI_P_ROADS``."""
+    internal = _SOFTWARE_KEYWORDS | {
+        name.lower() for typename in typenames for name in (typename, typename.split(":")[-1])
+    }
+    kept = [
+        word
+        for word in keywords or []
+        if word.strip().lower() not in internal and not ("_" in word and " " not in word.strip())
+    ]
+    return kept or None
+
+
 @dataclass
 class WFSMetadata:
     """Metadata extracted from a WFS service."""

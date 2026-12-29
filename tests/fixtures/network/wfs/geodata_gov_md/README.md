@@ -14,4 +14,5 @@ envelope must name the host and must not contain `SECRET`.
   `https://gs-stable.geo-solutions.it/geoserver/wfs`, cut to
   `topp:tasmania_roads`.
 - The key gate is hand-written, because the public server requires no key.
+- The empty GetFeature response at offset 2 is hand-written for the two features.
 - `SECRET` is a test value.

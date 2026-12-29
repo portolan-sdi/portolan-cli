@@ -13,7 +13,7 @@ from portolan_cli.cli import output_json_envelope, should_output_json
 from portolan_cli.extract.common import cli_helpers
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.json_output import ErrorDetail, error_envelope, success_envelope
-from portolan_cli.output import warn
+from portolan_cli.output import info, warn
 from portolan_core.errors import MissingLicenseError
 
 if TYPE_CHECKING:
@@ -72,7 +72,7 @@ def _handle_list_services_mode(
 
 def _print_tile_progress(progress: TileProgress) -> None:
     """Print the progress of one ImageServer tile, as the FeatureServer path does."""
-    from portolan_cli.output import detail, error, info
+    from portolan_cli.output import detail, error
 
     if progress.status == "starting":
         info(f"[{progress.tile_index + 1}/{progress.total_tiles}] {progress.tile_id}")
@@ -132,7 +132,7 @@ def _handle_imageserver_extraction(
         ImageServerRunResult,
     )
     from portolan_cli.extract.arcgis.orchestrator import run_extract_arcgis
-    from portolan_cli.output import error, info
+    from portolan_cli.output import error
     from portolan_core.licensing import CLI_LICENSE_REMEDIATION
 
     bbox_tuple = _parse_imageserver_bbox(bbox, url, json_output)
@@ -360,6 +360,7 @@ def _default_arcgis_output_dir(parsed: ParsedArcGISURL) -> Path:
     default=60.0,
     help="Per-request timeout in seconds for discovery, feature, and tile requests (default: 60).",
 )
+@cli_helpers.allow_incomplete_option
 @cli_helpers.run_options("layers")
 # ImageServer-specific options
 @click.option(
@@ -437,6 +438,8 @@ def extract_arcgis_cmd(
     json_output: bool,
     auto: bool,
     raw: bool,
+    allow_incomplete: bool,
+    verbose: bool,
     tile_size: int,
     coarse_scan: bool,
     bbox: str | None,
@@ -569,6 +572,9 @@ def extract_arcgis_cmd(
                 url,
             )
             raise SystemExit(1)
+        for name, given in (("--verbose", verbose), ("--allow-incomplete", allow_incomplete)):
+            if given and not use_json:
+                info(f"{name} has no effect on an ImageServer.")
         _handle_imageserver_extraction(
             url=url,
             output_dir=output_dir,
@@ -615,9 +621,10 @@ def extract_arcgis_cmd(
         license_url=license_url,
         output_crs=output_crs,
         include_tables=include_tables,
+        allow_incomplete=allow_incomplete,
     )
 
-    on_progress = cli_helpers.make_extract_progress_callback()
+    on_progress = cli_helpers.make_extract_progress_callback(verbose=verbose)
 
     cli_helpers.confirm_extraction(
         url=url,

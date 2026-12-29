@@ -59,8 +59,6 @@ class ImageServerMetadata:
 
     def get_crs_string(self) -> str:
         """Get CRS as EPSG string from spatial reference."""
-        import logging
-
         sr = self.full_extent.get("spatialReference", {})
         wkid = sr.get("latestWkid") or sr.get("wkid")
         if wkid:
@@ -119,19 +117,19 @@ async def _fetch_json(url: str, timeout: float) -> dict[str, Any]:
             return cast("dict[str, Any]", response.json())
     except httpx.HTTPStatusError as e:
         msg = f"Failed to fetch from {url}: HTTP {e.response.status_code}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except httpx.ConnectError as e:
         msg = f"Failed to connect to {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except httpx.TimeoutException as e:
         msg = f"Request timed out for {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except httpx.RequestError as e:
         msg = f"Failed to fetch from {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except ValueError as e:
         msg = f"Invalid JSON response from {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
 
 
 def _check_arcgis_error(data: dict[str, Any]) -> None:
@@ -139,7 +137,7 @@ def _check_arcgis_error(data: dict[str, Any]) -> None:
     if "error" in data:
         error_info = data["error"]
         code = error_info.get("code", "unknown")
-        message = error_info.get("message", "Unknown error")
+        message = redact_credentials(str(error_info.get("message", "Unknown error")))
         raise ImageServerDiscoveryError(f"ArcGIS error ({code}): {message}")
 
 
