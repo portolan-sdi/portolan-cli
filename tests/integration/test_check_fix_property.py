@@ -1,0 +1,194 @@
+"""``check --fix`` writes only what ``add`` writes today, and it settles after one run."""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import geopandas
+import numpy as np
+import pytest
+import rasterio
+from click.testing import CliRunner
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from pyproj import CRS
+from rasterio.transform import Affine
+from shapely.geometry import box
+
+from portolan_cli.cli import cli
+from portolan_cli.metadata.cog import extract_cog_metadata
+from portolan_cli.metadata.update import extract_raster_bands
+from portolan_cli.raster_assets import GRID_FIELDS, raster_footprint
+
+pytestmark = pytest.mark.integration
+
+LAEA = CRS("+proj=laea +lat_0=40 +lon_0=-75 +datum=WGS84").to_wkt()
+#: The CRS, transform, and shape of each raster. A raster without a CRS counts pixels.
+GRIDS: dict[str, tuple[str | None, Affine, tuple[int, int]]] = {
+    "utm": ("EPSG:32618", Affine(30, 0, 500_000, 0, -30, 4_400_000), (12, 16)),
+    "rotated": (
+        "EPSG:32618",
+        Affine.translation(510_000, 4_400_000) * Affine.rotation(30) * Affine.scale(30, -30),
+        (12, 16),
+    ),
+    "degrees": ("EPSG:4326", Affine(0.01, 0, -70, 0, -0.01, 45), (20, 8)),
+    "whole turn": ("EPSG:4269", Affine(10, 0, 0, 0, -10, 40), (8, 36)),
+    "no code": (LAEA, Affine(100, 0, 2_000, 0, -100, 4_000), (9, 7)),
+    "no crs": (None, Affine(1, 0, 0, 0, -1, 60), (60, 80)),
+}
+#: Values that a person can write on an item. None of them is in a header above.
+PERSONAL = {
+    "proj:code": "EPSG:2272",
+    "proj:shape": [1, 1],
+    "raster:spatial_resolution": 12.5,
+    "proj:transform": [7.0, 0.0, 1.0, 0.0, -7.0, 2.0],
+    "title": "A title from a person",
+}
+MY_BBOX = [1.0, 2.0, 3.0, 4.0]
+
+
+def _run(*args: str) -> None:
+    result = CliRunner().invoke(cli, list(args))
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+
+
+def _raster(path: Path, name: str) -> None:
+    crs, transform, (height, width) = GRIDS[name]
+    with rasterio.open(
+        path, "w", driver="GTiff", width=width, height=height, count=1, dtype="float32",
+        crs=crs, transform=transform, nodata=math.nan,
+    ) as dst:  # fmt: skip
+        dst.write(np.arange(width * height, dtype="float32").reshape(1, height, width))
+
+
+def _json(path: Path) -> dict[str, Any]:
+    document: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return document
+
+
+def _polygon(bbox: list[float]) -> dict[str, Any]:
+    """The clockwise box that older releases drew."""
+    west, south, east, north = bbox
+    ring = [[west, south], [west, north], [east, north], [east, south], [west, south]]
+    return {"type": "Polygon", "coordinates": [ring]}
+
+
+def _as_an_older_release(item: dict[str, Any], first: str, scene: Path) -> None:
+    """The facts as release 0.10.0 wrote them, for an item that describes the raster ``first``."""
+    crs, transform, _shape = GRIDS[first]
+    properties = item["properties"]
+    header = extract_cog_metadata(scene / "d0.tif")
+    if (footprint := raster_footprint(header)) is not None:
+        item["bbox"], item["geometry"] = footprint, _polygon(footprint)
+    for asset in item["assets"].values():
+        for field in GRID_FIELDS:
+            asset.pop(field, None)
+        for band in asset.get("bands", []):
+            band["nodata"] = None
+    if "proj:transform" in properties:
+        properties["proj:transform"] = list(transform.to_gdal())
+    if "raster:spatial_resolution" in properties:
+        properties["raster:spatial_resolution"] = (abs(transform.a) + abs(transform.e)) / 2
+    if crs == LAEA and properties.pop("proj:projjson", None):
+        # The item describes the vector file when it has another CRS.
+        properties["proj:code"] = header.crs
+    if first == "whole turn":
+        item["bbox"] = [0.0, -40.0, 0.0, 40.0]
+        item["geometry"] = _polygon(item["bbox"])
+
+
+def _agrees(value: object, other: object) -> bool:
+    if isinstance(value, list) and isinstance(other, list):
+        return len(value) == len(other) and all(map(_agrees, value, other))
+    if isinstance(value, dict) and isinstance(other, dict):
+        return value.keys() == other.keys() and all(_agrees(value[k], other[k]) for k in value)
+    if isinstance(value, (int, float)) and isinstance(other, (int, float)):
+        return math.isclose(value, other, rel_tol=1e-8, abs_tol=1e-8)
+    return value == other
+
+
+def _facts(item: dict[str, Any]) -> dict[str, Any]:
+    """Each value of an item that the repair can change, by its place."""
+    facts: dict[str, Any] = {name: item[name] for name in ("bbox", "geometry")}
+    facts |= {f"properties {name}": value for name, value in item["properties"].items()}
+    for asset in item["assets"].values():
+        facts |= {f"{asset['href']} {name}": value for name, value in asset.items()}
+    return facts
+
+
+@settings(max_examples=15, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    data=st.lists(st.sampled_from(sorted(GRIDS)), min_size=1, max_size=3),
+    pictures=st.lists(st.sampled_from(sorted(GRIDS)), max_size=2),
+    has_vector=st.booleans(),
+    is_old=st.booleans(),
+    personal=st.sets(st.sampled_from([*PERSONAL, "bbox", "geometry", "asset code"])),
+    extensions=st.sampled_from(["kept", "null", "missing"]),
+)
+def test_each_value_is_kept_or_is_what_add_writes(
+    data: list[str],
+    pictures: list[str],
+    has_vector: bool,
+    is_old: bool,
+    personal: set[str],
+    extensions: str,
+) -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder) / "cat"
+        scene = root / "grid" / "scene"
+        _run("init", "--auto", str(root), "--license", "CC-BY-4.0")
+        scene.mkdir(parents=True)
+        for index, name in enumerate(data):
+            _raster(scene / f"d{index}.tif", name)
+        if has_vector:
+            frame = geopandas.GeoDataFrame(geometry=[box(-72, 41, -71, 42)], crs="EPSG:4326")
+            frame.to_parquet(scene / "v.parquet")
+        _run("add", str(scene), "--portolan-dir", str(root))
+        path = scene / "scene.json"
+        item, fresh = _json(path), _facts(_json(path))
+
+        if is_old:
+            _as_an_older_release(item, data[0], scene)
+        for index, name in enumerate(pictures):
+            _raster(scene / f"p{index}.tif", name)
+            item["assets"][f"p{index}"] = {
+                "href": f"./p{index}.tif", "roles": ["overview"], "type": "image/tiff",
+            }  # fmt: skip
+            # The check registers a file that no version lists, with the bands that `add` writes.
+            fresh[f"./p{index}.tif bands"] = extract_raster_bands(scene / f"p{index}.tif", None)
+        item["properties"] |= {name: PERSONAL[name] for name in personal & PERSONAL.keys()}
+        if "bbox" in personal:
+            item["bbox"] = MY_BBOX
+        if "geometry" in personal:
+            item["geometry"] = {"type": "Point", "coordinates": [1.0, 2.0]}
+        if "asset code" in personal:
+            next(iter(item["assets"].values()))["proj:code"] = "EPSG:2272"
+        if extensions != "kept":
+            item["stac_extensions"] = None
+        if extensions == "missing":
+            del item["stac_extensions"]
+        path.write_text(json.dumps(item, indent=2), encoding="utf-8")
+        before = _facts(item)
+
+        _run("check", str(root), "--fix")
+
+        after = _facts(_json(path))
+        assert before.keys() <= after.keys() | {
+            # A WKT string moves to the other CRS field.
+            "properties proj:code"
+        }
+        for place, value in after.items():
+            kept = place in before and _agrees(value, before[place])
+            written = place in fresh and _agrees(value, fresh[place])
+            is_new_file_fact = place.split(" ")[-1] in {"file:size", "file:checksum"}
+            assert kept or written or is_new_file_fact, (place, value, before.get(place))
+
+        # A vector file makes the item an asset of its collection, whose checksum of it is one run late.
+        files = [path] if has_vector else sorted(root.rglob("*.json"))
+        settled = {file: file.read_bytes() for file in files}
+        _run("check", str(root), "--fix")
+        assert {file: file.read_bytes() for file in files} == settled

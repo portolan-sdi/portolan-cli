@@ -541,20 +541,12 @@ class TestBboxWgs84Transformation:
 
     @pytest.mark.unit
     def test_transform_bbox_to_wgs84_antimeridian_crossing(self) -> None:
-        """transform_bbox_to_wgs84 handles antimeridian crossing (west > east)."""
+        """A bbox with west > east crosses the antimeridian, and it stays as it is."""
         from portolan_cli.crs import transform_bbox_to_wgs84
 
-        # Bbox that crosses the antimeridian (Fiji area)
-        # In WGS84, this should result in west > east per RFC 7946
         fiji_bbox = (177.0, -19.0, -179.0, -16.0)
-        result = transform_bbox_to_wgs84(fiji_bbox, "EPSG:4326")
 
-        # For antimeridian-crossing bbox, west (minx) > east (maxx)
-        west, south, east, north = result
-        assert south < north  # Latitude should be normal
-        # Either west > east (crossing) or normal bbox
-        assert -180 <= west <= 180
-        assert -180 <= east <= 180
+        assert transform_bbox_to_wgs84(fiji_bbox, "EPSG:4326") == fiji_bbox
 
 
 class TestPerBandNodata:
