@@ -1041,7 +1041,8 @@ def _record_again(
     changed = {
         key: replace(tracked[key], sha256=checksum, size_bytes=size, mtime=file.stat().st_mtime)
         for file, checksum, size in measured.values()
-        if (key := versions_asset_key(file.resolve(), owner_dir)) in tracked
+        if file.resolve().is_relative_to(owner_dir)
+        and (key := versions_asset_key(file.resolve(), owner_dir)) in tracked
         and tracked[key].sha256 != checksum
     }
     if changed:
@@ -1062,7 +1063,6 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
             as_it_is=True,
             state=state,
         )
-        complete_items([prepared], root, state)
     except Exception:
         logger.warning("Cannot describe %s from %s", item_path, data_file, exc_info=True)
         write_json_atomic(item_path, before)
@@ -1077,9 +1077,8 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
     for key, asset in after["assets"].items():
         for old in keys.get(PurePosixPath(asset["href"]).name, ()):
             stated_asset = assets.pop(old, {})
-            # The file is the same, so its bands are too, and a person can have named them.
-            bands = {k: v for k, v in stated_asset.items() if k == "bands"}
-            described[key] = {**stated_asset, **asset, **bands}
+            # The last version has the same file record. An add updates both after a change.
+            described[key] = {**asset, **stated_asset, "roles": asset.get("roles", [])}
     stated = before.get("properties") or {}
     document = {
         **before,

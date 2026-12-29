@@ -475,7 +475,7 @@ def _untracked(target: Path, root: Path) -> list[Path]:
         item.path
         for directory in {f.parent for f in files}
         for item in ItemIndex(directory).items.values()
-        if is_item_document(item.path, owner or directory, state)
+        if is_item_document(item.path, _resolve_collection_dir(item.path, root) or directory, state)
     }
     known = set(documents) | {f for f in files if f.name in _GENERATED_NAMES}
     if owner is not None:

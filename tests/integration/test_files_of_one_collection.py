@@ -31,7 +31,7 @@ from portolan_cli.metadata.fix import fix_metadata
 from portolan_cli.metadata.scan import scan_catalog_metadata
 from portolan_cli.preparation import prepare_item
 from portolan_cli.readme import generate_readmes
-from portolan_cli.remove import remove_files
+from portolan_cli.remove import remove_files, untracked_files
 from portolan_cli.sync.push import push
 from portolan_cli.viz.thumbnail import thumbnail_path_for
 from portolan_core.collection_facts import spatial_lines
@@ -1076,6 +1076,25 @@ def test_a_linked_item_with_a_late_stac_version_goes_with_its_data(tmp_path: Pat
     document["properties"]["note"] = "x" * 5000
     path.write_text(json.dumps({**document, "stac_version": version}), encoding="utf-8")
 
+    assert untracked_files(root / "scenes", root) == []
+
     remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
 
     assert not path.exists()
+
+
+def test_a_removal_leaves_the_record_of_a_changed_file_to_add(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    _add(root, item)
+    _scene(root, None, None, 700)
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    # The item agrees with the version, so the next add finds the change.
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))["versions"]
+    recorded = versions[-1]["assets"]["s1/s1_tir.tif"]["sha256"]
+    assert _raster_assets(item)["s1_tir.tif"]["file:checksum"].endswith(recorded)
+    _add(root, item)
+    assert _highest(item) == {"s1_red.tif": 9000, "s1_tir.tif": 700}
+    _assert_records_match_the_disk(root)
