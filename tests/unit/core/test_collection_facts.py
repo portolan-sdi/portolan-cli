@@ -436,7 +436,7 @@ def test_item_files_below_an_organizing_catalog_resolve_from_the_collection(
         json.dumps({"links": [{"rel": "child", "href": "./2024/catalog.json"}]})
     )
     (tmp_path / "2024" / "catalog.json").write_text(
-        json.dumps({"links": [{"rel": "item", "href": "./s%C3%A9%201/i.json"}]})
+        json.dumps({"type": "Catalog", "links": [{"rel": "item", "href": "./s%C3%A9%201/i.json"}]})
     )
     (item_dir / "i.json").write_text(
         json.dumps({"id": "i", "assets": {"data": _asset("./a b.tif", COG, "data")}})

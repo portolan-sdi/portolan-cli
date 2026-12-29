@@ -6,7 +6,7 @@ import json
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +15,9 @@ from portolan_cli.collection_thumbnail import (
     ensure_collection_thumbnails,
     register_collection_thumbnail,
 )
+
+if TYPE_CHECKING:
+    import os
 
 JPEG_BYTES = b"\xff\xd8\xff fake-jpeg-bytes"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n fake-png-bytes"
@@ -1228,6 +1231,123 @@ def test_item_claims_block_render_destination(tmp_path: Path, claim: str) -> Non
         assert not legend.exists()
     else:
         assert legend.read_bytes() == JPEG_BYTES
+
+
+@pytest.mark.unit
+def test_unreadable_item_does_not_discard_sibling_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = _vector_collection(tmp_path)
+    document = collection / "collection.json"
+    destination = collection / "roads.thumb.jpg"
+    destination.write_bytes(JPEG_BYTES)
+    blocked = collection / "blocked.json"
+    blocked.write_text("{}")
+    (collection / "readable.json").write_text(
+        json.dumps(
+            {
+                "assets": {"legend": {"href": "./roads.thumb.jpg", "roles": ["legend"]}},
+            }
+        )
+    )
+    data = json.loads(document.read_text())
+    data["links"] = [{"rel": "item", "href": name} for name in ("blocked.json", "readable.json")]
+    document.write_text(json.dumps(data))
+    before = document.read_bytes()
+    original_stat = type(blocked).stat
+
+    def stat_path(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == blocked:
+            raise PermissionError("Item directory is inaccessible")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(type(blocked), "stat", stat_path)
+    with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail") as render:
+        assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+        assert ensure_collection_thumbnail(collection, tmp_path, generate=True, force=True) is None
+    render.assert_not_called()
+    assert not register_collection_thumbnail(collection, destination)
+    assert destination.read_bytes() == JPEG_BYTES
+    assert document.read_bytes() == before
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("owner", ["collection", "item"])
+def test_render_cannot_shadow_encoded_asset_href(tmp_path: Path, owner: str) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+    from portolan_core.stac_links import contained_asset_path
+
+    collection = _vector_collection(tmp_path, "roads%20A")
+    destination = collection / "roads%20A.thumb.jpg"
+    legend = collection / "roads A.thumb.jpg"
+    legend.write_bytes(JPEG_BYTES)
+    href = "./roads%20A.thumb.jpg"
+    asset = {"href": href, "roles": ["legend"]}
+    document = collection / "collection.json"
+    data = json.loads(document.read_text())
+    if owner == "collection":
+        data["assets"]["legend"] = asset
+    else:
+        (collection / "scene.json").write_text(json.dumps({"assets": {"legend": asset}}))
+        data["links"] = [{"rel": "item", "href": "scene.json"}]
+    document.write_text(json.dumps(data))
+    assert contained_asset_path(tmp_path, collection, href) == legend
+
+    def render(**kwargs: Any) -> Path:
+        assert kwargs["geoparquet_path"] == collection / "roads%20A.parquet"
+        destination.write_bytes(JPEG_BYTES + b"rendered")
+        return destination
+
+    with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail", side_effect=render):
+        assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+        assert ensure_collection_thumbnail(collection, tmp_path, generate=True) is None
+    assert not destination.exists()
+    assert contained_asset_path(tmp_path, collection, href) == legend
+    assert legend.read_bytes() == JPEG_BYTES
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("alias", ["same", "hardlink"])
+def test_force_preserves_authored_thumbnail_metadata(tmp_path: Path, alias: str) -> None:
+    from portolan_cli.collection_thumbnail import ensure_collection_thumbnail
+    from portolan_core.checksums import file_fields
+
+    collection = _vector_collection(tmp_path)
+    thumbnail = collection / "thumbnail.png"
+    thumbnail.write_bytes(PNG_BYTES)
+    original = thumbnail
+    if alias == "hardlink":
+        original = collection / "curated.png"
+        original.hardlink_to(thumbnail)
+    authored = {
+        "href": f"./{original.name}",
+        "type": "image/png",
+        "roles": ["thumbnail"],
+        "title": "Authored map",
+        "description": "Visual overview",
+        "custom:field": {"value": 12},
+        "file:size": 1,
+        "file:checksum": "stale",
+    }
+    _write_collection(collection, _read_assets(collection) | {"thumbnail": authored})
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True, force=True) == thumbnail
+    result = _read_assets(collection)["thumbnail"]
+    assert result == {
+        **authored,
+        "href": "./thumbnail.png",
+        **file_fields(thumbnail),
+    }
+    assert thumbnail.read_bytes() == PNG_BYTES
+    assert register_collection_thumbnail(collection, thumbnail, title="Updated title")
+    assert _read_assets(collection)["thumbnail"] == {**result, "title": "Updated title"}
 
 
 @pytest.mark.unit

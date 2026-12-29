@@ -205,7 +205,7 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(  # noqa: P
             {
                 "malformed": "{",
                 "array": "[]",
-                "wrong_type": '{"type": "Collection", "links": []}',
+                "wrong_type": '{"type": "Feature", "links": []}',
                 "no_links": '{"type": "Catalog"}',
                 "no_links_readme": '{"type": "Catalog"}',
                 "no_links_agents": '{"type": "Catalog"}',
@@ -244,9 +244,9 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(  # noqa: P
         "dot_dot_href": r"collection\.json",
         "encoded_dot_href": r"collection\.json",
         "existing_directory_href": r"broken",
-        "misspelled_child": r"broken/catalog\.jso",
-        "dangling_child": r"broken/catalog\.jso",
-        "outside_child": r"broken/catalog\.jso",
+        "misspelled_child": r"broken[/\\]+catalog\.jso",
+        "dangling_child": r"broken[/\\]+catalog\.jso",
+        "outside_child": r"broken[/\\]+catalog\.jso",
         "starting_null_href": r"collection\.json",
         "starting_padded_rel": r"collection\.json",
         "organizer_nul_item": r"%00",
@@ -293,6 +293,60 @@ def test_mirror_follows_a_readable_organizer_with_a_different_target_name(
 
     mirror = generate_items_parquet(collection)
     assert set(pq.read_table(mirror)["id"].to_pylist()) == {"scene-2023", "scene-2024"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damage", ["valid", "separate", "malformed", "unsupported", "missing_type"]
+)
+def test_mirror_classifies_children_by_document_type(
+    collection_with_organizing_catalogs: Path, damage: str
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_core.errors import InvalidStacObjectError
+    from portolan_core.stac_links import owned_item_hrefs
+
+    collection = collection_with_organizing_catalogs
+    document = collection / "collection.json"
+    mirror = generate_items_parquet(collection)
+    before = mirror.read_bytes()
+    data = json.loads(document.read_text())
+    organizer = collection / "2024/collection.json"
+    if damage == "separate":
+        separate = collection / "separate/catalog.json"
+        separate.parent.mkdir()
+        separate.write_text(
+            json.dumps(
+                {
+                    "type": "Collection",
+                    "links": [{"rel": "item", "href": "missing.json"}],
+                }
+            )
+        )
+        data["links"].append({"rel": "child", "href": "separate/catalog.json"})
+    else:
+        (collection / "2024/catalog.json").rename(organizer)
+        for link in data["links"]:
+            if link["href"].endswith("2024/catalog.json"):
+                link["href"] = "2024/collection.json"
+    document.write_text(json.dumps(data))
+    if damage in {"valid", "separate"}:
+        assert pq.read_table(generate_items_parquet(collection)).num_rows == 2
+        assert len(owned_item_hrefs(document, tolerate_invalid=True)) == 2
+        return
+    organizer.write_text(
+        {
+            "malformed": "{",
+            "unsupported": '{"type": "Feature", "links": []}',
+            "missing_type": '{"links": []}',
+        }[damage]
+    )
+    with pytest.raises(InvalidStacObjectError, match=r"collection\.json"):
+        generate_items_parquet(collection)
+    assert mirror.read_bytes() == before
+    assert len(owned_item_hrefs(document, tolerate_invalid=True)) == 1
 
 
 @pytest.mark.unit
@@ -923,8 +977,9 @@ class TestOwnedItemHrefs:
         assert owned_item_hrefs(tmp_path / "collection.json") == []
 
     @pytest.mark.unit
-    def test_child_target_must_be_a_regular_file(
-        self, collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("rel", ["child", "item"])
+    def test_structural_target_must_be_a_regular_file(
+        self, collection_with_items: Path, monkeypatch: pytest.MonkeyPatch, rel: str
     ) -> None:
         from typing import Any
 
@@ -942,7 +997,7 @@ class TestOwnedItemHrefs:
         os.mkfifo(child)
         document = collection / "collection.json"
         data = json.loads(document.read_text())
-        data["links"].append({"rel": "child", "href": "other.json"})
+        data["links"].append({"rel": rel, "href": "other.json"})
         document.write_text(json.dumps(data))
         original_read = type(child).read_text
 
@@ -971,10 +1026,11 @@ class TestOwnedItemHrefs:
         (tmp_path / "a" / "catalog.json").write_text(
             json.dumps(
                 {
+                    "type": "Catalog",
                     "links": [
                         {"rel": "item", "href": "./x/x.json"},
                         {"rel": "child", "href": "../a/catalog.json"},
-                    ]
+                    ],
                 }
             )
         )
@@ -1002,10 +1058,15 @@ class TestOwnedItemHrefs:
         )
         for name in ("a", "b"):
             (tmp_path / name / "catalog.json").write_text(
-                json.dumps({"links": [{"rel": "child", "href": "../shared/catalog.json"}]})
+                json.dumps(
+                    {
+                        "type": "Catalog",
+                        "links": [{"rel": "child", "href": "../shared/catalog.json"}],
+                    }
+                )
             )
         (tmp_path / "shared" / "catalog.json").write_text(
-            json.dumps({"links": [{"rel": "item", "href": "./s/s.json"}]})
+            json.dumps({"type": "Catalog", "links": [{"rel": "item", "href": "./s/s.json"}]})
         )
 
         owned = owned_item_hrefs(tmp_path / "collection.json")
@@ -1018,6 +1079,16 @@ class TestOwnedItemHrefs:
 
 class TestItemCount:
     """Tests for counting items."""
+
+    @pytest.mark.unit
+    def test_count_retains_missing_item_beneath_file(self, tmp_path: Path) -> None:
+        from portolan_cli.stac_parquet import count_items
+
+        (tmp_path / "blocked").write_text("file")
+        (tmp_path / "collection.json").write_text(
+            json.dumps({"links": [{"rel": "item", "href": "blocked/item.json"}]})
+        )
+        assert count_items(tmp_path) == 1
 
     @pytest.mark.unit
     def test_count_items_in_collection(self, collection_with_items: Path) -> None:
@@ -1437,7 +1508,6 @@ class TestErrorHandling:
             ],
         }
         (collection_dir / "collection.json").write_text(json.dumps(collection_json, indent=2))
-
         with pytest.raises(ValueError, match="stale item links"):
             generate_items_parquet(collection_dir)
 

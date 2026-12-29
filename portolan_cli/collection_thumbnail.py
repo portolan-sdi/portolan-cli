@@ -16,6 +16,7 @@ from portolan_core.constants import ROLE_THUMBNAIL
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
     contained_asset_path,
+    contained_asset_spellings,
     contained_path,
     file_href,
     owned_item_hrefs,
@@ -94,7 +95,7 @@ def _load_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any
     return data
 
 
-def _collection_assets(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def _asset_objects(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Yield asset objects with usable hrefs, leaving malformed entries intact."""
     for asset in data["assets"].values():
         if isinstance(asset, dict) and isinstance(asset.get("href"), str) and asset["href"]:
@@ -111,6 +112,25 @@ def _thumbnail_only(asset: dict[str, Any]) -> bool:
 
 def _media_type_for(path: Path) -> str:
     return _MEDIA_TYPE_MAP.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _thumbnail_metadata(
+    collection_path: Path, root: Path, target: Path, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep authored fields when the canonical asset still names the same physical file."""
+    existing = data["assets"].get(THUMBNAIL_ASSET_KEY)
+    if existing is not None:
+        previous = contained_asset_path(root, collection_path, existing["href"])
+        try:
+            if previous is not None and target.samefile(previous):
+                return {
+                    key: value
+                    for key, value in existing.items()
+                    if key not in {"file:size", "file:checksum"}
+                }
+        except OSError:
+            pass
+    return {}
 
 
 def register_collection_thumbnail(
@@ -135,12 +155,10 @@ def register_collection_thumbnail(
         return False
     href = file_href(target.relative_to(collection_path.resolve()).as_posix())
 
-    asset: dict[str, Any] = {
-        "href": f"./{href}",
-        "type": _media_type_for(target),
-        "roles": [ROLE_THUMBNAIL],
-    }
-    if title:
+    asset = _thumbnail_metadata(collection_path, root, target, data)
+    asset.update(href=f"./{href}", type=_media_type_for(target))
+    asset.setdefault("roles", [ROLE_THUMBNAIL])
+    if title is not None:
         asset["title"] = title
     try:
         asset["file:size"] = target.stat().st_size
@@ -159,28 +177,32 @@ def register_collection_thumbnail(
 
 
 def _has_thumbnail_asset(data: dict[str, Any]) -> bool:
-    return any(_is_thumbnail_asset(asset) for asset in _collection_assets(data))
+    return any(_is_thumbnail_asset(asset) for asset in _asset_objects(data))
 
 
 def _claimed_targets(collection_path: Path, catalog_root: Path, data: dict[str, Any]) -> _Claims:
-    """Paths and identities of files with roles other than thumbnail."""
+    """Reserve literal and selected paths and identities for non-thumbnail claims."""
     claimed: _Claims = set()
-    collection_assets = (
-        (contained_asset_path(catalog_root, collection_path, asset["href"]), asset)
-        for asset in _collection_assets(data)
+    collection_assets = ((collection_path, asset, False) for asset in _asset_objects(data))
+    item_assets = (
+        (base, asset, True) for base, asset in _item_asset_objects(collection_path, catalog_root)
     )
-    for path, asset in chain(collection_assets, _item_assets(collection_path, catalog_root)):
-        if path is None or _thumbnail_only(asset):
+    for base, asset, logical in chain(collection_assets, item_assets):
+        if _thumbnail_only(asset):
             continue
-        target = contained_path(catalog_root, path)
-        if target is None:
-            continue
-        claimed.add(target)
-        try:
-            info = target.stat()
-        except OSError:
-            continue
-        claimed.add((info.st_dev, info.st_ino))
+        literal, path = contained_asset_spellings(
+            catalog_root, base, asset["href"], logical=logical
+        )
+        selected = contained_path(catalog_root, path) if path is not None else None
+        for target in {literal, selected}:
+            if target is None:
+                continue
+            claimed.add(target)
+            try:
+                info = target.stat()
+            except OSError:
+                continue
+            claimed.add((info.st_dev, info.st_ino))
     return claimed
 
 
@@ -238,38 +260,37 @@ def _find_adoptable_image(
 
 def _item_paths(collection_path: Path, catalog_root: Path) -> list[Path]:
     """The local item documents of a collection."""
-    try:
-        return [
-            path
-            for _href, path in owned_item_hrefs(
-                collection_path / "collection.json",
-                catalog_root=catalog_root,
-                logical=True,
-                tolerate_invalid=True,
-            )
-            if path.is_file()
-        ]
-    except (OSError, ValueError):
-        return []
+    return [
+        path
+        for _href, path in owned_item_hrefs(
+            collection_path / "collection.json",
+            catalog_root=catalog_root,
+            logical=True,
+            tolerate_invalid=True,
+        )
+    ]
+
+
+def _item_asset_objects(
+    collection_path: Path, catalog_root: Path
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Asset objects of the collection's owned items, with their logical base directories."""
+    for item_json in _item_paths(collection_path, catalog_root):
+        item = read_object(item_json, boundary=catalog_root)
+        if item is None or not isinstance(item.get("assets"), dict):
+            continue
+        for asset in _asset_objects(item):
+            yield item_json.parent, asset
 
 
 def _item_assets(
     collection_path: Path, catalog_root: Path
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Each local asset target of the collection's owned items."""
-    for item_json in _item_paths(collection_path, catalog_root):
-        item = read_object(item_json, boundary=catalog_root)
-        assets = item.get("assets") if item is not None else None
-        if not isinstance(assets, dict):
-            continue
-        for asset in assets.values():
-            if not isinstance(asset, dict) or not isinstance(asset.get("href"), str):
-                continue
-            candidate = contained_asset_path(
-                catalog_root, item_json.parent, asset["href"], logical=True
-            )
-            if candidate is not None:
-                yield candidate, asset
+    for base, asset in _item_asset_objects(collection_path, catalog_root):
+        candidate = contained_asset_path(catalog_root, base, asset["href"], logical=True)
+        if candidate is not None:
+            yield candidate, asset
 
 
 def _find_item_thumbnail(
@@ -286,7 +307,7 @@ def _find_item_thumbnail(
 
 def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list[Path]:
     paths: list[Path] = []
-    for asset in _collection_assets(data):
+    for asset in _asset_objects(data):
         roles = _asset_roles(asset)
         if roles is None or (roles and "data" not in roles):
             continue
