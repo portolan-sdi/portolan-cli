@@ -38,7 +38,9 @@ def _raster(path: Path, transform: Affine, nodata: float | None, bands: int = 1)
 def _item(root: Path, properties: dict[str, Any], asset: dict[str, Any]) -> Path:
     path = root / "item.json"
     item = {"type": "Feature", "stac_version": "1.1.0", "id": "a", "properties": properties}
-    path.write_text(json.dumps(item | {"assets": {"data": {"href": "./a.tif"} | asset}}))
+    path.write_text(
+        json.dumps(item | {"assets": {"data": {"href": "./a.tif", "roles": ["data"]} | asset}})
+    )
     return path
 
 

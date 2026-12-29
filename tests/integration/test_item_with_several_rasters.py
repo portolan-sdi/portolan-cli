@@ -27,7 +27,9 @@ pytestmark = pytest.mark.integration
 UTM = ("EPSG:32618", Affine(30, 0, 500_000, 0, -30, 4_400_000), (12, 16))
 DEGREES = ("EPSG:4326", Affine(0.01, 0, -70, 0, -0.01, 45), (20, 8))
 MOVED = ("EPSG:4326", Affine(0.02, 0, -60, 0, -0.02, 45), (20, 8))
-Grid = tuple[str, Affine, tuple[int, int]]
+Grid = tuple[str | None, Affine, tuple[int, int]]
+#: A picture: its numbers are pixels, and a reader that guesses takes them for degrees.
+PICTURE = (None, Affine(1, 0, 0, 0, -1, 60), (60, 80))
 
 GRID_FIELDS = (
     "proj:code",
@@ -353,3 +355,110 @@ def test_a_geoparquet_file_without_a_footer_bbox_gets_the_world(scene: Path) -> 
     update_item_metadata(scene / "scene.json", path)
 
     assert _json(scene / "scene.json")["bbox"] == [-180.0, -90.0, 180.0, 90.0]
+
+
+def _picture(scene: Path) -> dict[str, Any]:
+    """Register a quicklook without a CRS beside the data, as a person can do."""
+    _raster(scene / "quick.tif", PICTURE)
+    item = _json(scene / "scene.json")
+    item["assets"]["quick"] = {"href": "./quick.tif", "roles": ["overview"], "type": "image/tiff"}
+    (scene / "scene.json").write_text(json.dumps(item, indent=2), encoding="utf-8")
+    return item
+
+
+def test_check_fix_takes_no_place_from_a_picture(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+    before = _picture(scene)
+
+    _portolan("check", str(scene.parents[1]), "--fix", passes=False)
+
+    after = _json(scene / "scene.json")
+    for field in ("bbox", "geometry", "properties"):
+        assert after[field] == before[field]
+    assert not set(GRID_FIELDS) & after["assets"]["quick"].keys()
+
+
+@pytest.mark.parametrize("command", ["add", "refresh", "repair a broken bbox"])
+def test_a_data_raster_without_a_crs_never_widens_the_bbox(scene: Path, command: str) -> None:
+    root = str(scene.parents[1])
+    _raster(scene / "a.tif", UTM)
+    _raster(scene / "b.tif", PICTURE)
+    _portolan("add", str(scene), "--portolan-dir", root)
+    expected = pytest.approx([-75.0, 39.7466637, -74.9943971, 39.75], abs=1e-3)
+    if command == "refresh":
+        _raster(scene / "b.tif", (None, PICTURE[1], (50, 70)))
+        update_item_metadata(scene / "scene.json", scene / "b.tif")
+    elif command == "repair a broken bbox":
+        item = _json(scene / "scene.json") | {"bbox": [500_000, 0, 500_100, 10]}
+        (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+        _portolan("check", root, "--fix", passes=False)
+
+    assert _json(scene / "scene.json")["bbox"] == expected
+    assert _facts(_json(scene / "scene.json"), "b.tif")["proj:code"] is None
+
+
+def _as_an_older_release(scene: Path) -> dict[str, Any]:
+    """Drop the grid that each asset states, because older releases wrote none."""
+    item = _json(scene / "scene.json")
+    for asset in item["assets"].values():
+        for field in GRID_FIELDS:
+            asset.pop(field, None)
+    return item
+
+
+@pytest.mark.parametrize(
+    ("first", "field", "value"),
+    [
+        (PICTURE, "proj:code", "EPSG:4326"),
+        (UTM, "proj:code", "EPSG:2272"),
+        (UTM, "raster:spatial_resolution", 12.5),
+        (UTM, "proj:shape", [1, 1]),
+    ],
+)
+@pytest.mark.parametrize("second", [UTM, DEGREES])
+def test_an_item_value_that_a_person_wrote_holds_for_each_asset(
+    scene: Path, first: Grid, second: Grid, field: str, value: object
+) -> None:
+    _add(scene, first, second)
+    item = _as_an_older_release(scene)
+    machine = _header(scene / "a.tif") if first[0] else {"raster:spatial_resolution": 1.0}
+    item["properties"] = {
+        name: fact for name, fact in item["properties"].items() if name not in GRID_FIELDS
+    } | machine | {field: value}  # fmt: skip
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+
+    _portolan("check", str(scene.parents[1]), "--fix", passes=False)
+
+    after = _json(scene / "scene.json")
+    assert after["properties"] == item["properties"]
+    assert not any(field in asset for asset in after["assets"].values())
+    if second == DEGREES:
+        assert _facts(after, "b.tif")["proj:transform"] == pytest.approx(list(DEGREES[1])[:6])
+
+
+def test_a_changed_raster_keeps_the_code_that_a_person_wrote(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+    item = _json(scene / "scene.json")
+    item["properties"]["proj:code"] = "EPSG:2272"
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+    _raster(scene / "b.tif", MOVED)
+
+    update_item_metadata(scene / "scene.json", scene / "b.tif")
+
+    after = _json(scene / "scene.json")
+    assert after["properties"]["proj:code"] == "EPSG:2272"
+    assert _facts(after, "b.tif")["proj:transform"] == pytest.approx(list(MOVED[1])[:6])
+    assert _facts(after, "b.tif")["proj:code"] == "EPSG:4326"
+
+
+def test_an_item_with_null_extensions_does_not_stop_the_run(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+    item = _as_an_older_release(scene) | {"stac_extensions": None}
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+
+    _portolan("check", str(scene.parents[1]), "--fix", passes=False)
+
+    _assert_describes_both(scene)
+    declared = "\n".join(_json(scene / "scene.json")["stac_extensions"])
+    assert "/projection/" in declared
+    assert "/raster/" in declared

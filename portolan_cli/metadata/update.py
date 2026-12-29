@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.formats import CLOUD_NATIVE_EXTENSIONS, RASTER, RASTER_EXTENSIONS, parquet_footer
+from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
 from portolan_core.versions import (
@@ -22,6 +22,7 @@ from portolan_core.versions import (
 if TYPE_CHECKING:
     from portolan_cli.metadata.cog import COGMetadata
     from portolan_cli.preparation import PreparedItem
+    from portolan_cli.raster_assets import DataFiles
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
 
@@ -38,7 +39,8 @@ def update_item_metadata(
 ) -> ItemModel:
     """Re-extract metadata from file and update existing STAC item."""
     # ``item`` imports the ``metadata`` package, which imports this module.
-    from portolan_cli.item import _extract_geometry_from_file, _get_media_type
+    from portolan_cli.item import _get_media_type
+    from portolan_cli.raster_assets import is_data_asset, states_a_place
 
     # Validate both files exist
     if not file_path.exists():
@@ -71,19 +73,19 @@ def update_item_metadata(
         data_asset.setdefault("roles", ["data"])
 
     # A preview or another file that is not data says nothing about the item.
-    is_data = key == data_key or _is_data_asset(data_asset)
+    is_data = key == data_key or is_data_asset(data_asset)
+    files = _data_files(item_data, item_path.parent) if is_data else None
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
         raster = _raster_metadata(file_path)
         _refresh_raster_bands(data_asset, file_path, raster, state)
         # The item properties describe the first raster, which the others inherit from.
         if raster is not None and key == data_key:
             _refresh_grid(item_data, raster)
-        if is_data:
-            _refresh_other_rasters(item_data, data_key, item_path.parent)
+        if files is not None:
+            _refresh_other_rasters(item_data, data_key, files)
     # A table has no extent, so it changes a bbox only when the item has none.
-    if is_data and (_has_extent(file_path) or not item_data.get("bbox")):
-        bbox, geometry = _extract_geometry_from_file(file_path)
-        _refresh_extent(item_data, bbox, geometry, _footprints(assets, key, item_path.parent))
+    if files is not None and (states_a_place(file_path) or not item_data.get("bbox")):
+        _refresh_extent(item_data, file_path, key, files)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -122,7 +124,7 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
     properties.update(fields)
 
     url = EXTENSION_URLS["projection"]
-    extensions = item_data.setdefault("stac_extensions", [])
+    extensions = item_data["stac_extensions"] = item_data.get("stac_extensions") or []
     holders = [properties, *item_data["assets"].values()]
     declared = any(key.startswith("proj:") for holder in holders for key in holder)
     if declared and url not in extensions:
@@ -131,96 +133,57 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
         extensions.remove(url)
 
 
-def _has_extent(path: Path) -> bool:
-    """Whether a file states where it is. True for a file that does not open."""
-    if path.suffix.lower() not in {".parquet", ".geoparquet"}:
-        return path.suffix.lower() in RASTER_EXTENSIONS | CLOUD_NATIVE_EXTENSIONS
-    try:
-        return b"geo" in (parquet_footer(path).metadata.metadata or {})
-    except Exception:  # the reader that needs the file reports the error
-        logger.debug("Cannot read the extent of %s", path, exc_info=True)
-        return True
-
-
-def _footprints(assets: dict[str, Any], changed: str, item_dir: Path) -> list[list[float] | None]:
-    """The bbox of each data file but the changed one. None for a file that was not read."""
+def _data_files(item_data: dict[str, Any], item_dir: Path) -> DataFiles:
+    """Read each local data file of an item."""
     from rashid_core.api import is_absolute_href
 
     from portolan_cli.catalog import find_catalog_root
-    from portolan_cli.finalization import _read_wgs84_bbox
+    from portolan_cli.raster_assets import DataFiles, is_data_asset
 
-    root = find_catalog_root(item_dir)
-    boxes: list[list[float] | None] = []
-    for key, asset in assets.items():
-        if key == changed or not _is_data_asset(asset):
-            continue
-        href = str(asset.get("href"))
-        path = item_dir / href
-        if is_absolute_href(href) or not path.exists():
-            boxes.append(None)
-        elif _has_extent(path):
-            boxes.append(_read_wgs84_bbox(path, root))
-    return boxes
+    hrefs = {
+        key: str(asset.get("href"))
+        for key, asset in item_data["assets"].items()
+        if is_data_asset(asset)
+    }
+    paths = {
+        key: None if is_absolute_href(href) or not (item_dir / href).is_file() else item_dir / href
+        for key, href in hrefs.items()
+    }
+    return DataFiles.read(paths, find_catalog_root(item_dir), None)
 
 
-def _refresh_extent(
-    item_data: dict[str, Any],
-    bbox: list[float],
-    geometry: dict[str, Any],
-    others: list[list[float] | None],
-) -> None:
+def _refresh_extent(item_data: dict[str, Any], file_path: Path, key: str, files: DataFiles) -> None:
     """Make the item bbox hold the changed file and the footprints of the other files."""
+    from portolan_cli.item import _extract_geometry_from_file
     from portolan_cli.raster_assets import covering_bbox
     from portolan_core.bbox import bbox_geometry
 
-    if None in others:
+    # This raises for a file with a wrong CRS, before anything is written.
+    bbox, geometry = _extract_geometry_from_file(file_path)
+    boxes: list[list[float] | None] = [box for other, box in files.boxes.items() if other != key]
+    if key not in files.headers or files.headers[key].crs is not None:
+        boxes.append(bbox)
+    if files.unread - {key}:
         # The stored bbox is the only record of a file that was not read.
-        others = [*others, item_data.get("bbox")]
-    whole = covering_bbox([bbox, *others]) if others else bbox
+        boxes.append(item_data.get("bbox"))
+    whole = covering_bbox(boxes)
+    if whole is None and files.count > 1 and item_data.get("bbox"):
+        return
     if whole is None or whole == bbox:
         item_data["bbox"], item_data["geometry"] = bbox, geometry
     elif whole != item_data.get("bbox"):
         item_data["bbox"], item_data["geometry"] = whole, bbox_geometry(whole)
 
 
-def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: Path) -> None:
-    """State the grid of each raster but the first."""
-    from portolan_cli.raster_assets import (
-        GRID_FIELDS,
-        declare_grid_extensions,
-        set_asset_grid,
-    )
+def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, files: DataFiles) -> None:
+    """State the grid of each raster of an item that holds several files."""
+    from portolan_cli.raster_assets import declare_grid_extensions, state_grids
 
     assets = item_data["assets"]
-    paths = {
-        key: item_dir / asset["href"]
-        for key, asset in assets.items()
-        if _is_data_asset(asset) and _is_local_raster(asset.get("href"))
-    }
-    if not paths.keys() - {data_key}:
-        return
-    headers = {
-        key: header
-        for key, path in paths.items()
-        if path.is_file() and (header := _raster_metadata(path)) is not None
-    }
-    for name in GRID_FIELDS:
-        assets[data_key].pop(name, None)
-    for key in headers.keys() - {data_key}:
-        set_asset_grid(assets[key], item_data["properties"], headers[key])
-    declare_grid_extensions(item_data.setdefault("stac_extensions", []), assets.values())
-
-
-def _is_local_raster(href: Any) -> bool:
-    from rashid_core.api import is_absolute_href
-
-    from portolan_cli.raster_assets import RASTER_SUFFIXES
-
-    return (
-        isinstance(href, str)
-        and href.lower().endswith(RASTER_SUFFIXES)
-        and not is_absolute_href(href)
-    )
+    state_grids(assets, item_data["properties"], files, files.headers.get(data_key))
+    declared = declare_grid_extensions(item_data.get("stac_extensions"), assets.values())
+    if declared:
+        item_data["stac_extensions"] = declared
 
 
 def _refresh_raster_bands(
@@ -351,14 +314,18 @@ def _asset_key_of(assets: dict[str, Any], file_path: Path) -> str | None:
     )
 
 
-def _is_data_asset(asset: Any) -> bool:
-    roles = asset.get("roles") if isinstance(asset, dict) else None
-    return isinstance(roles, list) and "data" in roles
-
-
 def _find_data_asset_key(assets: dict[str, Any]) -> str | None:
-    """The key of the item's first data asset, or None."""
-    return next((key for key, asset in assets.items() if _is_data_asset(asset)), None)
+    """The key of the first asset with the data role, or None."""
+    return next(
+        (
+            key
+            for key, asset in assets.items()
+            if isinstance(asset, dict)
+            and isinstance(asset.get("roles"), list)
+            and "data" in asset["roles"]
+        ),
+        None,
+    )
 
 
 def prepare_missing_item(

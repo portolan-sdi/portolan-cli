@@ -67,11 +67,14 @@ from portolan_cli.metadata_yaml import (
 from portolan_cli.plugins.formats import FormatContext, extension_of, handler_for
 from portolan_cli.raster_assets import (
     RASTER_SUFFIXES,
+    DataFiles,
     covering_bbox,
     declare_grid_extensions,
-    raster_footprint,
-    set_asset_grid,
+    described_raster,
+    is_data_asset,
+    raster_header,
     shift_notice,
+    state_grids,
 )
 from portolan_cli.readme import README_FILENAME
 from portolan_cli.report import emit
@@ -806,17 +809,6 @@ def describe_raster_item(
     add_raster_extension(item, metadata)
 
 
-def _raster_header(path: Path, state: RunState) -> COGMetadata | None:
-    from portolan_cli.metadata.cog import extract_cog_metadata
-
-    try:
-        return state.memo("cog.metadata", path, extract_cog_metadata)
-    except Exception:
-        # A damaged sibling must not stop this add. Its own add reports it.
-        logger.debug("No raster header for %s", path, exc_info=True)
-        return None
-
-
 def warn_about_longitudes_past_180(items: list[PreparedItem], state: RunState) -> None:
     """Say once per run that some web maps cut a raster whose longitudes pass 180 degrees."""
     files = {
@@ -825,7 +817,7 @@ def warn_about_longitudes_past_180(items: list[PreparedItem], state: RunState) -
         for path, _checksum, _size in item.asset_files.values()
         if path.suffix.lower() in RASTER_SUFFIXES
     }
-    headers = {path: _raster_header(path, state) for path in sorted(files)}
+    headers = {path: raster_header(path, state) for path in sorted(files)}
     notice = shift_notice({path: header for path, header in headers.items() if header is not None})
     if notice is not None:
         emit("warn", notice)
@@ -838,36 +830,36 @@ def describe_item_rasters(
 
     The item properties describe one raster. Each other raster states the grid fields that differ.
     """
-    from portolan_cli.finalization import _read_wgs84_bbox
-
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
-        boxes: list[list[float] | None] = [prepared.bbox for prepared, _item in group]
+        boxes = [prepared.bbox for prepared, _item in group if _is_placed(prepared)]
         # pystac saves any one of the items that share an ID, so each of them must be right.
         for _prepared, item in group:
-            files = [
-                (asset, path.parent / PurePosixPath(asset.href).name)
-                for asset in item.assets.values()
-                if "data" in (asset.roles or [])
-            ]
-            if len(files) <= 1 and len(group) == 1:
+            paths = {
+                key: path.parent / PurePosixPath(asset.href).name
+                for key, asset in item.assets.items()
+                if is_data_asset({"href": asset.href, "roles": asset.roles})
+            }
+            if len(paths) <= 1 and len(group) == 1:
                 continue
-            for asset, file in files:
-                if not asset.href.lower().endswith(RASTER_SUFFIXES):
-                    boxes.append(_read_wgs84_bbox(file, catalog_root, state))
-                elif (header := _raster_header(file, state)) is not None:
-                    set_asset_grid(asset.extra_fields, item.properties, header)
-                    boxes.append(raster_footprint(header))
-            declare_grid_extensions(
-                item.stac_extensions, [asset.extra_fields for asset, _file in files]
-            )
-        bbox = covering_bbox(boxes) if len(boxes) > 1 else None
+            files = DataFiles.read(paths, catalog_root, state)
+            fields = {key: asset.extra_fields for key, asset in item.assets.items()}
+            first = described_raster(files.headers, item.properties)
+            changed = state_grids(fields, item.properties, files, first)
+            item.stac_extensions = declare_grid_extensions(item.stac_extensions, changed)
+            boxes += files.boxes.values()
+        # Without a CRS on any file, the bbox of the first file stands.
+        bbox = covering_bbox(boxes) or group[0][0].bbox
         for _prepared, item in group:
-            if bbox is not None:
-                item.bbox, item.geometry = bbox, bbox_geometry(bbox)
+            item.bbox, item.geometry = bbox, bbox_geometry(bbox)
+
+
+def _is_placed(prepared: PreparedItem) -> bool:
+    """Whether the file of an item states its CRS. Pixel numbers can look like degrees."""
+    return not (isinstance(prepared.metadata, COGMetadata) and prepared.metadata.crs is None)
 
 
 def describe_vector_item(

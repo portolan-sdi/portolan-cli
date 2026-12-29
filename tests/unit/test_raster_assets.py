@@ -12,11 +12,12 @@ from hypothesis import strategies as st
 from portolan_cli.metadata.cog import COGMetadata
 from portolan_cli.raster_assets import (
     GRID_FIELDS,
+    DataFiles,
     covering_bbox,
     is_about,
     raster_footprint,
-    set_asset_grid,
     shift_notice,
+    state_grids,
 )
 from portolan_cli.stac import projection_properties
 
@@ -52,7 +53,8 @@ def test_a_client_reads_the_facts_of_the_asset_header(
     properties = _item_properties(first)
     asset: dict[str, Any] = {"href": "./b.tif", "title": "kept"}
 
-    changed = set_asset_grid(asset, properties, second)
+    files = DataFiles({"a": first, "b": second}, {}, frozenset(), 2)
+    changed = state_grids({"b": asset}, properties, files, first)
 
     read = properties | asset
     assert read["proj:code"] == second.crs
@@ -60,12 +62,28 @@ def test_a_client_reads_the_facts_of_the_asset_header(
     assert read["proj:shape"] == [second.height, second.width]
     assert read["proj:transform"] == list(second.transform or ())
     assert read["raster:spatial_resolution"] == pytest.approx(second.resolution[0])
-    assert changed == bool(set(GRID_FIELDS) & asset.keys())
+    assert bool(changed) == bool(set(GRID_FIELDS) & asset.keys())
     assert asset["title"] == "kept"
 
     again = dict(asset)
-    assert not set_asset_grid(again, properties, second)
+    assert state_grids({"b": again}, properties, files, first) == []
     assert again == asset
+
+
+@given(
+    first=_headers(("EPSG:4326", "EPSG:32618", None)),
+    second=_headers(("EPSG:4326", "EPSG:32618", None)),
+    field=st.sampled_from(GRID_FIELDS),
+)
+def test_a_value_that_a_person_wrote_is_on_no_asset(
+    first: COGMetadata, second: COGMetadata, field: str
+) -> None:
+    properties = _item_properties(first) | {field: "from a person"}
+    assets: dict[str, dict[str, Any]] = {"a": {}, "b": {}}
+
+    state_grids(assets, properties, DataFiles({"a": first, "b": second}, {}, frozenset(), 2), first)
+
+    assert not any(field in asset for asset in assets.values())
 
 
 @given(headers=st.lists(_headers(("EPSG:4326",)), min_size=1, max_size=4))

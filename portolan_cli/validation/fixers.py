@@ -30,6 +30,7 @@ from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
     from portolan_cli.metadata.cog import COGMetadata
+    from portolan_cli.raster_assets import DataFiles
     from portolan_core.run_state import RunState
 
 
@@ -63,6 +64,7 @@ _MIRROR_FILENAME = "items.parquet"
 #: STAC also allows the nine numbers of a 3x3 matrix. The first six are the same.
 _AFFINE_LEN = 6
 _BBOX_LEN = 4
+_CELL_SIZE = "raster:spatial_resolution"
 
 
 # --- shared plumbing ---
@@ -259,14 +261,19 @@ _BBOX_SKIP_MESSAGE = (
 )
 
 
-def _fix_item_bbox(node: Node, *, dry_run: bool) -> FixResult | None:
+def _fix_item_bbox(
+    node: Node, root: Path, *, dry_run: bool, state: RunState | None
+) -> FixResult | None:
     """Recompute one item's bbox (and, if absent, its geometry) from its assets."""
+    from portolan_cli.raster_assets import covering_bbox
     from portolan_core.bbox import bbox_geometry, compute_bbox_union
 
     declared = "bbox" in node.data
     if declared and _looks_valid(node.data["bbox"]):
         return None
-    union = compute_bbox_union(_asset_bboxes(node), wgs84_only=True).bbox
+    union = covering_bbox(_data_files(node, root, state).boxes.values())
+    if union is None:
+        union = compute_bbox_union(_asset_bboxes(node), wgs84_only=True).bbox
     if union is None:
         # An item with no bbox key at all is another rule's finding; only a
         # declared-but-broken bbox is this fixer's to report.
@@ -296,13 +303,13 @@ def _fix_container_bbox(node: Node, graph: CatalogGraph, *, dry_run: bool) -> Fi
     return _updated(node, "Recomputed the spatial extent from contained bboxes")
 
 
-def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+def _fix_bbox(root: Path, dry_run: bool, state: RunState | None = None) -> list[FixResult]:
     """Recompute broken bboxes: items from their assets, containers from children."""
     graph = _graph(root)
     results = [
         result
         for node in graph.iter("item")
-        if (result := _fix_item_bbox(node, dry_run=dry_run)) is not None
+        if (result := _fix_item_bbox(node, root, dry_run=dry_run, state=state)) is not None
     ]
     results.extend(
         result
@@ -315,34 +322,23 @@ def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list
 # --- facts of a file header: no rashid rule, so check --fix runs these on every catalog ---
 
 
-def _raster_headers(
-    node: Node, state: RunState | None
-) -> tuple[dict[str, COGMetadata], frozenset[str]]:
-    """The header of each raster asset of an item, and the keys of the rasters that were not read."""
-    from portolan_cli.metadata.cog import extract_cog_metadata
+def _is_raster(asset: dict[str, Any]) -> bool:
+    href = str(asset.get("href"))
+    # urlsplit raises on a malformed URL, and one bad href must not stop the repair.
+    name = href.partition("?")[0].partition("#")[0] if is_absolute_href(href) else href
+    return name.lower().endswith((".tif", ".tiff"))
 
-    headers: dict[str, COGMetadata] = {}
-    unread: set[str] = set()
-    for key, asset in _assets_of(node).items():
-        href = str(asset.get("href"))
-        # urlsplit raises on a malformed URL, and one bad href must not stop the repair.
-        name = href.partition("?")[0].partition("#")[0] if is_absolute_href(href) else href
-        if not name.lower().endswith((".tif", ".tiff")):
-            continue
-        path = _local_asset_path(node, asset)
-        if path is None:
-            unread.add(key)
-            continue
-        try:
-            headers[key] = (
-                extract_cog_metadata(path)
-                if state is None
-                else state.memo("cog.metadata", path, extract_cog_metadata)
-            )
-        except Exception as exc:  # any reader failure means the header is unknown
-            logger.warning("Cannot read the header of %s: %s", path.name, exc)
-            unread.add(key)
-    return headers, frozenset(unread)
+
+def _data_files(node: Node, root: Path, state: RunState | None) -> DataFiles:
+    """Read each local data file of an item."""
+    from portolan_cli.raster_assets import DataFiles, is_data_asset
+
+    paths = {
+        key: _local_asset_path(node, asset)
+        for key, asset in _assets_of(node).items()
+        if is_data_asset(asset)
+    }
+    return DataFiles.read(paths, root, state)
 
 
 def _same_numbers(stored: object, expected: Sequence[float]) -> bool:
@@ -370,13 +366,14 @@ def _repair_transform(properties: dict[str, Any], header: COGMetadata) -> str | 
 
 def _repair_cell_size(properties: dict[str, Any], header: COGMetadata) -> str | None:
     """Replace a cell size that ignores the rotation of the raster."""
-    if header.transform is None:
+    from portolan_cli.raster_assets import unrotated_cell_size
+
+    stored, true_size = properties.get(_CELL_SIZE), sum(header.resolution) / 2
+    if not _same_numbers([stored], [unrotated_cell_size(header)]) or _same_numbers(
+        [stored], [true_size]
+    ):
         return None
-    a, _, _, _, e, _ = header.transform
-    stored, true_size = properties.get("raster:spatial_resolution"), sum(header.resolution) / 2
-    if not _same_numbers([stored], [(abs(a) + abs(e)) / 2]) or _same_numbers([stored], [true_size]):
-        return None
-    properties["raster:spatial_resolution"] = true_size
+    properties[_CELL_SIZE] = true_size
     return "raster:spatial_resolution is the length of a pixel side"
 
 
@@ -426,41 +423,28 @@ def _grid_is_plain(properties: dict[str, Any]) -> bool:
         if west > east or south > north:
             return False
     if not isinstance(stored, list) or len(stored) < _AFFINE_LEN:
-        return "raster:spatial_resolution" not in properties
+        return _CELL_SIZE not in properties
     a, b, _, d, e, _ = stored[:_AFFINE_LEN]
     return bool(a and e) and b == 0 and d == 0
 
 
-def _describes(header: COGMetadata, properties: dict[str, Any]) -> bool:
-    """Whether the grid fields of an item, once repaired, are those of this raster."""
-    stored = properties.get("proj:transform")
-    if stored is not None and header.transform is not None:
-        return _same_numbers(stored, header.transform)
-    return _same_numbers(
-        [properties.get("raster:spatial_resolution")], [sum(header.resolution) / 2]
-    )
-
-
-def _add_asset_grids(node: Node, headers: dict[str, COGMetadata]) -> str | None:
+def _add_asset_grids(node: Node, first: COGMetadata, files: DataFiles) -> str | None:
     """Give each raster its own grid where it differs from the item. A stated grid stays."""
-    from portolan_cli.raster_assets import declare_grid_extensions, has_own_grid, set_asset_grid
+    from portolan_cli.raster_assets import GRID_FIELDS, declare_grid_extensions, state_grids
 
-    assets = _assets_of(node)
-    added = [
-        assets[key]
-        for key, header in headers.items()
-        if not has_own_grid(assets[key])
-        and set_asset_grid(assets[key], node.data["properties"], header)
-    ]
+    assets = {
+        key: asset
+        for key, asset in _assets_of(node).items()
+        if not any(name in asset for name in GRID_FIELDS)
+    }
+    added = state_grids(assets, node.data["properties"], files, first)
     if not added:
         return None
-    declare_grid_extensions(node.data.setdefault("stac_extensions", []), added)
+    node.data["stac_extensions"] = declare_grid_extensions(node.data.get("stac_extensions"), added)
     return "each raster states its own grid"
 
 
-def _cover_every_raster(
-    node: Node, first: COGMetadata, headers: Iterable[COGMetadata]
-) -> str | None:
+def _cover_every_file(node: Node, first: COGMetadata, files: DataFiles) -> str | None:
     """Widen a bbox that holds only the raster that the item properties describe."""
     from portolan_cli.raster_assets import covering_bbox, is_about, is_box_of, raster_footprint
     from portolan_core.bbox import bbox_geometry
@@ -468,14 +452,15 @@ def _cover_every_raster(
     stored, footprint = node.data.get("bbox"), raster_footprint(first)
     if footprint is None or not isinstance(stored, list) or not is_about(stored, footprint):
         return None
-    bbox = covering_bbox([stored, *(raster_footprint(header) for header in headers)])
+    # The stored bbox is the only record of a file that was not read.
+    bbox = covering_bbox([*files.boxes.values(), *([stored] if files.unread else [])])
     if bbox is None or is_about(bbox, stored):
         return None
     # A geometry that is not the box of the bbox is from a person.
     if not is_box_of(node.data.get("geometry"), stored):
         return None
     node.data["bbox"], node.data["geometry"] = bbox, bbox_geometry(bbox)
-    return "the bbox holds every raster"
+    return "the bbox holds every data file"
 
 
 def _cut_geometry(node: Node) -> list[str]:
@@ -504,32 +489,38 @@ def _cut_geometry(node: Node) -> list[str]:
     return ["the geometry is cut at the antimeridian"]
 
 
-def _repair_raster_item(node: Node, state: RunState | None) -> tuple[list[str], bool]:
+def _repair_raster_item(node: Node, root: Path, state: RunState | None) -> tuple[list[str], bool]:
     """Repair the raster facts of an item in place: the changes, and whether each was checked."""
+    from portolan_cli.raster_assets import described_raster, raster_header
+
     properties = node.data.get("properties")
     if not isinstance(properties, dict):
         return [], True
+    changes: list[str | None] = []
+    checked = True
     assets = _assets_of(node)
-    fields = ("proj:transform", "proj:bbox", "raster:spatial_resolution")
-    holds_null = any(_null_nodata_bands(asset) for asset in assets.values())
-    if not holds_null and not any(name in properties for name in fields):
-        return [], True
+    for asset in assets.values():
+        if not _is_raster(asset) or not _null_nodata_bands(asset):
+            continue
+        path = _local_asset_path(node, asset)
+        header = None if path is None else raster_header(path, state)
+        checked = checked and header is not None
+        changes.append(None if header is None else _repair_nodata(asset, header))
 
-    headers, unread = _raster_headers(node, state)
-    changes = [_repair_nodata(assets[key], header) for key, header in headers.items()]
-    for header in headers.values():
-        changes += [
-            repair(properties, header)
-            for repair in (_repair_transform, _repair_cell_size, _repair_native_bbox)
-        ]
-    first = next((h for h in headers.values() if _describes(h, properties)), None)
-    if first is not None and len(headers) > 1:
-        changes.append(_add_asset_grids(node, headers))
-        changes.append(_cover_every_raster(node, first, headers.values()))
-    grid_checked = _grid_is_plain(properties) or bool(headers and not unread) or first is not None
-    nodata_checked = not any(_null_nodata_bands(assets[key]) for key in unread)
-    done = list(dict.fromkeys(change for change in changes if change))
-    return done, grid_checked and nodata_checked
+    if any(name in properties for name in ("proj:transform", "proj:bbox", _CELL_SIZE)):
+        files = _data_files(node, root, state)
+        changes += [_repair_transform(properties, header) for header in files.headers.values()]
+        first = described_raster(files.headers, properties)
+        if first is not None:
+            changes += [
+                _repair_cell_size(properties, first),
+                _repair_native_bbox(properties, first),
+                _add_asset_grids(node, first, files),
+                _cover_every_file(node, first, files),
+            ]
+        is_read = bool(files.headers) and not any(_is_raster(assets[key]) for key in files.unread)
+        checked = checked and (_grid_is_plain(properties) or is_read or first is not None)
+    return list(dict.fromkeys(change for change in changes if change)), checked
 
 
 def _repair_geometry_type(node: Node) -> list[str]:
@@ -557,7 +548,7 @@ def repair_header_facts(
     for node in graph.iter("item", "collection"):
         changes = _repair_geometry_type(node)
         if node.kind == "item":
-            raster_changes, checked = _repair_raster_item(node, state)
+            raster_changes, checked = _repair_raster_item(node, root, state)
             changes += raster_changes + _cut_geometry(node)
             unchecked += not checked
         if changes:

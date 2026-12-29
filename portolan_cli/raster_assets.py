@@ -5,9 +5,12 @@ from __future__ import annotations
 import logging
 import math
 import shlex
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.crs import has_longitudes_past_180, shortest_range, transform_bbox_to_wgs84
+from portolan_cli.formats import CLOUD_NATIVE_EXTENSIONS, RASTER_EXTENSIONS, parquet_footer
 from portolan_core.bbox import (
     LON_MAX,
     LON_MIN,
@@ -20,15 +23,20 @@ from portolan_core.bbox import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
-    from pathlib import Path
 
     from portolan_cli.metadata.cog import COGMetadata
+    from portolan_core.run_state import RunState
 
 logger = logging.getLogger(__name__)
 
 _TURN = 360.0
 
 RASTER_SUFFIXES = (".tif", ".tiff")
+_PARQUET_SUFFIXES = (".parquet", ".geoparquet")
+
+#: A transform has six values, or the nine of a 3x3 matrix.
+_AFFINE_LEN = 6
+_MATRIX_LEN = 9
 
 #: The fields that place a raster. An asset inherits each one from its item.
 GRID_FIELDS = (
@@ -41,43 +49,192 @@ GRID_FIELDS = (
 )
 
 
-def has_own_grid(asset: Mapping[str, Any]) -> bool:
-    """Whether an asset states a grid field of its own."""
-    return any(name in asset for name in GRID_FIELDS)
+def is_data_asset(asset: object) -> bool:
+    """Whether an asset is a data file of its item. Without roles, it has the role that ``add`` gives."""
+    if not isinstance(asset, dict):
+        return False
+    roles, href = asset.get("roles"), asset.get("href")
+    if roles:
+        return isinstance(roles, list) and "data" in roles
+    from portolan_cli.preparation import _get_asset_role
+
+    return isinstance(href, str) and _get_asset_role(Path(href)) == "data"
 
 
-def set_asset_grid(
-    asset: dict[str, Any], properties: Mapping[str, Any], header: COGMetadata
-) -> bool:
-    """State on an asset each grid field that differs from its item. Report a change."""
+def states_a_place(path: Path) -> bool:
+    """Whether a file states where it is. True for a file that does not open."""
+    if path.suffix.lower() not in _PARQUET_SUFFIXES:
+        return path.suffix.lower() in RASTER_EXTENSIONS | CLOUD_NATIVE_EXTENSIONS
+    try:
+        return b"geo" in (parquet_footer(path).metadata.metadata or {})
+    except Exception:  # the reader that needs the file reports the error
+        logger.debug("Cannot read the extent of %s", path, exc_info=True)
+        return True
+
+
+@dataclass(frozen=True)
+class DataFiles:
+    """What the data files of an item state, by asset key."""
+
+    headers: dict[str, COGMetadata]
+    boxes: dict[str, list[float]]
+    unread: frozenset[str]
+    count: int
+
+    @classmethod
+    def read(
+        cls, paths: Mapping[str, Path | None], catalog_root: Path | None, state: RunState | None
+    ) -> DataFiles:
+        """Read each file. The path of a file that is not here is None."""
+        from portolan_cli.finalization import _read_wgs84_bbox
+
+        headers: dict[str, COGMetadata] = {}
+        boxes: dict[str, list[float]] = {}
+        unread = set()
+        for key, path in paths.items():
+            if path is None:
+                unread.add(key)
+            elif path.suffix.lower() in RASTER_SUFFIXES:
+                header = raster_header(path, state)
+                if header is None:
+                    unread.add(key)
+                    continue
+                headers[key] = header
+                if (box := raster_footprint(header)) is not None:
+                    boxes[key] = box
+            elif (box := _read_wgs84_bbox(path, catalog_root, state)) is not None:
+                boxes[key] = box
+            elif states_a_place(path):
+                unread.add(key)
+        return cls(headers, boxes, frozenset(unread), len(paths))
+
+
+def raster_header(path: Path, state: RunState | None) -> COGMetadata | None:
+    """The header of a raster, or None for a raster that does not open."""
+    from portolan_cli.metadata.cog import extract_cog_metadata
+
+    try:
+        if state is not None:
+            return state.memo("cog.metadata", path, extract_cog_metadata)
+        return extract_cog_metadata(path)
+    except Exception:  # the add or the check of that raster reports it
+        logger.debug("No raster header for %s", path, exc_info=True)
+        return None
+
+
+def is_same_fact(stored: object, fresh: object) -> bool:
+    """Whether a stored grid value is the value of a header. A transform can be a 3x3 matrix."""
+    if isinstance(stored, list) and isinstance(fresh, list):
+        if len(stored) == _MATRIX_LEN and stored[_AFFINE_LEN:] == [0, 0, 1]:
+            stored = stored[:_AFFINE_LEN]
+        return len(stored) == len(fresh) and all(map(is_same_fact, stored, fresh))
+    if isinstance(stored, (int, float)) and isinstance(fresh, (int, float)):
+        return math.isclose(stored, fresh, rel_tol=1e-9, abs_tol=1e-12)
+    return stored == fresh
+
+
+def item_grid(header: COGMetadata) -> dict[str, Any]:
+    """The grid fields that ``add`` writes on an item for its first raster."""
     from portolan_cli.stac import projection_properties
 
-    fields = projection_properties(header) or {
-        # Without a null, the raster would inherit a CRS that it does not have.
-        "proj:code": None,
-        "proj:bbox": list(header.bbox),
-        "proj:shape": [header.height, header.width],
-        **({"proj:transform": list(header.transform)} if header.transform else {}),
-    }
-    fields["raster:spatial_resolution"] = sum(header.resolution) / 2
+    return projection_properties(header) | {"raster:spatial_resolution": sum(header.resolution) / 2}
+
+
+def unrotated_cell_size(header: COGMetadata) -> float:
+    """The cell size as older releases wrote it, without the rotation of the raster."""
+    if header.transform is None:
+        return sum(header.resolution) / 2
+    return (abs(header.transform[0]) + abs(header.transform[4])) / 2
+
+
+def described_raster(
+    headers: Mapping[str, COGMetadata], properties: Mapping[str, Any]
+) -> COGMetadata | None:
+    """The raster that the grid fields of an item describe, or None when they fit none."""
+    transform = properties.get("proj:transform")
+    size = properties.get("raster:spatial_resolution")
+
+    def fits(header: COGMetadata, grid: Mapping[str, Any]) -> bool:
+        if transform is not None:
+            return is_same_fact(transform, grid.get("proj:transform"))
+        sizes = (grid["raster:spatial_resolution"], unrotated_cell_size(header))
+        return any(is_same_fact(size, value) for value in sizes)
+
+    grids = [(header, item_grid(header)) for header in headers.values()]
+    # Rasters can share a transform or a cell size, so the one that agrees on most fields wins.
+    ranked = [
+        (sum(is_same_fact(properties.get(name), grid.get(name)) for name in GRID_FIELDS), header)
+        for header, grid in grids
+        if fits(header, grid)
+    ]
+    return max(ranked, key=lambda pair: pair[0])[1] if ranked else None
+
+
+def state_grids(
+    assets: Mapping[str, dict[str, Any]],
+    properties: Mapping[str, Any],
+    files: DataFiles,
+    first: COGMetadata | None,
+) -> list[dict[str, Any]]:
+    """State the grid of each data raster where it differs from the item. Return the changed assets.
+
+    ``first`` is the raster that the item describes, or None when it describes no raster.
+    """
+    # An item value that is not in that header is from a person, and it holds for each asset.
+    machine = {} if first is None else item_grid(first)
+    names = [
+        name
+        for name in GRID_FIELDS
+        if first is None or is_same_fact(properties.get(name), machine.get(name))
+    ]
+    return [
+        assets[key]
+        for key, header in files.headers.items()
+        if key in assets and files.count > 1 and _state_grid(assets[key], properties, header, names)
+    ]
+
+
+def _state_grid(
+    asset: dict[str, Any], properties: Mapping[str, Any], header: COGMetadata, names: list[str]
+) -> bool:
+    fresh = item_grid(header)
+    if header.crs is None:
+        fresh |= {
+            "proj:bbox": list(header.bbox),
+            "proj:shape": [header.height, header.width],
+            **({"proj:transform": list(header.transform)} if header.transform else {}),
+        }
+    # Without a null, a raster would inherit a CRS that it does not have.
+    fresh = dict.fromkeys(("proj:code", "proj:projjson")) | fresh
     before = {name: asset.pop(name) for name in GRID_FIELDS if name in asset}
-    own = {name: value for name, value in fields.items() if properties.get(name) != value}
+    own = {
+        name: fresh[name]
+        for name in GRID_FIELDS
+        if (name in names or name in before)
+        and name in fresh
+        and not is_same_fact(properties.get(name), fresh[name])
+    }
     asset.update(own)
     return own != before
 
 
-def declare_grid_extensions(extensions: list[str], assets: Iterable[Mapping[str, Any]]) -> None:
-    """Declare the extension of each grid field that an asset states."""
+def declare_grid_extensions(extensions: object, assets: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The extensions of an item, with those of the grid fields that ``assets`` state."""
     from portolan_cli.stac import EXTENSION_URLS
 
+    declared = list(extensions) if isinstance(extensions, list) else []
     prefixes = {key.partition(":")[0] for asset in assets for key in asset}
     for prefix, name in (("proj", "projection"), ("raster", "raster")):
-        if prefix in prefixes and EXTENSION_URLS[name] not in extensions:
-            extensions.append(EXTENSION_URLS[name])
+        if prefix in prefixes and EXTENSION_URLS[name] not in declared:
+            declared.append(EXTENSION_URLS[name])
+    return declared
 
 
 def raster_footprint(header: COGMetadata) -> list[float] | None:
-    """The WGS84 bbox of a raster, or None when its CRS gives none."""
+    """The WGS84 bbox of a raster, or None when it has no CRS or its CRS gives none."""
+    if header.crs is None:
+        # The numbers can be pixels. A guess that they are degrees must not widen a bbox.
+        return None
     try:
         return list(transform_bbox_to_wgs84(header.bbox, header.crs, cell_size=header.resolution))
     except Exception as exc:  # the raster's own add or check reports the CRS
