@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
@@ -186,11 +187,24 @@ def _corners_as_lon_lat(
 
 @given(
     lon=st.floats(-75.5, -74.5),
-    lat=st.floats(39.0, 41.0),
+    lat=st.floats(-80.0, 80.0),
     width=st.just(0.0) | st.floats(1e-3, 200.0),
     height=st.just(0.0) | st.floats(1e-3, 200.0),
-    crs=st.sampled_from(["EPSG:3857", "EPSG:32618", "EPSG:5070", "EPSG:6933", MOLLWEIDE]),
+    crs=st.sampled_from(
+        [
+            "EPSG:3857",
+            "EPSG:32618",
+            "EPSG:3035",
+            "EPSG:6931",
+            "EPSG:6932",
+            "EPSG:6933",
+            "EPSG:8857",
+            MOLLWEIDE,
+        ]
+    ),
 )
+# PROJ is 1.8 mm off on the way back here.
+@example(lon=-75.0, lat=-21.8, width=1.0, height=1.0, crs="EPSG:6932")
 def test_a_small_projected_bbox_holds_its_corners(
     lon: float, lat: float, width: float, height: float, crs: str
 ) -> None:
@@ -199,10 +213,10 @@ def test_a_small_projected_bbox_holds_its_corners(
 
     west, south, east, north = transform_bbox_to_wgs84(source, crs)
 
-    # An edge of 200 metres bows by less than 1e-6 degrees.
+    # An edge of 200 metres bows by less than 1e-5 degrees.
     lons, lats = _corners_as_lon_lat(source, crs)
-    assert (west, east) == pytest.approx((min(lons), max(lons)), abs=1e-6)
-    assert (south, north) == pytest.approx((min(lats), max(lats)), abs=1e-6)
+    assert (west, east) == pytest.approx((min(lons), max(lons)), abs=1e-5)
+    assert (south, north) == pytest.approx((min(lats), max(lats)), abs=1e-5)
 
 
 def test_a_point_in_web_mercator_is_a_point_on_the_globe() -> None:
@@ -320,3 +334,32 @@ def test_the_footprint_holds_a_point_of_the_raster(
     assert all(math.isfinite(value) for value in box)
     assert -180 <= box[0] <= lon <= box[2] <= 180
     assert -90 <= box[1] <= lat <= box[3] <= 90
+
+
+@given(
+    crs=st.sampled_from(["EPSG:3413", "EPSG:3031", "EPSG:3995"]),
+    west=st.floats(-4e6, 3e6),
+    south=st.floats(-4e6, 3e6),
+    width=st.floats(1e5, 6e6),
+    height=st.floats(1e5, 6e6),
+)
+# The east edge passes the pole at 7 km, between two samples that are 500 km apart.
+@example(crs="EPSG:3413", west=-4007343.4, south=-1650138.6, width=4e6, height=5.15e6)
+def test_a_polar_footprint_holds_its_dense_edges(
+    crs: str, west: float, south: float, width: float, height: float
+) -> None:
+    source = (west, south, west + width, south + height)
+
+    left, bottom, right, top = transform_bbox_to_wgs84(source, crs)
+
+    along = np.linspace(0.0, 1.0, 6001)
+    xs = np.concatenate([west + along * width] * 2 + [np.full(6001, x) for x in source[::2]])
+    ys = np.concatenate([np.full(6001, y) for y in source[1::2]] + [south + along * height] * 2)
+    lon, lat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(xs, ys)
+    assert bottom - 1e-3 <= lat.min()
+    assert lat.max() <= top + 1e-3
+    # A degree of longitude is short near the pole, so measure the miss along the parallel.
+    turn = right - left if right >= left else right - left + 360.0
+    past = np.mod(lon - left, 360.0)
+    miss = np.where(past > turn, np.minimum(past - turn, 360.0 - past), 0.0)
+    assert (miss * np.cos(np.radians(lat))).max() <= 1e-3

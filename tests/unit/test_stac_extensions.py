@@ -551,7 +551,6 @@ class TestBboxWgs84Transformation:
 
         # For antimeridian-crossing bbox, west (minx) > east (maxx)
         west, south, east, north = result
-        # The antimeridian library should preserve or fix this
         assert south < north  # Latitude should be normal
         # Either west > east (crossing) or normal bbox
         assert -180 <= west <= 180

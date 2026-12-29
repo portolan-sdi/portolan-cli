@@ -43,9 +43,8 @@ class CRSMismatchWarning:
 # WGS84 CRS (cached for reuse)
 WGS84 = CRS.from_epsg(4326)
 
-# Number of points to sample along each edge for accurate transformation
-# Higher values = more accurate for curved projections, but slower
-EDGE_SAMPLE_POINTS = 10
+# Points per edge of a bbox. A segment of 30 km bows by less than 0.001 degrees.
+EDGE_SAMPLE_POINTS = 300
 
 # A global grid may hold one extra cell at an edge and be half a cell off (pixel-centre registration).
 _GRID_OVERSHOOT_CELLS = 1.5
@@ -62,8 +61,8 @@ _DOMAIN_EDGE_STEPS = 30
 # A round trip further off than this share of the bbox means the point is outside the domain.
 _ROUND_TRIP_SHARE = 1e-3
 
-# The least round trip tolerance, in CRS units, so that a bbox of one point has one.
-_ROUND_TRIP_FLOOR = 1e-3
+# The least round trip tolerance, in CRS units. PROJ itself is off by up to 2 mm.
+_ROUND_TRIP_FLOOR = 1e-2
 
 # PROJ iterates to a Mollweide pole, which spreads the meridians of one point by about 100 metres.
 _POLE_POINT_SPREAD = 1000.0
@@ -235,16 +234,14 @@ def _transform_and_compute_bbox(
     """Transform bbox and compute RFC 7946 compliant WGS84 bbox."""
     import numpy as np
 
-    minx, miny, maxx, maxy = bbox
-
     # Create transformer (always_xy ensures lon/lat order)
     transformer = Transformer.from_crs(src_crs, WGS84, always_xy=True)
 
-    # Sample points along all four edges for accuracy with curved projections
-    ring = np.array(_sample_bbox_edges(minx, miny, maxx, maxy, EDGE_SAMPLE_POINTS)).T
+    poles = _pole_points(transformer, bbox, src_crs.is_geographic)
+    ring = _edge_points(bbox, [place for _pole, _is_inside, place in poles])
     start, end = ring, np.roll(ring, -1, axis=1)
 
-    domain = _ProjectionDomain.of(src_crs, max(maxx - minx, maxy - miny))
+    domain = _ProjectionDomain.of(src_crs, max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
     if domain is not None and not domain.contains(ring[0], ring[1]).all():
         start, end = _segments_in_domain(bbox, domain)
 
@@ -260,7 +257,7 @@ def _transform_and_compute_bbox(
 
     south, north = float(lat.min()), float(lat.max())
     holds_a_pole = False
-    for pole, is_inside in _pole_points(transformer, bbox, src_crs.is_geographic):
+    for pole, is_inside, _place in poles:
         if is_inside:
             holds_a_pole = True
             south, north = min(south, pole), max(north, pole)
@@ -269,6 +266,27 @@ def _transform_and_compute_bbox(
     # Every meridian meets at a pole.
     west, east = (LON_MIN, LON_MAX) if holds_a_pole else _longitude_range(lon[0], lon[1])
     return (west, south, east, north)
+
+
+def _edge_points(bbox: tuple[float, float, float, float], poles: list[tuple[float, float]]) -> Any:
+    """Points along the four edges, with the point of each edge that is closest to a pole."""
+    import numpy as np
+
+    minx, miny, maxx, maxy = bbox
+    xs, ys = (
+        np.unique(
+            np.clip(
+                [*np.linspace(low, high, EDGE_SAMPLE_POINTS), *(p[axis] for p in poles)], low, high
+            )
+        )
+        for axis, (low, high) in enumerate(((minx, maxx), (miny, maxy)))
+    )
+    return np.stack(
+        [
+            np.concatenate([xs, np.full_like(ys, maxx), xs[::-1], np.full_like(ys, minx)]),
+            np.concatenate([np.full_like(xs, miny), ys, np.full_like(xs, maxy), ys[::-1]]),
+        ]
+    )
 
 
 @dataclass(frozen=True)
@@ -350,8 +368,8 @@ def _segments_in_domain(
 
 def _pole_points(
     transformer: Transformer, bbox: tuple[float, float, float, float], in_degrees: bool
-) -> list[tuple[float, bool]]:
-    """Each pole that a CRS draws as a point, not a line, and whether ``bbox`` holds it."""
+) -> list[tuple[float, bool, tuple[float, float]]]:
+    """Each pole that a CRS draws as a point, whether ``bbox`` holds it, and the point."""
     import numpy as np
 
     lon = np.array([-90.0, 0.0, 90.0, 180.0])
@@ -364,7 +382,8 @@ def _pole_points(
             x = x[0] + np.mod(x - x[0] + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
         finite = np.isfinite(x).all() and np.isfinite(y).all()
         if finite and max(np.ptp(x), np.ptp(y)) < limit:
-            found.append((pole, _holds_pole(bbox, x, float(y.mean()), in_degrees)))
+            place = (float(x.mean()), float(y.mean()))
+            found.append((pole, _holds_pole(bbox, x, place[1], in_degrees), place))
     return found
 
 
@@ -488,43 +507,6 @@ def is_likely_wgs84_bbox(bbox: tuple[float, float, float, float]) -> bool:
     # Check longitude bounds (x coordinates must be -180 to 180)
     # Note: for antimeridian crossing, minx > maxx is valid
     return LON_MIN <= minx <= LON_MAX and LON_MIN <= maxx <= LON_MAX
-
-
-def _sample_bbox_edges(
-    minx: float,
-    miny: float,
-    maxx: float,
-    maxy: float,
-    n_points: int,
-) -> list[tuple[float, float]]:
-    """Sample points along bbox edges for accurate transformation."""
-    points: list[tuple[float, float]] = []
-
-    # Bottom edge (left to right)
-    for i in range(n_points):
-        t = i / n_points
-        x = minx + t * (maxx - minx)
-        points.append((x, miny))
-
-    # Right edge (bottom to top)
-    for i in range(n_points):
-        t = i / n_points
-        y = miny + t * (maxy - miny)
-        points.append((maxx, y))
-
-    # Top edge (right to left)
-    for i in range(n_points):
-        t = i / n_points
-        x = maxx - t * (maxx - minx)
-        points.append((x, maxy))
-
-    # Left edge (top to bottom)
-    for i in range(n_points):
-        t = i / n_points
-        y = maxy - t * (maxy - miny)
-        points.append((minx, y))
-
-    return points
 
 
 @dataclass
