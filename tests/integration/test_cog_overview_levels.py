@@ -162,9 +162,11 @@ def test_add_keeps_each_pixel_of_a_lossless_striped_raster(
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "complex64", "complex_int16"])
-@pytest.mark.parametrize("codec", ["DEFLATE", "RAW", "PACKBITS"])
+@pytest.mark.parametrize(
+    ("codec", "width"), [("DEFLATE", 400), ("RAW", 400), ("PACKBITS", 400), ("DEFLATE", 1500)]
+)
 def test_add_converts_a_striped_raster_that_takes_no_predictor(
-    tmp_path: Path, codec: str, dtype: str
+    tmp_path: Path, codec: str, width: int, dtype: str
 ) -> None:
     """GDAL rejects PREDICTOR 2 for one-bit samples and PREDICTOR 3 for complex ones."""
     from portolan_cli.preparation import convert_raster
@@ -175,9 +177,9 @@ def test_add_converts_a_striped_raster_that_takes_no_predictor(
     )
     raster = tmp_path / "mask.tif"
     options = {"nbits": 1} if dtype == "uint8" else {}
-    pixels = np.random.default_rng(0).integers(0, 2, (1, 1500, 400))
+    pixels = np.random.default_rng(0).integers(0, 2, (1, 1500, width))
     with rasterio.open(
-        raster, "w", driver="GTiff", width=400, height=1500, count=1, dtype=dtype, **options
+        raster, "w", driver="GTiff", width=width, height=1500, count=1, dtype=dtype, **options
     ) as dst:
         dst.write(pixels.astype("uint8" if dtype == "uint8" else "complex64"))
 

@@ -185,14 +185,21 @@ def derive_cog_defaults(source: Path | Any) -> tuple[int, str]:
             with rasterio.open(source) as src:
                 dtype = str(src.dtypes[0])
                 band_count = int(src.count)
+                bits = src.tags(1, ns="IMAGE_STRUCTURE").get("NBITS", "8")
         else:
             dtype, band_count = str(source.dtypes[0]), int(source.count)
+            bits = source.tags(1, ns="IMAGE_STRUCTURE").get("NBITS", "8")
     except Exception as exc:  # any read failure means "use fallback"
         logger.debug("Could not inspect %s for COG defaults (%s); using fallback", source, exc)
         return FALLBACK_PREDICTOR, FALLBACK_RESAMPLING
 
-    if dtype.startswith(("float", "complex")):
+    if dtype.startswith("complex"):
+        return 1, "average"
+    if dtype.startswith("float"):
         return 3, "average"
+    # GDAL applies a predictor to whole samples only.
+    if bits not in {"8", "16", "32", "64"}:
+        return 1, FALLBACK_RESAMPLING
     if dtype == "uint8" and band_count >= _RGB_BAND_COUNT:
         return 1, FALLBACK_RESAMPLING
     return FALLBACK_PREDICTOR, FALLBACK_RESAMPLING
