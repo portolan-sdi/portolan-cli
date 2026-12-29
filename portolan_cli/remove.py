@@ -20,6 +20,7 @@ from portolan_core.constants import (
     SIDECAR_PATTERNS,
 )
 from portolan_core.json_io import write_json_atomic
+from portolan_core.run_state import RunState
 from portolan_core.stac_links import (
     ItemFile,
     ItemIndex,
@@ -115,6 +116,8 @@ class _Removal:
 
 def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Removal:
     """Find what goes with ``target``. This reads the catalog and changes nothing."""
+    from portolan_cli.preparation import is_item_document
+
     named = [target, *_gather_removable_files(target)] if _is_tree(target) else [target]
     above: list[Path] = []
     for directory in target.parents:
@@ -124,7 +127,22 @@ def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Re
         if directory == collection_dir:
             break
     items = [item for directory in above for item in ItemIndex(directory).items.values()]
-    primary_files = {file for directory in above for file in _primary_files(directory)}
+    # An item that a data provider shipped is an asset itself. It stays as it is.
+    published = _asset_files(collection_dir / "collection.json")
+    published |= {file for item in items for file in _asset_files(item.path)}
+    state = RunState.open(catalog_root)
+    items = [
+        item
+        for item in items
+        if item.path not in published or is_item_document(item.path, collection_dir, state)
+    ]
+    own = {item.path for item in items}
+    primary_files = {
+        file
+        for directory in above
+        for file, item_path in ItemIndex(directory).primary_files()
+        if item_path in own
+    }
     gone = set(named)
     lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
     kept = [item.path for item in items if item not in lost]
@@ -147,10 +165,6 @@ def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Re
     companions = {file for item in lost for file in _asset_files(item.path)}
     companions -= used | gone | set(generated) | _asset_files(collection_path)
     return _Removal(named, generated, sorted(companions), documents, successors)
-
-
-def _primary_files(directory: Path) -> set[Path]:
-    return {file for file, _item in ItemIndex(directory).primary_files()}
 
 
 def _derived_files(target: Path) -> list[Path]:

@@ -900,3 +900,33 @@ def test_an_item_describes_the_next_partition_file_after_a_removal(tmp_path: Pat
     assert after["links"] == before["links"]
     assert _collection(root)["extent"]["spatial"]["bbox"][0] == [20, 52, 20, 52]
     _assert_records_match_the_disk(root)
+
+
+def test_a_removal_keeps_the_item_of_a_data_provider(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    paths = [root / "v" / f"{name}.parquet" for name in ("dutch", "utm")]
+    for path in paths:
+        _write_vector(path)
+    provider = root / "v" / "example.json"
+    document = {**_ITEM, "id": "example", "assets": {"data": {"href": "./dutch.parquet"}}}
+    provider.write_text(json.dumps(document), encoding="utf-8")
+    _add(root, *paths)
+
+    gone, _skipped = remove_files(paths=[paths[0]], catalog_root=root)
+
+    assert gone == [paths[0]]
+    assert json.loads(provider.read_text("utf-8"))["assets"] == document["assets"]
+    assert "example.json" in _pushed(root, "v")
+
+
+def test_an_item_stays_when_a_provider_describes_its_next_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    document = {**_ITEM, "id": "red", "assets": {"data": {"href": "./s1_red.tif"}}}
+    (item / "red.json").write_text(json.dumps(document), encoding="utf-8")
+    _add(root, item)
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    assert _data_file(item) == "s1_red.tif"
+    assert "s1/red.json" in _pushed(root, "scenes")
