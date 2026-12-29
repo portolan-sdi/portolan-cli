@@ -477,7 +477,13 @@ def test_the_item_of_a_data_provider_stays_an_asset(tmp_path: Path, older: bool)
     item = _scene(root, 100)
     (item / "s1_nir.tif").rename(item / "LC08.tif")
     assets = {"data": {"href": "./LC08.tif"}}
-    document = {"type": "Feature", "stac_version": "1.1.0", "id": "LC08", "assets": assets}
+    document: dict[str, Any] = {
+        "type": "Feature",
+        "stac_version": "1.1.0",
+        "id": "LC08",
+        "assets": assets,
+    }
+    document["links"] = [{"rel": "collection", "href": "../collection.json"}]
     (item / "LC08.json").write_text(json.dumps(document), encoding="utf-8")
     _add(root, item)
     collection = root / "scenes" / "collection.json"
@@ -496,6 +502,19 @@ def test_the_item_of_a_data_provider_stays_an_asset(tmp_path: Path, older: bool)
     assert "LC08.json" in {Path(asset["href"]).name for asset in listed}
     versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
     assert "s1/LC08.json" in versions["versions"][-1]["assets"]
+    _assert_records_match_the_disk(root)
+
+
+def test_an_item_with_its_own_id_is_no_asset_of_the_next_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    for name in ("nir", "red"):
+        _add(root, item / f"s1_{name}.tif", item_id=name)
+
+    assets = json.loads((item / "red.json").read_text("utf-8"))["assets"].values()
+    assert "nir.json" not in {Path(asset["href"]).name for asset in assets}
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    assert "s1/nir.json" not in versions["versions"][-1]["assets"]
     _assert_records_match_the_disk(root)
 
 

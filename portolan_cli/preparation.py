@@ -105,7 +105,7 @@ from portolan_core.errors import (
 )
 from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, iter_links
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -188,12 +188,8 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
 
 
 def is_item_document(path: Path, collection_dir: Path) -> bool:
-    """Whether a JSON file is a STAC item, ``<id>.json``, where Portolan writes its own items."""
+    """Whether a JSON file is an item that Portolan wrote, and not one of a data provider."""
     if path.suffix.lower() != ".json" or not path.is_file():
-        return False
-    # A data provider can ship an item beside its data. Its name differs from the directory.
-    directory = path.resolve().parent
-    if directory != collection_dir.resolve() and path.stem != directory.name:
         return False
     with path.open("rb") as file:
         # A large data file must not be parsed.
@@ -209,7 +205,25 @@ def is_item_document(path: Path, collection_dir: Path) -> bool:
         if isinstance(asset, dict) and isinstance(asset.get("href"), str)
     ]
     # The file itself can be gone, because portolan rm leaves the item of a flat raster.
-    return any(href and "/" not in href for href in hrefs)
+    if not any(href and "/" not in href for href in hrefs):
+        return False
+    directory = path.resolve().parent
+    return (
+        directory == collection_dir.resolve()
+        or path.stem == directory.name
+        or _is_linked_item(path, item)
+    )
+
+
+def _is_linked_item(path: Path, item: dict[str, Any]) -> bool:
+    """Whether the collection that an item names links back to it, as with ``--item-id``."""
+    return any(
+        linked.resolve() == path.resolve()
+        for _link, _href, collection in iter_links(item, path.parent, ("collection",))
+        for _item_link, _item_href, linked in iter_links(
+            read_object(collection) or {}, collection.parent, ("item",)
+        )
+    )
 
 
 def _scan_item_assets(
