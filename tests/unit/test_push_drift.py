@@ -104,7 +104,7 @@ def test_changed_asset_refuses_the_push_before_any_upload(
     message = str(raised.value)
     assert HREF in message
     assert "portolan add" in message
-    assert "portolan check --fix" in message
+    assert "portolan add roads/north/north.parquet" in message
 
 
 def test_every_drifted_file_is_named(catalog: Path) -> None:

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from portolan_cli.plugins.formats import FormatHandler
     from portolan_core.run_state import RunState
+    from portolan_core.versions import Asset
 
 _RGB_BAND_COUNT = 3
 _DBF_HEADER_MIN_BYTES = 32
@@ -489,13 +490,11 @@ def _provenance_path(source: Path, state: RunState | None = None) -> tuple[str, 
     return "absolute", resolved.as_posix()
 
 
-def with_provenance(table: Any, source: Path, *, require_geometry: bool = False) -> Any:
+def with_provenance(table: Any, source: Path) -> Any:
     """Return a geoparquet-io table whose footer will name ``source``."""
     from geoparquet_io.api.table import Table
 
     if not isinstance(table, Table):
-        return table
-    if require_geometry and table.geometry_column is None:
         return table
     arrow = table.table
     metadata = dict(arrow.schema.metadata or {})
@@ -580,6 +579,25 @@ def _produced_by(output: Path, source: Path, state: RunState | None) -> bool | N
     return True if same else (False if recorded is not None else None)
 
 
+def _is_tracked_second_output(output: Path, source: Path, state: RunState | None) -> bool:
+    """Report whether the catalog tracks a ``<stem>-<ext>`` file with no record and its source."""
+    if state is None or _recorded_source(output) is not None:
+        return False
+    tracked = {(state.catalog_root / a.href).resolve() for a in _tracked_beside(source, state)}
+    return {output.resolve(), source.resolve()} <= tracked
+
+
+def _tracked_beside(path: Path, state: RunState) -> list[Asset]:
+    """The assets of the collection that holds ``path``."""
+    root = state.catalog_root.resolve()
+    for directory in path.resolve().parents:
+        if directory == root:
+            break
+        if (directory / "versions.json").is_file():
+            return list(state.tracked_assets(directory).values())
+    return []
+
+
 def distinct_output_path(source: Path, output: Path) -> Path:
     """The output name ``claim_output`` falls back to: ``<stem>-<ext><suffix>``."""
     extension = source.suffix.lstrip(".").lower()
@@ -597,6 +615,7 @@ def claim_output(source: Path, output: Path, *, state: RunState | None = None) -
             not candidate.exists()
             or candidate.resolve() == source.resolve()
             or _produced_by(candidate, source, state)
+            or (candidate != output and _is_tracked_second_output(candidate, source, state))
         )
         if available and (state is None or state.reserve_output(source, candidate)):
             return candidate

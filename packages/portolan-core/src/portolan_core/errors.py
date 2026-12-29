@@ -778,12 +778,11 @@ class PushDriftError(SyncError):
     code = "PRTLN-SYN002"
     hrefs: list[str]
 
-    def __init__(self, hrefs: list[str]) -> None:
+    def __init__(self, hrefs: list[str], commands: list[str]) -> None:
         super().__init__(
             f"{len(hrefs)} tracked asset(s) differ from the recorded size or checksum: "
-            f"{', '.join(hrefs)}. Run 'portolan add' on the changed data, or run "
-            "'portolan check --fix', then push again. When only a sidecar of a shapefile "
-            "changed, run 'portolan add --force' on the .shp file.",
+            f"{', '.join(hrefs)}. In the catalog root, run "
+            f"{', then '.join(repr(command) for command in commands)}. Then push again.",
             hrefs=hrefs,
         )
 

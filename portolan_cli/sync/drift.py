@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import shlex
 from typing import TYPE_CHECKING, Any
 
 from rashid_core.api import SHA2_256, decode_multihash
 
+from portolan_cli.derived_assets import source_for_add
 from portolan_core.run_state import stat_matches
 from portolan_core.stac_links import owned_item_hrefs, resolve_href
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
     from portolan_core.run_state import RunState
@@ -73,3 +75,36 @@ def drifted_assets(
         return digests != {sha256 if unchanged else state.checksum(path)}
 
     return sorted(href for href, path in paths.items() if drifted(href, path))
+
+
+def recording_commands(hrefs: Iterable[str], state: RunState) -> list[str]:
+    """Return the commands that record the new bytes of each drifted asset."""
+    root = state.catalog_root
+    changed: set[str] = set()
+    forced: set[str] = set()
+    check = False
+    for href in hrefs:
+        source = source_for_add(root, href)
+        path = root / href
+        tracked = {
+            asset.sha256
+            for collection in path.parents
+            if collection != root
+            and collection.is_relative_to(root)
+            and (collection / "versions.json").is_file()
+            for asset in state.tracked_assets(collection).values()
+            if asset.href == href
+        }
+        if source is None or state.checksum(path) in tracked:
+            # The versions.json is right, so only a STAC document differs. add skips such a file.
+            check = True
+        elif source == href:
+            changed.add(href)
+        else:
+            forced.add(source)
+    commands = [
+        f"portolan add {option}{shlex.join(sorted(files))}"
+        for option, files in (("", changed - forced), ("--force ", forced))
+        if files
+    ]
+    return [*commands, "portolan check --fix"] if check else commands

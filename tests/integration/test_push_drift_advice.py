@@ -1,0 +1,208 @@
+"""Each command that the drift refusal of ``push`` advises clears that refusal."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+import shutil
+from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from tests.catalog_invariants import RunCli
+
+pytestmark = pytest.mark.integration
+
+ROWS = "a,b\n1,2\n3,4\n"
+MORE_ROWS = ROWS + "5,6\n7,8\n"
+
+
+@pytest.fixture
+def advised(run_cli: RunCli) -> Callable[[Path], list[str]]:
+    """Push without a request, and return the commands that the refusal advises."""
+
+    def _advised(root: Path) -> list[str]:
+        arguments = ["push", "s3://bucket/cat", "--catalog", str(root), "--dry-run"]
+        result = run_cli(*arguments, expect=None)
+        commands = re.findall(r"'portolan ([^']+)'", result.output) if result.exit_code else []
+        assert bool(commands) == bool(result.exit_code), result.output
+        # The command prints the refusal, and a summary can repeat it.
+        return list(dict.fromkeys(commands))
+
+    return _advised
+
+
+@pytest.fixture
+def follow(run_cli: RunCli, advised: Callable[[Path], list[str]]) -> Callable[[Path], list[str]]:
+    """Run the advised commands once, and require that push then goes on."""
+
+    def _follow(root: Path) -> list[str]:
+        commands = advised(root)
+        for command in commands:
+            # `check` exits 1 for a finding that no command can fix, such as a missing description.
+            run_cli(
+                *shlex.split(command), cwd=root, expect=None if command.startswith("check") else 0
+            )
+        assert advised(root) == [], commands
+        return commands
+
+    return _follow
+
+
+def track(path: Path) -> None:
+    """Record a README.md or AGENTS.md as an asset, as an older portolan did."""
+    versions = path.parent / "versions.json"
+    manifest = json.loads(versions.read_text(encoding="utf-8"))
+    content = path.read_bytes()
+    manifest["versions"][-1]["assets"][path.name] = {
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_bytes": len(content),
+        "href": f"{path.parent.name}/{path.name}",
+    }
+    versions.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    collection = path.parent / "collection.json"
+    document = json.loads(collection.read_text(encoding="utf-8"))
+    document["assets"][path.stem.lower()] = {"href": f"./{path.name}", "type": "text/markdown"}
+    collection.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+
+@pytest.fixture
+def table(build_conformant_catalog: Callable[..., Path], run_cli: RunCli, tmp_path: Path) -> Path:
+    """A catalog with a plain CSV file, which ``add`` converts to Parquet."""
+    root = build_conformant_catalog(tmp_path / "tables")
+    with (root / ".portolan" / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write("\ntabular:\n  enabled: true\n")
+    (root / "tab").mkdir()
+    (root / "tab" / "t.csv").write_text(ROWS, encoding="utf-8")
+    run_cli("add", "--portolan-dir", str(root), str(root / "tab" / "t.csv"))
+    return root
+
+
+def parquet_rows(root: Path) -> dict[str, int]:
+    return {path.name: pq.read_table(path).num_rows for path in (root / "tab").glob("*.parquet")}
+
+
+@pytest.mark.parametrize("checked", [False, True], ids=["after-add", "after-check"])
+@pytest.mark.parametrize("fix_first", [False, True], ids=["advice-only", "check-first"])
+def test_changed_table(
+    table: Path,
+    run_cli: RunCli,
+    follow: Callable[[Path], list[str]],
+    checked: bool,
+    fix_first: bool,
+) -> None:
+    """``check --fix`` keeps the converted file as the output of its CSV file."""
+    check = ("check", "--fix", str(table))
+    if checked:
+        run_cli(*check, expect=None)
+    (table / "tab" / "t.csv").write_text(MORE_ROWS, encoding="utf-8")
+    if fix_first:
+        run_cli(*check, expect=None)
+
+    assert follow(table) == ["add tab/t.csv"]
+    assert parquet_rows(table) == {"t.parquet": 4}
+
+
+@pytest.mark.parametrize("follow_with", ["advice", "check"])
+def test_changed_table_beside_a_stray_second_output(
+    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]], follow_with: str
+) -> None:
+    """A published catalog can hold ``t-csv.parquet``, and neither file then names its source."""
+    directory = table / "tab"
+    shutil.copy(directory / "t.parquet", directory / "t-csv.parquet")
+    run_cli("add", "--portolan-dir", str(table), str(directory / "t-csv.parquet"))
+    for path in directory.glob("*.parquet"):
+        pq.write_table(pq.read_table(path).replace_schema_metadata(None), path)
+    run_cli("add", "--portolan-dir", str(table), str(directory))
+    (directory / "t.csv").write_text(MORE_ROWS, encoding="utf-8")
+    if follow_with == "check":
+        run_cli("check", "--fix", str(table), expect=None)
+
+    follow(table)
+    assert parquet_rows(table)["t-csv.parquet"] == 4
+
+
+@pytest.mark.parametrize("name", ["t.parquet", "README.md", "AGENTS.md"])
+def test_other_changed_file_of_a_table(
+    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]], name: str
+) -> None:
+    run_cli("check", "--fix", str(table), expect=None)
+    path = table / "tab" / name
+    if path.suffix == ".parquet":
+        pq.write_table(pa.table({"a": [1], "b": [2]}), path)
+    else:
+        track(path)
+        path.write_text(path.read_text(encoding="utf-8") + "\nMore.\n", encoding="utf-8")
+    command = "add tab/t.parquet" if name == "t.parquet" else "check --fix"
+    assert follow(table) == [command]
+
+
+GEO = {
+    "points.geojson": "add points/points.geojson",
+    "points.parquet": "add points/points.parquet",
+    "README.md": "check --fix",
+    "collection.json": "check --fix",
+}
+
+
+@pytest.mark.parametrize("name", GEO)
+def test_changed_file_of_a_vector_collection(
+    build_conformant_catalog: Callable[..., Path],
+    valid_points_geojson: Path,
+    run_cli: RunCli,
+    follow: Callable[[Path], list[str]],
+    tmp_path: Path,
+    name: str,
+) -> None:
+    root = build_conformant_catalog(tmp_path / "geo")
+    directory = root / "points"
+    directory.mkdir()
+    shutil.copy(valid_points_geojson, directory / "points.geojson")
+    run_cli("add", "--portolan-dir", str(root), str(directory / "points.geojson"))
+    run_cli("check", "--fix", str(root), expect=None)
+    path = directory / name
+    if name == "points.geojson":
+        document: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        document["features"] = document["features"][:-1]
+        path.write_text(json.dumps(document), encoding="utf-8")
+    elif name == "points.parquet":
+        pq.write_table(pq.read_table(path).slice(1), path)
+    elif name == "README.md":
+        track(path)
+        path.write_text("# Mine\n", encoding="utf-8")
+    else:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        asset = next(a for a in document["assets"].values() if a["href"].endswith(".parquet"))
+        asset["file:size"] = 1
+        path.write_text(json.dumps(document), encoding="utf-8")
+    assert follow(root) == [GEO[name]]
+
+
+def test_changed_sidecar_of_a_shapefile(
+    build_conformant_catalog: Callable[..., Path],
+    run_cli: RunCli,
+    follow: Callable[[Path], list[str]],
+    tmp_path: Path,
+) -> None:
+    import geopandas
+    from shapely.geometry import Point
+
+    root = build_conformant_catalog(tmp_path / "shapes")
+    directory = root / "roads"
+    directory.mkdir()
+    frame = geopandas.GeoDataFrame(
+        {"a": [1, 2]}, geometry=[Point(1, 1), Point(2, 2)], crs="EPSG:4326"
+    )
+    frame.to_file(directory / "roads.shp")
+    run_cli("add", "--portolan-dir", str(root), str(directory / "roads.shp"))
+    dbf = directory / "roads.dbf"
+    dbf.write_bytes(dbf.read_bytes().replace(b"1", b"7"))
+    assert follow(root) == ["add --force roads/roads.shp"]

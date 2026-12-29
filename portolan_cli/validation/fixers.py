@@ -912,6 +912,7 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
 
     A changed source keeps its old record, because only ``add`` converts it again.
     """
+    from portolan_cli.derived_assets import source_for_add
     from portolan_cli.finalization import stage_rewritten
     from portolan_core.run_state import stat_matches
     from portolan_core.stac_links import catalog_collections
@@ -927,7 +928,7 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
                 for asset in assets.values()
                 if (path := root / asset.href).is_file()
                 and not stat_matches(path.stat(), asset.mtime, asset.size_bytes)
-                and not _is_source(root, asset.href)
+                and source_for_add(root, asset.href) is None
                 and state.checksum(path) != asset.sha256
             ]
             if not dry_run:
@@ -941,23 +942,6 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
             for path in replaced
         )
     return results
-
-
-def _is_source(root: Path, href: str) -> bool:
-    """Report whether ``add`` converts this file, alone or as a part of a shapefile."""
-    from portolan_cli.derived_assets import is_optional_derivative
-    from portolan_cli.plugins.formats import plugin_extensions
-    from portolan_core.constants import GEOSPATIAL_EXTENSIONS, SIDECAR_PATTERNS
-
-    path = root / href
-    if path.suffix.lower() in GEOSPATIAL_EXTENSIONS | plugin_extensions():
-        return not is_optional_derivative(root, href)
-    name = path.name.lower()
-    stems = {name.removesuffix(part) for part in SIDECAR_PATTERNS[".shp"] if name.endswith(part)}
-    return any(
-        other.suffix.lower() == ".shp" and other.stem.lower() in stems
-        for other in (path.parent.iterdir() if stems else ())
-    )
 
 
 def _refresh_collection_fields(

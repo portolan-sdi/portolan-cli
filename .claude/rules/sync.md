@@ -144,6 +144,10 @@ first request. No flag turns this off.
 - `check --fix` records a replaced thumbnail, style, or other file that `add`
   does not process (`fixers.record_replaced_files`). It leaves a changed source
   file alone, because only `add` converts it again.
+- The error lists the commands that clear it (`drift.recording_commands`):
+  `add` for a file that `add` converts, `add --force` on the `.shp` file for a
+  sidecar, and `check --fix` for any other file, such as a tracked `README.md`.
+  `tests/integration/test_push_drift_advice.py` runs each one.
 
 ## `push` diffs against the remote, it does not re-upload everything
 

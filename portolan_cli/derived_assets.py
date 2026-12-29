@@ -7,10 +7,17 @@ import logging
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from portolan_cli.plugins.formats import plugin_extensions
 from portolan_cli.stac_parquet import PARQUET_FILENAME
 from portolan_cli.viz.pmtiles_links import PMTILES_SUFFIX
 from portolan_cli.viz.thumbnail import is_generated_thumbnail
-from portolan_core.constants import OPTIONAL_DERIVATIVE_ROLES, ROLE_DEFAULT
+from portolan_core.constants import (
+    GEOSPATIAL_EXTENSIONS,
+    OPTIONAL_DERIVATIVE_ROLES,
+    ROLE_DEFAULT,
+    SIDECAR_PATTERNS,
+    TABULAR_EXTENSIONS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,23 @@ def resolve_asset_roles(catalog_root: Path, href: str) -> set[str]:
         if roles is not None:
             return roles
     return set()
+
+
+def source_for_add(root: Path, href: str) -> str | None:
+    """Return the file that ``add`` converts to record a change of ``href``, or None.
+
+    That is the file itself, or the ``.shp`` file of a sidecar. ``check --fix`` records any other.
+    """
+    path = root / href
+    suffix = path.suffix.lower()
+    if suffix in GEOSPATIAL_EXTENSIONS | TABULAR_EXTENSIONS | plugin_extensions():
+        return None if is_optional_derivative(root, href) else href
+    name = path.name.lower()
+    stems = {name.removesuffix(part) for part in SIDECAR_PATTERNS[".shp"] if name.endswith(part)}
+    for other in path.parent.iterdir() if stems else ():
+        if other.suffix.lower() == ".shp" and other.stem.lower() in stems:
+            return other.relative_to(root).as_posix()
+    return None
 
 
 def is_optional_derivative(catalog_root: Path, href: str) -> bool:

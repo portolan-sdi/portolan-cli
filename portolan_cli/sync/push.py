@@ -29,7 +29,7 @@ from portolan_cli.async_utils import (
 from portolan_cli.catalog import intermediate_catalog_ids
 from portolan_cli.derived_assets import is_optional_derivative
 from portolan_cli.logo import LOGO_ASSETS_DIRNAME
-from portolan_cli.sync.drift import drifted_assets
+from portolan_cli.sync.drift import drifted_assets, recording_commands
 from portolan_cli.sync.remote_record import (
     RemoteRecord,
     Side,
@@ -2278,7 +2278,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     return result
 
 
-async def push_async(  # noqa: PLR0913 - each transport option is threaded through each layer
+async def push_async(  # noqa: PLR0913, PLR0914 - each transport option is threaded through each layer
     catalog_root: Path,
     collection: str,
     destination: str,
@@ -2315,7 +2315,8 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         v.get("version") for v in local_data.get("versions", []) if v.get("version") is not None
     ]
 
-    drifted = _drifted_assets(catalog_root, collection, state or RunState.open(catalog_root))
+    state = state or RunState.open(catalog_root)
+    drifted = _drifted_assets(catalog_root, collection, state)
 
     # Dry-run: return early without network I/O
     if dry_run:
@@ -2325,7 +2326,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         if not drifted:
             return plan
     if drifted:
-        raise PushDriftError(drifted)
+        raise PushDriftError(drifted, recording_commands(drifted, state))
 
     if _run_notices.get() is None:
         _run_notices.set(set())
@@ -2870,7 +2871,7 @@ def _refuse_drift(catalog_root: Path, collections: list[str], state: RunState) -
         with contextlib.suppress(OSError, ValueError):
             drifted += _drifted_assets(catalog_root, collection, state)
     if drifted:
-        raise PushDriftError(drifted)
+        raise PushDriftError(drifted, recording_commands(drifted, state))
 
 
 async def _read_root_etags(
