@@ -308,6 +308,84 @@ class TestProgressOrder:
 
 
 class TestRunState:
+    @pytest.mark.parametrize("change", ["service", "id", "legacy", "missing", "none"])
+    def test_resume_requires_the_same_source_identity_and_file(
+        self, tmp_path: Path, change: str
+    ) -> None:
+        url = "https://h.example/service"
+        run_layer_extraction(_FakeSource(_refs(["roads"])), url, tmp_path, _options())
+        path = tmp_path / ".portolan" / "extraction-report.json"
+        if change == "legacy":
+            data = json.loads(path.read_text())
+            data["layers"][0].pop("source_identity", None)
+            path.write_text(json.dumps(data))
+        if change == "missing":
+            (tmp_path / "roads/roads.parquet").unlink()
+        again = _FakeSource(_refs(["roads"], [1 if change == "id" else 0]))
+        other = "https://other.example/service" if change == "service" else url
+
+        report = run_layer_extraction(again, other, tmp_path, _options(resume=True))
+
+        assert again.fetched == ([] if change == "none" else ["roads"])
+        assert report.layers[0].id == (1 if change == "id" else 0)
+        assert report.layers[0].to_dict()["source_identity"] == [other, str(report.layers[0].id)]
+
+    def test_interrupted_rerun_cannot_leave_a_trusted_report_for_replaced_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from portolan_cli.extract.common import report as reports
+
+        url = "https://h.example/service"
+        run_layer_extraction(_FakeSource(_refs(["roads"])), url, tmp_path, _options())
+        save = reports.save_report
+
+        def interrupted(report: Any, path: Path) -> None:
+            if report.summary.succeeded:
+                raise OSError("report write interrupted")
+            save(report, path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reports, "save_report", interrupted)
+            with pytest.raises(OSError, match="report write interrupted"):
+                run_layer_extraction(
+                    _FakeSource(_refs(["roads"])),
+                    "https://other.example/service",
+                    tmp_path,
+                    _options(),
+                )
+
+        again = _FakeSource(_refs(["roads"]))
+        run_layer_extraction(again, url, tmp_path, _options(resume=True))
+
+        assert again.fetched == ["roads"]
+
+    @pytest.mark.integration
+    def test_a_filtered_rerun_names_an_old_path_assigned_to_an_excluded_layer(
+        self, tmp_path: Path
+    ) -> None:
+        url = "https://h.example/service"
+        old = LayerRef(0, "roads", path="roads_hash")
+        options = _options(raw=False, license="CC0-1.0")
+        run_layer_extraction(_FakeSource([old]), url, tmp_path, options)
+        layers = [LayerRef(0, "roads", path="roads_new"), LayerRef(1, "other", path="roads_hash")]
+        messages: list[tuple[str, str]] = []
+
+        run_layer_extraction(
+            _FakeSource(layers),
+            url,
+            tmp_path,
+            _options(raw=False, license="CC0-1.0", layer_filter=["roads"]),
+            on_message=lambda level, message: messages.append((level, message)),
+        )
+
+        assert any(
+            level == "warn" and str(tmp_path / "roads_hash") in message
+            for level, message in messages
+        )
+        assert (tmp_path / "roads_hash/collection.json").is_file()
+        catalog = json.loads((tmp_path / "catalog.json").read_text())
+        assert "./roads_hash/collection.json" in {link["href"] for link in catalog["links"]}
+
     def test_parallel_run_reports_and_keeps_the_skipped_layer(self, tmp_path: Path) -> None:
         """With workers, a skipped layer reports first at its own index and stays in the report."""
         layers = [
@@ -392,7 +470,7 @@ class TestRunState:
         assert report.layers[-1].status == "success"
 
     @pytest.mark.parametrize("shared_name", [True, False])
-    def test_an_empty_layer_of_an_older_report_is_matched_by_a_unique_name(
+    def test_an_empty_layer_without_a_report_path_is_fetched_again(
         self, tmp_path: Path, shared_name: bool
     ) -> None:
         name = "Places" if shared_name else "Roads"
@@ -409,7 +487,7 @@ class TestRunState:
 
         run_layer_extraction(again, "https://h.example", tmp_path, _options(resume=True))
 
-        assert again.fetched == (["Places", "Places"] if shared_name else [])
+        assert again.fetched == [layer.name for layer in layers]
 
 
 class TestExitCode:

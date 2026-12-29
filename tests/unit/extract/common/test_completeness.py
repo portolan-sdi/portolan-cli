@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from portolan_cli.extract.common.completeness import (
     COUNT_MISMATCHES,
     IncompleteLayerError,
+    NextRow,
     check_rows,
     repeated_rows,
     shared_id_warnings,
@@ -62,23 +63,36 @@ def test_a_mismatch_is_an_error_with_the_numbers(
     }
 
 
-@given(before=_counts, after=_counts, returned=st.integers(0, 4), repeated=st.integers(0, 1))
-@example(before=3, after=3, returned=3, repeated=0)
+@given(
+    before=_counts,
+    after=_counts,
+    returned=st.integers(0, 4),
+    repeated=st.integers(0, 1),
+    next_row=st.sampled_from([None, "none", "unclear", "no_answer"]),
+)
+@example(before=3, after=3, returned=3, repeated=0, next_row=None)
+@example(before=3, after=3, returned=3, repeated=0, next_row="no_answer")
 def test_verified_means_that_every_count_agrees(
-    before: int | None, after: int | None, returned: int, repeated: int
+    before: int | None, after: int | None, returned: int, repeated: int, next_row: NextRow | None
 ) -> None:
-    agree = {before, after} - {None, 0} == {returned} and not repeated
+    matches = {before, after} - {None, 0} == {returned} and not repeated
+    agree = matches and next_row == "none"
     unknown = not before and not after and not repeated
     try:
         check, error = check_rows(
-            "roads", before=before, after=after, returned=returned, repeated=repeated
+            "roads",
+            before=before,
+            after=after,
+            returned=returned,
+            repeated=repeated,
+            next_row=next_row,
         )
     except IncompleteLayerError:
         assert not agree
         assert not unknown
     else:
         assert (check.outcome == "verified") == agree
-        assert (check.outcome == "unverified") == unknown
+        assert (check.outcome == "unverified") == (unknown or (matches and not agree))
         assert (error is not None) == (check.outcome in COUNT_MISMATCHES)
 
 

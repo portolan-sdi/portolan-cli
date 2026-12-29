@@ -529,6 +529,7 @@ class ArcGISLayerSource:
                     plain_path=plain,
                     data=ArcGISLayer(info, service_url),
                     kind="table" if kind == "table" else "layer",
+                    source_identity=(service_url, str(info.id)),
                 )
             )
         reason = found.skip_reason
@@ -541,6 +542,7 @@ class ArcGISLayerSource:
                 path=f"{service_dir}/{slugify(info.name)}" if service_dir else None,
                 data=ArcGISLayer(info, service_url),
                 skip_reason=reason,
+                source_identity=(service_url, str(info.id)),
             )
             for info in found.skipped_layers
         ]

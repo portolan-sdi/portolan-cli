@@ -419,12 +419,13 @@ class TestWFSResume:
                 ),
             ],
         )
+        existing_report.layers[0].source_identity = ("https://example.com/wfs", "buildings")
         report_path = output_dir / ".portolan" / "extraction-report.json"
         report_path.write_text(json.dumps(existing_report.to_dict()))
 
         layers = [
-            make_layer_info("buildings", 0),
-            make_layer_info("roads", 1),
+            make_layer_info("roads", 0),
+            make_layer_info("buildings", 1),
         ]
         discovery = make_discovery_result(layers)
 
@@ -444,6 +445,10 @@ class TestWFSResume:
 
         assert len(extract_calls) == 1, "Should only extract failed layer"
         assert extract_calls[0].name == "roads"
+        assert [(layer.name, layer.id) for layer in report.layers] == [
+            ("roads", 0),
+            ("buildings", 1),
+        ]
         assert report.summary.succeeded == 2
         assert report.summary.failed == 0
 

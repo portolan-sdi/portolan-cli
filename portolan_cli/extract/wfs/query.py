@@ -112,14 +112,11 @@ class WFSQuery:
         finally:
             plain.unlink(missing_ok=True)
 
-    def next_row(self, path: Path, rows: int, *, extra: bool) -> NextRow | None:
-        """Ask for the row after the last one. A server can limit its rows and its count alike.
-
-        ``extra`` means more rows than the count. Without it, only a round number is suspicious.
-        """
+    def next_row(self, path: Path, rows: int) -> NextRow | None:
+        """Ask for the row after the last one. A server can limit its rows and its count alike."""
         from geoparquet_io.core.wfs import _build_wfs_url, _fetch_wfs_page
 
-        if rows == self.limit or self.version == "1.0.0" or (rows % 10 and not extra):
+        if rows == self.limit or self.version == "1.0.0":
             return None
         output = self.requested_format()
 
@@ -144,7 +141,7 @@ class WFSQuery:
                 found = row_at(rows, sort_by)
             except Exception as err:  # a server with no paging gives no answer
                 logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
-                return "no_answer"
+                return "unclear"
             if not found.num_rows:
                 return "none"
             shape = found.column("geometry")[0].as_py()
@@ -159,7 +156,7 @@ class WFSQuery:
                     return "unclear"
                 raise
             if shape == first:
-                return "no_answer"
+                return "unclear"
             # In another order, a row of the download can stand for a missing one.
             return "unclear" if held else "found"
 
@@ -168,10 +165,7 @@ class WFSQuery:
         if unsorted in {"none", "found"}:
             return unsorted
         attribute = self._sort_attribute()
-        if attribute is None:
-            return "unclear"
-        in_order = ask(attribute)
-        return "unclear" if in_order == "no_answer" and unsorted == "unclear" else in_order
+        return unsorted if attribute is None else ask(attribute)
 
     def _sort_attribute(self) -> str | None:
         """Return the attribute that geoparquet-io sorts pages by. None when it is unknown."""

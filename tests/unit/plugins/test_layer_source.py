@@ -478,19 +478,25 @@ def _rewrite_report(out: Path, **changes: Any) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_resume_accepts_a_legacy_skipped_result(fixtures_dir: Path, tmp_path: Path) -> None:
+def test_resume_refetches_a_legacy_skipped_result(fixtures_dir: Path, tmp_path: Path) -> None:
     """An older Carto report marks a resumed table "skipped" with no output path."""
     out = tmp_path / "out"
     first = run_layer_extraction(_FixtureSource(fixtures_dir), "src", out, _options(raw=True))
     first_rows = first.layers[0].features
     _rewrite_report(
-        out, status="skipped", output_path=None, features=0, size_bytes=0, error="Already extracted"
+        out,
+        status="skipped",
+        output_path=None,
+        features=0,
+        size_bytes=0,
+        error="Already extracted",
+        source_identity=None,
     )
     second = _FixtureSource(fixtures_dir)
 
     report = run_layer_extraction(second, "src", out, _options(resume=True, raw=True))
 
-    assert second.fetched == []
+    assert second.fetched == ["points"]
     points = report.layers[0]
     assert (points.status, points.output_path, points.error) == (
         "success",

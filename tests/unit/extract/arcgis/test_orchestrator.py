@@ -32,6 +32,7 @@ from portolan_cli.extract.arcgis.orchestrator import (
     list_services,
 )
 from portolan_cli.extract.common.progress import ExtractionProgress
+from portolan_cli.extract.common.report import save_report
 from portolan_cli.extract.common.source import (
     Discovery,
     LayerRef,
@@ -71,6 +72,8 @@ def _extract_root(
     output_dir: Path,
     services: list[ServiceInfo],
     layers: ServiceDiscoveryResult | list[ServiceDiscoveryResult],
+    *,
+    resume: bool = False,
     **kwargs: Any,
 ) -> tuple[ExtractionReport, MagicMock, MagicMock]:
     """Extract a fake services root in raw mode."""
@@ -93,10 +96,71 @@ def _extract_root(
         report = extract_arcgis_catalog(
             url=TEST_SERVICES_ROOT_URL,
             output_dir=output_dir,
-            options=ExtractionOptions(raw=True),
+            options=ExtractionOptions(raw=True, resume=resume),
             **kwargs,
         )
     return report, mock_discover_layers, mock_fetch
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_resume_checks_the_service_identity_of_a_colliding_layer(tmp_path: Path) -> None:
+    found = ServiceDiscoveryResult(layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")])
+    prior, _, _ = _extract_root(tmp_path, [ServiceInfo("Flood Risk", "MapServer")], found)
+    again, _, fetch = _extract_root(
+        tmp_path, [ServiceInfo("flood_risk", "MapServer")], found, resume=True
+    )
+
+    assert again.layers[0].output_path == prior.layers[0].output_path
+    assert fetch.call_count == 1
+    assert again.layers[0].to_dict()["source_identity"] == [
+        f"{TEST_SERVICES_ROOT_URL}/flood_risk/MapServer",
+        "0",
+    ]
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_resume_refetches_layers_overwritten_by_a_legacy_table(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "roads/roads.parquet"
+    path.parent.mkdir()
+    pq.write_table(pa.table({"id": [2]}), path)
+    prior = make_report(
+        [
+            make_layer_result(layer_id=i, name="roads", output_path="roads/roads.parquet")
+            for i in (0, 2)
+        ],
+        TEST_FEATURE_SERVER_URL,
+    )
+    save_report(prior, tmp_path / ".portolan/extraction-report.json")
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=i, name=name, layer_type="Feature Layer")
+            for i, name in enumerate(("roads", "roads_table"))
+        ],
+        tables=[LayerInfo(id=2, name="roads", layer_type="Table")],
+    )
+
+    def fetch(self: ArcGISLayerSource, source: str, layer: LayerRef, dest: Path) -> int:
+        pq.write_table(pa.table({"id": [layer.id]}), dest)
+        return 1
+
+    with (
+        patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found),
+        patch.object(ArcGISLayerSource, "fetch", autospec=True, side_effect=fetch),
+    ):
+        report = extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL,
+            tmp_path,
+            options=ExtractionOptions(raw=True, resume=True, include_tables=True),
+        )
+
+    assert [layer.id for layer in report.layers] == [0, 1, 2]
+    for layer in report.layers:
+        assert layer.output_path is not None
+        assert pq.read_table(tmp_path / layer.output_path)["id"].to_pylist() == [layer.id]
+        assert layer.source_identity == (TEST_FEATURE_SERVER_URL, str(layer.id))
 
 
 def _fetch_layer(url: str, layer: LayerInfo, dest: Path, options: ExtractionOptions) -> int:

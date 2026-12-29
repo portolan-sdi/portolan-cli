@@ -28,7 +28,7 @@ from portolan_cli.extract.common.completeness import (
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
 from portolan_core.errors import PortolanError
-from portolan_core.trace import count, span, submit
+from portolan_core.trace import span, submit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -92,6 +92,8 @@ class LayerRef:
     kind: Literal["layer", "table", "raster"] = "layer"
     explicit: bool = False
     plain_path: str | None = None
+    # Service URL and source-native layer identifier.
+    source_identity: tuple[str, str] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -287,23 +289,37 @@ def separate_layers(layers: list[LayerRef]) -> list[LayerRef]:
     return [layer if layer.skip_reason else next(placed) for layer in layers]
 
 
-def _warn_of_old_paths(layers: list[LayerRef], output_dir: Path) -> None:
-    """Name each collection that an earlier run wrote where layers with the same slug collide."""
+def _warn_of_old_paths(
+    layers: list[LayerRef], output_dir: Path, on_message: MessageCallback | None
+) -> None:
+    """Name existing collections outside the current layer layout that may hold stale data."""
+    from portolan_cli.extract.common.progress import emit_message
+    from portolan_core.stac_links import catalog_collections
+
     moved: dict[str, list[str]] = {}
     for layer in layers:
         if layer.skip_reason is None and layer.plain_path and layer.path:
             moved.setdefault(layer.plain_path, []).append(layer.path)
     used = {layer.path for layer in layers}
+    warned: set[str] = set()
     for old, new in moved.items():
         files = ("collection.json", f"{PurePath(old).name}.parquet")
         if old not in used and any((output_dir / old / name).is_file() for name in files):
-            logger.warning(
-                "%s holds a collection from an earlier run. Several layers of the source have "
-                "that name, so their data now goes to %s. Nothing updates %s any more. Remove it "
-                "when you have checked the new collections.",
-                output_dir / old,
-                ", ".join(new),
-                old,
+            emit_message(
+                on_message,
+                "warn",
+                f"{output_dir / old} holds a collection from an earlier run. Several layers of the "
+                f"source have that name, so their data now goes to {', '.join(new)}. Nothing updates "
+                f"{old} any more. Remove it when you have checked the new collections.",
+            )
+            warned.add(old)
+    if (output_dir / "catalog.json").is_file():
+        for old in sorted(set(catalog_collections(output_dir)) - used - warned):
+            emit_message(
+                on_message,
+                "warn",
+                f"{output_dir / old} is outside the current extraction paths and may hold stale data. "
+                "It remains in the catalog. Check it before publishing.",
             )
 
 
@@ -450,7 +466,9 @@ def _result(layer: LayerRef, status: str, **fields: Any) -> LayerResult:
     # The terminal, the JSON envelope, and the report show these messages.
     values["error"] = values["error"] and redact_credentials(values["error"])
     values["warnings"] = [redact_credentials(warning) for warning in values["warnings"]]
-    return LayerResult(id=layer.id, name=layer.name, status=status, **values)
+    return LayerResult(
+        id=layer.id, name=layer.name, status=status, source_identity=layer.source_identity, **values
+    )
 
 
 def _skipped(layer: LayerRef) -> LayerResult:
@@ -722,70 +740,39 @@ class _Run:
         )
 
 
-def _previous_results(
-    report_path: Path, *, allow_incomplete: bool
-) -> tuple[dict[str, LayerResult], dict[str, LayerResult]]:
-    """Read the previous report: done layers by data file, other layers by name."""
+def _previous_results(report_path: Path, *, allow_incomplete: bool) -> dict[str, LayerResult]:
+    """Read completed layers whose report binds their file to a source identity."""
     from portolan_cli.extract.common.report import load_report
 
     by_path: dict[str, LayerResult] = {}
-    by_name: dict[str, LayerResult] = {}
-    layers = load_report(report_path).layers
-    names = Counter(result.name for result in layers)
-    for result in layers:
+    for result in load_report(report_path).layers:
         mismatch = (result.completeness or {}).get("outcome") in COUNT_MISMATCHES
         if mismatch and not allow_incomplete:
             # Only --allow-incomplete accepts this layer, so fetch it again.
             continue
-        if result.status in ("success", "skipped", "empty") and result.output_path:
+        if result.status in ("success", "empty") and result.output_path and result.source_identity:
             output_path = PurePath(result.output_path.replace("\\", "/")).as_posix()
             by_path[output_path] = replace(result, output_path=output_path)
-        elif result.status == "skipped" or (result.status == "empty" and names[result.name] == 1):
-            # An older report has no path here, so a name must tell the layer.
-            by_name[result.name] = result
-    return by_path, by_name
+    return by_path
 
 
 def _resumed_result(
     layer: LayerRef,
     output_dir: Path,
     done_by_path: dict[str, LayerResult],
-    by_name: dict[str, LayerResult],
 ) -> LayerResult | None:
     """Return the earlier result that a resumed run keeps, or None to fetch."""
     relative = layer_path(layer)
     previous = done_by_path.get(relative)
-    if previous is not None and previous.status != "empty":
-        return previous
-    previous = previous or by_name.get(layer.name)
-    if previous is None:
+    if previous is None or previous.source_identity != layer.source_identity:
         return None
     if previous.status == "empty":
         # A named layer must have data, so a resumed run tries it again.
-        return None if layer.explicit else previous
-    # A legacy "skipped" result counts only when its data file is still there.
-    # It becomes "success", because the catalog build adds only those.
-    data_file = output_dir / relative
-    if not data_file.is_file():
+        if layer.explicit:
+            return None
+    elif not (output_dir / relative).is_file():
         return None
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    try:
-        count("parquet.opens")
-        rows = pq.ParquetFile(data_file).metadata.num_rows
-    except (pa.ArrowInvalid, OSError):
-        # An interrupted older run can leave a partial file. Fetch it again.
-        return None
-    # The legacy result holds 0 rows, 0 bytes, and an "Already extracted" error.
-    return replace(
-        previous,
-        status="success",
-        output_path=relative,
-        features=rows,
-        size_bytes=data_file.stat().st_size,
-        error=None,
-    )
+    return replace(previous, id=layer.id, name=layer.name)
 
 
 def _fetch_sequential(
@@ -1119,24 +1106,27 @@ def _run_layers(
         discovery = layer_source.discover(source, options)
         # A plugin source sets LayerRef.path. Check every discovered layer before
         # any write, because the catalog build reads the unfiltered list too.
+        refs = []
         for layer in discovery.layers:
             layer_path(layer)
-        discovery.layers = separate_layers(discovery.layers)
+            service, native_id = layer.source_identity or (discovery.source_url, str(layer.id))
+            refs.append(replace(layer, source_identity=(redact_credentials(service), native_id)))
+        discovery.layers = separate_layers(refs)
         stage.set(layers=len(discovery.layers))
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)
         stage.set(layers=len(layers))
     if options.dry_run:
         return build_report(discovery, [_pending(layer) for layer in layers])
-    _warn_of_old_paths(discovery.layers, output_dir)
+    _warn_of_old_paths(layers, output_dir, on_message)
 
     resolved_license = _resolve_license(discovery, options)
     report_path = output_dir / ".portolan" / "extraction-report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    done_by_path, by_name = (
+    done_by_path = (
         _previous_results(report_path, allow_incomplete=options.allow_incomplete)
         if options.resume and report_path.exists()
-        else ({}, {})
+        else {}
     )
 
     total = len(layers)
@@ -1150,11 +1140,17 @@ def _run_layers(
             layer,
             _skipped(layer)
             if layer.skip_reason
-            else _resumed_result(layer, output_dir, done_by_path, by_name),
+            else _resumed_result(layer, output_dir, done_by_path),
         )
         for index, layer in enumerate(layers)
     ]
     jobs = [(index, layer) for index, layer, kept in plan if kept is None]
+    if jobs and report_path.is_file():
+        # A job can replace a file before the final report is saved.
+        save_report(
+            build_report(discovery, [kept or _pending(layer) for _, layer, kept in plan]),
+            report_path,
+        )
 
     fetch_start = time.monotonic()
     with span("extract.fetch", layers=len(jobs), workers=options.workers):

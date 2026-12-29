@@ -29,6 +29,7 @@ class LayerResult:
     attempts: int
     completeness: dict[str, Any] | None = None
     request: dict[str, Any] | None = None
+    source_identity: tuple[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -48,6 +49,7 @@ class LayerResult:
             "error": self.error,
             "completeness": self.completeness,
             "request": self.request,
+            "source_identity": list(self.source_identity) if self.source_identity else None,
         }
         result |= {name: value for name, value in optional.items() if value is not None}
         return result
@@ -55,6 +57,12 @@ class LayerResult:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LayerResult:
         """Create LayerResult from dict."""
+        identity: tuple[str, str] | None
+        match data.get("source_identity"):
+            case [str(service), str(layer_id)]:
+                identity = (service, layer_id)
+            case _:
+                identity = None
         return cls(
             id=data["id"],
             name=data["name"],
@@ -68,6 +76,7 @@ class LayerResult:
             attempts=data.get("attempts", 1),
             completeness=data.get("completeness"),
             request=data.get("request"),
+            source_identity=identity,
         )
 
 

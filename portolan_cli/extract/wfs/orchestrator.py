@@ -162,7 +162,12 @@ class WFSLayerSource:
         return Discovery(
             source_url=source,
             layers=[
-                LayerRef(id=layer.id, name=layer.name, data=WFSLayer(layer, version))
+                LayerRef(
+                    id=layer.id,
+                    name=layer.name,
+                    data=WFSLayer(layer, version),
+                    source_identity=(source, layer.typename),
+                )
                 for layer in found.layers
             ],
             metadata=metadata,
@@ -222,10 +227,13 @@ class WFSLayerSource:
         if not rows and not before:
             where = f"matches the bbox {sent}" if sent else "came back"
             raise EmptyLayerError(f"No feature of {layer.name} {where}.")
-        extra = before is not None and rows > before
-        next_row = query.next_row(dest, rows, extra=extra) if rows >= (before or 1) else None
-        after = query.count()
         repeated, proven = query.repeated(dest, rows) if rows else (0, True)
+        next_row = (
+            query.next_row(dest, rows)
+            if rows >= (before or 1) and not (repeated and proven)
+            else None
+        )
+        after = query.count()
         check, incomplete = check_rows(
             layer.name,
             before=before,

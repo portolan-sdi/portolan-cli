@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -505,14 +506,15 @@ def test_arcgis_pages_of_different_sizes_fail_once_and_name_the_cause(tmp_path: 
     assert "pages of different sizes, geoparquet-io skips rows" in (layer.error or "")
 
 
-@pytest.mark.parametrize("counts", [["10"], ["unknown"]])
+@pytest.mark.parametrize("counts", [["10"], ["11"], ["unknown"]])
 def test_a_count_with_the_limit_of_the_pages_is_not_verified(
     tmp_path: Path, counts: list[str]
 ) -> None:
-    layer = _wfs(_places(moldova_rows(40), cap=10, counts=counts), tmp_path, retries=3)
+    cap = 11 if counts == ["11"] else 10
+    layer = _wfs(_places(moldova_rows(40), cap=cap, counts=counts), tmp_path, retries=3)
 
     assert (layer.status, layer.attempts) == ("failed", 1)
-    assert "it has more rows after the 10 rows" in (layer.error or "")
+    assert f"it has more rows after the {cap} rows" in (layer.error or "")
     assert "--bbox reads one area" in (layer.error or "")
 
 
@@ -535,6 +537,18 @@ def test_a_limited_layer_in_another_order_is_not_complete(tmp_path: Path, page_s
 def _no_start_index(query: dict[str, str]) -> tuple[int, str, str] | None:
     """Reject each request that skips rows, as a server with no primary key does."""
     return (400, "text/plain", "no natural order") if "startindex" in query else None
+
+
+@pytest.mark.parametrize("faults", [{"fail": _no_start_index}, {"ignore_start_index": True}])
+def test_a_capped_wfs_without_end_of_paging_proof_is_unverified(
+    tmp_path: Path, faults: dict[str, Any]
+) -> None:
+    layer = _wfs(_places(moldova_rows(25), cap=10, counts=["10"], **faults), tmp_path)
+
+    assert (layer.status, layer.features) == ("success", 10)
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == "unverified"
+    assert any("may miss rows" in warning for warning in layer.warnings)
 
 
 @pytest.mark.parametrize(
@@ -568,9 +582,9 @@ def _no_paging(query: dict[str, str]) -> tuple[int, str, str] | None:
     [
         ({}, "verified", "none"),
         ({"counts": [30]}, "short", "found"),
-        ({"ignore_offset": True}, "verified", "no_answer"),
-        ({"fail": _no_paging}, "verified", "no_answer"),
-        ({"object_ids": False}, "verified", None),
+        ({"ignore_offset": True}, "unverified", "no_answer"),
+        ({"fail": _no_paging}, "unverified", "no_answer"),
+        ({"object_ids": False}, "unverified", None),
     ],
 )
 def test_arcgis_asks_for_the_row_after_the_last_one(
@@ -687,9 +701,10 @@ def test_wfs_rows_match_the_outcome_for_any_server(
     if count == _LOW and one_page:
         assert whole
         assert outcome == ("extra" if size > 1 else "unverified")
-    hidden = count == _LOW or (count == "cap" and cap is not None and cap < size)
     if outcome == "verified":
-        assert whole or hidden
+        assert whole
+        assert layer.completeness is not None
+        assert layer.completeness["next_row"] == "none"
 
 
 @_any_server
@@ -723,9 +738,8 @@ def test_arcgis_rows_match_the_outcome_for_any_server(
     one_page = size <= min(cap or size, page_size)
     if not missed and (one_page or not ignores_offset):
         assert whole
-    hidden = missed and (ignores_offset or not ids)
     if (layer.completeness or {}).get("outcome") == "verified":
-        assert whole or hidden
+        assert whole
 
 
 def _mismatched(kind: str) -> FakeWFS | FakeArcGIS:
@@ -735,8 +749,12 @@ def _mismatched(kind: str) -> FakeWFS | FakeArcGIS:
 
 def _cli(server: FakeWFS | FakeArcGIS, kind: str, out: Path, *options: str) -> Result:
     with server:
-        args = ["extract", kind, server.url, str(out), "--raw", "--auto", "--retries", "1"]
-        return CliRunner().invoke(cli, [*args, *options])
+        return _cli_at(server.url, kind, out, *options)
+
+
+def _cli_at(url: str, kind: str, out: Path, *options: str) -> Result:
+    args = ["extract", kind, url, str(out), "--raw", "--auto", "--retries", "1"]
+    return CliRunner().invoke(cli, [*args, *options])
 
 
 def _report(out: Path) -> dict[str, Any]:
@@ -773,11 +791,15 @@ def test_allow_incomplete_keeps_the_layer_warns_and_reports(tmp_path: Path, kind
 def test_resume_keeps_an_incomplete_layer_only_with_the_option(
     tmp_path: Path, kind: str, again: bool
 ) -> None:
-    _cli(_mismatched(kind), kind, tmp_path, "--allow-incomplete")
-    data = next(tmp_path.rglob("*.parquet")).read_bytes()
     server = _mismatched(kind)
-
-    resumed = _cli(server, kind, tmp_path, "--resume", *(["--allow-incomplete"] if again else []))
+    with server:
+        first = _cli_at(server.url, kind, tmp_path, "--allow-incomplete")
+        assert first.exit_code == 0
+        data = next(tmp_path.rglob("*.parquet")).read_bytes()
+        server.requests.clear()
+        resumed = _cli_at(
+            server.url, kind, tmp_path, "--resume", *(["--allow-incomplete"] if again else [])
+        )
 
     assert (_row_requests(server.requests) == 0) == again
     assert resumed.exit_code == (0 if again else 1)
@@ -789,10 +811,13 @@ def test_resume_keeps_an_incomplete_layer_only_with_the_option(
 @pytest.mark.usefixtures("no_extract_side_requests")
 def test_a_failed_check_on_resume_leaves_the_catalog_in_place(tmp_path: Path) -> None:
     server = _places(moldova_rows(25), counts=["26"])
-    _wfs(server, tmp_path, raw=False, license="CC0-1.0", allow_incomplete=True)
-    links = _child_links(tmp_path)
-
-    layer = _wfs(server, tmp_path, raw=False, license="CC0-1.0", resume=True)
+    with server:
+        options = WFSOptions(no_styles=True, retries=1, license="CC0-1.0", allow_incomplete=True)
+        extract_wfs_catalog(server.url, tmp_path, options=options)
+        links = _child_links(tmp_path)
+        layer = extract_wfs_catalog(
+            server.url, tmp_path, options=replace(options, resume=True, allow_incomplete=False)
+        ).layers[0]
 
     assert layer.status == "failed"
     assert len(links) == 1

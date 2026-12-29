@@ -129,7 +129,14 @@ class CartoLayerSource:
         paths = assign_paths([(s, t.name) for s, t in zip(slugs, found.tables, strict=True)])
         refs = filter_refs(
             [
-                LayerRef(id=table.id, name=table.name, path=path, plain_path=slug, data=table)
+                LayerRef(
+                    id=table.id,
+                    name=table.name,
+                    path=path,
+                    plain_path=slug,
+                    data=table,
+                    source_identity=(sql_api_url, table.name),
+                )
                 for table, slug, path in zip(found.tables, slugs, paths, strict=True)
             ],
             options.layer_filter,

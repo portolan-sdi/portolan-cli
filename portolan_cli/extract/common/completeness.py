@@ -47,10 +47,10 @@ class RowCheck:
                 "ids. They can be equal source rows or repeated pages, so the download is not "
                 "verified.",
             )
-        if self.outcome == "unverified" and self.next_row == "unclear":
+        if self.outcome == "unverified" and self.matched is not None:
             return (
-                "The answer to a request for one more row is not clear, so the server can have more "
-                "rows than it counts. The layer may miss rows, so the download is not verified.",
+                "The server did not establish that there are no more rows. "
+                "The layer may miss rows, so the download is not verified.",
             )
         if self.outcome == "unverified":
             return ("The server gave no row count, so the download is not verified.",)
@@ -121,8 +121,8 @@ def check_rows(
     matched = first if last is None else last
     copies = repeated > 0 and proven
     counts = "gives no count" if matched is None else f"counts {matched:,} rows"
-    unproven = matched is None or repeated or next_row == "unclear"
-    outcome: Outcome = "unverified" if unproven else "verified"
+    verified = matched == returned and not repeated and (next_row == "none" or returned == limit)
+    outcome: Outcome = "verified" if verified else "unverified"
     reason, retry = "", False
     if first is not None and last is not None and first != last:
         outcome, retry = "changed", True
