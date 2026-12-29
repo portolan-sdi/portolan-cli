@@ -53,7 +53,9 @@ MY_BBOX = [1.0, 2.0, 3.0, 4.0]
 
 def _run(*args: str) -> None:
     result = CliRunner().invoke(cli, list(args))
-    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+    # A scratch catalog has no provider, so its check ends with a finding.
+    may_fail = args[0] == "check" and isinstance(result.exception, SystemExit)
+    assert result.exit_code == 0 or may_fail, result.output
 
 
 def _raster(path: Path, name: str) -> None:
@@ -150,6 +152,7 @@ def test_each_value_is_kept_or_is_what_add_writes(
         _run("add", str(scene), "--portolan-dir", str(root))
         path = scene / "scene.json"
         item, fresh = _json(path), _facts(_json(path))
+        added = set(fresh)
 
         if is_old:
             _as_an_older_release(item, data[0], scene)
@@ -177,18 +180,18 @@ def test_each_value_is_kept_or_is_what_add_writes(
         _run("check", str(root), "--fix")
 
         after = _facts(_json(path))
-        assert before.keys() <= after.keys() | {
-            # A WKT string moves to the other CRS field.
-            "properties proj:code"
-        }
+        assert before.keys() <= after.keys()
         for place, value in after.items():
             kept = place in before and _agrees(value, before[place])
             written = place in fresh and _agrees(value, fresh[place])
             is_new_file_fact = place.split(" ")[-1] in {"file:size", "file:checksum"}
             assert kept or written or is_new_file_fact, (place, value, before.get(place))
 
-        # A vector file makes the item an asset of its collection, whose checksum of it is one run late.
-        files = [path] if has_vector else sorted(root.rglob("*.json"))
-        settled = {file: file.read_bytes() for file in files}
+        if is_old and not personal:
+            wrong = {"proj:transform", "raster:spatial_resolution", "bands"}
+            for place in (place for place in added if place.split(" ")[-1] in wrong):
+                assert _agrees(after[place], fresh[place]), place
+
+        settled = {file: file.read_bytes() for file in root.rglob("*.json")}
         _run("check", str(root), "--fix")
-        assert {file: file.read_bytes() for file in files} == settled
+        assert {file: file.read_bytes() for file in root.rglob("*.json")} == settled

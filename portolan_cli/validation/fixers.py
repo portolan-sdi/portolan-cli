@@ -726,7 +726,9 @@ def _fix_checksums(root: Path, dry_run: bool, _state: RunState | None = None) ->
     from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
-    for node in _graph(root).iter("collection", "item"):
+    graph = _graph(root)
+    # A collection can list an item as an asset, so each item gets its final bytes first.
+    for node in (*graph.iter("item"), *graph.iter("collection")):
         changed = False
         for asset in _assets_of(node).values():
             path = _local_asset_path(node, asset)

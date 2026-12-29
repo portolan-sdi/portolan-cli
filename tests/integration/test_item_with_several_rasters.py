@@ -437,6 +437,25 @@ def test_a_raster_with_a_wrong_crs_stays_in_the_bbox(scene: Path) -> None:
     assert _json(scene / "scene.json")["bbox"] == pytest.approx([-75, 39.7466637, -59.84, 45])
 
 
+def test_one_check_fix_settles_an_item_that_its_collection_lists(scene: Path) -> None:
+    """A vector file makes the item directory a collection, which holds a checksum of the item."""
+    _raster(scene / "a.tif", UTM)
+    frame = geopandas.GeoDataFrame(geometry=[box(-72, 41, -71, 42)], crs="EPSG:4326")
+    frame.to_parquet(scene / "v.parquet")
+    root = scene.parents[1]
+    _portolan("add", str(scene), "--portolan-dir", str(root))
+    item = _json(scene / "scene.json")
+    del next(iter(item["assets"].values()))["file:checksum"]
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+
+    FIXERS["checksum"](root, False)
+
+    listed = _json(scene / "collection.json")["assets"].values()
+    [asset] = [asset for asset in listed if asset["href"].endswith("scene.json")]
+    assert asset["file:size"] == (scene / "scene.json").stat().st_size
+    assert FIXERS["checksum"](root, False) == []
+
+
 def test_check_fix_widens_a_bbox_by_a_small_part(scene: Path) -> None:
     """The second raster passes the first one by 0.5% of its width."""
     _add(
