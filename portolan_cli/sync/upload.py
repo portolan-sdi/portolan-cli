@@ -922,8 +922,13 @@ def _has_custom_acl(client: Any, bucket: str, key: str) -> bool:
         if error.response["Error"]["Code"] in {"NotImplemented", "MethodNotAllowed", "501"}:
             return False
         raise
-    owner = acl.get("Owner", {}).get("ID")
-    return any(grant["Grantee"].get("ID") != owner for grant in acl.get("Grants", []))
+    # MinIO sends one grant without an ID, and an owner with an empty ID.
+    owner = acl.get("Owner", {}).get("ID") or None
+    grantees = [grant["Grantee"] for grant in acl.get("Grants", [])]
+    return any(
+        grantee.get("URI") or grantee.get("EmailAddress") or (grantee.get("ID") or None) != owner
+        for grantee in grantees
+    )
 
 
 # Upload Functions

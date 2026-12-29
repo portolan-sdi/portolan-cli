@@ -209,3 +209,30 @@ def test_copy_goes_to_the_endpoint_of_the_store(
         monkeypatch.delenv(name, raising=False)
     store = S3Store("b", region="us-west-2", access_key_id="a", secret_access_key="b")
     assert _s3_client(store).meta.endpoint_url == "https://s3.us-west-2.amazonaws.com"
+
+
+@pytest.mark.parametrize(
+    ("owner", "grantee", "custom"),
+    [
+        ({"ID": "me"}, {"Type": "CanonicalUser", "ID": "me"}, False),
+        ({"ID": "me"}, {"Type": "CanonicalUser", "ID": "other"}, True),
+        ({"ID": ""}, {"Type": "CanonicalUser"}, False),
+        (
+            {"ID": ""},
+            {"Type": "Group", "URI": "http://acs.amazonaws.com/groups/global/AllUsers"},
+            True,
+        ),
+        ({"ID": ""}, {"Type": "AmazonCustomerByEmail", "EmailAddress": "a@example.com"}, True),
+    ],
+    ids=["owner", "other-user", "minio", "group", "email"],
+)
+def test_only_a_grant_beyond_the_owner_is_a_custom_acl(
+    owner: dict[str, str], grantee: dict[str, str], custom: bool
+) -> None:
+    from unittest.mock import Mock
+
+    from portolan_cli.sync.upload import _has_custom_acl
+
+    acl = {"Owner": owner, "Grants": [{"Grantee": grantee, "Permission": "FULL_CONTROL"}]}
+    client = Mock(get_object_acl=Mock(return_value=acl))
+    assert _has_custom_acl(client, "b", "k") is custom

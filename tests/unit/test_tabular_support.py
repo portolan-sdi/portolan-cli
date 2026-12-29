@@ -1337,14 +1337,15 @@ extent:
         result = _get_metadata_yaml_bbox(tmp_path)
         assert result is None
 
-    def test_malformed_yaml_returns_none(self, tmp_path: Path) -> None:
-        """Malformed YAML should return None (not crash)."""
+    def test_malformed_yaml_fails_with_the_file(self, tmp_path: Path) -> None:
+        """Malformed YAML raises an error that gives the file."""
         from portolan_cli.collection import _get_metadata_yaml_bbox
+        from portolan_core.errors import ConfigInvalidStructureError
 
         (tmp_path / "metadata.yaml").write_text("bbox: [unclosed bracket\n")
 
-        result = _get_metadata_yaml_bbox(tmp_path)
-        assert result is None
+        with pytest.raises(ConfigInvalidStructureError, match=r"metadata\.yaml"):
+            _get_metadata_yaml_bbox(tmp_path)
 
 
 @pytest.mark.unit

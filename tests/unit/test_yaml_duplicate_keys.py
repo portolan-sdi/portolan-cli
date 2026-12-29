@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -108,3 +109,25 @@ def test_collection_bbox_is_not_lost_to_a_repeated_key(tmp_path: Path) -> None:
     (tmp_path / "metadata.yaml").write_text("bbox: [0, 0, 1, 1]\ntitle: a\ntitle: b\n")
     with pytest.raises(ConfigInvalidStructureError, match="duplicate key 'title'"):
         _get_metadata_yaml_bbox(tmp_path)
+
+
+def test_repeated_key_does_not_stop_the_other_collections_of_an_add(
+    catalog: Path, valid_points_geojson: Path
+) -> None:
+    (catalog / ".portolan" / "config.yaml").write_text("tabular:\n  enabled: true\n")
+    for name in ("roads", "census"):
+        (catalog / name).mkdir()
+    shutil.copy(valid_points_geojson, catalog / "roads" / "points.geojson")
+    (catalog / "census" / "census.csv").write_text("tract,population\n1,5000\n")
+    (catalog / "census" / "metadata.yaml").write_text("bbox: [0, 0, 1, 1]\ntitle: a\ntitle: b\n")
+    files = [str(catalog / "roads"), str(catalog / "census" / "census.csv")]
+
+    result = CliRunner().invoke(cli, ["add", "--portolan-dir", str(catalog), *files])
+
+    assert result.exit_code == 1
+    assert "duplicate key 'title'" in result.output
+    assert (catalog / "roads" / "versions.json").exists()
+    assert sorted(path.name for path in (catalog / "census").iterdir()) == [
+        "census.csv",
+        "metadata.yaml",
+    ]

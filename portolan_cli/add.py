@@ -1391,6 +1391,9 @@ def _plan_tabular(
             )
         )
         return
+    if not (collection_dir / "collection.json").exists():
+        # Phase 3 reads this file. Fail here, before any collection is written.
+        _get_metadata_yaml_bbox(collection_dir)
     convert = state.setting("tabular.convert", collection_dir=collection_dir)
     if convert and file_path.suffix.lower() != ".parquet":
         # Convert CSV/TSV/XLSX to Parquet via gpio and track both files. The plan takes the
