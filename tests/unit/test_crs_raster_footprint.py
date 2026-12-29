@@ -1,0 +1,136 @@
+"""The WGS84 footprint of a raster at the edge of the globe or of its projection."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+from hypothesis import assume, example, given
+from hypothesis import strategies as st
+from pyproj import Transformer
+
+from portolan_cli.crs import transform_bbox_to_wgs84
+from portolan_core.errors import CRSMismatchError, CRSTransformError
+
+pytestmark = pytest.mark.unit
+
+MOLLWEIDE = "ESRI:54009"
+SINUSOIDAL = "ESRI:54008"
+EQUAL_EARTH_PACIFIC = "EPSG:8859"
+WEB_MERCATOR = "EPSG:3857"
+
+#: The real 43202-column grid of Zenodo record 18429133.
+CELL = 360.0167 / 43202
+GRID = (-180.0079, 87.0, -180.0079 + 360.0167, 90.0)
+
+
+@pytest.mark.parametrize("crs", ["EPSG:4326", None, "EPSG:4269", "EPSG:4258"])
+def test_a_grid_one_cell_past_the_globe_snaps_to_it(crs: str | None) -> None:
+    bbox = transform_bbox_to_wgs84(GRID, crs, cell_size=(CELL, CELL))
+
+    assert bbox == pytest.approx((-180.0, 87.0, 180.0, 90.0), abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("bbox", "cell"),
+    [
+        (GRID, None),
+        ((-180.0, -90.0, 180.0 + 2 * CELL, 90.0), CELL),
+        # One pixel of 500 km: the overshoot is under a cell, but the cell is in metres.
+        ((0.0, 0.0, 500_000.0, 500_000.0), 500_000.0),
+        ((-200.0, 0.0, 100.0, 60.0), 30.0),
+        ((500_000.0, 4_400_000.0, 500_100.0, 4_400_100.0), 1.0),
+    ],
+)
+def test_coordinates_out_of_range_still_fail(
+    bbox: tuple[float, float, float, float], cell: float | None
+) -> None:
+    with pytest.raises(CRSMismatchError):
+        transform_bbox_to_wgs84(bbox, "EPSG:4326", cell_size=None if cell is None else (cell, cell))
+
+
+@given(
+    cell=st.floats(1e-4, 5.0),
+    past=st.tuples(*[st.floats(0.0, 1.0)] * 4),
+)
+@example(cell=5.0, past=(1.0, 1.0, 1.0, 1.0))
+def test_an_overshoot_within_a_cell_gives_the_globe(
+    cell: float, past: tuple[float, float, float, float]
+) -> None:
+    west, south, east, north = (share * cell for share in past)
+    grid = (-180.0 - west, -90.0 - south, 180.0 + east, 90.0 + north)
+
+    assert transform_bbox_to_wgs84(grid, "EPSG:4326", cell_size=(cell, cell)) == (
+        -180.0,
+        -90.0,
+        180.0,
+        90.0,
+    )
+
+
+@given(cell=st.floats(1e-4, 5.0), extra=st.floats(1.6, 1e6))
+def test_an_overshoot_past_the_tolerance_fails(cell: float, extra: float) -> None:
+    with pytest.raises(CRSMismatchError):
+        transform_bbox_to_wgs84(
+            (-180.0, -90.0, 180.0 + cell * extra, 90.0), "EPSG:4326", cell_size=(cell, cell)
+        )
+
+
+@pytest.mark.parametrize(
+    ("bbox", "crs", "expected"),
+    [
+        # The corners of a global Mollweide or sinusoidal grid are not on the globe.
+        ((-18_041_000, -9_000_000, 18_041_000, 9_000_000), MOLLWEIDE, (-180, -89.0914, 180, 89.0914)),
+        ((-20_037_508.4, -6e6, 20_037_508.4, 6e6), SINUSOIDAL, (-180, -54.1265, 180, 54.1265)),
+        ((-17_243_959, -8_392_927, 17_243_959, 8_392_927), EQUAL_EARTH_PACIFIC, (-180, -90, 180, 90)),
+        # Edge tiles, cut by the domain edge at longitude -180.
+        ((-18_041_000, 0, -17_041_000, 1_000_000), MOLLWEIDE, (-180, 0, -170.0312, 8.0980)),
+        ((-18_041_000, 5e6, -10_041_000, 9e6), MOLLWEIDE, (-180, 41.8942, -120.3730, 66.7216)),
+        # A tile over the pole holds every longitude. A tile beside it does not.
+        ((-1e6, 8e6, 1e6, 9.1e6), MOLLWEIDE, (-180, 72.7715, 180, 90)),
+        ((0, 8e6, 9e6, 9.1e6), MOLLWEIDE, (0, 72.7715, 180, 90)),
+        # Polar grids stay on the globe, so they take the edge path.
+        ((-3e6, -3e6, 3e6, 3e6), "EPSG:3031", (-180, -90, 180, -52.3171)),
+        ((1e5, 1e5, 3e6, 3e6), "EPSG:3031", (1.9092, -88.6985, 88.0908, -52.3171)),
+        # The corners of an EASE-Grid 2.0 hemisphere pass the far pole.
+        ((-9.1e6, -9.1e6, 9.1e6, 9.1e6), "EPSG:6931", (-180, -90, 180, 90)),
+        # Web Mercator repeats the globe, so a raster can cross the antimeridian.
+        ((19_000_000, 0, 21_000_000, 1_000_000), WEB_MERCATOR, (170.6801, 0, -171.3536, 8.9466)),
+    ],
+)  # fmt: skip
+def test_projected_footprint(
+    bbox: tuple[float, float, float, float],
+    crs: str,
+    expected: tuple[float, float, float, float],
+) -> None:
+    assert transform_bbox_to_wgs84(bbox, crs) == pytest.approx(expected, abs=2e-2)
+
+
+def test_a_bbox_wholly_outside_the_domain_fails() -> None:
+    with pytest.raises(CRSTransformError, match="outside the domain"):
+        transform_bbox_to_wgs84((-18_041_000, 8e6, -17_041_000, 9e6), MOLLWEIDE)
+
+
+_TO_MOLLWEIDE = Transformer.from_crs("EPSG:4326", MOLLWEIDE, always_xy=True)
+
+
+@given(
+    lon=st.floats(-179.0, 179.0),
+    lat=st.floats(-85.0, 85.0),
+    west=st.floats(5e4, 5e6),
+    south=st.floats(5e4, 5e6),
+    east=st.floats(5e4, 5e6),
+    north=st.floats(5e4, 5e6),
+)
+def test_the_footprint_holds_a_point_of_the_raster(
+    lon: float, lat: float, west: float, south: float, east: float, north: float
+) -> None:
+    x, y = _TO_MOLLWEIDE.transform(lon, lat)
+    # The interior samples are 1/64 of the tile apart, so keep the point near the centre.
+    assume(max(west, east) < 4 * min(west, east) and max(south, north) < 4 * min(south, north))
+
+    box = transform_bbox_to_wgs84((x - west, y - south, x + east, y + north), MOLLWEIDE)
+
+    assert all(math.isfinite(value) for value in box)
+    assert -180 <= box[0] <= lon <= box[2] <= 180
+    assert -90 <= box[1] <= lat <= box[3] <= 90

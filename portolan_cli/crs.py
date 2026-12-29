@@ -15,7 +15,15 @@ from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from pathlib import Path
-from portolan_core.bbox import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
+from portolan_core.bbox import (
+    LAT_MAX,
+    LAT_MIN,
+    LON_MAX,
+    LON_MIN,
+    MAX_SANE_COORD,
+    WGS84_EDGE_TOLERANCE,
+    snap_to_wgs84_range,
+)
 
 _WGS84_EPSG = 4326
 
@@ -39,6 +47,24 @@ WGS84 = CRS.from_epsg(4326)
 # Higher values = more accurate for curved projections, but slower
 EDGE_SAMPLE_POINTS = 10
 
+# A global grid may hold one extra cell at an edge and be half a cell off (pixel-centre registration).
+_GRID_OVERSHOOT_CELLS = 1.5
+
+# A larger cell is in metres or feet, so its size is no tolerance in degrees.
+_MAX_CELL_DEGREES = 5.0
+
+# Grid lines per axis that sample a bbox which leaves the domain of its projection.
+_DOMAIN_SAMPLES = 65
+
+# Halving steps that find the domain edge between two samples: 2**-30 of the spacing.
+_DOMAIN_EDGE_STEPS = 30
+
+# A round trip further off than this share of the bbox means the point is outside the domain.
+_ROUND_TRIP_SHARE = 1e-3
+
+# Sampled longitudes with no gap this wide, in degrees, cover the globe.
+_FULL_CIRCLE_GAP = 10.0
+
 
 def describe_crs(crs: str | dict[str, Any] | None) -> str:
     """Return a short label for a CRS, for use in a message."""
@@ -57,8 +83,12 @@ def transform_bbox_to_wgs84(
     source_crs: str | dict[str, Any] | None,
     *,
     allow_guess: bool = False,
+    cell_size: tuple[float, float] | None = None,
 ) -> tuple[float, float, float, float]:
-    """Transform bbox from source CRS to WGS84 with antimeridian handling."""
+    """Transform bbox from source CRS to WGS84 with antimeridian handling.
+
+    ``cell_size`` is the raster pixel size. A grid in degrees may pass ±180 or ±90 by that much.
+    """
     # Validate input bbox for inf/nan
     import math
 
@@ -67,8 +97,9 @@ def transform_bbox_to_wgs84(
 
     if source_crs is None:
         # No CRS means assume WGS84, but out-of-range coordinates disprove it: fail fast.
+        bbox = _snapped(bbox, _edge_tolerance(cell_size))
         _reject_non_wgs84_magnitudes(bbox, "no CRS (assumed WGS84)", allow_guess)
-        return _snapped(bbox)
+        return bbox
 
     label = describe_crs(source_crs)
 
@@ -81,8 +112,9 @@ def transform_bbox_to_wgs84(
 
     # Check if already WGS84
     if _is_wgs84(src_crs):
+        bbox = _snapped(bbox, _edge_tolerance(cell_size))
         _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
-        return _snapped(bbox)
+        return bbox
 
     # Check for CRS mismatch BEFORE attempting transformation
     # This catches the common bug where data is WGS84 but labeled as a projected CRS
@@ -103,6 +135,10 @@ def transform_bbox_to_wgs84(
             likely_actual_crs=mismatch.likely_actual_crs,
         )
 
+    # A longitude past ±180 wraps in the transform, which would swap west and east.
+    if src_crs.is_geographic and src_crs.axis_info[0].unit_name == "degree":
+        bbox = _snapped(bbox, _edge_tolerance(cell_size))
+
     # Transform bbox to WGS84 polygon and compute RFC 7946 compliant bbox
     try:
         return _snapped(_transform_and_compute_bbox(bbox, src_crs))
@@ -111,11 +147,20 @@ def transform_bbox_to_wgs84(
         raise CRSTransformError(label, str(e)) from e
 
 
-def _snapped(bbox: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-    """Pull a coordinate that rounds past a WGS84 bound back onto it."""
-    from portolan_core.bbox import snap_to_wgs84_range
+def _edge_tolerance(cell_size: tuple[float, float] | None) -> tuple[float, float]:
+    """How far in degrees a bbox may pass a WGS84 bound: about one cell, for a grid in degrees."""
+    if cell_size is None or not all(0 < cell <= _MAX_CELL_DEGREES for cell in cell_size):
+        return (WGS84_EDGE_TOLERANCE, WGS84_EDGE_TOLERANCE)
+    lon, lat = (max(WGS84_EDGE_TOLERANCE, _GRID_OVERSHOOT_CELLS * cell) for cell in cell_size)
+    return (lon, lat)
 
-    west, south, east, north = snap_to_wgs84_range(list(bbox))
+
+def _snapped(
+    bbox: tuple[float, float, float, float],
+    tolerance: tuple[float, float] = (WGS84_EDGE_TOLERANCE, WGS84_EDGE_TOLERANCE),
+) -> tuple[float, float, float, float]:
+    """Pull a coordinate just past a WGS84 bound back onto it."""
+    west, south, east, north = snap_to_wgs84_range(list(bbox), tolerance)
     return (west, south, east, north)
 
 
@@ -124,22 +169,10 @@ def _reject_non_wgs84_magnitudes(
     declared: str,
     allow_guess: bool,
 ) -> None:
-    """Fail fast when a bbox treated as WGS84 is outside lon/lat range."""
-    from portolan_core.bbox import WGS84_EDGE_TOLERANCE
-
-    minx, miny, maxx, maxy = bbox
-    lon_limit = 180 + WGS84_EDGE_TOLERANCE
-    lat_limit = 90 + WGS84_EDGE_TOLERANCE
-    if (
-        abs(minx) <= lon_limit
-        and abs(maxx) <= lon_limit
-        and abs(miny) <= lat_limit
-        and abs(maxy) <= lat_limit
-    ):
+    """Fail fast when a snapped bbox treated as WGS84 is outside lon/lat range."""
+    if is_likely_wgs84_bbox(bbox):
         return
     # Infinite sentinels are not projected coordinates; leave them to invalid-bbox filtering.
-    from portolan_core.bbox import MAX_SANE_COORD
-
     if any(abs(c) > MAX_SANE_COORD for c in bbox):
         return
     if allow_guess:
@@ -191,6 +224,9 @@ def _transform_and_compute_bbox(
     src_y = [p[1] for p in edge_points]
     wgs84_x, wgs84_y = transformer.transform(src_x, src_y)
 
+    if not _in_projection_domain(src_x, src_y, transformer, max(maxx - minx, maxy - miny)).all():
+        return _bbox_inside_domain(bbox, transformer)
+
     # Build a polygon from the transformed points (closed ring)
     ring = list(zip(wgs84_x, wgs84_y, strict=True))
     ring.append(ring[0])  # Close the ring
@@ -207,6 +243,98 @@ def _transform_and_compute_bbox(
     bbox_list = antimeridian.bbox(fixed_geojson)
 
     return (bbox_list[0], bbox_list[1], bbox_list[2], bbox_list[3])
+
+
+def _in_projection_domain(xs: Any, ys: Any, transformer: Transformer, extent: float) -> Any:
+    """Flag the points that a projection maps to the globe and back to themselves."""
+    import numpy as np
+
+    xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+    lon, lat = transformer.transform(xs, ys)
+    back_x, back_y = transformer.transform(lon, lat, direction="INVERSE")
+    finite = np.isfinite(back_x) & np.isfinite(back_y) & np.isfinite(lon) & np.isfinite(lat)
+    tolerance = _ROUND_TRIP_SHARE * extent
+    with np.errstate(invalid="ignore"):
+        shift = np.abs(back_x - xs)
+        same_y = finite & (np.abs(back_y - ys) <= tolerance)
+    moved = same_y & (shift > tolerance)
+    # A cylindrical projection repeats the globe at one constant distance, so a repeat is valid.
+    if moved.any() and np.ptp(shift[moved]) <= tolerance:
+        return same_y
+    return same_y & ~moved
+
+
+def _bbox_inside_domain(
+    bbox: tuple[float, float, float, float], transformer: Transformer
+) -> tuple[float, float, float, float]:
+    """The WGS84 bbox of the part of ``bbox`` that lies in the domain of its projection."""
+    import numpy as np
+
+    minx, miny, maxx, maxy = bbox
+    extent = max(maxx - minx, maxy - miny)
+    xs, ys = np.meshgrid(
+        np.linspace(minx, maxx, _DOMAIN_SAMPLES), np.linspace(miny, maxy, _DOMAIN_SAMPLES)
+    )
+    inside = _in_projection_domain(xs, ys, transformer, extent)
+    if not inside.any():
+        raise ValueError(f"every point of {bbox} is outside the domain of the projection")
+
+    grid = np.stack([xs, ys])
+    points = np.concatenate(
+        [grid[:, inside], _domain_edge_points(grid, inside, transformer, extent)], axis=1
+    )
+    lon, lat = transformer.transform(*points)
+
+    south, north = float(lat.min()), float(lat.max())
+    # At a pole each longitude is arbitrary, and a pole inside the bbox touches all of them.
+    off_pole = lon[np.abs(lat) < LAT_MAX - WGS84_EDGE_TOLERANCE]
+    west, east = _longitude_arc(off_pole) if off_pole.size else (LON_MIN, LON_MAX)
+    if poles := _poles_inside(bbox, transformer):
+        west, east = LON_MIN, LON_MAX
+        south, north = min(south, *poles), max(north, *poles)
+    return (west, south, east, north)
+
+
+def _poles_inside(bbox: tuple[float, float, float, float], transformer: Transformer) -> list[float]:
+    """The latitude of each pole that lies strictly inside a projected bbox."""
+    minx, miny, maxx, maxy = bbox
+    found = []
+    for pole in (LAT_MIN, LAT_MAX):
+        x, y = transformer.transform(0.0, pole, direction="INVERSE")
+        if minx < x < maxx and miny < y < maxy:
+            found.append(pole)
+    return found
+
+
+def _domain_edge_points(grid: Any, inside: Any, transformer: Transformer, extent: float) -> Any:
+    """Bisect between each inside sample and an outside neighbour, and return the last inside."""
+    import numpy as np
+
+    pairs = []
+    for near, far in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        for a, b in ((near, far), (far, near)):
+            leaves = inside[a] & ~inside[b]
+            pairs.append((grid[:, *a][:, leaves], grid[:, *b][:, leaves]))
+    start, end = (np.concatenate(side, axis=1) for side in zip(*pairs, strict=True))
+    for _ in range(_DOMAIN_EDGE_STEPS):
+        middle = (start + end) / 2
+        inside = _in_projection_domain(middle[0], middle[1], transformer, extent)
+        start, end = np.where(inside, middle, start), np.where(inside, end, middle)
+    return start
+
+
+def _longitude_arc(lon: Any) -> tuple[float, float]:
+    """The shortest west-to-east arc that holds every longitude, or the full circle."""
+    import numpy as np
+
+    ordered = np.unique(np.mod(lon, 360.0))
+    gaps = np.diff(ordered, append=ordered[0] + 360.0)
+    widest = int(gaps.argmax())
+    if gaps[widest] < _FULL_CIRCLE_GAP:
+        return (LON_MIN, LON_MAX)
+    west = float(ordered[(widest + 1) % ordered.size])
+    east = float(ordered[widest])
+    return (west - 360.0 if west >= LON_MAX else west, east - 360.0 if east > LON_MAX else east)
 
 
 def validate_bbox_crs(

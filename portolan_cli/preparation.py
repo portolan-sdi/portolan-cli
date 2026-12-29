@@ -564,7 +564,8 @@ def wgs84_bbox(metadata: AllMetadata, data_path: Path | None = None) -> list[flo
         if measured is not None:
             return list(measured)
 
-    return list(transform_bbox_to_wgs84(metadata.bbox, source_crs))  # type: ignore[arg-type]
+    cell_size = metadata.resolution if isinstance(metadata, COGMetadata) else None
+    return list(transform_bbox_to_wgs84(metadata.bbox, source_crs, cell_size=cell_size))  # type: ignore[arg-type]
 
 
 def _warn_if_source_newer(source_path: Path, output_path: Path) -> None:

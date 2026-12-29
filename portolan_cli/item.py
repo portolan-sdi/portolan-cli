@@ -81,7 +81,11 @@ def _extract_geometry_from_file(
         from portolan_cli.metadata.cog import extract_cog_metadata
 
         cog_metadata = extract_cog_metadata(path)
-        bbox = list(transform_bbox_to_wgs84(cog_metadata.bbox, cog_metadata.crs))
+        bbox = list(
+            transform_bbox_to_wgs84(
+                cog_metadata.bbox, cog_metadata.crs, cell_size=cog_metadata.resolution
+            )
+        )
     else:
         # Default to global extent
         bbox = [-180.0, -90.0, 180.0, 90.0]

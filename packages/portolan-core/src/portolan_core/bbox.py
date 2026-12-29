@@ -34,23 +34,26 @@ WGS84_EDGE_TOLERANCE = 1e-6
 MAX_SANE_COORD = 1e9
 
 
-def _snap(value: float, low: float, high: float) -> float:
+def _snap(value: float, low: float, high: float, tolerance: float) -> float:
     """Return the nearer bound when ``value`` sits just outside [low, high]."""
-    if low - WGS84_EDGE_TOLERANCE <= value < low:
+    if low - tolerance <= value < low:
         return low
-    if high < value <= high + WGS84_EDGE_TOLERANCE:
+    if high < value <= high + tolerance:
         return high
     return value
 
 
-def snap_to_wgs84_range(bbox: list[float]) -> list[float]:
-    """Pull each coordinate that rounds past a WGS84 bound back onto it.
+def snap_to_wgs84_range(
+    bbox: list[float],
+    tolerance: tuple[float, float] = (WGS84_EDGE_TOLERANCE, WGS84_EDGE_TOLERANCE),
+) -> list[float]:
+    """Pull each coordinate that passes a WGS84 bound by at most ``tolerance`` back onto it.
 
-    Values further out than :data:`WGS84_EDGE_TOLERANCE`, and elevations, pass through unchanged.
+    ``tolerance`` is (longitude, latitude) degrees. Values further out, and elevations, pass unchanged.
     """
     snapped = list(bbox)
     for i, (low, high) in enumerate(_wgs84_bounds(len(bbox))):
-        snapped[i] = _snap(snapped[i], low, high)
+        snapped[i] = _snap(snapped[i], low, high, tolerance[high == LAT_MAX])
     return snapped
 
 

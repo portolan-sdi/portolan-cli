@@ -314,7 +314,8 @@ def _data_bbox(path: Path) -> tuple[Bbox, bool] | None:
             if source.crs is None:
                 return None
             west, south, east, north = transform_bounds(source.crs, "EPSG:4326", *source.bounds)
-        return (west, south, east, north), True
+        # A global grid can hold a cell past the antimeridian. The globe ends there.
+        return (max(west, -180.0), max(south, -90.0), min(east, 180.0), min(north, 90.0)), True
     return None
 
 
