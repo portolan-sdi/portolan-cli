@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -19,7 +21,7 @@ from portolan_cli.extract.carto.orchestrator import (
     ExtractionOptions,
     extract_carto_catalog,
 )
-from portolan_cli.extract.common.report import LayerResult, save_report
+from portolan_cli.extract.common.report import LayerResult, save_report, source_options_digest
 from tests.support.extract import make_report
 
 if TYPE_CHECKING:
@@ -181,8 +183,8 @@ def test_resume_skips_previously_succeeded_tables(
     _patch_discovery(
         monkeypatch,
         [
-            CartoTableInfo("done", id=0, has_geometry=True),
-            CartoTableInfo("todo", id=1, has_geometry=True),
+            CartoTableInfo("todo", id=0, has_geometry=True),
+            CartoTableInfo("done", id=1, has_geometry=True),
         ],
     )
     # Seed a prior report marking "done" as already extracted.
@@ -199,11 +201,24 @@ def test_resume_skips_previously_succeeded_tables(
                 warnings=[],
                 error=None,
                 attempts=1,
+                source_identity=("https://phl.carto.com/api/v2/sql", "done"),
+                source_options_sha256=source_options_digest(
+                    {
+                        "limit": None,
+                        "bbox": None,
+                        "where": None,
+                        "include_cols": None,
+                        "exclude_cols": None,
+                        "geometry": True,
+                    }
+                ),
             )
         ],
         "https://phl.carto.com/api/v2/sql",
     )
     save_report(prior, tmp_path / ".portolan" / "extraction-report.json")
+    (tmp_path / "done").mkdir()
+    pq.write_table(pa.table({"a": [1]}), tmp_path / "done/done.parquet")
 
     extracted: list[str] = []
 
@@ -216,7 +231,7 @@ def test_resume_skips_previously_succeeded_tables(
     assert extracted == ["todo"]  # "done" is not extracted again on resume
     by_name = {layer.name: layer for layer in report.layers}
     # The resumed run keeps the earlier result for "done" (shared driver rule).
-    assert by_name["done"] == prior.layers[0]
+    assert by_name["done"] == replace(prior.layers[0], id=1)
     assert by_name["todo"].status == "success"
 
 
@@ -237,3 +252,125 @@ def test_workers_gt_one_extracts_all_tables(
 
     assert sorted(extracted) == ["a", "b", "c"]  # parallel path extracts every table
     assert report.summary.succeeded == 3
+
+
+def test_a_filter_does_not_change_the_path_of_a_colliding_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portolan_cli.extract.common.source import LayerSourceOptions
+
+    _patch_discovery(
+        monkeypatch, [CartoTableInfo("flood risk", id=0), CartoTableInfo("flood_risk", id=1)]
+    )
+
+    def path(name: str) -> str | None:
+        options = LayerSourceOptions(layer_filter=[name])
+        return CartoLayerSource().discover("https://x.carto.com", options).layers[0].path
+
+    assert path("flood risk") != path("flood_risk")
+
+
+def test_another_table_does_not_change_the_path_of_a_colliding_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portolan_cli.extract.common.source import LayerSourceOptions
+
+    def paths(*names: str) -> dict[str, str | None]:
+        _patch_discovery(monkeypatch, [CartoTableInfo(n, id=i) for i, n in enumerate(names)])
+        layers = CartoLayerSource().discover("https://x.carto.com", LayerSourceOptions()).layers
+        assert {layer.plain_path for layer in layers} <= {"flood_risk", "a"}
+        return {layer.name: layer.path for layer in layers if layer.name != "a"}
+
+    assert paths("a", "flood risk", "flood_risk") == paths("flood risk", "flood_risk")
+
+
+def _named_fetch(self: CartoLayerSource, source: str, layer: Any, dest: Path) -> int:
+    pq.write_table(pa.table({"source_name": [layer.name]}), dest)
+    return 1
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"where": "source_url = 'https://example.com/data?token=SECRET'"},
+        {"bbox": (1.0, 2.0, 3.0, 4.0)},
+        {"limit": 10},
+        {"include_cols": "id"},
+        {"exclude_cols": "name"},
+    ],
+)
+def test_resume_refetches_with_changed_content_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, changed: dict[str, Any]
+) -> None:
+    _patch_discovery(monkeypatch, [CartoTableInfo("roads", id=0, has_geometry=True)])
+    calls: list[str] = []
+
+    def fetch(self: CartoLayerSource, source: str, layer: Any, dest: Path) -> int:
+        calls.append(layer.name)
+        return _named_fetch(self, source, layer, dest)
+
+    monkeypatch.setattr(CartoLayerSource, "fetch", fetch)
+    url = "https://phl.carto.com"
+    first = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, **changed))
+    assert "SECRET" not in (tmp_path / ".portolan/extraction-report.json").read_text()
+    extract_carto_catalog(
+        url, tmp_path, options=ExtractionOptions(raw=True, resume=True, **changed)
+    )
+    assert calls == ["roads"]
+    report = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, resume=True))
+
+    assert calls == ["roads", "roads"]
+    assert report.layers[0].source_options_sha256 != first.layers[0].source_options_sha256
+
+
+def test_resume_checks_the_identity_of_a_colliding_table(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    names = ["flood risk", "flood_risk"]
+    url = "https://phl.carto.com"
+
+    monkeypatch.setattr(CartoLayerSource, "fetch", _named_fetch)
+    _patch_discovery(monkeypatch, [CartoTableInfo(name, id=i) for i, name in enumerate(names)])
+    prior = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True))
+    assert prior.layers[0].output_path is not None
+    collision = prior.layers[0].output_path.split("/")[0]
+    names.append(collision)
+
+    _patch_discovery(monkeypatch, [CartoTableInfo(name, id=i) for i, name in enumerate(names)])
+    report = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, resume=True))
+
+    assert [r.name for r in report.layers] == names
+    for result, name in zip(report.layers, names, strict=True):
+        assert result.output_path is not None
+        assert pq.read_table(tmp_path / result.output_path)["source_name"].to_pylist() == [name]
+    assert [r.to_dict()["source_identity"] for r in report.layers] == [
+        [prior.source_url, name] for name in names
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("resume", [False, True])
+def test_rerun_warns_of_old_hashed_collections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, resume: bool
+) -> None:
+    url = "https://phl.carto.com"
+    _patch_discovery(
+        monkeypatch, [CartoTableInfo("flood risk", id=0), CartoTableInfo("flood_risk", id=1)]
+    )
+    monkeypatch.setattr(CartoLayerSource, "fetch", _named_fetch)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            orchestrator, "assign_paths", lambda items: ["flood_risk_8a9106", "flood_risk_c93802"]
+        )
+        extract_carto_catalog(url, tmp_path, options=ExtractionOptions(license="CC0-1.0"))
+
+    extract_carto_catalog(
+        url, tmp_path, options=ExtractionOptions(license="CC0-1.0", resume=resume)
+    )
+
+    catalog = json.loads((tmp_path / "catalog.json").read_text())
+    children = {link["href"] for link in catalog["links"] if link["rel"] == "child"}
+    for path in ("flood_risk_8a9106", "flood_risk_c93802"):
+        assert any(str(tmp_path / path) in message for message in caplog.messages)
+        assert (tmp_path / path / "collection.json").is_file()
+        assert f"./{path}/collection.json" in children

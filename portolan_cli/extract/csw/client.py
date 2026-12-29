@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Any
 
 import requests
 
+from portolan_cli.extract.redacted_logging import redacted_logs
+from portolan_cli.utils import redact_credentials
+
 if TYPE_CHECKING:
     from portolan_cli.extract.csw.models import ISOMetadata
 
@@ -24,17 +27,18 @@ def fetch_metadata_record(
     from portolan_cli.extract.csw.iso_parser import ISOParseError, parse_iso19139
 
     try:
-        response = requests.get(url, timeout=timeout)
+        with redacted_logs(url):
+            response = requests.get(url, timeout=timeout)
         response.raise_for_status()
         xml_content = response.text
 
         return parse_iso19139(xml_content)
 
     except requests.exceptions.RequestException as e:
-        logger.debug("CSW fetch failed for %s: %s", url, e)
+        logger.debug("CSW fetch failed for %s", redact_credentials(f"{url}: {e}"))
         return None
     except ISOParseError as e:
-        logger.debug("ISO 19139 parse failed for %s: %s", url, e)
+        logger.debug("ISO 19139 parse failed for %s", redact_credentials(f"{url}: {e}"))
         return None
 
 

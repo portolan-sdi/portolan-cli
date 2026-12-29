@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 import pytest
 
+from portolan_cli.extract.common.report import source_options_digest
 from portolan_cli.extract.common.source import (
     LayerRef,
-    LayerSourceOptions,
     build_catalog,
 )
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult
@@ -76,7 +76,7 @@ def _auto_init_catalog(
     found = discovery or make_discovery_result(
         [make_layer_info(r.name, r.id) for r in report.layers], service_url=report.source_url
     )
-    built = WFSLayerSource().discovery_from(report.source_url, found, "1.1.0", LayerSourceOptions())
+    built = WFSLayerSource().discovery_from(report.source_url, found, "1.1.0")
     paths = {
         r.name: PurePath(r.output_path).parent.as_posix() for r in report.layers if r.output_path
     }
@@ -392,6 +392,43 @@ class TestParallelExtraction:
 class TestWFSResume:
     """Tests for WFS extraction resume functionality."""
 
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            {"limit": 10},
+            {"bbox": (1.0, 2.0, 3.0, 4.0)},
+            {"output_crs": "EPSG:4326"},
+            {"sort_by": "id"},
+            {"page_size": 5},
+            {"auto_tile": False},
+        ],
+    )
+    def test_resume_refetches_with_changed_content_options(
+        self, tmp_path: Path, changed: dict[str, Any]
+    ) -> None:
+        discovery = make_discovery_result([make_layer_info("roads", 0)])
+        with (
+            patch("portolan_cli.extract.wfs.orchestrator.discover_layers", return_value=discovery),
+            patch.object(WFSLayerSource, "fetch", side_effect=copy_fixture_fetch(rows=10)) as fetch,
+        ):
+            first = extract_wfs_catalog(
+                "https://example.com/wfs", tmp_path, options=ExtractionOptions(raw=True, **changed)
+            )
+            extract_wfs_catalog(
+                "https://example.com/wfs",
+                tmp_path,
+                options=ExtractionOptions(raw=True, resume=True, **changed),
+            )
+            assert fetch.call_count == 1
+            report = extract_wfs_catalog(
+                "https://example.com/wfs",
+                tmp_path,
+                options=ExtractionOptions(raw=True, resume=True),
+            )
+
+        assert fetch.call_count == 2
+        assert report.layers[0].source_options_sha256 != first.layers[0].source_options_sha256
+
     def test_resume_skips_completed_layers(self, tmp_path: Path) -> None:
         """Resume mode skips layers that already succeeded."""
         output_dir = tmp_path / "resume_test"
@@ -420,12 +457,24 @@ class TestWFSResume:
                 ),
             ],
         )
+        existing_report.layers[0].source_identity = ("https://example.com/wfs", "buildings")
+        existing_report.layers[0].source_options_sha256 = source_options_digest(
+            {
+                "limit": None,
+                "bbox": None,
+                "output_crs": None,
+                "sort_by": None,
+                "wfs_version": "1.1.0",
+                "page_size": 100000,
+                "auto_tile": True,
+            }
+        )
         report_path = output_dir / ".portolan" / "extraction-report.json"
         report_path.write_text(json.dumps(existing_report.to_dict()))
 
         layers = [
-            make_layer_info("buildings", 0),
-            make_layer_info("roads", 1),
+            make_layer_info("roads", 0),
+            make_layer_info("buildings", 1),
         ]
         discovery = make_discovery_result(layers)
 
@@ -445,6 +494,10 @@ class TestWFSResume:
 
         assert len(extract_calls) == 1, "Should only extract failed layer"
         assert extract_calls[0].name == "roads"
+        assert [(layer.name, layer.id) for layer in report.layers] == [
+            ("roads", 0),
+            ("buildings", 1),
+        ]
         assert report.summary.succeeded == 2
         assert report.summary.failed == 0
 

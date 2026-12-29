@@ -52,6 +52,26 @@ class TestFetchMetadataRecord:
 
             assert metadata is None
 
+    @pytest.mark.parametrize("fails", ["fetch", "parse"])
+    def test_a_key_in_the_metadata_url_reaches_no_log(
+        self, caplog: pytest.LogCaptureFixture, fails: str
+    ) -> None:
+        import requests
+
+        from portolan_cli.extract.csw.client import fetch_metadata_record
+
+        url = "https://h.example/csw?id=1&token=other-key"
+        caplog.set_level("DEBUG", logger="portolan_cli.extract.csw.client")
+        with patch("portolan_cli.extract.csw.client.requests.get") as get:
+            if fails == "fetch":
+                get.side_effect = requests.ConnectionError(f"No route to {url}")
+            else:
+                get.return_value = MagicMock(content=b"<html>", text="<html>", status_code=200)
+            assert fetch_metadata_record(url) is None
+
+        assert "https://h.example/csw?id=1" in caplog.text
+        assert "other-key" not in caplog.text
+
     def test_returns_none_on_timeout(self) -> None:
         """Returns None when request times out."""
         import requests

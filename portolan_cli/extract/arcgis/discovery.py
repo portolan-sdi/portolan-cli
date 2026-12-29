@@ -127,7 +127,7 @@ class ArcGISClient:
         except httpx.RequestError as e:
             raise ArcGISTransientError(
                 redact_credentials(f"Failed to fetch from {shown}: {e}")
-            ) from e
+            ) from None
         if response.status_code >= HTTPStatus.BAD_REQUEST:
             if is_transient_status(response.status_code):
                 raise ArcGISTransientError(
@@ -148,7 +148,7 @@ class ArcGISClient:
         embedded = data.get("error")
         if isinstance(embedded, dict):
             code = embedded.get("code", "unknown")
-            message = embedded.get("message", "ArcGIS error")
+            message = redact_credentials(str(embedded.get("message", "ArcGIS error")))
             if is_transient_status(code):
                 raise ArcGISTransientError(f"ArcGIS error from {shown}: {code} {message}")
             raise ArcGISDiscoveryError(

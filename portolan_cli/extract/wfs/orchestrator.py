@@ -2,28 +2,49 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
-from collections import Counter
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from portolan_cli.extract.common.completeness import (
+    check_rows,
+    has_column,
+    shared_id_warnings,
+)
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
+from portolan_cli.extract.common.retry import PermanentError
 from portolan_cli.extract.common.source import (
     Discovery,
     EmptyLayerError,
+    LayerFetch,
     LayerMetadata,
     LayerRef,
     LayerSourceOptions,
     SourceLink,
-    filter_refs,
     run_layer_extraction,
-    slugify,
 )
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, discover_layers
+from portolan_cli.extract.wfs.metadata import public_keywords
+from portolan_cli.extract.wfs.placement import (
+    Box,
+    IgnoredCrsError,
+    MisreadBboxError,
+    Placement,
+    check_placement,
+    crs_label,
+    parse_crs,
+    reproject_file,
+    rows_outside,
+    same_crs,
+    transform_box,
+)
+from portolan_cli.extract.wfs.query import WFSQuery, negotiate_crs
+from portolan_cli.input_hardening import InputValidationError
+from portolan_core.errors import PortolanError
 from portolan_core.licensing import license_url_from_text
 
 if TYPE_CHECKING:
@@ -38,6 +59,16 @@ if TYPE_CHECKING:
     from portolan_cli.extract.wfs.metadata import WFSMetadata
 
 logger = logging.getLogger(__name__)
+
+_ROW_OPTIONS = (
+    "--sort-by sets the order of the pages, --page-size their size, and --limit the rows. "
+    "--bbox reads one area, and --exclude-layers leaves the layer out."
+)
+_PART_OPTIONS = (
+    "--bbox reads one area. Extract the layer in parts that each have fewer rows than that, "
+    "or use --exclude-layers to leave it out."
+)
+_FORMAT_ERRORS = ("outputformat", "failed to parse", "expected a feature collection")
 
 
 @dataclass
@@ -57,23 +88,20 @@ class ExtractionOptions:
     limit: int | None = None
     page_size: int = 100000
     auto_tile: bool = True
+    sort_by: str | None = None
+    allow_incomplete: bool = False
     license: str | None = None
     license_url: str | None = None
     catalog_id: str | None = None
 
 
-def _assign_slugs(layers: list[LayerInfo]) -> dict[int, str]:
-    """Assign a collection slug to each layer, with a hash suffix only on collision."""
-    base = {layer.id: slugify(layer.name) for layer in layers}
-    counts = Counter(base.values())
-    slugs: dict[int, str] = {}
-    for layer in layers:
-        slug = base[layer.id]
-        if counts[slug] > 1:
-            digest = hashlib.sha256(f"{layer.name}:{layer.id}".encode()).hexdigest()[:6]
-            slug = f"{slug}_{digest}"
-        slugs[layer.id] = slug
-    return slugs
+class UnreadableFormatError(PortolanError):
+    """Raised when the server and geoparquet-io share no output format.
+
+    Error code: PRTLN-EXT005
+    """
+
+    code = "PRTLN-EXT005"
 
 
 @dataclass(frozen=True)
@@ -92,70 +120,285 @@ class WFSLayerSource:
 
     def __init__(self, options: ExtractionOptions | None = None) -> None:
         self.options = options or ExtractionOptions()
+        # Smaller pages for the next attempt at a layer whose request timed out.
+        self._page_sizes: dict[str, int] = {}
+        # Layers that the server does not send in the output CRS that it offers.
+        self._ignored_crs: set[str] = set()
+        # Layers with too few rows in an earlier attempt. A second one settles it.
+        self._short: set[str] = set()
 
-    def discover(self, source: str, options: LayerSourceOptions) -> Discovery:
+    def discover(self, source: str, options: LayerSourceOptions) -> Discovery:  # noqa: ARG002 - LayerSource signature
         """Negotiate the version, list the layers, and read the service metadata."""
+        output_crs = self.options.output_crs
+        target = parse_crs(output_crs) if output_crs else None
+        if output_crs and (target is None or not target.to_authority()):
+            raise InputValidationError(
+                f"The output CRS {output_crs!r} is not a known CRS. Use a code such as EPSG:4326."
+            )
         version = _negotiate_version(source, self.options.wfs_version)
         logger.debug("Using WFS version: %s", version)
-        return self.discovery_from(
-            source, discover_layers(source, version=version), version, options
-        )
+        if self.options.sort_by and version == "1.0.0":
+            logger.warning("WFS 1.0.0 has no sort order, so --sort-by has no effect.")
+        return self.discovery_from(source, discover_layers(source, version=version), version)
 
     def discovery_from(
         self,
         source: str,
         found: WFSDiscoveryResult,
         version: str,
-        options: LayerSourceOptions,
     ) -> Discovery:
         """Turn a GetCapabilities result into the driver's ``Discovery``."""
-        refs = filter_refs(
-            [
-                LayerRef(id=layer.id, name=layer.name, data=WFSLayer(layer, version))
-                for layer in found.layers
-            ],
-            options.layer_filter,
-            options.layer_exclude,
-        )
-        slugs = _assign_slugs([ref.data.info for ref in refs])
         metadata = _build_metadata(source, found)
-        title, description = _derive_catalog_titles(found)
+        # The service of many layers describes itself. Only the report keeps that text.
+        single = len(found.layers) == 1
+        title, description = _derive_catalog_titles(found) if single else (None, None)
+        seed = replace(
+            _report_metadata_to_wfs_metadata(metadata),
+            service_abstract=description,
+            keywords=public_keywords(found.keywords, [found.layers[0].name]) if single else None,
+        )
         # GetCapabilities carries the licence in Fees and AccessConstraints.
         license_text = "; ".join(part for part in (found.fees, found.access_constraints) if part)
         return Discovery(
             source_url=source,
-            layers=[replace(ref, path=slugs[ref.id]) for ref in refs],
+            layers=[
+                LayerRef(
+                    id=layer.id,
+                    name=layer.name,
+                    data=WFSLayer(layer, version),
+                    source_identity=(source, layer.typename),
+                    source_options={
+                        "limit": self.options.limit,
+                        "bbox": list(self.options.bbox) if self.options.bbox else None,
+                        "output_crs": self.options.output_crs,
+                        "sort_by": self.options.sort_by,
+                        "wfs_version": version,
+                        "page_size": self.options.page_size,
+                        "auto_tile": self.options.auto_tile,
+                    },
+                )
+                for layer in found.layers
+            ],
             metadata=metadata,
-            catalog_seed=_report_metadata_to_wfs_metadata(metadata).to_extracted(),
+            catalog_seed=seed.to_extracted(),
             license_url=license_url_from_text(license_text),
             catalog_title=title,
             catalog_description=description,
-            root_metadata=(title, description),
-            filtered=True,
+            root_metadata=(title, description) if title or description else None,
         )
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
+        """Write the layer, and check its rows, its CRS, and its location."""
+        if layer.name not in self._ignored_crs:
+            query = self._query(source, layer.data, self.options.output_crs)
+            try:
+                return self._fetch(query, layer, dest)
+            except IgnoredCrsError as err:
+                self._ignored_crs.add(layer.name)
+                logger.warning("Layer %s: %s", layer.name, redact_credentials(str(err)))
+        # In the default CRS the file keeps its true label, which the checks need.
+        return self._fetch(self._query(source, layer.data, None), layer, dest)
+
+    def _fetch(self, query: WFSQuery, layer: LayerRef, dest: Path) -> LayerFetch:
+        """Download one query, and try the other forms of its bbox when no row fits."""
+        try:
+            return self._download(query, layer, dest)
+        except (EmptyLayerError, MisreadBboxError):
+            # A server can read the bbox in an axis order that its label does not say.
+            for other in query.other_bbox_forms():
+                try:
+                    return self._download(other, layer, dest)
+                except (EmptyLayerError, MisreadBboxError):
+                    continue
+                except Exception as err:
+                    # Only a server that rejects this form, and counts no rows, has none to give.
+                    if not _is_rejection(err) or other.count():
+                        raise
+                    shown = redact_credentials(str(err))
+                    logger.debug("No rows with bbox %s: %s", other.bbox_parameter(), shown)
+            raise
+
+    def _download(self, query: WFSQuery, layer: LayerRef, dest: Path) -> LayerFetch:
+        """Write the rows of one query, and compare them with the server's count."""
+        wfs_layer: WFSLayer = layer.data
+        before = query.count()
+        sent = query.bbox_parameter()
+        if sent:
+            logger.info("Layer %s: sending bbox %s", layer.name, sent)
+        try:
+            rows = self._convert(query, dest)
+        except EmptyLayerError:
+            rows = 0
+        except Exception as err:
+            if _is_timeout(err):
+                self._shrink_pages(query, before)
+            raise
+        if not rows and not before:
+            where = f"matches the bbox {sent}" if sent else "came back"
+            raise EmptyLayerError(f"No feature of {layer.name} {where}.")
+        repeated, proven = query.repeated(dest, rows) if rows else (0, True)
+        next_row = (
+            query.next_row(dest, rows)
+            if rows >= (before or 1) and not (repeated and proven)
+            else None
+        )
+        after = query.count()
+        check, incomplete = check_rows(
+            layer.name,
+            before=before,
+            after=after,
+            returned=rows,
+            repeated=repeated,
+            proven=proven,
+            limit=query.limit,
+            next_row=next_row,
+            retry_short=self._first_short(layer.name, rows, before),
+            options=_PART_OPTIONS if next_row == "found" else _ROW_OPTIONS,
+        )
+        warnings = list(check.warnings)
+        if not repeated and has_column(dest, "gml_id"):
+            warnings += shared_id_warnings(dest, "gml_id")
+        placed = self._place(query, wfs_layer.info, dest)
+        if placed["placement"] == "outside_extent":
+            warnings.append(str(placed.pop("placement_detail")))
+        request = {"wfs_version": wfs_layer.version, **placed}
+        return LayerFetch(rows, check, request, tuple(warnings), incomplete)
+
+    def _first_short(self, name: str, rows: int, count: int | None) -> bool:
+        """Tell if this is the first download of the layer with fewer rows than the count."""
+        first = name not in self._short
+        if count and rows < count:
+            self._short.add(name)
+        return first
+
+    def _place(self, query: WFSQuery, info: LayerInfo, dest: Path) -> dict[str, str | None]:
+        """Check the CRS and the location, and return them for the report."""
+        output_crs = self.options.output_crs
+        target = parse_crs(output_crs) if output_crs else None
+        requested = parse_crs(query.crs)
+        found = Placement.read(dest)
+        outcome, detail = check_placement(info, requested, found, query.declared_crs)
+        if query.bbox and requested and found.bounds:
+            self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
+        returned = found.label
+        if target is not None and not same_crs(target, found.crs):
+            logger.warning(
+                "The server does not send layer %s in %s. Reprojecting it from %s.",
+                info.name,
+                output_crs,
+                found.label,
+            )
+            # gpio ignores an output CRS that the layer does not offer.
+            # https://github.com/geoparquet/geoparquet-io/issues/1540
+            reproject_file(dest, target)
+            found = Placement.read(dest)
+        facts: dict[str, str | None] = {
+            "requested_crs": crs_label(requested) if requested else query.crs,
+            "returned_crs": returned,
+            "published_crs": found.label,
+            "axis_order": "xy",
+            "placement": outcome,
+        }
+        if query.bbox:
+            facts["bbox"] = query.bbox_parameter()
+        if query.sort_by:
+            facts["sort_by"] = query.sort_by
+        # The bbox check fails swapped rows, so a wide extent needs no notice then.
+        if detail and (outcome == "outside_extent" or not query.bbox):
+            facts["placement_detail"] = detail
+        return facts
+
+    @staticmethod
+    def _check_bbox(query: WFSQuery, dest: Path, box: Box) -> None:
+        """Fail when the server did not apply the bbox to the rows that it sent."""
+        outside = rows_outside(dest, box, 0.0)
+        # A server can apply the box in the native CRS of the layer, which turns and widens it.
+        # Rows near the box are fine when others lie in it. The second axis order has no excuse.
+        if query.axis_order == "auto" and outside < parquet_row_count(dest):
+            outside = rows_outside(dest, box, 1.0)
+        if outside:
+            raise MisreadBboxError(
+                f"{outside:,} rows of {query.typename} lie outside the bbox. "
+                f"The server ignored or misread {query.bbox_parameter()}."
+            )
+
+    def _query(self, source: str, layer: WFSLayer, output_crs: str | None) -> WFSQuery:
+        """Build the query with the request CRS that geoparquet-io picks for the layer."""
+        options = self.options
+        typename = layer.info.typename
+        crs = negotiate_crs(layer.info.crs_list, output_crs)
+        bbox, requested = options.bbox, parse_crs(crs)
+        target = parse_crs(options.output_crs) if options.output_crs else None
+        if bbox and requested and target:
+            # The user gives the bbox in the output CRS, which the layer need not offer.
+            bbox = transform_box(bbox, target, requested)
+        return WFSQuery(
+            source=source,
+            typename=typename,
+            version=layer.version,
+            crs=crs,
+            bbox=bbox,
+            limit=options.limit,
+            page_size=self._page_sizes.get(typename, options.page_size),
+            advertised_formats=tuple(layer.info.output_formats),
+            output_crs=output_crs if requested and target and same_crs(requested, target) else None,
+            sort_by=options.sort_by if layer.version != "1.0.0" else None,
+        )
+
+    def _shrink_pages(self, query: WFSQuery, rows: int | None) -> None:
+        """Ask for a quarter of the rows per request in the next attempt."""
+        sizes = (query.page_size, rows, query.limit)
+        smaller = max(min(size for size in sizes if size) // 4, 1)
+        self._page_sizes[query.typename] = smaller
+        logger.warning(
+            "The request for %s timed out. The next attempt asks for %d rows per page.",
+            query.typename,
+            smaller,
+        )
+
+    def _convert(self, query: WFSQuery, dest: Path) -> int:
         """Write the layer with geoparquet-io's ``convert_wfs_to_geoparquet``."""
         from geoparquet_io.core.wfs import convert_wfs_to_geoparquet
 
-        wfs_layer: WFSLayer = layer.data
         options = self.options
         try:
             convert_wfs_to_geoparquet(
-                service_url=source,
-                typename=wfs_layer.info.typename,
+                service_url=query.source,
+                typename=query.typename,
                 output_file=str(dest),
-                version=wfs_layer.version,
-                bbox=options.bbox,
-                output_crs=options.output_crs,
-                limit=options.limit,
-                page_size=options.page_size,
+                version=query.version,
+                bbox=query.bbox,
+                axis_order=query.axis_order,
+                output_crs=query.output_crs,
+                strict_crs=query.output_crs is not None,
+                limit=query.limit,
+                page_size=query.page_size,
                 auto_tile=options.auto_tile,
+                sort_by=query.sort_by,
                 overwrite=True,  # Resume decides what to fetch again
             )
         except Exception as err:
             if _is_empty_layer_error(str(err)):
                 raise EmptyLayerError(str(err)) from err
+            if "ignored srsName" in str(err) or str(err).startswith("Coordinate mismatch"):
+                raise IgnoredCrsError(str(err)) from err
+            if "srsname" in str(err).lower():
+                # https://github.com/geoparquet/geoparquet-io/issues/1539
+                raise PermanentError(
+                    f"{err} geoparquet-io sends srsName as a URN, and some servers accept only "
+                    "the EPSG: form. Try --wfs-version 1.0.0, which sends no srsName."
+                ) from err
+            if "valid UTF-8" in str(err):
+                raise PermanentError(
+                    f"The response for layer {query.typename} is not valid UTF-8, and "
+                    f"geoparquet-io reads only UTF-8. {err}"
+                ) from err
+            if _is_format_error(str(err)):
+                asked = query.requested_format() or "the server's default format"
+                offered = ", ".join(query.advertised_formats) or "none"
+                raise UnreadableFormatError(
+                    f"{err} Requested output format: {asked}. Advertised formats: {offered}."
+                ) from err
             raise
         return parquet_row_count(dest)
 
@@ -179,7 +422,7 @@ class WFSLayerSource:
         return LayerMetadata(
             title=info.title,
             description=info.abstract,
-            keywords=info.keywords,
+            keywords=public_keywords(info.keywords, [info.name]),
             source_url=layer_url,
         )
 
@@ -240,6 +483,7 @@ def driver_options(
         catalog_id=options.catalog_id,
         license=options.license,
         license_url=options.license_url,
+        allow_incomplete=options.allow_incomplete,
     )
 
 
@@ -255,7 +499,7 @@ def extract_wfs_catalog(
 ) -> ExtractionReport:
     """Extract layers from a WFS service to a Portolan catalog."""
     options = options or ExtractionOptions()
-    return run_layer_extraction(
+    report = run_layer_extraction(
         WFSLayerSource(options),
         url,
         output_dir,
@@ -263,6 +507,15 @@ def extract_wfs_catalog(
         on_progress=on_progress,
         on_message=on_message,
     )
+    wide = sum("placement_detail" in (layer.request or {}) for layer in report.layers)
+    if wide:
+        logger.warning(
+            "The position of %d %s is not verified, because the known extent is so wide that it "
+            "also holds the data with latitude and longitude swapped. The report has the details.",
+            wide,
+            "layer" if wide == 1 else "layers",
+        )
+    return report
 
 
 def _build_metadata(url: str, discovery_result: WFSDiscoveryResult | None) -> MetadataExtracted:
@@ -294,6 +547,24 @@ def _build_metadata(url: str, discovery_result: WFSDiscoveryResult | None) -> Me
         known_issues=None,
         license_info_raw=discovery_result.access_constraints,
     )
+
+
+def _is_timeout(error: BaseException) -> bool:
+    """Check for a request that the server or a gateway gave up on."""
+    text = str(error).lower()
+    return "http 504" in text or "error 504" in text or "timeout" in text or "timed out" in text
+
+
+def _is_rejection(error: Exception) -> bool:
+    """Check for a request that the server refuses, by HTTP status or by an error document."""
+    refused = re.search(r"HTTP (error )?4(?!08|29)\d\d", str(error))
+    return refused is not None or isinstance(error, UnreadableFormatError)
+
+
+def _is_format_error(message: str) -> bool:
+    """Check for a response that geoparquet-io cannot read, or an outputFormat rejection."""
+    text = message.lower()
+    return any(part in text for part in _FORMAT_ERRORS)
 
 
 def _is_empty_layer_error(error_msg: str | None) -> bool:

@@ -672,11 +672,13 @@ portolan extract arcgis [OPTIONS] URL [OUTPUT_DIR]
 | `--workers` | integer range (`1` and above) | Parallel page requests per layer (default: 3). | `3` |
 | `--retries` | integer range (`1` and above) | Attempts per layer or tile for a transient failure (default: 3). | `3` |
 | `--timeout` | float range (`0.0` and above) | Per-request timeout in seconds for discovery, feature, and tile requests (default: 60). | `60.0` |
+| `--allow-incomplete` | boolean | Keep a layer that has fewer rows than the server, or whose row count changes during the run. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded layers). | `False` |
 | `--dry-run` | boolean | List layers without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |
 | `--auto` | boolean | Skip confirmation prompts. | `False` |
 | `--raw` | boolean | Skip auto-init: create only extraction files, no STAC catalog. | `False` |
+| `--verbose`, `-v` | boolean | Show each retry and the feature count of the layers. Ignored with --json. | `False` |
 | `--tile-size` | integer range (between `256` and `8192`) | [ImageServer] Tile size in pixels (default: 4096). | `4096` |
 | `--coarse-scan` / `--no-coarse-scan` | boolean | [ImageServer] For a cache-only service, ask a coarse cache level which blocks hold data before reading them (default: off). It makes a sparse service much faster, but it can skip a thin feature that the coarse level drops. | `False` |
 | `--bbox` | text | [ImageServer] Bounding box filter: minx,miny,maxx,maxy. WGS84 coords auto-converted to service CRS. | None |
@@ -753,6 +755,7 @@ portolan extract carto [OPTIONS] URL [OUTPUT_DIR]
 | `--json` | boolean | Output extraction report as JSON. | `False` |
 | `--auto` | boolean | Skip confirmation prompts. | `False` |
 | `--raw` | boolean | Skip auto-init: create only extraction files, no STAC catalog. | `False` |
+| `--verbose`, `-v` | boolean | Show each retry and the feature count of the tables. Ignored with --json. | `False` |
 | `--id` | text | Catalog id. Defaults to the sanitized directory name. | None |
 | `--license` | text | SPDX license identifier, or 'other' with --license-url. Required unless the source publishes a license URL of its own. | None |
 | `--license-url` | text | URL of the license text. Required when --license is 'other'. | None |
@@ -820,19 +823,22 @@ portolan extract wfs [OPTIONS] URL [OUTPUT_DIR]
 | `--layers` | text | Include layers by name or glob (comma-separated). A pattern matches the full workspace:layer name or the part after the ':'. Example: 'roads,ws:build*' | None |
 | `--exclude-layers` | text | Exclude layers by name or glob (comma-separated), matched as for --layers. Example: 'test_*' | None |
 | `--wfs-version` | choice (`1.0.0` &#x7C; `1.1.0` &#x7C; `2.0.0` &#x7C; `auto`) | WFS version (default: auto-detect). | `auto` |
-| `--output-crs` | text | Target CRS for output (e.g., 'EPSG:4326'). Default keeps source CRS. | None |
-| `--bbox` | text | Bounding box filter: minx,miny,maxx,maxy in output CRS. | None |
+| `--output-crs` | text | Target CRS for output (e.g., 'EPSG:4326'). Default: EPSG:4326 when the layer offers it, else the layer's default CRS. | None |
+| `--bbox` | text | Bounding box filter: minx,miny,maxx,maxy in output CRS, longitude first. | None |
 | `--limit` | integer range (`1` and above) | Maximum features per layer. | None |
 | `--workers` | integer range (`1` and above) | Parallel workers for layer extraction (default: 1). Each layer is extracted independently. | `1` |
 | `--retries` | integer range (`1` and above) | Attempts per layer for a transient failure (default: 3). | `3` |
 | `--timeout` | float range (`0.0` and above) | Per-layer timeout in seconds (default: 300). Note: large layers use gpio's internal 10-minute HTTP timeout. | `300.0` |
 | `--page-size` | integer range (`100` and above) | Features per page for large layer pagination (default: 100000). | `100000` |
 | `--auto-tile` / `--no-auto-tile` | boolean | Subdivide the bbox and retry when a server caps maxFeatures, so capped layers extract completely (default: enabled). | `True` |
+| `--sort-by` | text | Attribute that orders the pages of a layer. Default: detected from the layer's schema. Set it when the server rejects the detected attribute. | None |
+| `--allow-incomplete` | boolean | Keep a layer that has fewer rows than the server, or whose row count changes during the run. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded layers). | `False` |
 | `--dry-run` | boolean | List layers without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |
 | `--auto` | boolean | Skip confirmation prompts. | `False` |
 | `--raw` | boolean | Skip auto-init: create only extraction files, no STAC catalog. | `False` |
+| `--verbose`, `-v` | boolean | Show each retry and the feature count of the layers. Ignored with --json. | `False` |
 | `--id` | text | Catalog id. Defaults to the sanitized directory name. | None |
 | `--license` | text | SPDX license identifier, or 'other' with --license-url. Required unless the source publishes a license URL of its own. | None |
 | `--license-url` | text | URL of the license text. Required when --license is 'other'. | None |

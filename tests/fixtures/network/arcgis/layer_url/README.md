@@ -20,3 +20,5 @@ producer provider of the copy. It is never the contact of the copy.
   value is empty.
 - The page skips one beach feature, because codespell reads its place name as
   a typo.
+- Each `page1` response is written by hand. It is the `page0` response with no
+  feature, because the page after the last feature is empty.
