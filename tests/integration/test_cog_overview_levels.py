@@ -10,6 +10,7 @@ import pytest
 import rasterio
 from hypothesis import example, given
 from hypothesis import strategies as st
+from rasterio.dtypes import check_dtype
 from rasterio.transform import from_origin
 
 from portolan_cli.conversion_config import CogSettings, overview_levels
@@ -22,6 +23,10 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
+HALF_FLOAT = pytest.param(
+    "float16",
+    marks=pytest.mark.skipif(not check_dtype("float16"), reason="rasterio 1.4 has no float16"),
+)
 SIZES = [(512, 512), (513, 512), (720, 360), (1023, 10), (1025, 1025), (1025, 1), (360, 2049)]
 
 
@@ -161,7 +166,7 @@ def test_add_keeps_each_pixel_of_a_lossless_striped_raster(
         assert src.overviews(1) == [2, 4, 8]
 
 
-@pytest.mark.parametrize("dtype", ["uint8", "float16", "complex64", "complex_int16"])
+@pytest.mark.parametrize("dtype", ["uint8", HALF_FLOAT, "complex64", "complex_int16"])
 @pytest.mark.parametrize(
     ("codec", "width"), [("DEFLATE", 400), ("RAW", 400), ("PACKBITS", 400), ("DEFLATE", 1500)]
 )

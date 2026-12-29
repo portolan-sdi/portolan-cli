@@ -285,8 +285,9 @@ change there reaches both paths. Do not add a second render function.
 
 COG defaults are DEFLATE and 512x512 tiles. Predictor and overview resampling
 default to `auto`, meaning `derive_cog_defaults()` reads them off the source
-raster's dtype: floats get predictor 3 and `average`, integers get predictor 2
-and `nearest`, multi-band uint8 imagery gets no predictor. Call
+raster's dtype: float32 and float64 get predictor 3 and `average`, integers get
+predictor 2 and `nearest`, multi-band uint8 imagery gets no predictor. GDAL
+rejects a predictor for float16, complex, and odd-bit (`NBITS`) samples, so they get none. Call
 `resolve_cog_settings()` before handing a profile to rio-cogeo.
 Conversion output goes **side-by-side for vectors, in-place for rasters**.
 Accept non-cloud-native formats with a warning, do not hard-fail.
