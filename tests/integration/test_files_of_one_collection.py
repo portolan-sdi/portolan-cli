@@ -534,6 +534,7 @@ def test_an_item_with_its_own_id_is_no_asset_of_the_next_item(tmp_path: Path) ->
     assert "nir.json" not in {Path(asset["href"]).name for asset in assets}
     versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
     assert "s1/nir.json" not in versions["versions"][-1]["assets"]
+    _assert_records_match_the_disk(root)
 
 
 @pytest.mark.parametrize("flat", [False, True])

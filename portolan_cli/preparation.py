@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import fnmatch
 import functools
 import json
@@ -111,6 +112,7 @@ from portolan_core.format_families import (
     VECTOR,
     is_geojson,
 )
+from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links
 from portolan_core.trace import count, span
@@ -977,6 +979,38 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
             prepared.stac_item = item
             # Every copy lists all files, so every copy needs their sources.
             prepared.source_paths = sources
+    changed: dict[Path, dict[str, tuple[Path, str, int]]] = {}
+    for path, group in groups.items():
+        for prepared, _item in group:
+            changed.setdefault(path.parent, {}).update(prepared.asset_files)
+    for directory, measured in changed.items():
+        collection_dir = catalog_root / Path(*items[0].collection_id.split("/"))
+        for other in _items_in(directory, state):
+            if other.path not in groups and is_item_document(other.path, collection_dir, state):
+                _record_again(other, measured, catalog_root, collection_dir, state)
+
+
+def _record_again(
+    item: ItemFile,
+    measured: dict[str, tuple[Path, str, int]],
+    catalog_root: Path,
+    collection_dir: Path,
+    state: RunState,
+) -> None:
+    """Update the assets of an item outside the batch that name a file of the batch."""
+    document = copy.deepcopy(item.item)
+    for name in item.keys.keys() & measured.keys():
+        file, checksum, size = measured[name]
+        fields = file_fields_from(checksum, size)
+        for key in item.keys_of(file):
+            asset = document["assets"][key]
+            if "file:checksum" not in asset or fields.items() <= asset.items():
+                continue
+            asset.update(fields)
+            if "bands" in asset:
+                asset["bands"] = _read_bands(file, catalog_root, collection_dir, state)
+    if document != item.item:
+        write_json_atomic(item.path, document)
 
 
 def _comes_from(output: Path, source: Path, state: RunState) -> bool:
