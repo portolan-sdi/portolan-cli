@@ -451,3 +451,43 @@ def test_root_comparison_keeps_the_concurrency_limit(
         push_all(catalog, workers=1, file_concurrency=1)
 
     assert peak == 1
+
+
+@PUSHES
+@pytest.mark.parametrize(
+    "href",
+    [
+        # Shares its name with the versioned roads/tiles.parquet.
+        "roads/extra/tiles.parquet",
+        # Only the older version tracks it.
+        "roads/old.png",
+        # Looks like an item file, but no item directory of the collection holds it.
+        "roads/north/legend/legend.json",
+        "roads/roads.json",
+    ],
+)
+def test_published_file_outside_the_current_version_uploads(
+    catalog: Path, push: Any, href: str
+) -> None:
+    path = catalog / href
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"published")
+    edit_json(
+        catalog / "roads" / "collection.json",
+        assets={"extra": {"href": f"./{href.removeprefix('roads/')}"}},
+    )
+    data = {"roads/north/north.parquet": DATA, "roads/tiles.parquet": b"tiles"}
+    (catalog / "roads" / "tiles.parquet").write_bytes(b"tiles")
+    write_versions(catalog, {**data, "roads/old.png": b"published"}, data)
+    with memory_remote() as store:
+        push(catalog)
+        assert stored(store, href) == b"published"
+
+
+def test_root_document_named_like_the_catalog_directory_uploads(tmp_path: Path) -> None:
+    root = write_catalog(tmp_path / "legend")
+    write_json(root / "legend.json", {"legend": []})
+    edit_json(root / "catalog.json", assets={"legend": {"href": "./legend.json"}})
+    with memory_remote() as store:
+        push_all(root)
+        assert json.loads(stored(store, "legend.json")) == {"legend": []}

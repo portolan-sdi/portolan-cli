@@ -894,30 +894,13 @@ def _get_effective_exclude_patterns(
 
 
 def _load_versioned_asset_paths(catalog_root: Path, collection: str) -> set[str]:
-    """Load versioned asset relative paths from versions.json."""
-    versions_file = catalog_root / collection / "versions.json"
-    if not versions_file.exists():
-        return set()
-
+    """Return the hrefs of the current versions.json snapshot, which the asset phase uploads."""
     try:
         count("versions_json.reads")
-        data = json.loads(versions_file.read_text(encoding="utf-8"))
-        versioned_paths: set[str] = set()
-
-        # Extract asset paths from all versions
-        for version_entry in data.get("versions", []):
-            assets = version_entry.get("assets", {})
-            for asset_key, asset_info in assets.items():
-                # asset_key is typically the relative path like "data.parquet"
-                # or can be nested like "v1/data.parquet"
-                if isinstance(asset_info, dict):
-                    # Check for explicit href if available
-                    href = asset_info.get("href", asset_key)
-                    versioned_paths.add(href)
-                versioned_paths.add(asset_key)
-
-        return versioned_paths
-    except (json.JSONDecodeError, KeyError, TypeError):
+        return set(
+            _snapshot_entries(_current_snapshot(_read_local_versions(catalog_root, collection)))
+        )
+    except (OSError, ValueError, AttributeError, TypeError):
         # Invalid versions.json - return empty set, don't fail discovery
         return set()
 
@@ -941,38 +924,22 @@ class _ExcludeContext:
     exclude_patterns: list[str]
     versioned_asset_paths: set[str]
     collection: str | None
-    item_level: bool = True
 
 
-def _is_versioned_asset(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
-    """Report whether versions.json already names this file as an asset."""
-    if not ctx.versioned_asset_paths:
+def _is_stac_item_file(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
+    """Report whether _discover_stac_files already found this ``{item_id}/{item_id}.json``."""
+    if ctx.collection is None or path.suffix != ".json" or path.parent.name != path.stem:
         return False
-    try:
-        rel_posix = path.relative_to(base_dir).as_posix()
-    except ValueError:
-        return False
-    if rel_posix in ctx.versioned_asset_paths or path.name in ctx.versioned_asset_paths:
-        return True
-    if ctx.collection is None:
-        return False
-    return rel_posix.removeprefix(f"{ctx.collection}/") in ctx.versioned_asset_paths
-
-
-def _is_stac_item_file(path: Path, ctx: _ExcludeContext) -> bool:
-    """Report whether _discover_stac_files already found this file."""
-    # A STAC item lives at collection/item_dir/item_dir.json, so the JSON
-    # filename matches its parent directory name.
-    return ctx.item_level and path.suffix == ".json" and path.parent.name == path.stem
+    return path.parent.parent == base_dir / ctx.collection
 
 
 def _should_exclude_from_push(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
     """Report whether the catalog-file discovery must skip this file."""
     if path.name in _HANDLED_SEPARATELY:
         return True
-    if _is_versioned_asset(path, base_dir, ctx):
+    if path.relative_to(base_dir).as_posix() in ctx.versioned_asset_paths:
         return True
-    if _is_stac_item_file(path, ctx):
+    if _is_stac_item_file(path, base_dir, ctx):
         return True
     return any(
         _matches_exclude_pattern(path, pattern, base_dir) for pattern in ctx.exclude_patterns
@@ -2408,12 +2375,10 @@ def _discover_intermediate_catalog_files(
     for collection in collections:
         seen.update(intermediate_catalog_ids(collection))
 
-    # A catalog level holds no items, so a file such as a/a.json is a sidecar.
     ctx = _ExcludeContext(
         exclude_patterns=_get_effective_exclude_patterns(catalog_root, None),
         versioned_asset_paths=set(),
         collection=None,
-        item_level=False,
     )
 
     files: list[Path] = []

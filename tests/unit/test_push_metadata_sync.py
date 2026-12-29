@@ -220,7 +220,7 @@ class TestDiscoverCatalogFiles:
                             "created": "2024-01-01T00:00:00Z",
                             "assets": {
                                 "data.parquet": {
-                                    "href": "data.parquet",
+                                    "href": "collection1/data.parquet",
                                     "sha256": "abc123",
                                 }
                             },
