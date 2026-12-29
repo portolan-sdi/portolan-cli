@@ -23,9 +23,10 @@ from portolan_cli.extract.arcgis.discovery import (
 from portolan_cli.extract.arcgis.metadata import extract_arcgis_metadata
 from portolan_cli.extract.arcgis.url_parser import ArcGISURLType, parse_arcgis_url
 from portolan_cli.extract.common.completeness import (
-    Attempts,
+    NextRow,
     check_rows,
     has_column,
+    holds,
     repeated_rows,
     shared_id_warnings,
 )
@@ -42,12 +43,12 @@ from portolan_cli.extract.common.source import (
     LayerSourceOptions,
     SourceLink,
     assign_paths,
-    layer_path,
     run_layer_extraction,
     separate_layers,
     slugify,
 )
 from portolan_cli.extract.common.styles import extract_esri_style
+from portolan_cli.extract.common.urls import redact_credentials
 from portolan_core.licensing import license_url_from_text
 from portolan_core.trace import count
 
@@ -399,6 +400,30 @@ def _page_rows(url: str, page_size: int, options: ExtractionOptions) -> int:
     return max(len(page.get("features", [])), 1)
 
 
+def _next_row(url: str, path: Path, rows: int, oid: str, options: ExtractionOptions) -> NextRow:
+    """Ask for the row after the last one. geoparquet-io stops at the count, which can be low."""
+    from geoparquet_io.core.arcgis import fetch_features_page
+
+    try:
+        page = fetch_features_page(
+            url,
+            rows,
+            1,
+            out_fields=oid,
+            token=options.token,
+            timeout=options.timeout,
+            output_wkid=_WGS84_EPSG,
+        )
+    except Exception as err:  # a server with no paging gives no answer
+        logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
+        return "no_answer"
+    if not page.get("features"):
+        return "none"
+    found = page["features"][0].get("attributes", {}).get(oid)
+    # A server that ignores the offset sends a row that the download has.
+    return "no_answer" if found is None or holds(path, oid, found) else "found"
+
+
 class ArcGISLayerSource:
     """ArcGIS FeatureServer and MapServer layers as a ``LayerSource``."""
 
@@ -413,7 +438,6 @@ class ArcGISLayerSource:
         service_exclude: list[str] | None = None,
     ) -> None:
         self.options = options or ExtractionOptions()
-        self._attempts = Attempts(self.options.retries)
         self.service_filter = service_filter
         self.service_exclude = service_exclude
 
@@ -591,7 +615,6 @@ class ArcGISLayerSource:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:  # noqa: ARG002 - LayerSource signature
         """Write the layer, and compare the rows with the server's count."""
-        self._attempts.start(layer_path(layer))
         url = layer.data.url
         with _named_error(layer):
             before = _layer_count(url, self.options)
@@ -613,29 +636,31 @@ class ArcGISLayerSource:
                 "option changes that (https://github.com/geoparquet/geoparquet-io/issues/1536). "
                 f"{options}"
             )
+        oid = before.oid_field if has_column(dest, before.oid_field) else None
+        next_row = (
+            _next_row(url, dest, rows, oid, self.options) if oid and rows >= before.rows else None
+        )
         after = None
         with contextlib.suppress(Exception):  # the first count still checks the rows
             from geoparquet_io.core.arcgis import get_feature_count
 
             after = get_feature_count(url, token=self.options.token, timeout=self.options.timeout)
         # Only a row that comes back with its object id is proof of a repeated page.
-        oid = before.oid_field if has_column(dest, before.oid_field) else None
         equal = repeated_rows(dest)
         again = repeated_rows(dest, known=oid) if equal and oid else 0
-        check = check_rows(
+        check, incomplete = check_rows(
             layer.name,
             before=before.rows,
             after=after,
             returned=rows,
             repeated=again or equal,
             proven=again > 0,
+            next_row=next_row,
             options=options,
-            allow_incomplete=self.options.allow_incomplete,
-            last_attempt=self._attempts.is_last(layer_path(layer)),
         )
         if oid and not equal:
             warnings += shared_id_warnings(dest, oid)
-        return LayerFetch(rows, check, warnings=(*warnings, *check.warnings))
+        return LayerFetch(rows, check, warnings=(*warnings, *check.warnings), incomplete=incomplete)
 
     def _write(self, layer: LayerRef, dest: Path, *, batch_size: int | None = None) -> int:
         """Write the layer with ``gpio.extract_arcgis``, then restore its CRS."""

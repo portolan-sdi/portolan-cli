@@ -53,7 +53,31 @@ def test_swapped_coordinates_fail_without_a_retry(tmp_path: Path, declared: str 
 
     assert (layer.status, layer.attempts) == ("failed", 1)
     assert "latitude and longitude swapped" in (layer.error or "")
+    assert "Try --wfs-version 1.0.0, or --output-crs" in (layer.error or "")
     assert not list(tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("bbox", [None, (27.9, 46.9, 28.1, 47.1)])
+def test_wide_extents_give_one_notice_per_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bbox: tuple[float, float, float, float] | None
+) -> None:
+    world = (-180.0, -90.0, 180.0, 90.0)
+    types = [WFSType(f"a:{name}", moldova_rows(25), bounds=world) for name in ("one", "two")]
+    options = ExtractionOptions(raw=True, no_styles=True, bbox=bbox)
+    with FakeWFS(types) as server:
+        report = extract_wfs_catalog(server.url, tmp_path, options=options)
+
+    assert [(layer.status, layer.warnings) for layer in report.layers] == [("success", [])] * 2
+    requests = [layer.request or {} for layer in report.layers]
+    assert [request["placement"] for request in requests] == ["unverified"] * 2
+    details = [request.get("placement_detail", "") for request in requests]
+    notices = [r.getMessage() for r in caplog.records if "position of" in r.getMessage()]
+    if bbox:
+        assert (details, notices) == (["", ""], [])
+    else:
+        assert all("(-180, -90, 180, 90)" in detail for detail in details)
+        assert len(notices) == 1
+        assert notices[0].startswith("The position of 2 layers is not verified")
 
 
 @pytest.mark.parametrize("offered", [(WFS_URN,), (WFS_URN, MERCATOR)])

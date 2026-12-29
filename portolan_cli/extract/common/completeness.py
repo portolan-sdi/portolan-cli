@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -13,7 +12,9 @@ if TYPE_CHECKING:
 
 Outcome = Literal["verified", "short", "extra", "changed", "repeated", "unverified"]
 # The outcomes that --allow-incomplete keeps.
-COUNT_MISMATCHES = frozenset({"short", "extra", "changed"})
+COUNT_MISMATCHES = frozenset({"short", "changed"})
+# The answer to a request for the row after the last one.
+NextRow = Literal["none", "found", "no_answer"]
 
 
 @dataclass(frozen=True)
@@ -25,17 +26,19 @@ class RowCheck:
         matched: Rows that the source counted for the request. None when it gave no count.
         returned: Rows in the data file.
         repeated: Rows that the data file holds more than once.
+        next_row: Answer to a request for one more row, or None when the run did not ask.
     """
 
     outcome: Outcome
     matched: int | None
     returned: int
     repeated: int
+    next_row: NextRow | None = None
 
     @property
     def warnings(self) -> tuple[str, ...]:
         """Say why a download that was kept is not verified."""
-        found = (self._mismatch(),) if self.outcome in COUNT_MISMATCHES else ()
+        found = self._mismatch()
         if self.repeated and self.outcome != "repeated":
             return (
                 *found,
@@ -47,18 +50,20 @@ class RowCheck:
             return ("The server gave no row count, so the download is not verified.",)
         return found
 
-    def _mismatch(self) -> str:
-        """State both numbers of a layer that ``--allow-incomplete`` kept."""
+    def _mismatch(self) -> tuple[str, ...]:
+        """State both numbers of a layer that does not match its count."""
         count = "an unknown number of" if self.matched is None else f"{self.matched:,}"
         source = f"The source counts {count} rows"
-        if self.outcome == "changed":
+        kept = "--allow-incomplete kept the layer, and it may miss rows."
+        if self.outcome == "extra":
+            kept = "The count can be old or an estimate, so the download is not verified."
+        elif self.outcome == "changed":
             source = f"The source changed during the download and now counts {count} rows"
-        elif self.outcome == "short" and (self.matched or 0) <= self.returned:
+        elif self.outcome != "short":
+            return ()
+        elif self.next_row == "found" and self.returned >= (self.matched or 0):
             source += " and has more"
-        return (
-            f"{source}, and the download has {self.returned:,}. "
-            "--allow-incomplete kept the layer, and it may miss rows."
-        )
+        return (f"{source}, and the download has {self.returned:,}. {kept}",)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON form that the extraction report records."""
@@ -85,48 +90,6 @@ def _capped(count: int | None, limit: int | None) -> int | None:
     return count if limit is None else min(count, limit)
 
 
-class Attempts:
-    """Count the attempts at each layer. ``--allow-incomplete`` keeps one after the last retry."""
-
-    def __init__(self, retries: int) -> None:
-        self._allowed = retries
-        self._made: Counter[str] = Counter()
-
-    def start(self, path: str) -> None:
-        """Count one more attempt at the layer with this data file."""
-        self._made[path] += 1
-
-    def is_last(self, path: str) -> bool:
-        """Tell if the run does not try the layer again."""
-        return self._made[path] >= self._allowed
-
-
-def _count_mismatch(
-    first: int | None, last: int | None, returned: int, *, more: bool, retry_short: bool
-) -> tuple[Outcome, str, bool] | None:
-    """Return the outcome, the reason, and if a retry can help. None when no count disagrees."""
-    matched = first if last is None else last
-    if first is not None and last is not None and first != last:
-        return (
-            "changed",
-            f"the source counted {first:,} rows before the download and {last:,} after it, and "
-            f"the download has {returned:,}. Run it again when nobody edits the source.",
-            True,
-        )
-    if more and (matched is None or returned >= matched):
-        counts = "gives no count" if matched is None else f"counts {matched:,} rows"
-        return (
-            "short",
-            f"the source {counts}, and it has more rows after the {returned:,} rows of the "
-            "download. It limits the rows of a request and of its count.",
-            False,
-        )
-    if matched is None or returned == matched:
-        return None
-    reason = f"the source counts {matched:,} rows, and the download has {returned:,}."
-    return ("short", reason, retry_short) if returned < matched else ("extra", reason, False)
-
-
 # geoparquet-io accepts pages that are missing or repeated:
 # https://github.com/geoparquet/geoparquet-io/issues/1537
 def check_rows(
@@ -138,45 +101,55 @@ def check_rows(
     repeated: int = 0,
     proven: bool = True,
     limit: int | None = None,
-    more: bool = False,
+    next_row: NextRow | None = None,
     retry_short: bool = False,
     options: str = "",
-    allow_incomplete: bool = False,
-    last_attempt: bool = True,
-) -> RowCheck:
-    """Compare a download with the source's count before and after it. Raise on a mismatch.
+) -> tuple[RowCheck, IncompleteLayerError | None]:
+    """Compare a download with the source's count before and after it. Raise when rows repeat.
 
-    ``proven`` is False when equal rows can be source rows. ``more`` means a row after the last.
+    ``proven`` is False when equal rows can be source rows. Return the error of a wrong count.
     """
     first, last = _capped(before, limit), _capped(after, limit)
     matched = first if last is None else last
-    mismatch = _count_mismatch(first, last, returned, more=more, retry_short=retry_short)
-    known = matched is not None and not repeated
-    outcome: Outcome = mismatch[0] if mismatch else "verified" if known else "unverified"
-
-    def fail(outcome: Outcome, reason: str, *, retry: bool = False) -> IncompleteLayerError:
-        return IncompleteLayerError(
-            f"Layer {layer} is not complete: {reason} {options}".rstrip(),
-            RowCheck(outcome, matched, returned, repeated),
-            retry=retry,
-        )
-
     copies = repeated > 0 and proven
-    if mismatch:
-        _, reason, retry = mismatch
-        can_keep = returned > 0 and not copies
-        kept = allow_incomplete and can_keep and (last_attempt or not retry)
-        # A changed count can also explain the repeated rows, and a retry can clear both.
-        if not kept and (retry or not copies):
-            flag = " --allow-incomplete keeps the layer, and the output may miss rows."
-            raise fail(outcome, reason + (flag if can_keep else ""), retry=retry)
-    if copies:
-        raise fail(
-            "repeated",
-            f"{repeated:,} of the {returned:,} downloaded rows repeat another row. "
-            "The server can ignore the page offset or change the row order between pages.",
+    counts = "gives no count" if matched is None else f"counts {matched:,} rows"
+    outcome: Outcome = "unverified" if matched is None or repeated else "verified"
+    reason, retry = "", False
+    if first is not None and last is not None and first != last:
+        outcome, retry = "changed", True
+        reason = (
+            f"the source counted {first:,} rows before the download and {last:,} after it, and "
+            f"the download has {returned:,}. Run it again when nobody edits the source."
         )
-    return RowCheck(outcome, matched, returned, repeated)
+    elif matched is not None and returned < matched:
+        outcome, retry = "short", retry_short
+        reason = f"the source {counts}, and the download has {returned:,}."
+    elif next_row == "found":
+        outcome = "short"
+        reason = (
+            f"the source {counts}, and it has more rows after the {returned:,} rows of the "
+            "download. Its count is limited or too low."
+        )
+    elif matched is not None and returned > matched:
+        outcome = "extra"
+    # A changed count can also explain the repeated rows, and a retry can clear both.
+    if copies and not retry:
+        outcome = "repeated"
+        reason = (
+            f"{repeated:,} of the {returned:,} downloaded rows repeat another row. "
+            "The server can ignore the page offset or change the row order between pages."
+        )
+    check = RowCheck(outcome, matched, returned, repeated, next_row)
+    if not reason:
+        return check, None
+    can_keep = returned > 0 and not copies
+    if can_keep:
+        reason += " --allow-incomplete keeps the layer, and the output may miss rows."
+    message = f"Layer {layer} is not complete: {reason} {options}".rstrip()
+    err = IncompleteLayerError(message, check, retry=retry)
+    if not can_keep:
+        raise err
+    return check, err
 
 
 def has_column(path: Path, name: str | None) -> bool:
@@ -190,14 +163,20 @@ def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _one_number(path: Path, query: str) -> int:
+def _one_number(path: Path, query: str, *values: object) -> int:
     import duckdb
 
     with duckdb.connect() as con:
         # The geometry stays WKB, so the read needs no spatial extension.
         con.execute("SET enable_geoparquet_conversion = false")
-        row = con.execute(query, [str(path)]).fetchone()
+        row = con.execute(query, [str(path), *values]).fetchone()
     return int(row[0]) if row else 0
+
+
+def holds(path: Path, column: str, value: object) -> bool:
+    """Check for a row with ``value`` in ``column``."""
+    query = f"SELECT count(*) FROM read_parquet(?) WHERE {_quoted(column)} = ?"  # noqa: S608 - quoted
+    return _one_number(path, query, value) > 0
 
 
 def repeated_rows(path: Path, *, ignore: str | None = None, known: str | None = None) -> int:

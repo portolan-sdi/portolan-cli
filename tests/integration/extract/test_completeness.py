@@ -56,6 +56,11 @@ def _all_names(rows: list[Row]) -> list[str]:
     return sorted(row["name"] for row in rows)
 
 
+def _counted(layer: LayerResult) -> dict[str, Any]:
+    """Return the check without the answer to the request for one more row."""
+    return {k: v for k, v in (layer.completeness or {}).items() if k != "next_row"}
+
+
 GML = "text/xml; subtype=gml/3.2"
 VERIFIED = {"outcome": "verified", "matched": 25, "returned": 25, "repeated": 0}
 
@@ -65,7 +70,7 @@ def test_wfs_delivers_every_row(tmp_path: Path, faults: dict[str, Any]) -> None:
     rows = moldova_rows(25)
     layer = _wfs(_places(rows, **faults), tmp_path)
 
-    assert layer.completeness == VERIFIED
+    assert _counted(layer) == VERIFIED
     assert _names(tmp_path, layer) == _all_names(rows)
     assert layer.request is not None
     assert layer.request["wfs_version"] == "2.0.0"
@@ -85,7 +90,7 @@ def test_arcgis_delivers_every_row(tmp_path: Path, faults: dict[str, Any], worke
     rows = moldova_rows(25)
     layer = _arcgis(FakeArcGIS(rows, **faults), tmp_path, workers=workers)
 
-    assert layer.completeness == VERIFIED
+    assert _counted(layer) == VERIFIED
     assert _names(tmp_path, layer) == _all_names(rows)
 
 
@@ -94,7 +99,6 @@ def test_arcgis_delivers_every_row(tmp_path: Path, faults: dict[str, Any], worke
     [
         ({"cap": 10, "ignore_start_index": True}, "repeated"),
         ({"counts": ["30"]}, "short"),
-        ({"counts": ["20"]}, "extra"),
         ({"counts": ["25", "26"]}, "changed"),
     ],
 )
@@ -138,7 +142,7 @@ def _with_twins() -> list[Row]:
 def test_wfs_keeps_equal_source_rows_that_have_their_own_ids(tmp_path: Path) -> None:
     layer = _wfs(_places(_with_twins()), tmp_path)
 
-    assert layer.completeness == {
+    assert _counted(layer) == {
         "outcome": "verified",
         "matched": 7,
         "returned": 7,
@@ -151,7 +155,7 @@ def test_wfs_reports_equal_rows_that_no_id_can_explain(tmp_path: Path, output: s
     layer = _wfs(_places(_with_twins(), feature_ids=False, formats=(output,)), tmp_path)
 
     assert (layer.status, layer.error) == ("success", None)
-    assert layer.completeness == {
+    assert _counted(layer) == {
         "outcome": "unverified",
         "matched": 7,
         "returned": 7,
@@ -172,7 +176,7 @@ def test_wfs_ids_that_change_per_request_prove_nothing(tmp_path: Path, output: s
 def test_gml_without_ids_is_verified_when_every_row_differs(tmp_path: Path) -> None:
     layer = _wfs(_places(moldova_rows(25), feature_ids=False, formats=(GML,)), tmp_path)
 
-    assert layer.completeness == VERIFIED
+    assert _counted(layer) == VERIFIED
 
 
 def test_the_id_check_repeats_the_request_of_the_download(tmp_path: Path) -> None:
@@ -194,7 +198,7 @@ def test_wfs_without_a_count_is_unverified(tmp_path: Path) -> None:
     layer = _wfs(_places(moldova_rows(5), counts=["unknown"]), tmp_path)
 
     assert layer.status == "success"
-    assert layer.completeness == {
+    assert _counted(layer) == {
         "outcome": "unverified",
         "matched": None,
         "returned": 5,
@@ -207,7 +211,7 @@ def test_wfs_counts_and_reads_with_the_same_bbox(tmp_path: Path) -> None:
     server = _places(moldova_rows(25))
     layer = _wfs(server, tmp_path, bbox=(28.0045, 47.0, 28.0105, 48.0))
 
-    assert layer.completeness == {
+    assert _counted(layer) == {
         "outcome": "verified",
         "matched": 6,
         "returned": 6,
@@ -219,7 +223,7 @@ def test_wfs_counts_and_reads_with_the_same_bbox(tmp_path: Path) -> None:
 def test_wfs_limit_is_the_expected_count(tmp_path: Path) -> None:
     layer = _wfs(_places(moldova_rows(25)), tmp_path, limit=10)
 
-    assert layer.completeness == {
+    assert _counted(layer) == {
         "outcome": "verified",
         "matched": 10,
         "returned": 10,
@@ -240,7 +244,7 @@ def test_wfs_asks_for_smaller_pages_after_a_gateway_timeout(
 
     layer = _wfs(_places(rows, fail=slow), tmp_path, retries=3)
 
-    assert (layer.completeness, layer.attempts) == (VERIFIED, 2)
+    assert (_counted(layer), layer.attempts) == (VERIFIED, 2)
     assert _names(tmp_path, layer) == _all_names(rows)
 
 
@@ -262,7 +266,7 @@ def test_arcgis_keeps_a_row_without_geometry(tmp_path: Path) -> None:
     rows = moldova_rows(5)
     rows[2].update(x=None, y=None)
 
-    assert _arcgis(FakeArcGIS(rows), tmp_path).completeness == {
+    assert _counted(_arcgis(FakeArcGIS(rows), tmp_path)) == {
         "outcome": "verified",
         "matched": 5,
         "returned": 5,
@@ -318,7 +322,7 @@ def test_arcgis_keeps_different_rows_that_share_an_object_id(tmp_path: Path) -> 
     rows = _pairs_share_an_id("fid")
     layer = _arcgis(FakeArcGIS(rows), tmp_path)
 
-    assert layer.completeness == VERIFIED
+    assert _counted(layer) == VERIFIED
     assert _names(tmp_path, layer) == _all_names(rows)
     assert layer.warnings == [
         "12 rows share their OBJECTID with another row that has other values."
@@ -329,7 +333,7 @@ def test_gml_keeps_different_rows_that_share_an_id(tmp_path: Path) -> None:
     rows = _pairs_share_an_id("id")
     layer = _wfs(_places(rows, formats=(GML,)), tmp_path)
 
-    assert layer.completeness == VERIFIED
+    assert _counted(layer) == VERIFIED
     assert layer.warnings == ["12 rows share their gml_id with another row that has other values."]
 
 
@@ -478,6 +482,65 @@ def test_a_count_with_the_limit_of_the_pages_is_not_verified(
     assert "--bbox reads one area" in (layer.error or "")
 
 
+def _no_paging(query: dict[str, str]) -> tuple[int, str, str] | None:
+    """Reject each request that skips rows."""
+    message = '{"error": {"code": 400, "message": "Pagination is not supported."}}'
+    return (200, "application/json", message) if int(query.get("resultoffset", 0)) else None
+
+
+@pytest.mark.parametrize(
+    ("faults", "outcome", "next_row"),
+    [
+        ({}, "verified", "none"),
+        ({"counts": [30]}, "short", "found"),
+        ({"ignore_offset": True}, "verified", "no_answer"),
+        ({"fail": _no_paging}, "verified", "no_answer"),
+        ({"object_ids": False}, "verified", None),
+    ],
+)
+def test_arcgis_asks_for_the_row_after_the_last_one(
+    tmp_path: Path, faults: dict[str, Any], outcome: str, next_row: str | None
+) -> None:
+    layer = _arcgis(FakeArcGIS(moldova_rows(40), **faults), tmp_path, retries=3)
+
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == outcome
+    assert layer.completeness["next_row"] == next_row
+    assert (layer.status == "failed") == (outcome == "short")
+    assert layer.attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("size", "cap", "count", "outcome"),
+    [
+        (40, None, "39", "extra"),
+        (45, None, "39", "extra"),
+        (100, 45, "20", "short"),  # a page limit that is no round number
+    ],
+)
+def test_wfs_rows_above_the_count(
+    tmp_path: Path, size: int, cap: int | None, count: str, outcome: str
+) -> None:
+    layer = _wfs(_places(moldova_rows(size), cap=cap, counts=[count]), tmp_path)
+
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == outcome
+    assert (layer.status == "success") == (outcome == "extra")
+    if outcome == "extra":
+        assert layer.features == size
+        assert any(f"counts 39 rows, and the download has {size}" in w for w in layer.warnings)
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_json_output_has_the_mismatch(tmp_path: Path) -> None:
+    result = _cli(_mismatched("wfs"), "wfs", tmp_path, "--allow-incomplete", "--json")
+
+    layer = json.loads(result.stdout)["data"]["layers"][0]
+    assert layer["status"] == "success"
+    assert layer["completeness"]["outcome"] == "short"
+    assert "counts 26 rows, and the download has 25" in layer["warnings"][0]
+
+
 @pytest.mark.parametrize("output", ["application/json", GML])
 def test_a_server_that_ignores_the_offset_still_gives_a_complete_layer(
     tmp_path: Path, output: str
@@ -497,10 +560,11 @@ _SERVER: dict[str, st.SearchStrategy[Any]] = {
     "ids": st.booleans(),
     "ignores_offset": st.booleans(),
 }
+_LOW = "one below"
 
 
 @_any_server
-@given(**_SERVER, count=st.sampled_from(["right", "0", "unknown", "cap"]))
+@given(**_SERVER, count=st.sampled_from(["right", "0", "unknown", "cap", _LOW]))
 @example(size=20, cap=10, page_size=30, count="cap", ids=True, ignores_offset=False)
 @example(size=20, cap=10, page_size=30, count="right", ids=True, ignores_offset=True)
 def test_wfs_rows_match_the_outcome_for_any_server(
@@ -513,7 +577,9 @@ def test_wfs_rows_match_the_outcome_for_any_server(
     ignores_offset: bool,
 ) -> None:
     rows = moldova_rows(size)
-    counts = {"right": [], "cap": [str(min(size, cap or size))]}.get(count, [count])
+    counts = {"right": [], "cap": [str(min(size, cap or size))], _LOW: [str(size - 1)]}.get(
+        count, [count]
+    )
     server = _places(
         rows, cap=cap, counts=counts, feature_ids=ids, ignore_start_index=ignores_offset
     )
@@ -526,14 +592,18 @@ def test_wfs_rows_match_the_outcome_for_any_server(
     pages_work = one_page or (count == "right" and not ignores_offset)
     if pages_work or (count in {"0", "unknown"} and cap is None):
         assert whole
-    hidden = count == "cap" and cap is not None and cap < size
+    if count == _LOW and one_page:
+        assert whole
+        assert outcome == ("extra" if size > 1 else "unverified")
+    hidden = count == _LOW or (count == "cap" and cap is not None and cap < size)
     if outcome == "verified":
         assert whole or hidden
 
 
 @_any_server
-@given(**_SERVER, workers=st.integers(1, 3))
-@example(size=20, cap=7, page_size=10, workers=3, ids=True, ignores_offset=False)
+@given(**_SERVER, workers=st.integers(1, 3), missed=st.integers(0, 3))
+@example(size=20, cap=7, page_size=10, workers=3, ids=True, ignores_offset=False, missed=0)
+@example(size=20, cap=None, page_size=30, workers=1, ids=True, ignores_offset=False, missed=1)
 def test_arcgis_rows_match_the_outcome_for_any_server(
     tmp_path_factory: pytest.TempPathFactory,
     size: int,
@@ -542,7 +612,9 @@ def test_arcgis_rows_match_the_outcome_for_any_server(
     workers: int,
     ids: bool,
     ignores_offset: bool,
+    missed: int,
 ) -> None:
+    """The count of the server misses the last rows."""
     rows = moldova_rows(size)
     server = FakeArcGIS(
         rows,
@@ -550,16 +622,18 @@ def test_arcgis_rows_match_the_outcome_for_any_server(
         cap=cap,
         object_ids=ids,
         ignore_offset=ignores_offset,
+        counts=[max(size - missed, 0)] if missed else [],
     )
     out = tmp_path_factory.mktemp("arcgis")
     layer = _arcgis(server, out, workers=workers)
 
     whole = layer.status == "success" and _names(out, layer) == _all_names(rows)
     one_page = size <= min(cap or size, page_size)
-    if one_page or not ignores_offset:
+    if not missed and (one_page or not ignores_offset):
         assert whole
+    hidden = missed and (ignores_offset or not ids)
     if (layer.completeness or {}).get("outcome") == "verified":
-        assert whole
+        assert whole or hidden
 
 
 def _mismatched(kind: str) -> FakeWFS | FakeArcGIS:
@@ -595,6 +669,7 @@ def test_allow_incomplete_keeps_the_layer_warns_and_reports(tmp_path: Path, kind
         "matched": 26,
         "returned": 25,
         "repeated": 0,
+        "next_row": None,
     }
     assert any("counts 26 rows, and the download has 25" in text for text in layer["warnings"])
     assert list((tmp_path / "kept").rglob("*.parquet"))

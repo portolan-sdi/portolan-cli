@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.common.completeness import has_column, repeated_rows
+from portolan_cli.extract.common.completeness import NextRow, has_column, holds, repeated_rows
 from portolan_cli.extract.common.urls import redact_credentials
 
 if TYPE_CHECKING:
@@ -110,17 +110,18 @@ class WFSQuery:
         finally:
             plain.unlink(missing_ok=True)
 
-    def has_more(self, path: Path, rows: int) -> bool:
-        """Check for a row after the last one. A server can limit its rows and its count alike."""
-        import duckdb
+    def next_row(self, path: Path, rows: int, *, extra: bool) -> NextRow | None:
+        """Ask for the row after the last one. A server can limit its rows and its count alike.
+
+        ``extra`` means more rows than the count. Without it, only a round number is suspicious.
+        """
         from geoparquet_io.core.wfs import _build_wfs_url, _fetch_wfs_page
 
-        # A limit is a round number.
-        if rows % 10 or rows == self.limit or self.version == "1.0.0":
-            return False
+        if rows == self.limit or self.version == "1.0.0" or (rows % 10 and not extra):
+            return None
         output = self.requested_format()
 
-        def shape_at(start: int) -> bytes | None:
+        def row_at(start: int) -> pa.Table:
             url = _build_wfs_url(
                 self.source,
                 self.typename,
@@ -133,26 +134,22 @@ class WFSQuery:
                 sort_by=self.sort_by,
                 output_format=output,
             )
-            page = _fetch_wfs_page(url, max_retries=1, output_format=output)
-            return page.column("geometry")[0].as_py() if page.num_rows else None
+            page: pa.Table = _fetch_wfs_page(url, max_retries=1, output_format=output)
+            return page
 
         try:
-            shape = shape_at(rows)
+            found = row_at(rows)
         except Exception as err:  # a server with no paging gives no answer
             logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
-            return False
-        if shape is None:
-            return False
-        with duckdb.connect() as con:
-            con.execute("SET enable_geoparquet_conversion = false")
-            # Without a page offset or a stable order, the row can be one that the download has.
-            known = con.execute(
-                "SELECT count(*) FROM read_parquet(?) WHERE geometry = ?", [str(path), shape]
-            ).fetchone()
-        if known is not None and known[0]:
-            return False
+            return "no_answer"
+        if not found.num_rows:
+            return "none"
+        shape = found.column("geometry")[0].as_py()
+        # Without a page offset or a stable order, the row can be one that the download has.
+        if shape is None or holds(path, "geometry", shape):
+            return "no_answer"
         # A server that ignores startIndex sends its first row, which gpio can have repaired.
-        return shape != shape_at(0)
+        return "no_answer" if shape == row_at(0).column("geometry")[0].as_py() else "found"
 
     def declared_crs(self) -> str | None:
         """Read one feature, and return the CRS that the response declares."""

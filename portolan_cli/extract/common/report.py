@@ -272,6 +272,8 @@ class ExtractRunResult:
                     "features": layer.features,
                     "output_path": layer.output_path,
                     "error": layer.error,
+                    "warnings": layer.warnings,
+                    "completeness": layer.completeness,
                 }
                 for layer in self.report.layers
             ],

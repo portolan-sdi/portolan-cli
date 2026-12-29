@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.extract.common.completeness import (
-    Attempts,
     check_rows,
     has_column,
     shared_id_warnings,
@@ -24,7 +23,6 @@ from portolan_cli.extract.common.source import (
     LayerRef,
     LayerSourceOptions,
     SourceLink,
-    layer_path,
     run_layer_extraction,
 )
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
@@ -65,6 +63,10 @@ logger = logging.getLogger(__name__)
 _ROW_OPTIONS = (
     "--sort-by sets the order of the pages, --page-size their size, and --limit the rows. "
     "--bbox reads one area, and --exclude-layers leaves the layer out."
+)
+_PART_OPTIONS = (
+    "--bbox reads one area. Extract the layer in parts that each have fewer rows than that, "
+    "or use --exclude-layers to leave it out."
 )
 _FORMAT_ERRORS = ("outputformat", "failed to parse", "expected a feature collection")
 
@@ -118,7 +120,6 @@ class WFSLayerSource:
 
     def __init__(self, options: ExtractionOptions | None = None) -> None:
         self.options = options or ExtractionOptions()
-        self._attempts = Attempts(self.options.retries)
         # Smaller pages for the next attempt at a layer whose request timed out.
         self._page_sizes: dict[str, int] = {}
         # Layers that the server does not send in the output CRS that it offers.
@@ -174,7 +175,6 @@ class WFSLayerSource:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
         """Write the layer, and check its rows, its CRS, and its location."""
-        self._attempts.start(layer_path(layer))
         if layer.name not in self._ignored_crs:
             query = self._query(source, layer.data, self.options.output_crs)
             try:
@@ -222,9 +222,11 @@ class WFSLayerSource:
         if not rows and not before:
             where = f"matches the bbox {sent}" if sent else "came back"
             raise EmptyLayerError(f"No feature of {layer.name} {where}.")
+        extra = before is not None and rows > before
+        next_row = query.next_row(dest, rows, extra=extra) if rows >= (before or 1) else None
         after = query.count()
         repeated, proven = query.repeated(dest, rows) if rows else (0, True)
-        check = check_rows(
+        check, incomplete = check_rows(
             layer.name,
             before=before,
             after=after,
@@ -232,19 +234,18 @@ class WFSLayerSource:
             repeated=repeated,
             proven=proven,
             limit=query.limit,
-            more=rows >= (before or 1) and query.has_more(dest, rows),
+            next_row=next_row,
             retry_short=self._first_short(layer.name, rows, before),
-            options=_ROW_OPTIONS,
-            allow_incomplete=self.options.allow_incomplete,
-            last_attempt=self._attempts.is_last(layer_path(layer)),
+            options=_PART_OPTIONS if next_row == "found" else _ROW_OPTIONS,
         )
         warnings = list(check.warnings)
         if not repeated and has_column(dest, "gml_id"):
             warnings += shared_id_warnings(dest, "gml_id")
-        placed, doubt = self._place(query, wfs_layer.info, dest)
-        warnings += [doubt] if doubt else []
+        placed = self._place(query, wfs_layer.info, dest)
+        if placed["placement"] == "outside_extent":
+            warnings.append(str(placed.pop("placement_detail")))
         request = {"wfs_version": wfs_layer.version, **placed}
-        return LayerFetch(rows, check, request, tuple(warnings))
+        return LayerFetch(rows, check, request, tuple(warnings), incomplete)
 
     def _first_short(self, name: str, rows: int, count: int | None) -> bool:
         """Tell if this is the first download of the layer with fewer rows than the count."""
@@ -253,15 +254,13 @@ class WFSLayerSource:
             self._short.add(name)
         return first
 
-    def _place(
-        self, query: WFSQuery, info: LayerInfo, dest: Path
-    ) -> tuple[dict[str, str | None], str | None]:
-        """Check the CRS and the location. Return them for the report, with a warning or None."""
+    def _place(self, query: WFSQuery, info: LayerInfo, dest: Path) -> dict[str, str | None]:
+        """Check the CRS and the location, and return them for the report."""
         output_crs = self.options.output_crs
         target = parse_crs(output_crs) if output_crs else None
         requested = parse_crs(query.crs)
         found = Placement.read(dest)
-        outcome, doubt = check_placement(info, requested, found, query.declared_crs)
+        outcome, detail = check_placement(info, requested, found, query.declared_crs)
         if query.bbox and requested and found.bounds:
             self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
         returned = found.label
@@ -287,7 +286,10 @@ class WFSLayerSource:
             facts["bbox"] = query.bbox_parameter()
         if query.sort_by:
             facts["sort_by"] = query.sort_by
-        return facts, doubt
+        # The bbox check fails swapped rows, so a wide extent needs no notice then.
+        if detail and (outcome == "outside_extent" or not query.bbox):
+            facts["placement_detail"] = detail
+        return facts
 
     @staticmethod
     def _check_bbox(query: WFSQuery, dest: Path, box: Box) -> None:
@@ -480,7 +482,7 @@ def extract_wfs_catalog(
 ) -> ExtractionReport:
     """Extract layers from a WFS service to a Portolan catalog."""
     options = options or ExtractionOptions()
-    return run_layer_extraction(
+    report = run_layer_extraction(
         WFSLayerSource(options),
         url,
         output_dir,
@@ -488,6 +490,15 @@ def extract_wfs_catalog(
         on_progress=on_progress,
         on_message=on_message,
     )
+    wide = sum("placement_detail" in (layer.request or {}) for layer in report.layers)
+    if wide:
+        logger.warning(
+            "The position of %d %s is not verified, because the known extent is so wide that it "
+            "also holds the data with latitude and longitude swapped. The report has the details.",
+            wide,
+            "layer" if wide == 1 else "layers",
+        )
+    return report
 
 
 def _build_metadata(url: str, discovery_result: WFSDiscoveryResult | None) -> MetadataExtracted:

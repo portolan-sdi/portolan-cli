@@ -176,7 +176,7 @@ def check_placement(
         raise MisplacedLayerError(
             f"Layer {info.name} came back with latitude and longitude swapped. Its extent is "
             f"{_text(data)}, and the server places the layer in {_text(witnesses[0])}. "
-            "Try another --wfs-version."
+            "Try --wfs-version 1.0.0, or --output-crs with a projected CRS of the layer."
         )
     stated = parse_crs(declared() or "") if relabelled else found.crs
     confirmed = stated is not None and same_crs(stated, found.crs)

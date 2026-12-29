@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib
+import itertools
 import logging
 import re
 import shutil
@@ -173,7 +174,7 @@ class LayerSourceOptions:
         catalog_id: Catalog id. None derives it from the output directory.
         license: SPDX license identifier, or ``other`` with ``license_url``.
         license_url: URL of the license text.
-        allow_incomplete: Resume keeps a layer whose rows did not match the count of the source.
+        allow_incomplete: Keep a layer whose ``LayerFetch`` is ``incomplete``, after the retries.
     """
 
     layer_filter: list[str] | None = None
@@ -200,12 +201,14 @@ class LayerFetch:
         check: Comparison of the rows with the source's own count. None makes no claim.
         request: Request settings to record, such as the CRS. The values must fit in JSON.
         warnings: Messages about the layer for the report.
+        incomplete: Error that fails the layer, unless ``allow_incomplete`` keeps it.
     """
 
     rows: int
     check: RowCheck | None = None
     request: dict[str, Any] | None = None
     warnings: tuple[str, ...] = ()
+    incomplete: IncompleteLayerError | None = None
 
 
 @runtime_checkable
@@ -517,7 +520,7 @@ class _Run:
             )
             return staged
 
-    def _fetch_once(self, layer: LayerRef, staged: Path) -> LayerFetch:
+    def _fetch_once(self, layer: LayerRef, staged: Path, *, last: bool) -> LayerFetch:
         """Fetch one layer. A failure that a retry cannot change becomes a ``PermanentError``."""
         from portolan_cli.extract.common.retry import (
             PERMANENT_NOTE,
@@ -527,6 +530,12 @@ class _Run:
 
         try:
             fetched = self.source.fetch(self.discovery.source_url, layer, staged)
+            if isinstance(fetched, int):
+                return LayerFetch(fetched)
+            err = fetched.incomplete
+            if err and not (self.options.allow_incomplete and (last or not err.retry)):
+                raise err
+            return fetched
         except IncompleteLayerError as err:
             if err.retry:
                 raise
@@ -537,7 +546,6 @@ class _Run:
                 raise
             # HTTP 401, 403, 404, or a token error: a retry cannot change it.
             raise PermanentError(f"{err} The server answered {status}. {PERMANENT_NOTE}") from err
-        return LayerFetch(fetched) if isinstance(fetched, int) else fetched
 
     def _stage_layer(self, layer: LayerRef) -> _Staged:
         """Fetch one layer with retry, and write its styles, into a staging tree."""
@@ -551,12 +559,15 @@ class _Run:
         root = self.output_dir / ".portolan" / "staging" / uuid.uuid4().hex
         staged = root / relative
 
+        attempts = itertools.count(1)
+
         def attempt() -> tuple[LayerFetch, float]:
+            last = next(attempts) >= self.options.retries
             if relative in self.abandoned:
                 raise TimeoutError(f"Layer {layer.name} timed out")
             staged.parent.mkdir(parents=True, exist_ok=True)
             start = time.monotonic()
-            fetched = self._fetch_once(layer, staged)
+            fetched = self._fetch_once(layer, staged, last=last)
             if fetched.rows == 0:
                 # A source that writes 0 rows has no features, as one that raises.
                 raise EmptyLayerError(f"Layer {layer.name} has no features")

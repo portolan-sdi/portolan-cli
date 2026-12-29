@@ -394,8 +394,8 @@ def run_options(unit: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]
 allow_incomplete_option = click.option(
     "--allow-incomplete",
     is_flag=True,
-    help="Keep a layer when its rows and the row count of the server disagree. The output may "
-    "miss rows. The run warns, and the report records both numbers. With --resume, a layer kept "
+    help="Keep a layer that has fewer rows than the server, or whose row count changes during the "
+    "run. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept "
     "this way is downloaded again unless you pass this option again.",
 )
 
