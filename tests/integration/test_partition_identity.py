@@ -364,6 +364,7 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
             "data": {"href": f"./{name}.parquet", "roles": ["data"]},
             "neighbour": {"href": f"./{neighbour}.parquet", "roles": ["data"]},
             "notes": {"href": "./notes.xml", "roles": ["metadata"]},
+            "broken": {"title": "an asset that an author wrote without an href"},
         }
         _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
     tracked = {}
@@ -388,6 +389,26 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
     assert f"./{target}" not in hrefs
     latest = _load(scenes / "versions.json")["versions"][-1]["assets"]
     assert sorted(latest) == sorted({"a.parquet", "b.parquet", "notes.xml"} - {target})
+
+
+def test_rm_of_a_companion_keeps_two_items_of_one_file(tmp_path: Path) -> None:
+    from portolan_cli.remove import remove_files
+
+    scenes = tmp_path / "scenes"
+    scenes.mkdir()
+    _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": []})
+    (scenes / "x.parquet").write_bytes(b"data")
+    assets = {
+        "data": {"href": "./x.parquet", "roles": ["data"]},
+        "notes": {"href": "./notes.xml", "roles": ["metadata"]},
+    }
+    for name in ("bar", "foo"):
+        _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
+
+    remove_files(paths=[scenes / "notes.xml"], catalog_root=tmp_path)
+
+    for name in ("bar", "foo"):
+        assert list(_load(scenes / f"{name}.json")["assets"]) == ["data"]
 
 
 @pytest.mark.parametrize(

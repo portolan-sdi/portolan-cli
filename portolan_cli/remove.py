@@ -12,7 +12,7 @@ from portolan_cli.collection_id import resolve_collection_id
 from portolan_cli.discovery import get_sidecars
 from portolan_cli.partitioning import item_file_count, lower_file_count
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import ItemIndex, data_asset_key, local_file
+from portolan_core.stac_links import ItemFile, ItemIndex, data_asset_key, local_file
 from portolan_core.versions import (
     Version,
     read_versions,
@@ -141,26 +141,31 @@ def _drop_from_documents(
     dropped = _drop_assets(collection_path, gone, dry_run=dry_run)
     kept, companions = [collection_path], set()
     index = ItemIndex(gone[0].parent)
-    owners = dict(index.primary_files())
+    primary_files = {file for file, _item in index.primary_files()}
     for item in index.items.values():
         kept.append(item.path)
         if not _drop_assets(item.path, gone, dry_run=dry_run):
             continue
         dropped = True
-        assets = _assets_of(item.path)
-        # Data that another item has as its primary file does not keep this item.
-        own = {
-            key: asset
-            for key, asset in assets.items()
-            if owners.get(local_file(item.path.parent, asset["href"]).resolve(), item.path)
-            == item.path
-        }
-        if not dry_run and (not assets or (item.primary and not data_asset_key(own))):
+        if not dry_run and _lost_its_data(item, primary_files):
             companions |= _asset_files(item.path)
             kept.pop().unlink()
     if companions:
         companions -= set().union(*(_asset_files(path) for path in kept))
     return dropped, sorted(companions)
+
+
+def _lost_its_data(item: ItemFile, primary_files: set[Path]) -> bool:
+    """Whether an item, after a drop, has no data left that is its own."""
+    assets = _assets_of(item.path)
+    if not assets or item.primary is None or item.primary in assets:
+        return not assets
+    own = {
+        key: asset
+        for key, asset in assets.items()
+        if not primary_files & _local_files(item.path.parent, [asset])
+    }
+    return data_asset_key(own) is None
 
 
 def _assets_of(path: Path) -> dict[str, Any]:
@@ -171,9 +176,14 @@ def _assets_of(path: Path) -> dict[str, Any]:
 
 def _asset_files(path: Path) -> set[Path]:
     """The local files that the assets of the document at ``path`` name."""
-    hrefs = [a.get("href") for a in _assets_of(path).values() if isinstance(a, dict)]
+    return _local_files(path.parent, _assets_of(path).values())
+
+
+def _local_files(base_dir: Path, assets: Iterable[Any]) -> set[Path]:
+    """The local files that ``assets`` name. An asset without a local href names none."""
+    hrefs = [asset.get("href") for asset in assets if isinstance(asset, dict)]
     return {
-        local_file(path.parent, href).resolve()
+        local_file(base_dir, href).resolve()
         for href in hrefs
         if isinstance(href, str) and href and "://" not in href
     }

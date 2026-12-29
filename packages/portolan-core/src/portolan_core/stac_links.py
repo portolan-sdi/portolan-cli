@@ -212,7 +212,7 @@ def data_asset_key(assets: dict[str, Any]) -> str | None:
     return "data" if "data" in keys else next(iter(keys), None)
 
 
-class _ItemFile:
+class ItemFile:
     """An item on disk, with its asset keys by the file names that the hrefs give."""
 
     def __init__(self, path: Path, item: dict[str, Any]) -> None:
@@ -228,7 +228,7 @@ class _ItemFile:
                 self.keys.setdefault(name, []).append(key)
 
     @classmethod
-    def read(cls, path: Path) -> _ItemFile | None:
+    def read(cls, path: Path) -> ItemFile | None:
         """The item at ``path``, or None when the file holds no item."""
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
@@ -251,14 +251,14 @@ class ItemIndex:
     """The items of one directory, read once, for many ``item_of`` calls."""
 
     def __init__(self, directory: Path) -> None:
-        found = (_ItemFile.read(path) for path in sorted(directory.glob("*.json")))
+        found = (ItemFile.read(path) for path in sorted(directory.glob("*.json")))
         self.items = {item.path.name: item for item in found if item is not None}
-        self._by_name: dict[str, list[_ItemFile]] = {}
+        self._by_name: dict[str, list[ItemFile]] = {}
         for item in self.items.values():
             for name in item.keys:
                 self._by_name.setdefault(name, []).append(item)
 
-    def candidates(self, file_path: Path, likely: list[Path]) -> Iterator[_ItemFile]:
+    def candidates(self, file_path: Path, likely: list[Path]) -> Iterator[ItemFile]:
         """The items that can hold ``file_path``: the likely ones, then those that give its name."""
         yield from (self.items[path.name] for path in likely if path.name in self.items)
         yield from self._by_name.get(file_path.name, ())
@@ -271,11 +271,11 @@ class ItemIndex:
                 yield local_file(item.path.parent, href).resolve(), item.path
 
 
-def _read_candidates(directory: Path, likely: list[Path]) -> Iterator[_ItemFile]:
+def _read_candidates(directory: Path, likely: list[Path]) -> Iterator[ItemFile]:
     """The items of ``directory``, the likely ones first, each read when it is needed."""
     others = (path for path in sorted(directory.glob("*.json")) if path not in likely)
     for path in itertools.chain(likely, others):
-        item = _ItemFile.read(path)
+        item = ItemFile.read(path)
         if item is not None:
             yield item
 
@@ -293,8 +293,8 @@ def item_of(
     """
     directory = file_path.parent
     likely = [directory / f"{name}.json" for name in (*names, directory.name, file_path.stem)]
-    companion: _ItemFile | None = None
-    empty: _ItemFile | None = None
+    companion: ItemFile | None = None
+    empty: ItemFile | None = None
     for item in (
         _read_candidates(directory, likely)
         if index is None
