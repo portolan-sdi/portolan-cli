@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from portolan_cli.catalog import init_catalog, intermediate_catalog_ids
 from portolan_cli.sync.download import download_file
-from portolan_cli.sync.pull import PullError, PullResult, pull
+from portolan_cli.sync.pull import (
+    PullError,
+    PullResult,
+    UnpublishedPathError,
+    _record_refusal,
+    _report_refusals,
+    _validate_safe_path,
+    pull,
+)
 from portolan_cli.sync.report import Report, silent
 from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import validate_stac_document
 
 _MIN_URL_PARTS = 3
 
@@ -84,11 +95,10 @@ def _fetch_remote_catalog_json(
 
         # Parse the downloaded file
         with Path(tmp_path).open(encoding="utf-8") as f:
-            data: dict[str, Any] = json.load(f)
-            return data
+            return validate_stac_document(json.load(f))
 
-    except json.JSONDecodeError as e:
-        raise CloneError(f"Failed to parse remote catalog.json: {e}") from e
+    except (ValueError, RecursionError) as e:
+        raise CloneError(f"Failed to parse {catalog_url}: {e}") from e
 
     finally:
         # Clean up temp file
@@ -102,6 +112,7 @@ def list_remote_collections(
     profile: str | None = None,
     max_depth: int = 10,
     report: Report = silent,
+    local_root: Path | None = None,
 ) -> list[str]:
     """List all collections available in a remote catalog."""
     # Track visited URLs to detect circular references
@@ -115,6 +126,7 @@ def list_remote_collections(
         visited_urls=visited_urls,
         path_prefix="",  # Start with empty prefix at root
         report=report,
+        local_root=local_root,
     )
 
 
@@ -163,6 +175,7 @@ def _list_remote_collections_recursive(
     visited_urls: set[str],
     path_prefix: str = "",
     report: Report = silent,
+    local_root: Path | None = None,
 ) -> list[str]:
     """Recursively list collections from a catalog and its subcatalogs."""
     # Normalize URL for visited check
@@ -194,6 +207,15 @@ def _list_remote_collections_recursive(
         href = link.get("href", "")
         if not href:
             continue
+        if local_root is not None and "://" not in href:
+            rel = posixpath.normpath(posixpath.join(path_prefix, unquote(href)))
+            try:
+                _validate_safe_path(local_root, rel)
+            except UnpublishedPathError:
+                _record_refusal(rel)
+                continue
+            except ValueError as e:
+                raise CloneError(f"Invalid child link {href}: {e}") from e
 
         # Determine if this is a subcatalog or a collection
         if href.endswith("catalog.json"):
@@ -213,6 +235,7 @@ def _list_remote_collections_recursive(
                 visited_urls=visited_urls,
                 path_prefix=new_prefix,
                 report=report,
+                local_root=local_root,
             )
             collections.extend(nested_collections)
 
@@ -336,6 +359,22 @@ def _drop_missing_child_links(local_path: Path, collections: list[str]) -> None:
             write_json_atomic(path, document)
 
 
+def _safe_collections(local_path: Path, collections: list[str], errors: list[str]) -> list[str]:
+    """Keep the collections whose manifests can be written below the clone root."""
+    allowed = []
+    for collection in collections:
+        try:
+            _validate_safe_path(local_path, f"{collection}/versions.json")
+        except UnpublishedPathError as e:
+            _record_refusal(str(e))
+        except ValueError as e:
+            errors.append(str(e))
+        else:
+            allowed.append(collection)
+    return allowed
+
+
+@_report_refusals
 def clone(  # noqa: PLR0915 - one ordered clone sequence
     remote_url: str,
     local_path: Path,
@@ -369,7 +408,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
         report("info", "Discovering remote collections...")
         try:
             collections_to_clone = list_remote_collections(
-                remote_url, profile=profile, report=report
+                remote_url, profile=profile, report=report, local_root=local_path
             )
         except CloneError as e:
             error_msg = str(e)
@@ -397,6 +436,8 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
         )
     else:
         collections_to_clone = [collection]
+
+    collections_to_clone = _safe_collections(local_path, collections_to_clone, errors)
 
     # Create target directory
     report("info", f"Cloning to {local_path}...")

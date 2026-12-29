@@ -28,7 +28,7 @@ async def _download_on_a_terminal(
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
 
-    async def fake_download(store: Any, key: str, path: Path) -> tuple[bool, int]:
+    async def fake_download(store: Any, key: str, path: Path, **_kwargs: Any) -> tuple[bool, int]:
         return True, 1000
 
     with patch("portolan_cli.sync.pull._download_file_async", fake_download):

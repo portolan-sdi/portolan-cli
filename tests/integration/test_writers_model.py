@@ -39,6 +39,7 @@ pytestmark = pytest.mark.integration
 URL = "s3://bucket/catalog"
 COLLECTION = "roads/collection.json"
 NESTED = "roads/sub/README.md"
+UNTRACKED = "roads/new.parquet"
 DOCUMENTS = ("README.md", "roads/README.md", COLLECTION, NESTED)
 
 
@@ -129,13 +130,31 @@ class World:
         self.edit(writer, COLLECTION)
         data = str(next(self.numbers)).encode()
         (self.roots[writer] / "roads/north/north.parquet").write_bytes(data)
+        (self.roots[writer] / UNTRACKED).write_bytes(data)
         versions = json.loads((self.roots[writer] / "roads/versions.json").read_text())["versions"]
         snapshots = [{"roads/north/north.parquet": b"old"}] * len(versions)
-        write_versions(self.roots[writer], *snapshots, {"roads/north/north.parquet": data})
+        write_versions(
+            self.roots[writer], *snapshots, {"roads/north/north.parquet": data, UNTRACKED: data}
+        )
         path = self.roots[writer] / "roads/versions.json"
         made = json.loads(path.read_text())
         made["versions"][:-1] = versions
         path.write_text(json.dumps(made))
+
+    def untracked_path(self, writer: str) -> Path | None:
+        root = self.roots[writer]
+        versions = json.loads((root / "roads/versions.json").read_text())["versions"]
+        if any(
+            asset["href"] == UNTRACKED
+            for version in versions
+            for asset in version["assets"].values()
+        ):
+            return None
+        return root / UNTRACKED
+
+    def untracked(self, writer: str) -> None:
+        if (path := self.untracked_path(writer)) is not None:
+            path.write_text(str(next(self.numbers)))
 
     def forget_digests(self) -> None:
         """Write each object as a tool without SHA-256 metadata does."""
@@ -210,7 +229,10 @@ class World:
         return output
 
     def texts(self, writer: str) -> dict[str, str]:
-        return {rel: self.local(writer, rel) for rel in DOCUMENTS}
+        texts = {rel: self.local(writer, rel) for rel in DOCUMENTS}
+        if (path := self.untracked_path(writer)) is not None and path.is_file():
+            texts[UNTRACKED] = path.read_text()
+        return texts
 
     def check_pull(
         self, writer: str, before: dict[str, str], kept: set[tuple[str, bytes]], output: str
@@ -330,7 +352,7 @@ def requests() -> Iterator[list[World]]:
 
 
 WRITERS = st.sampled_from("ab")
-PLAIN = ["push", "push all", "pull", "pull all", "sync", "add", "merge", "forget"]
+PLAIN = ["push", "push all", "pull", "pull all", "sync", "add", "merge", "forget", "untracked"]
 STEPS = st.lists(
     st.one_of(
         st.tuples(st.just("edit"), WRITERS, st.sampled_from(DOCUMENTS)),
@@ -361,6 +383,7 @@ CONFLICT = [EDIT, OTHER_EDIT, OTHER_PUSH, PULL]
 @example(steps=[ADD, OTHER_EDIT, OTHER_PUSH, PULL, OTHER_EDIT, OTHER_PUSH, PULL, MERGE, PUSH])
 @example(steps=[*CONFLICT, *CONFLICT])
 @example(steps=[EDIT, ("add", "b", None), OTHER_PUSH, FORGET, PULL])
+@example(steps=[("untracked", "a", None), ("add", "b", None), OTHER_PUSH, PULL])
 @example(steps=[("edit", "a", "roads/README.md"), ("push all", "a", None)])
 @example(steps=[OTHER_EDIT, OTHER_PUSH, ("no digests", None, None), FORGET, PUSH])
 @example(steps=[ADD, OTHER_EDIT, ("push during a push", "a", 1), PULL, PUSH])
@@ -565,3 +588,57 @@ def test_forced_pull_discards_the_unpushed_version_and_its_documents(
     root = tmp_path / "a"
     world.run("a", lambda report: pull_async(URL, root, "roads", force=True, report=report))
     assert world.local("a", COLLECTION) == world.remote(COLLECTION) == world.local("b", COLLECTION)
+
+
+@pytest.mark.parametrize("every", [False, True])
+def test_pull_refuses_local_control_paths_and_takes_other_files(
+    requests: list[World], tmp_path: Path, every: bool
+) -> None:
+    world = start(requests, tmp_path)
+    document = json.loads(content(COLLECTION, "999"))
+    refused = [".env", ".portolan/incoming/fake/README.md", "roads/.git/config"]
+    document["assets"] = {str(n): {"href": f"../{rel}"} for n, rel in enumerate(refused)}
+    document["assets"]["visible"] = {"href": "safe.txt"}
+    refused.append("roads/.env.local")
+    root = tmp_path / "b"
+    world.add("b")
+    manifest = json.loads((root / "roads/versions.json").read_bytes())
+    manifest["versions"][-1]["assets"]["refused"] = {
+        "href": refused[-1],
+        "sha256": hashlib.sha256(b"remote contents").hexdigest(),
+        "size_bytes": len(b"remote contents"),
+    }
+    world.push("b")
+    REAL["put"](world.server, "catalog/roads/versions.json", json.dumps(manifest).encode())
+    for rel in [*refused, "roads/safe.txt"]:
+        REAL["put"](world.server, f"catalog/{rel}", b"remote contents")
+    REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(document).encode())
+    work: Callable[..., Any] = partial(pull_async, URL, tmp_path / "a", "roads")
+    if every:
+        work = partial(pull_all_collections_async, URL, tmp_path / "a")
+    output = world.run("a", lambda report: work(report=report))
+    assert not output.startswith("failed"), output
+    assert (tmp_path / "a/roads/safe.txt").read_bytes() == b"remote contents"
+    assert (tmp_path / "a" / UNTRACKED).read_bytes() == (root / UNTRACKED).read_bytes()
+    for rel in refused:
+        assert not (tmp_path / "a" / rel).exists()
+    warnings = [line for line in output.splitlines() if "Refused unpublished remote paths" in line]
+    assert len(warnings) == 1
+    assert all(rel in warnings[0] for rel in refused)
+
+
+def test_pull_takes_a_deliberately_published_hidden_style(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = tmp_path / "a"
+    rel = "roads/.style.json"
+    write_json(root / rel, {"version": 8})
+    document = json.loads((root / COLLECTION).read_text())
+    document["assets"] = {"style": {"href": ".style.json", "roles": ["style"]}}
+    write_json(root / COLLECTION, document)
+    assert not world.push("a").startswith("failed")
+    assert bytes(REAL["get"](world.server, f"catalog/{rel}").bytes()) == (root / rel).read_bytes()
+    output = world.run("b", lambda report: pull_async(URL, tmp_path / "b", "roads", report=report))
+    assert not output.startswith("failed"), output
+    assert (tmp_path / "b" / rel).read_bytes() == (root / rel).read_bytes()

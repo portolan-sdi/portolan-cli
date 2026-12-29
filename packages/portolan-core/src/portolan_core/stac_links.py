@@ -76,6 +76,27 @@ SIDE_FILES = ("README.md", "AGENTS.md")
 GDAL_PAM_SUFFIX = ".aux.xml"
 
 
+def validate_stac_document(document: object) -> dict[str, Any]:
+    """Check the JSON shape needed to walk a STAC object and compare its links."""
+    if not isinstance(document, dict):
+        raise ValueError("STAC document must be a JSON object")
+    links = document.get("links", [])
+    if not isinstance(links, list) or any(
+        not isinstance(link, dict)
+        or not isinstance(link.get("rel"), str)
+        or not isinstance(link.get("href"), str)
+        for link in links
+    ):
+        raise ValueError("STAC links must be a list of objects with rel and href strings")
+    assets = document.get("assets", {})
+    if not isinstance(assets, dict) or any(
+        not isinstance(asset, dict) or not isinstance(asset.get("href"), str)
+        for asset in assets.values()
+    ):
+        raise ValueError("STAC assets must be an object of assets with href strings")
+    return document
+
+
 def _published_path(base: str, href: object) -> str | None:
     """Return the catalog-relative path that an href names, or None for no file of the catalog.
 

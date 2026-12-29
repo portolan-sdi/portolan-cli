@@ -944,6 +944,15 @@ _SECURITY_EXCLUDE_PATTERNS: frozenset[str] = frozenset(
 )
 
 
+def _security_excluded(path: Path) -> bool:
+    """Report whether a path names local control files, on a disk that ignores case too."""
+    return any(
+        fnmatch.fnmatchcase(part.casefold(), pattern.rstrip("/").casefold())
+        for part in path.parts
+        for pattern in _SECURITY_EXCLUDE_PATTERNS
+    )
+
+
 def _get_effective_exclude_patterns(
     catalog_root: Path | None = None,
     additional_patterns: list[str] | None = None,

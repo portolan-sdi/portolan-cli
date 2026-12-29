@@ -1412,6 +1412,17 @@ class TestValidateSafePathEdgeCases:
         with pytest.raises(ValueError, match=r"path traversal|escapes"):
             _validate_safe_path(tmp_path, "subdir/../../etc/passwd")
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("href", [".env", ".ENV", "col/.Env.local", ".Portolan/x", "a/.GIT/b"])
+    def test_validate_safe_path_refuses_control_files_in_any_case(
+        self, tmp_path: Path, href: str
+    ) -> None:
+        """A disk that ignores case opens .ENV as .env."""
+        from portolan_cli.sync.pull import UnpublishedPathError, _validate_safe_path
+
+        with pytest.raises(UnpublishedPathError):
+            _validate_safe_path(tmp_path, href)
+
 
 # Fetch Remote Versions Error Handling
 
@@ -1899,7 +1910,7 @@ def test_walk_of_the_documents_requests_no_glob(tmp_path: Path) -> None:
     (tmp_path / "roads" / "collection.json").write_text(json.dumps(document), encoding="utf-8")
     asked: list[str] = []
 
-    async def fetch(rel: str) -> bool:
+    async def fetch(rel: str, stac: bool) -> bool:
         asked.append(rel)
         return True
 

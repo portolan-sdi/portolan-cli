@@ -627,3 +627,134 @@ def test_pull_keeps_the_local_copy_of_a_style_that_two_items_name(
     assert (second / "imagery" / "shared.txt").read_text(encoding="utf-8") == "remote"
     (kept,) = (second / ".portolan" / "replaced").rglob("shared.txt")
     assert kept.read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize(
+    ("rel", "bad"),
+    [
+        ("catalog.json", b"[]"),
+        ("catalog.json", b'{"links": [null]}'),
+        ("imagery/collection.json", b"[]"),
+        ("imagery/collection.json", b'{"assets": [1]}'),
+        ("imagery/collection.json", b'{"links": [{"rel": []}]}'),
+        ("imagery/scene-a/scene-a.json", b'{"assets": {"data": null}}'),
+    ],
+)
+def test_pull_rejects_bad_document_shape_and_recovers(
+    first: Path, second: Path, bucket: Bucket, pull: Callable[..., str], rel: str, bad: bytes
+) -> None:
+    before = (second / rel).read_bytes()
+    bucket.second_writer(bucket.key(rel), bad)
+    output = pull(second, "-c", "imagery", expect=1)
+    assert f"Failed to download {rel}" in output
+    assert (second / rel).read_bytes() == before
+    edit(first, rel, "Repaired")
+    bucket.second_writer(bucket.key(rel), (first / rel).read_bytes())
+    pull(second, "-c", "imagery")
+    assert "Repaired" in (second / rel).read_text()
+
+
+@pytest.mark.parametrize("case", ["different", "equal", "during_download"])
+def test_pull_keeps_an_untracked_local_asset(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    push: Callable[..., str],
+    pull: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    asset = add_scene(first, "scene-new", run_cli)
+    push(first)
+    rel = asset.relative_to(first)
+    target = second / rel
+    target.parent.mkdir(parents=True)
+    mine = asset.read_bytes() if case == "equal" else b"untracked local data"
+    if case == "during_download":
+        import obstore
+
+        real_get = obstore.get_async
+
+        async def get(store: Any, key: str, **kwargs: Any) -> Any:
+            if key == bucket.key(rel.as_posix()):
+                target.write_bytes(mine)
+            return await real_get(store, key, **kwargs)
+
+        monkeypatch.setattr(obstore, "get_async", get)
+    else:
+        target.write_bytes(mine)
+
+    output = pull(second, "-c", "imagery")
+    assert target.read_bytes() == asset.read_bytes()
+    copies = list((second / ".portolan" / "replaced").glob(f"*/{rel.as_posix()}"))
+    assert [copy.read_bytes() for copy in copies] == ([] if case == "equal" else [mine])
+    if case != "equal":
+        assert rel.as_posix() in output
+        assert copies[0].parent.parent.parent.relative_to(second).as_posix() in output
+    pull(second, "-c", "imagery")
+    assert list((second / ".portolan" / "replaced").glob(f"*/{rel.as_posix()}")) == copies
+
+
+@pytest.mark.parametrize(
+    "rel", ["catalog.json", "imagery/collection.json", "imagery/scene-a/scene-a.json"]
+)
+def test_clone_rejects_bad_document_shape(
+    first: Path, bucket: Bucket, tmp_path: Path, rel: str
+) -> None:
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    bucket.second_writer(bucket.key(rel), b"[]")
+    target = tmp_path / "broken-clone"
+    result = CliRunner().invoke(cli, ["clone", bucket.url, str(target)], catch_exceptions=False)
+    assert result.exit_code == 1
+    assert rel in result.output
+    if (target / rel).exists():
+        assert isinstance(json.loads((target / rel).read_bytes()), dict)
+
+
+def test_clone_refuses_control_paths_from_documents_and_versions(
+    first: Path, bucket: Bucket, tmp_path: Path
+) -> None:
+    import hashlib
+
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    rel = "imagery/collection.json"
+    document = json.loads(text(bucket, rel))
+    refused = [".env", "imagery/.portolan/config.yaml", "imagery/.git/config"]
+    document["assets"] = {
+        **document.get("assets", {}),
+        "malicious": {"href": "../.env"},
+        "config": {"href": ".portolan/config.yaml"},
+    }
+    bucket.second_writer(bucket.key(rel), json.dumps(document).encode())
+    root = json.loads(text(bucket, "catalog.json"))
+    root["links"].append({"rel": "child", "href": ".portolan/catalog.json"})
+    bucket.second_writer(bucket.key("catalog.json"), json.dumps(root).encode())
+    rel = "imagery/versions.json"
+    manifest = json.loads(text(bucket, rel))
+    manifest["versions"][-1]["assets"]["fake"] = {
+        "href": refused[-1],
+        "size_bytes": 6,
+        "sha256": hashlib.sha256(b"remote").hexdigest(),
+    }
+    bucket.second_writer(bucket.key(rel), json.dumps(manifest).encode())
+    for path in refused:
+        bucket.second_writer(bucket.key(path), b"remote")
+    target = tmp_path / "safe-clone"
+    result = CliRunner().invoke(cli, ["clone", bucket.url, str(target)], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    for path in refused:
+        assert not (target / path).exists()
+    assert not (target / ".portolan/catalog.json").exists()
+    assert (target / "imagery/scene-a/scene-a.json").is_file()
+    warnings = [
+        line for line in result.output.splitlines() if "Refused unpublished remote paths" in line
+    ]
+    assert len(warnings) == 1
+    assert all(path in warnings[0] for path in [*refused, ".portolan/catalog.json"])
