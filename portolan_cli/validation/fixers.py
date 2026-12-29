@@ -379,7 +379,7 @@ def repair_raster_transforms(
                 results.append(_updated(node, "Put proj:transform in STAC order"))
                 break
         else:
-            unchecked += not complete and not _is_north_up(stored)
+            unchecked += not (headers and complete) and not _is_north_up(stored)
     if unchecked:
         items = "1 item has" if unchecked == 1 else f"{unchecked} items have"
         emit(

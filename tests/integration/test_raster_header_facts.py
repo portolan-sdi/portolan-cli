@@ -136,7 +136,7 @@ def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: R
     _to_gdal_order(gone)
     _to_gdal_order(far)
     item = _strict_json(far)
-    item["assets"]["data"]["href"] = "https://example.invalid/far.tif"
+    item["assets"]["data"]["href"] = "https://example.invalid/far.tif?signature=a"
     far.write_text(json.dumps(item, indent=2), encoding="utf-8")
     pixels = [raster.read_bytes() for raster in rasters]
     for raster in rasters:
