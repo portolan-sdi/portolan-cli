@@ -220,6 +220,18 @@ def test_a_maintainer_window_selects_the_file_that_holds_it() -> None:
     assert "/a/a.tif" not in text
 
 
+@pytest.mark.parametrize("keys", [("a", "b"), ("first", "second")])
+def test_a_window_selects_among_items_with_their_own_keys(keys: tuple[str, str]) -> None:
+    items = [_tile("a", [0, 0, 1, 1]), _tile("b", [10, 10, 11, 11])]
+    for key, item in zip(keys, items, strict=True):
+        item["assets"] = {key: item["assets"]["data"]}
+
+    text = "\n".join(quick_start_lines({"items": items}, SITE, [10.1, 10.1, 10.2, 10.2]))
+
+    assert "/b/b.tif" in text
+    assert "box = (10.1, 10.1, 10.2, 10.2)" in text
+
+
 def test_a_window_outside_every_file_leaves_the_default() -> None:
     assert _raster(window=[-60, -30, -59, -29]) == _raster()
 
@@ -396,6 +408,7 @@ def test_both_guides_state_the_same_facts(tmp_path: Path) -> None:
         assert "\n".join(block) in agents
     assert "| geo_change | `string` | One \\| two<br>- a<br>- `b\\|c` |" in readme
     assert "- [Original source](https://up.org/roads)" in agents
+    assert "no published URL" not in "\n".join(quick_start_lines(FACTS, Site()))
 
     collection_json.write_text(json.dumps(FACTS | {"table:columns": []}), encoding="utf-8")
     ensure_agents_md(collection_json, catalog_root=tmp_path)

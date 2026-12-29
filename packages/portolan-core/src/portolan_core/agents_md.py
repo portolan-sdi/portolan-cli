@@ -98,7 +98,8 @@ def collection_sections(stac: dict[str, Any], site: Site) -> dict[str, list[str]
     """The facts of a collection by scaffold heading, in the words the README uses."""
     access = quick_start_lines(stac, site)
     if access:
-        access += ["", f"{markdown_link('README.md', 'README.md')} lists every published file."]
+        readme = markdown_link("README.md", "README.md")
+        access += ["", f"{readme} lists every published file and has the current example."]
     links = stac.get("links")
     upstream = [
         f"- {markdown_link(link.get('title') or link['href'], link['href'])}"

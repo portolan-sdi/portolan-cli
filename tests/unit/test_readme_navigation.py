@@ -12,6 +12,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 
 from portolan_cli.readme import generate_catalog_readme, generate_readmes
+from portolan_core.agents_md import ensure_agents_md
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -121,6 +122,44 @@ def test_coverage_reaches_collections_below_subcatalogs(root: Path) -> None:
 
     assert "- West: 1.0000, South: 2.0000, East: 3.0000, North: 4.0000" in readme
     assert "- **Start**: 2010-01-01\n- **End**: not stated" in readme
+
+
+@pytest.mark.parametrize(
+    ("intervals", "start", "end"),
+    [
+        ([["2001-01-01", "2009-12-31"], ["2015-01-01", None]], "2001-01-01", "not stated"),
+        ([["2001-01-01", "2009-12-31"], [None, "2015-01-01"]], "not stated", "2015-01-01"),
+        ([["2001-01-01", "2009-12-31"], [None, None]], "2001-01-01", "2009-12-31"),
+    ],
+)
+def test_an_unknown_bound_of_a_child_leaves_the_catalog_bound_unknown(
+    root: Path, intervals: list[list[str | None]], start: str, end: str
+) -> None:
+    (root / "counties" / "catalog.json").unlink()
+    for name, interval in zip(("blocks", "change/change"), intervals, strict=True):
+        _collection(root / name, extent={"temporal": {"interval": [interval]}})
+
+    readme = generate_catalog_readme(root)
+
+    assert f"- **Start**: {start}\n- **End**: {end}\n" in readme
+
+
+def test_a_collection_directory_can_be_a_symlink_out_of_the_catalog(
+    root: Path, tmp_path: Path
+) -> None:
+    (root / ".portolan" / "config.yaml").write_text("publish:\n  public_url: https://h.org/c\n")
+    outside = tmp_path / "real" / "blocks"
+    asset = {"href": "b.parquet", "type": "application/vnd.apache.parquet", "roles": ["data"]}
+    _collection(outside, assets={"data": asset})
+    (root / "blocks" / "collection.json").unlink()
+    (root / "blocks").rmdir()
+    (root / "blocks").symlink_to(outside, target_is_directory=True)
+
+    generate_readmes(root)
+    ensure_agents_md(root / "blocks" / "collection.json", catalog_root=root)
+
+    for name in ("README.md", "AGENTS.md"):
+        assert "https://h.org/c/blocks/b.parquet" in (outside / name).read_text(encoding="utf-8")
 
 
 def test_a_link_cycle_ends(root: Path) -> None:

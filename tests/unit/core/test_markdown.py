@@ -58,6 +58,8 @@ def test_cells_for_missing_and_zero_values() -> None:
 @given(st.text(st.characters(exclude_categories=["Cs"]), max_size=30))
 @example("données é 100%.parquet")
 @example("a b (1).tif")
+@example("les bâtiments #2 100%.parquet")
+@example("what?.csv")
 @example("cafe\u0301.tif")
 def test_a_relative_href_is_encoded_once_and_decodes_to_the_same_path(name: str) -> None:
     encoded = encode_href(name)
@@ -66,7 +68,10 @@ def test_a_relative_href_is_encoded_once_and_decodes_to_the_same_path(name: str)
     assert not set(encoded) & set(' ()<>|\\"')
     assert encode_href(encoded) == encoded
     if not re.search(r"%[0-9A-Fa-f]{2}", name) and "://" not in name:
-        assert unquote(encoded) == name
+        # A reader that parses the link as a URL must still get the whole name.
+        parsed = urlsplit(encoded)
+        assert unquote(parsed.path) == name
+        assert (parsed.scheme, parsed.query, parsed.fragment) == ("", "", "")
 
 
 def test_an_existing_escape_is_preserved() -> None:
@@ -98,6 +103,11 @@ def test_link_text_cannot_close_the_link() -> None:
     assert link("A [draft]\nmap", "x (1)/README.md") == (
         r"[A \[draft\] map](x%20%281%29/README.md)"
     )
+
+
+def test_a_backslash_in_link_text_does_not_escape_the_bracket() -> None:
+    assert link("C:\\data\\", "a") == r"[C:\\data\\](a)"
+    assert link("a\\]b", "a") == r"[a\\\]b](a)"
 
 
 def test_tidy_collapses_blank_lines_outside_code() -> None:

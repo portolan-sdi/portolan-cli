@@ -101,7 +101,7 @@ def _write_collection(directory: Path, assets: dict[str, Any]) -> None:
 def _vector_collection(root: Path, source: Path) -> Path:
     directory = root / "buildings é"
     directory.mkdir()
-    data = directory / "all buildings (1).parquet"
+    data = directory / "all buildings #2 (1).parquet"
     shutil.copy(source, data)
     _write_collection(
         directory,

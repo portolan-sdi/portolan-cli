@@ -88,7 +88,7 @@ def test_a_small_collection_lists_each_file_and_links_its_digest() -> None:
 def test_upstream_files_are_apart_from_the_published_ones() -> None:
     readme = generate_readme(stac=_tiled(2), metadata={})
 
-    published, upstream = readme.split("### Upstream files", 1)
+    published, upstream = readme.split("### Files at other URLs", 1)
     assert "up.org" not in published
     assert upstream.count("| [https://up.org/") == 2
 
@@ -113,6 +113,83 @@ def test_missing_sizes_and_checksums_are_labelled() -> None:
         in rows
     )
     assert "asset `thumbnail`) | thumbnail | JPG | 30.0 KB total | not recorded |" in rows
+
+
+def _scenes(count: int, *names: str) -> dict[str, Any]:
+    """Items as ``add`` writes them: the first raster has the key ``data``, the next its stem."""
+    items = []
+    for n in range(count):
+        stems = [name.format(f"t{n}") for name in names]
+        keys = ["data", *stems[1:]]
+        assets = {
+            key: _asset(f"t{n}/{stem}.tif", "data", type=COG)
+            for key, stem in zip(keys, stems, strict=True)
+        }
+        items.append({"id": f"t{n}", "assets": assets})
+    return {"id": "scenes", "items": items}
+
+
+def test_the_second_raster_of_each_item_gets_one_row() -> None:
+    rows = _files(_scenes(22, "{}_nir", "{}_red"))
+
+    assert [row.split(" | ")[0] for row in rows[1:]] == [
+        "| `{item}/{item}_nir.tif` (22 files, asset `data`)",
+        "| `{item}/{item}_red.tif` (22 files, asset `{item}_red`)",
+    ]
+
+
+def test_one_off_keys_without_the_item_id_share_a_row() -> None:
+    stac = _scenes(30, "{}")
+    for n, item in enumerate(stac["items"]):
+        item["assets"][f"scan{n:03}x"] = _asset(f"t{n}/scan{n:03}x.tif", "data", type=COG)
+
+    rows = _files(stac)
+
+    assert len(rows) == 3
+    assert "(30 files, each under its own asset key)" in rows[2]
+
+
+def test_an_item_id_inside_a_word_does_not_join_other_keys() -> None:
+    items = [
+        {"id": item_id, "assets": {key: _asset(f"{item_id}/{key}.tif", "data", type=COG)}}
+        for item_id, key in (("a", "bar"), ("u", "bur"))
+    ]
+    items += _scenes(25, "{}")["items"]
+
+    rows = "\n".join(_files({"id": "x", "items": items}))
+
+    assert "[a/bar.tif]" not in rows
+    assert "asset `bar`" in rows
+    assert "asset `bur`" in rows
+
+
+def test_a_key_that_items_share_is_not_split_by_an_item_id() -> None:
+    items = [
+        {
+            "id": item_id,
+            "assets": {k: _asset(f"{item_id}/{k}.tif", "data", type=COG) for k in ("red", "nir")},
+        }
+        for item_id in ("red", "nir", *(f"s{n}" for n in range(25)))
+    ]
+
+    rows = _files({"id": "x", "items": items})
+
+    assert [("(27 files, asset `red`)" in r, "(27 files, asset `nir`)" in r) for r in rows[1:]] == [
+        (True, False),
+        (False, True),
+    ]
+
+
+def test_a_partition_pattern_is_code_and_not_a_link() -> None:
+    stac = {"id": "x", "assets": {"d": _asset("./region=*/*.parquet", "data", type=PARQUET)}}
+
+    assert _files(stac)[1].startswith("| `region=*/*.parquet` | data | Parquet |")
+
+
+def test_a_question_mark_in_a_name_does_not_hide_the_format() -> None:
+    stac = {"id": "x", "assets": {"d": _asset("what?.csv", "data")}}
+
+    assert _files(stac)[1].startswith("| [what?.csv](what%3F.csv) | data | CSV |")
 
 
 def test_paths_that_share_no_pattern_show_their_common_end() -> None:
@@ -177,7 +254,11 @@ def test_headings_are_in_sentence_case() -> None:
 
     headings = [line.lstrip("# ") for line in readme.splitlines() if line.startswith("##")]
     assert "Quick start" in headings
-    assert [h for h in headings if h != h.capitalize() and h != "STAC metadata"] == []
+    assert [
+        h
+        for h in headings
+        if h != h.capitalize() and h not in {"STAC metadata", "Files at other URLs"}
+    ] == []
 
 
 def test_accented_and_non_latin_text_survives(tmp_path: Path) -> None:

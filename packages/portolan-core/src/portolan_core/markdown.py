@@ -39,8 +39,8 @@ def encode_href(href: str) -> str:
     """Percent-encode an href once. An escape that is already there stays as it is."""
     authority = _SCHEME.match(href)
     prefix = authority.group() if authority else ""
-    # A colon in a relative href would read as a URI scheme.
-    safe = "/%?#[]@!$&'*+,;=~" + (":" if authority else "")
+    # In a relative href these belong to the file name: a scheme, a query, or a fragment is a URL's.
+    safe = "/%[]@!$&'*+,;=~" + (":?#" if authority else "")
     return prefix + quote(_STRAY_PERCENT.sub("%25", href[len(prefix) :]), safe=safe)
 
 
@@ -52,7 +52,7 @@ def join_url(base: str | None, href: str) -> str:
 
 def link(text: object, href: str) -> str:
     """Return a Markdown link whose text cannot close the brackets."""
-    label = re.sub(r"(?<!\\)([\[\]])", r"\\\1", " ".join(str(text).split()))
+    label = re.sub(r"([\\\[\]])", r"\\\1", " ".join(str(text).split()))
     return f"[{label}]({encode_href(href)})"
 
 

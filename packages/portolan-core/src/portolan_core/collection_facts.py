@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -49,6 +51,8 @@ class AssetFile:
     href: str
     asset: dict[str, Any]
     item: dict[str, Any] | None = None
+    #: The key that the same kind of file has in every item, with ``{item}`` for the item ID.
+    kind: str = ""
 
     @property
     def roles(self) -> list[str]:
@@ -68,6 +72,17 @@ class AssetFile:
         return self.href if is_url(self.href) else unquote(self.href).removeprefix("./")
 
     @property
+    def suffix(self) -> str:
+        """The lower-case file suffix. Only a URL has a query to drop."""
+        path = self.path.partition("?")[0] if is_url(self.href) else self.path
+        return PurePosixPath(path).suffix.lower()
+
+    @property
+    def pattern(self) -> str:
+        """The path with ``{item}`` for the item ID."""
+        return self.path if self.item is None else with_item_id(self.path, self.item)
+
+    @property
     def document(self) -> str | None:
         """The href of the STAC document that describes the file, when it is known."""
         return "collection.json" if self.item is None else self.item.get("href")
@@ -76,11 +91,18 @@ class AssetFile:
     def family(self) -> str | None:
         """The reader family of the media type, or of the suffix when there is no media type."""
         media = str(self.asset.get("type") or "").lower()
-        suffix = PurePosixPath(self.path.partition("?")[0]).suffix.lower()
         for family, parts, suffixes in _FAMILIES:
-            if any(part in media for part in parts) or (not media and suffix in suffixes):
+            if any(part in media for part in parts) or (not media and self.suffix in suffixes):
                 return family
         return None
+
+
+def with_item_id(text: str, item: dict[str, Any]) -> str:
+    """Replace the item ID by ``{item}`` where it is a whole word, so ``a`` leaves ``data`` alone."""
+    item_id = str(item.get("id") or "")
+    if not item_id:
+        return text
+    return re.sub(rf"(?<![^\W_]){re.escape(item_id)}(?![^\W_])", "{item}", text)
 
 
 def read_object(path: Path) -> dict[str, Any] | None:
@@ -151,7 +173,11 @@ class Site:
         root_url = _http_url(load_publish_url(catalog_root, "public_url", state=state))
         root_url = root_url or _self_url(catalog_root)
         docs_url = _http_url(load_publish_url(catalog_root, "docs_url", state=state))
-        relative = directory.resolve().relative_to(catalog_root.resolve()).as_posix()
+        try:
+            # The published path follows a symlink's name, not its target.
+            relative = directory.relative_to(catalog_root).as_posix()
+        except ValueError:
+            relative = directory.resolve().relative_to(catalog_root.resolve()).as_posix()
         below = "" if relative == "." else f"/{quote(relative)}"
         return cls(
             root_url,
@@ -188,18 +214,25 @@ def _self_url(catalog_root: Path) -> str | None:
     return None
 
 
+def _dict(value: Any) -> dict[str, Any]:
+    """Return a JSON object, or an empty one for any other value."""
+    return value if isinstance(value, dict) else {}
+
+
 def asset_files(stac: dict[str, Any]) -> list[AssetFile]:
     """Every file the collection and its items name, once, without the README itself."""
     owners: list[tuple[dict[str, Any], dict[str, Any] | None]] = [(stac, None)]
     owners += [(item, item) for item in stac.get("items", []) if isinstance(item, dict)]
+    # A key that two items share already names one kind of file.
+    uses = Counter(key for owner, item in owners if item for key in _dict(owner.get("assets")))
     files: dict[str, AssetFile] = {}
     for owner, item in owners:
-        assets = owner.get("assets")
-        for key, asset in assets.items() if isinstance(assets, dict) else ():
+        for key, asset in _dict(owner.get("assets")).items():
             href = asset.get("href") if isinstance(asset, dict) else None
             if not isinstance(href, str) or not href:
                 continue
-            file = AssetFile(key, encode_href(href).removeprefix("./"), asset, item)
+            kind = key if item is None or uses[key] > 1 else with_item_id(key, item)
+            file = AssetFile(key, encode_href(href).removeprefix("./"), asset, item, kind)
             if file.path != "README.md":
                 files.setdefault(file.href, file)
     return list(files.values())
@@ -341,16 +374,17 @@ def quick_start_lines(
     if not candidates:
         return []
     file = candidates[0]
-    peers = [c for c in candidates if c.key == file.key and c.family == file.family]
+    peers = [c for c in candidates if c.family == file.family]
     if file.family == "cog" and window is not None:
-        file = next((c for c in peers if _covers(_file_bbox(c, stac), window)), file)
-    location, gap = _location(stac, file, site) or (file.path, None)
+        holders = [c for c in peers if _covers(_file_bbox(c, stac), window)]
+        file = min(holders, key=lambda c: c.kind != file.kind, default=file)
+    location = _location(stac, file, site) or file.path
     remote = is_url(location)
     lines = [_intro(file, len(peers), remote=remote)]
-    if gap:
+    if not remote:
         lines += [
             "",
-            f"{gap}, so the path is relative to this directory. "
+            "The path is relative to this directory. "
             "Get the files with `portolan clone` or `portolan pull`, then run the example here.",
         ]
     if file.family == "parquet":
@@ -364,17 +398,16 @@ def quick_start_lines(
     return lines
 
 
-def _location(stac: dict[str, Any], file: AssetFile, site: Site) -> tuple[str, str | None] | None:
-    """The path that the example reads and why it is a local one, or None for no usable path."""
-    url = site.data_href(file.href)
+def _location(stac: dict[str, Any], file: AssetFile, site: Site) -> str | None:
+    """The URL or the relative path that the example reads, or None when no reader can open it."""
     if "*" not in file.path:
-        return (url, None) if is_url(url) else (file.path, "This catalog states no published URL")
+        url = site.data_href(file.href)
+        return url if is_url(url) else file.path
+    # A web server cannot list the files that match a pattern. A bucket can.
     for pattern in (file.path, file.asset.get("partition:glob"), stac.get("partition:glob")):
         if isinstance(pattern, str) and is_url(pattern) and _http_url(pattern) is None:
-            return pattern, None
-    if is_url(file.path):
-        return None
-    return file.path, "A web server cannot list the files that match a pattern"
+            return pattern
+    return None if is_url(file.path) else file.path
 
 
 def _intro(file: AssetFile, count: int, *, remote: bool) -> str:

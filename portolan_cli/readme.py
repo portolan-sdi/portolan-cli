@@ -7,6 +7,7 @@ import json
 import os
 import posixpath
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -195,36 +196,42 @@ def _merge_bands(per_file: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     return merged
 
 
-def _find_bands(stac: dict[str, Any], site: Site) -> list[dict[str, Any]]:
-    """The bands of the collection: from its data asset, its items, or its summaries."""
+def _find_bands(stac: dict[str, Any], site: Site) -> tuple[list[dict[str, Any]], str | None]:
+    """The bands of the collection, and the files they describe when other files differ."""
     files = asset_files(stac)
     banded = [f for f in data_files(stac, site) if _bands_of(f.asset)]
     banded = banded or [f for f in files if _bands_of(f.asset) and "thumbnail" not in f.roles]
-    if banded and banded[0].item is None:
-        return _bands_of(banded[0].asset)
     summaries = stac.get("summaries")
     declared: list[dict[str, Any]] = []
     for key in ("bands", "raster:bands", "eo:bands"):
         declared = declared or _bands_of(
             {"bands": summaries.get(key) if isinstance(summaries, dict) else None}
         )
-    if not banded or (len(banded) > 1 and any(band.get("statistics") for band in declared)):
-        return declared
+    if not banded:
+        return declared, None
     first = banded[0]
-    peers = [f for f in files if f.item is not None and f.key == first.key]
-    count = len(stac.get("items", []))
+    if first.item is not None and len(banded) > 1 and any(b.get("statistics") for b in declared):
+        return declared, None
+    peers = [f for f in files if (f.item is None, f.kind) == (first.item is None, first.kind)]
+    count = 1 if first.item is None else len(stac.get("items", []))
     if len(peers) < count and len({id(f.item) for f in banded}) == len(banded) == count:
         # Each item has one raster, under a key of its own.
         peers = banded
     bands = _merge_bands([_bands_of(file.asset) for file in peers])
     if len(peers) < count:
         bands = [{**band, "statistics": None} for band in bands]
-    return bands or declared
+    if not bands:
+        return declared, None
+    # `add` records bands for the first raster of an item only, so a file without them counts too.
+    rasters = {f.href for f in data_files(stac, site) if f.family == first.family}
+    others = rasters - {file.href for file in peers}
+    shown = peers[0].path if len(peers) == 1 else _href_pattern(peers)
+    return bands, shown if others else None
 
 
 def _add_bands_section(sections: list[str], stac: dict[str, Any], site: Site) -> None:
     """Add the bands table of the collection."""
-    bands = _find_bands(stac, site)
+    bands, described = _find_bands(stac, site)
     columns = [
         (header, key)
         for header, key in _BAND_COLUMNS
@@ -235,7 +242,10 @@ def _add_bands_section(sections: list[str], stac: dict[str, Any], site: Site) ->
         for index, band in enumerate(bands, start=1)
     ]
     if rows:
-        _add_section(sections, "Bands", table(["Band", *(name for name, _ in columns)], rows))
+        note = f"This table describes `{described}`. The collection has other data files too."
+        lines = [note, ""] if described else []
+        lines += table(["Band", *(name for name, _ in columns)], rows)
+        _add_section(sections, "Bands", lines)
 
 
 # ---- Files ----
@@ -257,7 +267,7 @@ def _role_rank(files: Sequence[AssetFile]) -> int:
 def _format_name(file: AssetFile) -> str:
     """The name of the file format, for a reader."""
     media = str(file.asset.get("type") or "")
-    suffix = PurePosixPath(file.path.partition("?")[0]).suffix.lower()
+    suffix = file.suffix
     if file.family == "cog" and "cloud-optimized" not in media:
         return "GeoTIFF"
     name = _FORMAT_NAMES.get(file.family or "") or field_map("display_name").get(suffix)
@@ -275,8 +285,14 @@ def _file_row(file: AssetFile, site: Site) -> list[str]:
     prefix = f"{checksum[:_CHECKSUM_PREFIX_LEN]}..." if checksum else "not recorded"
     if checksum and file.document is not None:
         prefix = markdown_link(prefix, site.data_href(file.document))
+    # No file has the name of a pattern, so a pattern gets no link.
+    shown = (
+        f"`{file.path}`"
+        if "*" in file.path
+        else markdown_link(file.path, site.data_href(file.href))
+    )
     return [
-        table_cell(markdown_link(file.path, site.data_href(file.href))),
+        table_cell(shown),
         table_cell(_joined(file.roles)),
         table_cell(_format_name(file)),
         ABSENT if file.size is None else format_size(file.size),
@@ -286,12 +302,7 @@ def _file_row(file: AssetFile, site: Site) -> list[str]:
 
 def _href_pattern(files: Sequence[AssetFile]) -> str:
     """The path that all files of a group share, with ``{item}`` for the item ID."""
-    patterns = {
-        file.path.replace(str(file.item["id"]), "{item}")
-        if file.item is not None and file.item.get("id")
-        else file.path
-        for file in files
-    }
+    patterns = {file.pattern for file in files}
     if len(patterns) == 1:
         return patterns.pop()
     # Cut the shared end at a separator, so it starts at a directory or a file suffix.
@@ -300,8 +311,9 @@ def _href_pattern(files: Sequence[AssetFile]) -> str:
     return f"*{backwards[cut.start() :]}" if cut else "*"
 
 
-def _group_row(key: str, files: list[AssetFile], index: str) -> list[str]:
+def _group_row(kind: str, files: list[AssetFile], index: str) -> list[str]:
     """One row for the files that the items hold under one asset key."""
+    keys = f"asset `{kind}`" if kind else "each under its own asset key"
     sizes = [file.size for file in files if file.size is not None]
     size = f"{format_size(sum(sizes))} total" if sizes else ABSENT
     if sizes and len(sizes) < len(files):
@@ -311,7 +323,7 @@ def _group_row(key: str, files: list[AssetFile], index: str) -> list[str]:
     if missing:
         checksum = "not recorded" if missing == len(files) else f"{checksum}, {missing:,} missing"
     return [
-        table_cell(f"`{_href_pattern(files)}` ({len(files):,} files, asset `{key}`)"),
+        table_cell(f"`{_href_pattern(files)}` ({len(files):,} files, {keys})"),
         table_cell(_joined(role for file in files for role in file.roles)),
         table_cell(_joined(_format_name(file) for file in files)),
         size,
@@ -320,15 +332,21 @@ def _group_row(key: str, files: list[AssetFile], index: str) -> list[str]:
 
 
 def _file_rows(files: list[AssetFile], site: Site, index: str, *, grouped: bool) -> list[list[str]]:
-    """The rows for ``files``, by purpose. ``grouped`` joins the item files of one asset key."""
-    groups: dict[tuple[str, str], list[AssetFile]] = {}
+    """The rows for ``files``, by purpose. ``grouped`` joins the item files of one kind."""
+    kinds = Counter((file.kind, file.family) for file in files if file.item is not None)
+    # Too many one-off keys would give a row per item, so they share one row per format.
+    crowded = list(kinds.values()).count(1) > MAX_ITEMS_LISTED
+    groups: dict[tuple[str | None, str | None], list[AssetFile]] = {}
     for file in files:
-        single = file.item is None or not grouped
-        groups.setdefault(("", file.href) if single else ("item", file.key), []).append(file)
+        group: tuple[str | None, str | None] = (None, file.href)
+        if grouped and file.item is not None:
+            alone = crowded and kinds[file.kind, file.family] == 1
+            group = ("" if alone else file.kind, file.family)
+        groups.setdefault(group, []).append(file)
     ordered = sorted(groups.items(), key=lambda pair: _role_rank(pair[1]))
     return [
-        _group_row(key, members, index) if kind else _file_row(members[0], site)
-        for (kind, key), members in ordered
+        _file_row(members[0], site) if kind is None else _group_row(kind, members, index)
+        for (kind, _), members in ordered
     ]
 
 
@@ -349,7 +367,8 @@ def _add_files_section(sections: list[str], stac: dict[str, Any], site: Site) ->
             lines += ["", f"{index} lists each item file."]
     if upstream:
         lines += [""] if lines else []
-        lines += ["### Upstream files", "", "Other hosts publish these files.", ""]
+        note = "STAC gives these files a URL that is not below this catalog's published URL."
+        lines += ["### Files at other URLs", "", note, ""]
         lines += table(_FILE_HEADERS, _file_rows(upstream, site, index, grouped=grouped))
     _add_section(sections, "Files", lines)
 
@@ -644,15 +663,12 @@ def check_readme_freshness(
     readme_path: Path,
     stac: dict[str, Any],
     metadata: dict[str, Any],
-    *,
-    site: Site | None = None,
-    children: Sequence[Child] = (),
 ) -> bool:
     """Check if a README file is up-to-date."""
     if not readme_path.exists():
         return False
 
-    expected = generate_readme(stac=stac, metadata=metadata, site=site, children=children)
+    expected = generate_readme(stac=stac, metadata=metadata)
     actual = readme_path.read_text(encoding="utf-8")
 
     return expected == actual
@@ -752,10 +768,13 @@ def aggregate_catalog_extent(catalog_path: Path) -> dict[str, Any]:
     collections = list(_descendant_collections(catalog_path / "catalog.json", frozenset()))
     bboxes = [bbox for data in collections if (bbox := extent_bbox(data)) is not None]
     intervals = [interval for data in collections if (interval := _interval(data)) is not None]
+    # One child with a single stated bound leaves the other bound of the catalog unknown.
+    dated = [(start, end) for start, end in intervals if start or end]
+    starts, ends = [start or "" for start, _ in dated], [end or "" for _, end in dated]
     return {
         "bbox": compute_bbox_union(bboxes).bbox if bboxes else None,
-        "temporal_start": min((start for start, _ in intervals if start), default=None),
-        "temporal_end": max((end for _, end in intervals if end), default=None),
+        "temporal_start": min(starts) if all(starts) and starts else None,
+        "temporal_end": max(ends) if all(ends) and ends else None,
     }
 
 

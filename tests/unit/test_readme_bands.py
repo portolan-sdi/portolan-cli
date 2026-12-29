@@ -374,6 +374,40 @@ class TestBandsOfManyItems:
         assert "| 1 | dem | -3 | 5 |" in self._block(stac)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("bands", [[], [_stat_band(0, 9000)]])
+    def test_two_rasters_in_an_item_name_the_files_of_the_table(
+        self, bands: list[dict[str, Any]]
+    ) -> None:
+        stac = _tiles([_stat_band(1, 5)], [_stat_band(-3, 2)])
+        for number, item in enumerate(stac["items"]):
+            item["id"] = f"t{number}"
+            [nir] = item["assets"].values()
+            nir["href"] = f"t{number}/t{number}_nir.tif"
+            red = {**nir, "href": f"t{number}/t{number}_red.tif", "bands": bands}
+            item["assets"] = {"data": nir, f"t{number}_red": red}
+
+        block = self._block(stac)
+
+        assert (
+            "This table describes `{item}/{item}_nir.tif`. The collection has other data files too."
+            in block
+        )
+        assert "| 1 | dem | -3 | 5 |" in block
+
+    @pytest.mark.unit
+    def test_two_collection_rasters_name_the_file_of_the_table(self) -> None:
+        asset = {"type": "image/tiff", "roles": ["data"]}
+        stac = {
+            "id": "x",
+            "assets": {
+                "dem": {**asset, "href": "dem.tif", "bands": [_stat_band(1, 5)]},
+                "slope": {**asset, "href": "slope.tif", "bands": [_stat_band(0, 9)]},
+            },
+        }
+
+        assert "This table describes `dem.tif`." in self._block(stac)
+
+    @pytest.mark.unit
     def test_an_item_without_the_asset_removes_the_range(self) -> None:
         stac = _tiles([_stat_band(1, 5)], [_stat_band(-3, 2)])
         stac["items"][1]["assets"] = {}
