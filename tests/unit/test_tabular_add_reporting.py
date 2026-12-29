@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from typing import TYPE_CHECKING
@@ -183,3 +184,13 @@ def test_workbook_beside_a_named_geospatial_file_is_not_reported_as_skipped(
     versions = json.loads((data.parent / "versions.json").read_text())["versions"]
     assert "codebook.xlsx" in versions[-1]["assets"]
     assert "Skipping" not in result.output
+
+    book.write_bytes(b"PK new")
+    result = CliRunner().invoke(cli, ["add", "--portolan-dir", str(root), str(data), str(book)])
+    assert "Skipping codebook.xlsx" in result.output
+    assert "portolan check --fix" in result.output
+    assert "unchanged" not in result.output
+    CliRunner().invoke(cli, ["check", "--fix", str(root)])
+    versions = json.loads((data.parent / "versions.json").read_text())["versions"]
+    digest = hashlib.sha256(b"PK new").hexdigest()
+    assert versions[-1]["assets"]["codebook.xlsx"]["sha256"] == digest

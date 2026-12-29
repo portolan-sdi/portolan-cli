@@ -612,7 +612,9 @@ def _keep_copy(output: Path, state: RunState) -> None:
     target = root / kept / output.resolve().relative_to(root)
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(output, target)
+        partial = target.with_name(f"{target.name}.part")
+        shutil.copy2(output, partial)
+        partial.replace(target)
         emit("info", f"add replaces {output.name}. The old file is in {kept.as_posix()}/")
 
 
