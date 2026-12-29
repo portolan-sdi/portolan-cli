@@ -245,6 +245,47 @@ def test_scan_and_add_report_ambiguous_format_handlers(
         )
 
 
+@pytest.mark.parametrize("bad_output_path", [False, True])
+def test_scan_plain_parquet_handler_failure_preserves_nesting(
+    register_plugin: Callable[..., None], tmp_path: Path, bad_output_path: bool
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.errors import ConversionError
+
+    class BrokenOutput(StubHandler):
+        def output_path(self, source: Path, output_dir: Path) -> Path:
+            raise ConversionError("cannot plan output")
+
+    if bad_output_path:
+        register_plugin(_Plugin(BrokenOutput("broken", frozenset({".parquet"}))), "broken-plugin")
+        expected = "cannot plan output"
+    else:
+        register_plugin(_Plugin(StubHandler("one", frozenset({".parquet"}))), "one-plugin")
+        register_plugin(_Plugin(StubHandler("two", frozenset({".parquet"}))), "two-plugin")
+        expected = "conversion.handlers"
+    inner = tmp_path / "col/sub"
+    inner.mkdir(parents=True)
+    for directory in (inner.parent, inner):
+        (directory / "data.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    table = inner.parent / "table.parquet"
+    pq.write_table(pa.table({"value": [1]}), table)
+    scan = scan_directory(tmp_path)
+    assert {file.path for file in scan.ready} == {
+        inner.parent / "data.geojson",
+        inner / "data.geojson",
+    }
+    assert any(
+        issue.path == table
+        and issue.issue_type == IssueType.FORMAT_HANDLER
+        and expected in issue.message
+        for issue in scan.issues
+    )
+    assert any("'col/sub'" in issue.message and "'col'" in issue.message for issue in scan.issues)
+
+
 def test_collection_id_reads_the_pin(register_plugin: Callable[..., None], tmp_path: Path) -> None:
     from portolan_cli.collection_id import infer_nested_collection_id
 

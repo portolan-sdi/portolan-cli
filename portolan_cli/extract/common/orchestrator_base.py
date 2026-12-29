@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from portolan_cli.input_hardening import InputValidationError, validate_safe_path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from portolan_cli.extract.common.progress import MessageCallback
     from portolan_cli.extract.common.report import ExtractionReport, LayerResult
@@ -23,22 +23,51 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def validate_extraction_destination(output_dir: Path, relative: Path) -> None:
-    """Keep extracted data inside the output directory and outside its private state."""
-    resolved = validate_safe_path(relative, output_dir)
-    reserved = Path(".portolan")
-    state_dir = validate_safe_path(reserved, output_dir)
-    if relative.is_relative_to(reserved) or resolved.is_relative_to(state_dir):
-        raise InputValidationError(
-            f"Extraction destination '{relative}' uses the reserved .portolan directory"
-        )
+def _write_locations(root: Path, relative: Path) -> set[Path]:
+    """Check both the directory entry a write replaces and its resolved target."""
+    parent = validate_safe_path(relative.parent, root)
+    return {parent / relative.name, validate_safe_path(relative, root)}
+
+
+def validate_extraction_destinations(
+    output_dir: Path,
+    relatives: Iterable[Path],
+    *,
+    known: dict[Path, Path] | None = None,
+    reuse: Path | None = None,
+) -> dict[Path, Path]:
+    """Keep data outside private state and reject aliases between output paths."""
+    root = output_dir.resolve()
+    destinations: dict[Path, Path] = {}
+    for relative in relatives:
+        paths = _write_locations(root, relative)
+        if ".portolan" in relative.parts or any(
+            ".portolan" in path.relative_to(root).parts for path in paths
+        ):
+            raise InputValidationError(
+                f"Extraction destination '{relative}' uses the reserved .portolan directory"
+            )
+        for path in paths:
+            previous = known.get(path) if known is not None else None
+            if path in destinations or (
+                previous is not None and (previous != relative or relative != reuse)
+            ):
+                raise InputValidationError(f"Extraction destination '{relative}' aliases '{path}'")
+            destinations[path] = relative
+    if known is not None:
+        known.update(destinations)
+    return destinations
 
 
 def validate_extraction_state(output_dir: Path, *names: str) -> None:
-    """Keep the extractor's report, resume and staging paths in its state directory."""
-    state_dir = validate_safe_path(Path(".portolan"), output_dir)
+    """Require private state to belong to its root or collection, without aliases."""
+    owner = output_dir.resolve()
+    state = owner / ".portolan"
+    if _write_locations(owner, Path(".portolan")) != {state}:
+        raise InputValidationError(f"Extraction state '{state}' is an alias")
     for name in names:
-        validate_safe_path(Path(name), state_dir)
+        if _write_locations(state, Path(name)) != {state / name}:
+            raise InputValidationError(f"Extraction state '{state / name}' is an alias")
 
 
 def collect_successful_parquet_files(

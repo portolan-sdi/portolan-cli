@@ -2041,3 +2041,55 @@ async def test_raw_imageserver_rejects_off_tree_tile_before_fetch(
         )
     fetch.assert_not_awaited()
     assert list(external.iterdir()) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_raw_imageserver_rejects_aliased_metadata_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    state = tmp_path / "out/.portolan"
+    state.mkdir(parents=True)
+    (state / "metadata.yaml").symlink_to(tmp_path / "external.yaml")
+    discover = AsyncMock(side_effect=AssertionError("Unexpected discovery"))
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor.discover_imageserver", discover
+    )
+    with pytest.raises(InputValidationError, match="outside"):
+        await extract_imageserver(
+            "https://example.com/ImageServer", state.parent, config=ExtractionConfig(raw=True)
+        )
+    discover.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_tile_directories_cannot_alias(tmp_path: Path) -> None:
+    from portolan_cli.extract.arcgis.imageserver.extractor import _validate_tile_destinations
+    from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec
+    from portolan_cli.input_hardening import InputValidationError
+
+    tiles = [TileSpec(x, 0, (0, 0, 1, 1), 1, 1) for x in range(2)]
+    directory = tmp_path / "tiles/tile_0_0"
+    directory.mkdir(parents=True)
+    (directory.parent / "tile_1_0").symlink_to(directory, target_is_directory=True)
+    with pytest.raises(InputValidationError, match="aliases"):
+        _validate_tile_destinations(tmp_path, "tiles", tiles)
+
+
+@pytest.mark.unit
+def test_tile_raw_and_cog_destinations_cannot_alias(tmp_path: Path) -> None:
+    from portolan_cli.extract.arcgis.imageserver.extractor import _validate_tile_destinations
+    from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec
+    from portolan_cli.input_hardening import InputValidationError
+
+    tile = TileSpec(0, 0, (0, 0, 1, 1), 1, 1)
+    directory = tmp_path / "tiles/tile_0_0"
+    directory.mkdir(parents=True)
+    target = directory / "tile_0_0.tif"
+    target.write_bytes(b"operator data")
+    (directory / "tile_0_0_raw.tif").symlink_to(target)
+    with pytest.raises(InputValidationError, match="aliases"):
+        _validate_tile_destinations(tmp_path, "tiles", [tile])
+    assert target.read_bytes() == b"operator data"

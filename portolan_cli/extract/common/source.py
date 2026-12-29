@@ -26,7 +26,7 @@ from portolan_cli.extract.common.completeness import (
     RowCheck,
 )
 from portolan_cli.extract.common.orchestrator_base import (
-    validate_extraction_destination,
+    validate_extraction_destinations,
     validate_extraction_state,
 )
 from portolan_cli.extract.common.report import source_options_digest
@@ -530,6 +530,7 @@ class _Run:
     # Index of each layer in the run, by data file, for the progress events of a worker.
     positions: dict[str, int] = field(default_factory=dict)
     total: int = 0
+    destinations: dict[Path, Path] = field(default_factory=dict)
     # Data files of the layers that timed out. Their retries stop.
     abandoned: set[str] = field(default_factory=set)
     # Set after the fetch step. A late worker then removes the staging root.
@@ -688,9 +689,15 @@ class _Run:
             and (collection / "styles" / f"{sld.stem}.json").exists()
         ]
         files = [path for path in sorted(staged.path.parent.rglob("*")) if path.is_file()]
-        for path in files:
-            target = collection / path.relative_to(staged.path.parent)
-            validate_extraction_destination(self.output_dir, target.relative_to(self.output_dir))
+        validate_extraction_destinations(
+            self.output_dir,
+            (
+                (collection / path.relative_to(staged.path.parent)).relative_to(self.output_dir)
+                for path in files
+            ),
+            known=self.destinations,
+            reuse=Path(result.output_path),
+        )
         for path in files:
             target = collection / path.relative_to(staged.path.parent)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1111,6 +1118,23 @@ def run_layer_extraction(
         )
 
 
+def _validate_layer_destinations(
+    output_dir: Path, layers: list[LayerRef], *, raw: bool
+) -> dict[Path, Path]:
+    """Check selected output paths and catalog state before fetching layers."""
+    destinations = [Path(layer_path(layer)) for layer in layers if not layer.skip_reason]
+    planned = validate_extraction_destinations(output_dir, destinations)
+    validate_extraction_state(output_dir, "staging", "extraction-report.json")
+    if not raw:
+        collections = [path.parent for path in destinations]
+        validate_extraction_destinations(output_dir, collections, known=planned)
+        validate_extraction_state(output_dir, "metadata.yaml", "config.yaml", ".versions.lock")
+        for collection in collections:
+            validate_extraction_state(output_dir / collection, "metadata.yaml")
+        require_flat_collections(output_dir, (path.as_posix() for path in collections))
+    return planned
+
+
 def _run_layers(
     layer_source: LayerSource,
     source: str,
@@ -1139,13 +1163,7 @@ def _run_layers(
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)
         stage.set(layers=len(layers))
-    destinations = [Path(layer_path(layer)) for layer in layers if not layer.skip_reason]
-    for destination in destinations:
-        validate_extraction_destination(output_dir, destination.parent)
-        validate_extraction_destination(output_dir, destination)
-    validate_extraction_state(output_dir, "staging", "extraction-report.json")
-    if not options.raw:
-        require_flat_collections(output_dir, (path.parent.as_posix() for path in destinations))
+    planned = _validate_layer_destinations(output_dir, layers, raw=options.raw)
     if options.dry_run:
         return build_report(discovery, [_pending(layer) for layer in layers])
     _warn_of_old_paths(layers, output_dir, on_message)
@@ -1163,7 +1181,16 @@ def _run_layers(
     positions = {
         layer_path(layer): index for index, layer in enumerate(layers) if layer.skip_reason is None
     }
-    run = _Run(layer_source, discovery, output_dir, options, on_progress, positions, total)
+    run = _Run(
+        layer_source,
+        discovery,
+        output_dir,
+        options,
+        on_progress,
+        positions,
+        total,
+        destinations=planned,
+    )
     plan = [
         (
             index,
@@ -1183,22 +1210,23 @@ def _run_layers(
         )
 
     fetch_start = time.monotonic()
-    with span("extract.fetch", layers=len(jobs), workers=options.workers):
-        if options.workers > 1 and len(jobs) > 1:
-            # Parallel downloads end in any order, so the kept layers report first.
-            collected = [(index, kept) for index, _, kept in plan if kept is not None]
-            for index, layer, kept in plan:
-                if kept is not None:
-                    _report_kept(run, index, total, layer)
-            collected += _fetch_parallel(run, jobs, total)
-        else:
-            collected = _fetch_sequential(run, plan, total)
-    wall_duration = time.monotonic() - fetch_start
+    try:
+        with span("extract.fetch", layers=len(jobs), workers=options.workers):
+            if options.workers > 1 and len(jobs) > 1:
+                # Parallel downloads end in any order, so the kept layers report first.
+                collected = [(index, kept) for index, _, kept in plan if kept is not None]
+                for index, layer, kept in plan:
+                    if kept is not None:
+                        _report_kept(run, index, total, layer)
+                collected += _fetch_parallel(run, jobs, total)
+            else:
+                collected = _fetch_sequential(run, plan, total)
+        wall_duration = time.monotonic() - fetch_start
+    finally:
+        # A timed-out worker removes its own tree and the empty staging root.
+        run.ended.set()
+        shutil.rmtree(output_dir / ".portolan" / "staging", ignore_errors=True)
     collected.sort(key=lambda item: item[0])
-    # A timed-out worker can still write here. After this event, that worker
-    # removes its own tree and the empty staging root.
-    run.ended.set()
-    shutil.rmtree(output_dir / ".portolan" / "staging", ignore_errors=True)
 
     with span("extract.report"):
         report = build_report(

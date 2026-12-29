@@ -35,7 +35,7 @@ from portolan_cli.formats import (
     is_geoparquet,
     is_valid_parquet,
 )
-from portolan_cli.plugins.formats import plugin_extensions
+from portolan_cli.plugins.formats import extension_of, handler_for, plugin_extensions
 from portolan_cli.scan.classify import (
     STAC_FILENAMES,
     FileCategory,
@@ -50,7 +50,12 @@ from portolan_cli.scan.detect import (
     is_filegdb,
     is_hive_partition_dir,
 )
-from portolan_core.constants import PARQUET_EXTENSION, TABULAR_EXTENSIONS, WINDOWS_RESERVED_NAMES
+from portolan_core.constants import (
+    GEOSPATIAL_EXTENSIONS,
+    PARQUET_EXTENSION,
+    TABULAR_EXTENSIONS,
+    WINDOWS_RESERVED_NAMES,
+)
 from portolan_core.errors import ConfigError, ConversionError, NestedCollectionError
 
 # Import format detection from formats.py (delegate to upstream)
@@ -672,17 +677,15 @@ def _check_mixed_structure(ctx: _ScanContext) -> None:
             parent = parent.parent
 
 
-def _check_nested_collections(ctx: _ScanContext) -> None:
+def _check_nested_collections(ctx: _ScanContext, pins: dict[str, str]) -> None:
     """Use cheap directory candidates before resolving add's collection targets."""
-    from portolan_cli.conversion_config import get_handler_pins
-
     root = (ctx.catalog_root or ctx.root).resolve()
     tables = [
         f.path
         for f in ctx.skipped
         if isinstance(f, SkippedFile) and f.path.suffix.lower() in TABULAR_EXTENSIONS
     ]
-    extensions = plugin_extensions() | get_handler_pins(root).keys()
+    extensions = plugin_extensions() | pins.keys()
     ambiguous = extensions and any(f.extension in extensions for f in ctx.ready)
     possible = {path.parent for path in tables}
     for directory, formats in ctx.formats_by_dir.items():
@@ -720,7 +723,15 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
     targets: set[str] = set()
     for directory, paths in groups.items():
         try:
-            files = _collect_files_for_add(paths, root, None, [], force=True, state=state)
+            files = _collect_files_for_add(
+                paths,
+                root,
+                None,
+                [],
+                force=True,
+                state=state,
+                on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
+            )
             targets.update(_collection_targets(files, root, state))
         except (
             ConfigError,
@@ -1273,6 +1284,19 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
             ctx.shapefile_sidecars[key] = set()
 
 
+def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError) -> None:
+    """Report a handler-selection failure on the affected file."""
+    ctx.issues.append(
+        ScanIssue(
+            path,
+            _get_relative_path(path, ctx.root),
+            IssueType.FORMAT_HANDLER,
+            Severity.ERROR,
+            str(error),
+        )
+    )
+
+
 def scan_directory(
     path: Path,
     options: ScanOptions | None = None,
@@ -1290,6 +1314,7 @@ def scan_directory(
         options = ScanOptions()
 
     from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.conversion_config import get_handler_pins
 
     # Create scan context. A scan outside a catalog reads no handler pin.
     ctx = _ScanContext(
@@ -1299,20 +1324,22 @@ def scan_directory(
         catalog_root=find_catalog_root(path, require_operational=False),
     )
 
+    root = ctx.catalog_root or ctx.root
+    pins = get_handler_pins(root)
+    unchecked_pins = pins.keys() & (GEOSPATIAL_EXTENSIONS | plugin_extensions()) if pins else set()
+
     # Discover and process files
     for file_path, file_size in _discover_files(ctx):
         try:
+            if unchecked_pins:
+                candidate = file_path.resolve() if file_path.is_symlink() else file_path
+                extension = extension_of(candidate)
+                if extension in unchecked_pins and candidate.name not in STAC_FILENAMES:
+                    handler_for(candidate, root)
+                    unchecked_pins.remove(extension)
             _process_file(ctx, file_path, file_size)
         except ConversionError as error:
-            ctx.issues.append(
-                ScanIssue(
-                    file_path,
-                    _get_relative_path(file_path, ctx.root),
-                    IssueType.FORMAT_HANDLER,
-                    Severity.ERROR,
-                    str(error),
-                )
-            )
+            _report_handler_error(ctx, file_path, error)
 
     # Check incomplete shapefiles
     for scanned in ctx.ready:
@@ -1327,7 +1354,7 @@ def scan_directory(
 
     # Check for mixed flat/multi-item structure
     _check_mixed_structure(ctx)
-    _check_nested_collections(ctx)
+    _check_nested_collections(ctx, pins)
 
     # Check for multiple GeoParquet files in same directory
     _check_multiple_geo_primaries(ctx)

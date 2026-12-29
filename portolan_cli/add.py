@@ -149,6 +149,7 @@ from portolan_core.constants import (
 )
 from portolan_core.errors import (
     AssetKeyCollisionError,
+    ConversionError,
     CRSMismatchError,
     CRSTransformError,
     InvalidBboxError,
@@ -522,8 +523,9 @@ def _collect_files_for_add(
     force: bool = False,
     skip_reasons: dict[Path, str] | None = None,
     state: RunState | None = None,
+    on_handler_error: Callable[[Path, ConversionError], None] | None = None,
 ) -> list[tuple[Path, str]]:
-    """Collect and filter files for add operation (Phase 1)."""
+    """Collect and filter files for add (Phase 1), with optional per-file handler diagnostics."""
     processed_paths: set[Path] = set()
     files_to_process: list[tuple[Path, str]] = []
     reasons = skip_reasons if skip_reasons is not None else {}
@@ -550,42 +552,47 @@ def _collect_files_for_add(
             if file_path.suffix.lower() not in geo_extensions:
                 continue
 
-            # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
-            ignore_reason = _ignore_reason(file_path, catalog_root, ignored_patterns, state)
-            if ignore_reason is not None:
-                skip(file_path, ignore_reason)
-                continue
-
-            # Never re-ingest the item mirror: the spec reserves items.parquet in the collection root
-            # (PORTO-FMT-040).
-            if file_path.name == PARQUET_FILENAME:
-                skip(file_path, SKIP_ITEM_MIRROR)
-                continue
-
-            # Never ingest the hidden scratch file of the in-place GeoParquet rewrite; a killed run
-            # leaves one behind.
-            if is_rewrite_temp(file_path):
-                skip(file_path, SKIP_REWRITE_TEMP)
-                continue
-
-            # Determine collection ID (use full nested path)
-            coll_id = collection_id
-            if coll_id is None:
-                try:
-                    coll_id = infer_nested_collection_id(file_path, catalog_root, state=state)
-                except ValueError as err:
-                    skip(file_path, str(err))
+            try:
+                # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
+                ignore_reason = _ignore_reason(file_path, catalog_root, ignored_patterns, state)
+                if ignore_reason is not None:
+                    skip(file_path, ignore_reason)
                     continue
 
-            # Skip unchanged files unless force=True.
-            if not force:
-                collection_dir = catalog_root / Path(*coll_id.split("/"))
-                # The run state reads each versions.json once.
-                if _unchanged_for_add(file_path, collection_dir, catalog_root, state):
-                    skip(file_path, SKIP_UNCHANGED)
+                # Never re-ingest the item mirror: the spec reserves items.parquet in the collection root
+                # (PORTO-FMT-040).
+                if file_path.name == PARQUET_FILENAME:
+                    skip(file_path, SKIP_ITEM_MIRROR)
                     continue
 
-            files_to_process.append((file_path, coll_id))
+                # Never ingest the hidden scratch file of the in-place GeoParquet rewrite; a killed run
+                # leaves one behind.
+                if is_rewrite_temp(file_path):
+                    skip(file_path, SKIP_REWRITE_TEMP)
+                    continue
+
+                # Determine collection ID (use full nested path)
+                coll_id = collection_id
+                if coll_id is None:
+                    try:
+                        coll_id = infer_nested_collection_id(file_path, catalog_root, state=state)
+                    except ValueError as err:
+                        skip(file_path, str(err))
+                        continue
+
+                # Skip unchanged files unless force=True.
+                if not force:
+                    collection_dir = catalog_root / Path(*coll_id.split("/"))
+                    # The run state reads each versions.json once.
+                    if _unchanged_for_add(file_path, collection_dir, catalog_root, state):
+                        skip(file_path, SKIP_UNCHANGED)
+                        continue
+
+                files_to_process.append((file_path, coll_id))
+            except ConversionError as error:
+                if on_handler_error is None:
+                    raise
+                on_handler_error(file_path, error)
 
     return _without_lone_pmtiles(files_to_process, catalog_root, skip, state)
 
@@ -930,30 +937,20 @@ def _prepare_batch(
         try:
             require_flat_collections(root, candidates)
         except (ValueError, OSError):
-            directories = {key: (root / key).resolve() for key in candidates}
-            new = {
-                path for path in directories.values() if not (path / "collection.json").is_file()
+            # Prepare uncertain sources with their hosts, before independent targets.
+            sources = {
+                path.parent
+                for path, key in files
+                if key in uncertain and not (root / key / "collection.json").is_file()
             }
-            uncertain_dirs = {directories[key] for key in uncertain} & new
-            ancestors = uncertain_dirs | {
-                parent
-                for directory in uncertain_dirs
-                for parent in directory.parents
-                if parent in new
-            }
-            related = {
-                key
-                for key, directory in directories.items()
-                if directory in new
-                and (directory in ancestors or not ancestors.isdisjoint(directory.parents))
-            }
-            # Keep hosts and companions from the same source directory together.
-            sources = {path.parent for path, key in files if key in related}
             first = [(path, key) for path, key in files if path.parent in sources]
             files = [(path, key) for path, key in files if path.parent not in sources]
-            result = _phase_process(first, opts, workers=workers, on_progress=on_progress)
             state = opts.state or RunState.open(root)
-            _require_prepared_flat(result, opts.catalog_root, state)
+            independent = _collection_targets(
+                files, opts.catalog_root, state, reuse=opts.force and not opts.reconvert
+            )
+            result = _phase_process(first, opts, workers=workers, on_progress=on_progress)
+            _require_prepared_flat(result, opts.catalog_root, state, independent=independent)
     return _phase_process(files, opts, workers=workers, on_progress=on_progress, result=result)
 
 
@@ -1427,8 +1424,10 @@ def _require_prepared_flat(
     proc: _ProcessResult,
     catalog_root: Path,
     state: RunState,
+    *,
+    independent: set[str] | None = None,
 ) -> None:
-    """Resolve recorded hosts and check the actual collection targets before finalization."""
+    """Resolve recorded hosts and check the actual and still-planned targets."""
     _map_recorded_geo_dirs(
         proc.deferred_non_geo,
         proc.source_to_item_dir,
@@ -1443,7 +1442,7 @@ def _require_prepared_flat(
         and directory not in proc.source_to_collection_dir
         and state.setting("tabular.enabled", collection_dir=catalog_root / key)
     }
-    require_flat_collections(catalog_root, targets)
+    require_flat_collections(catalog_root, targets | (independent or set()))
 
 
 def _plan_deferred(

@@ -465,9 +465,14 @@ def test_force_does_not_infer_geometry_from_unowned_parquet(
     assert _snapshot(tmp_path) == before
 
 
+@pytest.mark.parametrize("existing_outer", [False, True])
 @pytest.mark.parametrize("prefix", ["", "region/"])
 def test_failed_companion_host_cannot_create_a_nested_table(
-    tmp_path: Path, valid_points_geojson: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+    tmp_path: Path,
+    valid_points_geojson: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prefix: str,
+    existing_outer: bool,
 ) -> None:
     from portolan_core.config import set_setting
 
@@ -475,7 +480,8 @@ def test_failed_companion_host_cannot_create_a_nested_table(
     set_setting(tmp_path, "tabular.enabled", True)
     set_setting(tmp_path, "tabular.convert", True)
     outer = _source(tmp_path, f"{prefix}col", valid_points_geojson)
-    assert run_add([outer], tmp_path, generate_thumbnails=False).added
+    if existing_outer:
+        assert run_add([outer], tmp_path, generate_thumbnails=False).added
     updated = _source(tmp_path, f"{prefix}unrelated/theme/roads", valid_points_geojson)
     assert run_add([updated], tmp_path, generate_thumbnails=False).added
     for source in (outer, updated):
@@ -494,7 +500,7 @@ def test_failed_companion_host_cannot_create_a_nested_table(
         pytest.fail("A refused table reached conversion")
 
     monkeypatch.setattr("portolan_cli.add.convert_tabular", no_tabular_conversion)
-    with pytest.raises(NestedCollectionError, match=f"outside '{prefix}col'"):
+    with pytest.raises(NestedCollectionError, match=f"{prefix}col/scene"):
         run_add(
             [outer, updated, fresh, raster, table],
             tmp_path,
@@ -506,8 +512,27 @@ def test_failed_companion_host_cannot_create_a_nested_table(
     assert _snapshot(tmp_path) == before
 
 
+def test_failed_host_target_is_not_carried_by_a_disabled_table(tmp_path: Path) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    outer = tmp_path / "col"
+    scene = outer / "scene"
+    (scene / ".portolan").mkdir(parents=True)
+    (scene / ".portolan/config.yaml").write_text("tabular:\n  enabled: true\n")
+    raster = scene / "scene.tif"
+    raster.write_bytes(b"not a raster")
+    inner_table = scene / "table.csv"
+    outer_table = outer / "table.csv"
+    for table in (inner_table, outer_table):
+        table.write_text("name,value\nA,1\n", encoding="utf-8")
+    result = run_add([outer_table, raster, inner_table], tmp_path, generate_thumbnails=False)
+    assert {failure.path for failure in result.failures} == {outer_table, raster}
+    assert [item.collection_id for item in result.added] == ["col/scene"]
+    assert {p.parent for p in tmp_path.rglob("collection.json")} == {scene}
+
+
+@pytest.mark.parametrize("fresh_ancestor", [False, True])
 def test_valid_companion_allows_independent_conversion(
-    tmp_path: Path, valid_rgb_cog: Path, valid_points_geojson: Path
+    tmp_path: Path, valid_rgb_cog: Path, valid_points_geojson: Path, fresh_ancestor: bool
 ) -> None:
     from portolan_core.config import set_setting
 
@@ -516,7 +541,7 @@ def test_valid_companion_allows_independent_conversion(
     raster = _source(tmp_path, "col/scene", valid_rgb_cog)
     table = raster.with_suffix(".csv")
     table.write_text("name,value\nA,1\n", encoding="utf-8")
-    unrelated = _source(tmp_path, "other/roads", valid_points_geojson)
+    unrelated = _source(tmp_path, "col" if fresh_ancestor else "other/roads", valid_points_geojson)
     outcome = run_add([unrelated, raster, table], tmp_path, generate_thumbnails=False, workers=2)
     assert outcome.failures == []
     assert {p.parent for p in tmp_path.rglob("collection.json")} == {

@@ -49,7 +49,7 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
 )
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_tile_grid
 from portolan_cli.extract.common.orchestrator_base import (
-    validate_extraction_destination,
+    validate_extraction_destinations,
     validate_extraction_state,
 )
 from portolan_cli.extract.common.progress import emit_message
@@ -728,11 +728,12 @@ def _validate_tile_destinations(
     output_dir: Path, collection_name: str, tiles: list[TileSpec]
 ) -> None:
     """Check both tile files and their containing directory before downloading data."""
+    paths: list[Path] = []
     for tile in tiles:
         tile_id = tile.get_id()
         directory = Path(collection_name) / tile_id
-        for path in (directory, directory / f"{tile_id}_raw.tif", directory / f"{tile_id}.tif"):
-            validate_extraction_destination(output_dir, path)
+        paths.extend((directory, directory / f"{tile_id}_raw.tif", directory / f"{tile_id}.tif"))
+    validate_extraction_destinations(output_dir, paths)
 
 
 async def _process_tile(  # noqa: PLR0915, PLR0917 - one ordered sequence over every ImageServer option
@@ -1390,9 +1391,13 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     else:
         collection_name = _validate_collection_name(collection_name)
 
-    validate_extraction_destination(output_dir, Path(collection_name))
-    validate_extraction_state(output_dir, "imageserver-resume.json", "extraction-report.json")
+    validate_extraction_destinations(output_dir, [Path(collection_name)])
+    validate_extraction_state(
+        output_dir, "imageserver-resume.json", "extraction-report.json", "metadata.yaml"
+    )
     if not config.raw:
+        validate_extraction_state(output_dir, "config.yaml", ".versions.lock")
+        validate_extraction_state(output_dir / collection_name, "metadata.yaml")
         require_flat_collections(output_dir, [collection_name])
     start_time = time.monotonic()
 

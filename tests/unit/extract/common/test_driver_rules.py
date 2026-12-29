@@ -74,6 +74,13 @@ class _FakeSource:
         return None
 
 
+class _StyledSource(_FakeSource):
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
+        styles = collection_dir / "styles"
+        styles.mkdir()
+        (styles / "default.json").write_text("{}")
+
+
 def _refs(names: list[str], ids: list[int] | None = None) -> list[LayerRef]:
     return [
         LayerRef(id=layer_id, name=name)
@@ -720,24 +727,147 @@ def test_raw_refuses_off_tree_extraction_state(tmp_path: Path, state_path: str) 
     assert list(external.iterdir()) == []
 
 
-def test_style_promotion_cannot_follow_an_off_tree_directory(tmp_path: Path) -> None:
+@pytest.mark.parametrize("points_back_inside", [False, True])
+def test_style_promotion_cannot_follow_an_off_tree_directory(
+    tmp_path: Path, points_back_inside: bool
+) -> None:
     from portolan_cli.input_hardening import InputValidationError
-
-    class StyledSource(_FakeSource):
-        def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
-            styles = collection_dir / "styles"
-            styles.mkdir()
-            (styles / "default.json").write_text("{}")
 
     output = tmp_path / "out"
     external = tmp_path / "external"
     (output / "roads").mkdir(parents=True)
     external.mkdir()
     (output / "roads/styles").symlink_to(external, target_is_directory=True)
+    inside = output / "original.json"
+    if points_back_inside:
+        inside.write_bytes(b"operator data")
+        (external / "default.json").symlink_to(inside)
     with pytest.raises(InputValidationError, match="outside"):
-        run_layer_extraction(StyledSource(_refs(["roads"])), "src", output, _options())
-    assert list(external.iterdir()) == []
+        run_layer_extraction(_StyledSource(_refs(["roads"])), "src", output, _options())
+    if points_back_inside:
+        assert (external / "default.json").is_symlink()
+        assert inside.read_bytes() == b"operator data"
+    else:
+        assert list(external.iterdir()) == []
     assert not (output / "roads/roads.parquet").exists()
+    assert not (output / ".portolan/staging").exists()
+
+
+@pytest.mark.parametrize("state_alias", ["outside", "inside", "metadata"])
+def test_catalog_refuses_aliased_collection_state(tmp_path: Path, state_alias: str) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    class MetadataSource(_FakeSource):
+        def layer_metadata(self, source: str, layer: LayerRef) -> LayerMetadata:
+            return LayerMetadata(title="Roads")
+
+    output = tmp_path / "out"
+    collection = output / "roads"
+    collection.mkdir(parents=True)
+    target = tmp_path / "external" if state_alias == "outside" else collection / "other"
+    target.mkdir()
+    state = collection / ".portolan"
+    if state_alias == "metadata":
+        state.mkdir()
+        (state / "metadata.yaml").symlink_to(target / "metadata.yaml")
+    else:
+        state.symlink_to(target, target_is_directory=True)
+    source = MetadataSource(_refs(["roads"]))
+    with pytest.raises(InputValidationError, match=r"outside|alias"):
+        run_layer_extraction(source, "src", output, _options(raw=False, license="CC-BY-4.0"))
+    assert source.fetched == []
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_refuses_duplicate_resolved_layer_destinations(tmp_path: Path, raw: bool) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    (output / "north/roads").mkdir(parents=True)
+    (output / "south").symlink_to(output / "north", target_is_directory=True)
+    target = output / "north/roads/roads.parquet"
+    target.write_bytes(b"operator data")
+    source = _FakeSource(
+        [LayerRef(0, "north", path="north/roads"), LayerRef(1, "south", path="south/roads")]
+    )
+    with pytest.raises(InputValidationError, match="aliases"):
+        run_layer_extraction(source, "src", output, _options(raw=raw, license="CC-BY-4.0"))
+    assert source.fetched == []
+    assert target.read_bytes() == b"operator data"
+    assert not (output / ".portolan").exists()
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_distinct_data_paths_cannot_share_catalog_collection_state(
+    tmp_path: Path, raw: bool
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    (output / "roads").mkdir(parents=True)
+    (output / "rail").symlink_to(output / "roads", target_is_directory=True)
+    source = _FakeSource(_refs(["roads", "rail"]))
+    options = _options(raw=raw, license="CC-BY-4.0")
+    if raw:
+        report = run_layer_extraction(source, "src", output, options)
+        assert [layer.status for layer in report.layers] == ["success", "success"]
+        assert {file.name for file in (output / "roads").glob("*.parquet")} == {
+            "roads.parquet",
+            "rail.parquet",
+        }
+    else:
+        with pytest.raises(InputValidationError, match="aliases"):
+            run_layer_extraction(source, "src", output, options)
+        assert source.fetched == []
+
+
+def test_raw_refuses_data_alias_into_collection_state(tmp_path: Path) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    state = output / "other/.portolan"
+    state.mkdir(parents=True)
+    (output / "roads").symlink_to(state, target_is_directory=True)
+    source = _FakeSource(_refs(["roads"]))
+    with pytest.raises(InputValidationError, match="reserved"):
+        run_layer_extraction(source, "src", output, _options())
+    assert source.fetched == []
+    assert list(state.iterdir()) == []
+
+
+def test_style_promotion_refuses_alias_to_planned_data(tmp_path: Path) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    styles = output / "roads/styles"
+    styles.mkdir(parents=True)
+    (output / "water").mkdir()
+    target = output / "water/water.parquet"
+    target.write_bytes(b"operator data")
+    (styles / "default.json").symlink_to(target)
+    source = _StyledSource(_refs(["roads", "water"]))
+    with pytest.raises(InputValidationError, match="aliases"):
+        run_layer_extraction(source, "src", output, _options())
+    assert source.fetched == ["roads"]
+    assert target.read_bytes() == b"operator data"
+    assert (styles / "default.json").is_symlink()
+    assert not (output / "roads/roads.parquet").exists()
+    assert not (output / ".portolan/staging").exists()
+
+
+def test_catalog_allows_owned_collection_state(tmp_path: Path) -> None:
+    class MetadataSource(_FakeSource):
+        def layer_metadata(self, source: str, layer: LayerRef) -> LayerMetadata:
+            return LayerMetadata(title="Roads")
+
+    output = tmp_path / "out"
+    state = output / "roads/.portolan"
+    state.mkdir(parents=True)
+    source = MetadataSource(_refs(["roads"]))
+    report = run_layer_extraction(source, "src", output, _options(raw=False, license="CC-BY-4.0"))
+    assert [layer.status for layer in report.layers] == ["success"]
+    assert (state / "metadata.yaml").is_file()
 
 
 @pytest.mark.parametrize("source_name", ["FeatureServer", "MapServer", "wfs", "carto"])

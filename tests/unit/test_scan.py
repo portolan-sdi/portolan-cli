@@ -1791,17 +1791,21 @@ def test_scan_malformed_metadata_preserves_findings(
 
 
 @pytest.mark.unit
-def test_scan_missing_csv_handler_preserves_independent_nesting(tmp_path: Path) -> None:
+@pytest.mark.parametrize("same_directory", [False, True])
+def test_scan_missing_csv_handler_preserves_independent_nesting(
+    tmp_path: Path, same_directory: bool
+) -> None:
     from portolan_cli.catalog import init_catalog
-    from portolan_cli.scan.core import scan_directory
+    from portolan_cli.scan.core import IssueType, scan_directory
     from portolan_core.config import set_setting
 
     init_catalog(tmp_path, license_id="CC-BY-4.0")
     set_setting(tmp_path, "conversion.handlers.csv", "missing-handler")
-    table = tmp_path / "col/sub/data.csv"
+    table = tmp_path / ("other/data.csv" if same_directory else "col/sub/data.csv")
     table.parent.mkdir(parents=True)
     table.write_text("name,value\nA,1\n", encoding="utf-8")
-    (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
+    if not same_directory:
+        (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
     other = tmp_path / "other/data.geojson"
     inner = other.parent / "sub/data.geojson"
     inner.parent.mkdir(parents=True)
@@ -1809,9 +1813,35 @@ def test_scan_missing_csv_handler_preserves_independent_nesting(tmp_path: Path) 
         path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
     result = scan_directory(tmp_path)
     assert {file.path for file in result.ready} == {other, inner}
-    assert any("missing-handler" in issue.message for issue in result.issues)
     assert any(
         "'other/sub'" in issue.message and "'other'" in issue.message for issue in result.issues
+    )
+    assert any(
+        issue.path == table
+        and issue.issue_type == IssueType.FORMAT_HANDLER
+        and "missing-handler" in issue.message
+        for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+def test_scan_flat_catalog_reports_missing_geojson_pin(tmp_path: Path) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "conversion.handlers.geojson", "missing-handler")
+    data = tmp_path / "col/data.geojson"
+    data.parent.mkdir()
+    data.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    result = scan_directory(tmp_path)
+    assert not result.ready
+    assert any(
+        issue.path == data
+        and issue.issue_type == IssueType.FORMAT_HANDLER
+        and "missing-handler" in issue.message
+        for issue in result.issues
     )
 
 
