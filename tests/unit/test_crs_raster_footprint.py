@@ -19,6 +19,20 @@ SINUSOIDAL = "ESRI:54008"
 EQUAL_EARTH_PACIFIC = "EPSG:8859"
 WEB_MERCATOR = "EPSG:3857"
 
+_ROTATED_POLE = (
+    'GEOGCRS["rotated",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+    'ELLIPSOID["WGS 84",6378137,298.257223563]]],DERIVINGCONVERSION["pole",'
+    'METHOD["Pole rotation (GRIB convention)"],'
+    'PARAMETER["Latitude of the southern pole (GRIB convention)",{south_pole_lat},'
+    'ANGLEUNIT["degree",0.0174532925199433]],'
+    'PARAMETER["Longitude of the southern pole (GRIB convention)",0,'
+    'ANGLEUNIT["degree",0.0174532925199433]],'
+    'PARAMETER["Axis rotation (GRIB convention)",{axis_rotation},'
+    'ANGLEUNIT["degree",0.0174532925199433]]],CS[ellipsoidal,2],'
+    'AXIS["longitude",east],AXIS["latitude",north],'
+    'ANGLEUNIT["degree",0.0174532925199433]]'
+)
+
 #: The real 43202-column grid of Zenodo record 18429133.
 CELL = 360.0167 / 43202
 GRID = (-180.0079, 87.0, -180.0079 + 360.0167, 90.0)
@@ -253,6 +267,18 @@ def test_a_nad83_bbox_past_180_crosses_the_antimeridian(west: float, width: floa
 def test_a_nad83_bbox_past_the_pole_fails() -> None:
     with pytest.raises(CRSTransformError, match="past a pole"):
         transform_bbox_to_wgs84((-100.0, 60.0, -90.0, 113.0), "EPSG:4269")
+
+
+@pytest.mark.parametrize(
+    ("start", "rotation"), [(-22.75, 0), (337.25, 0), (157.25, 180), (-202.75, 180)]
+)
+def test_a_rotated_pole_grid_over_the_pole_holds_it(start: float, rotation: int) -> None:
+    """An Arctic climate model grid. Its own longitudes can start below 0 or run to 360."""
+    rotated = _ROTATED_POLE.format(south_pole_lat=-6.55, axis_rotation=rotation)
+
+    bbox = transform_bbox_to_wgs84((start, -22.75, start + 45.5, 22.75), rotated)
+
+    assert bbox == pytest.approx((-180.0, 53.2, 180.0, 90.0), abs=0.1)
 
 
 def test_a_bbox_wholly_outside_the_domain_fails() -> None:

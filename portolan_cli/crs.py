@@ -68,6 +68,9 @@ _ROUND_TRIP_FLOOR = 1e-3
 # PROJ iterates to a Mollweide pole, which spreads the meridians of one point by about 100 metres.
 _POLE_POINT_SPREAD = 1000.0
 
+# The length of one degree of latitude, about.
+_METRES_PER_DEGREE = 111_000.0
+
 # A segment that turns further than this in degrees went the short way over the antimeridian.
 _HALF_TURN = 180.0
 
@@ -255,7 +258,10 @@ def _transform_and_compute_bbox(
 
     south, north = float(lat.min()), float(lat.max())
     holds_a_pole = False
-    for pole, x, y, spread in _pole_points(transformer) if domain is not None else []:
+    for pole, x, y, spread in _pole_points(transformer, src_crs.is_geographic):
+        if src_crs.is_geographic:
+            # A rotated grid can count its longitudes from 0 to 360.
+            x = minx + (x - minx) % (2 * _HALF_TURN)  # noqa: PLW2901 - the same point
         if minx + spread < x < maxx - spread and miny < y < maxy:
             holds_a_pole = True
             south, north = min(south, pole), max(north, pole)
@@ -343,16 +349,22 @@ def _segments_in_domain(
     return _segments_inside(grid, inside, domain)
 
 
-def _pole_points(transformer: Transformer) -> list[tuple[float, float, float, float]]:
+def _pole_points(
+    transformer: Transformer, in_degrees: bool
+) -> list[tuple[float, float, float, float]]:
     """Latitude, x, y, and x spread of each pole that a projection draws as a point, not a line."""
     import numpy as np
 
     lon = np.array([-90.0, 0.0, 90.0, 180.0])
     found = []
+    limit = _POLE_POINT_SPREAD / _METRES_PER_DEGREE if in_degrees else _POLE_POINT_SPREAD
     for pole in (LAT_MIN, LAT_MAX):
         x, y = transformer.transform(lon, np.full_like(lon, pole), direction="INVERSE")
+        if in_degrees:
+            # One pole can come back as both -180 and 180.
+            x = x[0] + np.mod(x - x[0] + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
         finite = np.isfinite(x).all() and np.isfinite(y).all()
-        if finite and max(np.ptp(x), np.ptp(y)) < _POLE_POINT_SPREAD:
+        if finite and max(np.ptp(x), np.ptp(y)) < limit:
             found.append((pole, float(x.mean()), float(y.mean()), float(np.ptp(x))))
     return found
 
