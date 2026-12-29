@@ -200,8 +200,15 @@ dry run too. One warning counts the items it could not check.
 
 A directory can hold `catalog.json` and `collection.json`. rashid gives its items
 to the catalog. The fixers use `_Graph`, which gives them to the collection, so
-the item links stay. rashid still reports `PTL-LNK-002` on the catalog, and
-`PTL-LNK-006` on the collection and its items, after each `--fix`.
+the item links stay. A catalog below that holds items and no collection is part of
+the collection too. rashid still reports `PTL-LNK-002` on the catalog, and
+`PTL-LNK-006` on the collection and its items, after each `--fix`. The rebuilt
+links keep the order of the old ones and each `item` or `child` link to another
+host.
+
+A dry run writes nothing. It gives `owned_run` an open state, because that block
+otherwise commits and rewrites the root `versions.json`. A fixer that leaves a file
+alone sets `FixResult.reason`, and the terminal prints it.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
