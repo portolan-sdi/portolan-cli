@@ -66,7 +66,9 @@ def parse_match_expression(
     for i in range(0, len(pairs), 2):
         value = pairs[i]
         color = pairs[i + 1]
-        color_map[value] = color
+        # One color can stand for a list of labels.
+        for label in value if isinstance(value, list) else [value]:
+            color_map[label] = color
 
     return field_name, color_map, default_color
 

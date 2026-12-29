@@ -471,3 +471,14 @@ def test_a_nullable_or_categorical_column_resolves() -> None:
     for dtype in ("Int64", "category", "float64"):
         frame = pandas.DataFrame({"v": pandas.Series([1, None, 2], dtype=dtype)})
         assert list(resolve_colors_for_gdf(frame, style)) == ["#ff0000", "#000000", "#000000"]
+
+
+@pytest.mark.unit
+def test_a_list_of_labels_shares_one_color() -> None:
+    expression = ["match", ["get", "zone"], ["a", "b"], "#ff0000", "c", "#0000ff", "#cccccc"]
+
+    assert parse_match_expression(expression) == (
+        "zone",
+        {"a": "#ff0000", "b": "#ff0000", "c": "#0000ff"},
+        "#cccccc",
+    )
