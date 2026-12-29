@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import geopandas
 import numpy as np
 import pytest
 import rasterio
 from click.testing import CliRunner
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from pyproj import CRS
 from rasterio.transform import Affine, array_bounds
@@ -24,6 +26,7 @@ from portolan_cli.cli import cli
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import extract_raster_bands
 from portolan_cli.raster_assets import GRID_FIELDS
+from portolan_core.bbox import bbox_geometry
 
 pytestmark = pytest.mark.integration
 
@@ -36,6 +39,7 @@ GRIDS: dict[str, tuple[str | None, Affine, tuple[int, int]]] = {
         Affine.translation(510_000, 4_400_000) * Affine.rotation(30) * Affine.scale(30, -30),
         (12, 16),
     ),
+    "a little east": ("EPSG:4326", Affine(0.01, 0, -69.9995, 0, -0.01, 45), (20, 8)),
     "degrees": ("EPSG:4326", Affine(0.01, 0, -70, 0, -0.01, 45), (20, 8)),
     "whole turn": ("EPSG:4269", Affine(10, 0, 0, 0, -10, 40), (8, 36)),
     "no code": (LAEA, Affine(100, 0, 2_000, 0, -100, 4_000), (9, 7)),
@@ -49,6 +53,9 @@ HAND_WRITTEN = {
     "proj:transform": [7.0, 0.0, 1.0, 0.0, -7.0, 2.0],
     "title": "A title from a person",
 }
+#: The nightly profile has its own number. A profile cannot raise a number that a test sets.
+EXAMPLES = settings().max_examples if os.environ.get("HYPOTHESIS_PROFILE") == "nightly" else 15
+Check = TypeVar("Check", bound=Callable[..., None])
 MY_BBOX = [1.0, 2.0, 3.0, 4.0]
 
 
@@ -117,6 +124,12 @@ def _agrees(value: object, other: object) -> bool:
     return value == other
 
 
+def _holds(outer: list[float], inner: list[float]) -> bool:
+    (west, south, east, north), slack = outer, 1e-6
+    is_low = west <= inner[0] + slack and south <= inner[1] + slack
+    return is_low and inner[2] <= east + slack and inner[3] <= north + slack
+
+
 def _facts(item: dict[str, Any]) -> dict[str, Any]:
     """Each value of an item that the repair can change, by its place."""
     facts: dict[str, Any] = {name: item[name] for name in ("bbox", "geometry")}
@@ -126,18 +139,60 @@ def _facts(item: dict[str, Any]) -> dict[str, Any]:
     return facts
 
 
-@settings(max_examples=15, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+def _edit_by_hand(item: dict[str, Any], names: set[str]) -> None:
+    item["properties"] |= {name: HAND_WRITTEN[name] for name in names & HAND_WRITTEN.keys()}
+    if "bbox" in names:
+        item["bbox"] = MY_BBOX
+    if "geometry" in names:
+        item["geometry"] = {"type": "Point", "coordinates": [1.0, 2.0]}
+    if "asset code" in names:
+        next(iter(item["assets"].values()))["proj:code"] = "EPSG:2272"
+
+
+def _move_files(item: dict[str, Any], scene: Path, places: list[str]) -> None:
+    """Take each raster that is not "here" away, and give a remote one an absolute href without a network."""
+    for index, place in enumerate(places):
+        if place != "here":
+            (scene / f"d{index}.tif").unlink()
+        if place == "remote":
+            [asset] = [a for a in item["assets"].values() if a["href"] == f"./d{index}.tif"]
+            asset["href"] = f"file:///remote/d{index}.tif"
+
+
+def _known(data: list[str], **changes: Any) -> Callable[[Check], Check]:
+    """An item of an older release that a repair once got wrong. It runs each time."""
+    case: dict[str, Any] = {
+        "pictures": [], "places": ["here"] * 3, "has_vector": False, "is_old": True,
+        "by_hand": set(), "extensions": "kept",
+    }  # fmt: skip
+    decorate: Callable[[Check], Check] = example(data=data, **(case | changes))
+    return decorate
+
+
+@settings(max_examples=EXAMPLES, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     data=st.lists(st.sampled_from(sorted(GRIDS)), min_size=1, max_size=3),
     pictures=st.lists(st.sampled_from(sorted(GRIDS)), max_size=2),
+    places=st.lists(st.sampled_from(["here", "remote", "missing"]), min_size=3, max_size=3),
     has_vector=st.booleans(),
     is_old=st.booleans(),
     by_hand=st.sets(st.sampled_from([*HAND_WRITTEN, "bbox", "geometry", "asset code"])),
     extensions=st.sampled_from(["kept", "null", "missing"]),
 )
+@_known(["utm"], pictures=["no crs"])
+@_known(["utm", "utm"], pictures=["degrees"], extensions="null")
+@_known(["utm", "degrees"], by_hand={"proj:code", "raster:spatial_resolution"})
+@_known(["degrees", "a little east"])
+@_known(["whole turn"])
+@_known(["no code", "utm"])
+@_known(["utm", "degrees"], has_vector=True)
+@_known(["utm", "degrees"], by_hand={"geometry"})
+@_known(["degrees", "utm"], places=["remote", "here", "here"])
+@_known(["utm", "degrees"], places=["here", "missing", "here"])
 def test_each_value_is_kept_or_is_what_add_writes(
     data: list[str],
     pictures: list[str],
+    places: list[str],
     has_vector: bool,
     is_old: bool,
     by_hand: set[str],
@@ -167,17 +222,12 @@ def test_each_value_is_kept_or_is_what_add_writes(
             }  # fmt: skip
             # The check registers a file that no version lists, with the bands that `add` writes.
             fresh[f"./p{index}.tif bands"] = extract_raster_bands(scene / f"p{index}.tif", None)
-        item["properties"] |= {name: HAND_WRITTEN[name] for name in by_hand & HAND_WRITTEN.keys()}
-        if "bbox" in by_hand:
-            item["bbox"] = MY_BBOX
-        if "geometry" in by_hand:
-            item["geometry"] = {"type": "Point", "coordinates": [1.0, 2.0]}
-        if "asset code" in by_hand:
-            next(iter(item["assets"].values()))["proj:code"] = "EPSG:2272"
+        _edit_by_hand(item, by_hand)
         if extensions != "kept":
             item["stac_extensions"] = None
         if extensions == "missing":
             del item["stac_extensions"]
+        _move_files(item, scene, places[: len(data)])
         path.write_text(json.dumps(item, indent=2), encoding="utf-8")
         before = _facts(item)
 
@@ -185,16 +235,24 @@ def test_each_value_is_kept_or_is_what_add_writes(
 
         after = _facts(_json(path))
         assert before.keys() <= after.keys()
+        if set(places[: len(data)]) != {"here"} and not _agrees(after["bbox"], before["bbox"]):
+            # Without each file, the bbox holds the readable ones and the stored bbox.
+            assert _holds(after["bbox"], before["bbox"])
+            assert _holds(fresh["bbox"], after["bbox"])
+            fresh |= {"bbox": after["bbox"], "geometry": bbox_geometry(after["bbox"])}
         for place, value in after.items():
             kept = place in before and _agrees(value, before[place])
             written = place in fresh and _agrees(value, fresh[place])
             is_new_file_fact = place.split(" ")[-1] in {"file:size", "file:checksum"}
             assert kept or written or is_new_file_fact, (place, value, before.get(place))
 
-        if is_old and not by_hand:
+        if is_old and not by_hand and set(places[: len(data)]) == {"here"}:
             wrong = {"proj:transform", "raster:spatial_resolution", "bands"}
             for place in (place for place in added if place.split(" ")[-1] in wrong):
                 assert _agrees(after[place], fresh[place]), place
+            # GDAL and Portolan do not agree on the bbox of a rotated grid.
+            if data[0] not in {"no crs", "rotated"}:
+                assert _agrees(after["bbox"], fresh["bbox"])
 
         settled = {file: file.read_bytes() for file in root.rglob("*.json")}
         _run("check", str(root), "--fix")
