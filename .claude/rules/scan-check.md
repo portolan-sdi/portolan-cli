@@ -171,6 +171,10 @@ item its own grid, and widens an item bbox that holds the first raster only. Onl
 the antimeridian. The terminal counts the files for each kind of correction, for a
 dry run too. One warning counts the items it could not check.
 
+A directory can hold `catalog.json` and `collection.json`. rashid gives its items
+to the catalog. The fixers use `_Graph`, which gives them to the collection, so
+the item links stay. rashid still reports `PTL-LNK-006` for such items.
+
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
 and cannot be read off the bytes. Keep whatever the item carries, including the

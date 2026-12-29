@@ -1,0 +1,86 @@
+"""A directory with ``catalog.json`` and ``collection.json`` keeps its items in the collection."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+import geopandas
+import numpy as np
+import pytest
+import rasterio
+from rasterio.transform import Affine
+from shapely.geometry import box
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from tests.catalog_invariants import RunCli
+
+pytestmark = pytest.mark.integration
+
+
+def _json(path: Path) -> dict[str, Any]:
+    document: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return document
+
+
+def _hrefs(path: Path, rel: str) -> list[str]:
+    return sorted(link["href"] for link in _json(path)["links"] if link["rel"] == rel)
+
+
+@pytest.fixture
+def group(tmp_path: Path, run_cli: RunCli) -> Path:
+    """Two scenes and a nested vector collection, which ``add`` puts under a new catalog."""
+    root = tmp_path / "cat"
+    run_cli("init", "--auto", str(root), "--license", "CC-BY-4.0")
+    folder = root / "g"
+    for name in ("a", "b"):
+        (folder / name).mkdir(parents=True)
+        with rasterio.open(
+            folder / name / f"{name}.tif", "w", driver="GTiff", width=16, height=16, count=1,
+            dtype="uint8", crs="EPSG:32618", transform=Affine(30, 0, 500_000, 0, -30, 4_400_000),
+        ) as dst:  # fmt: skip
+            dst.write(np.ones((1, 16, 16), dtype="uint8"))
+    (folder / "v").mkdir()
+    frame = geopandas.GeoDataFrame(geometry=[box(-72, 41, -71, 42)], crs="EPSG:4326")
+    frame.to_parquet(folder / "v" / "v.parquet")
+    run_cli("add", str(folder), "--portolan-dir", str(root))
+    assert (folder / "catalog.json").exists()
+    assert _hrefs(folder / "collection.json", "item") == ["./a/a.json", "./b/b.json"]
+    return folder
+
+
+def _assert_items_are_linked(group: Path) -> None:
+    assert _hrefs(group / "collection.json", "item") == ["./a/a.json", "./b/b.json"]
+    assert _hrefs(group / "catalog.json", "item") == []
+    for name in ("a", "b"):
+        for rel in ("collection", "parent"):
+            assert _hrefs(group / name / f"{name}.json", rel) == ["../collection.json"]
+
+
+def test_check_fix_keeps_the_item_links(group: Path, run_cli: RunCli) -> None:
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    _assert_items_are_linked(group)
+
+
+def test_check_fix_restores_the_item_links(group: Path, run_cli: RunCli) -> None:
+    """An older ``check --fix`` moved each item link to the catalog."""
+    catalog, collection = _json(group / "catalog.json"), _json(group / "collection.json")
+    catalog["links"] += [link for link in collection["links"] if link["rel"] == "item"]
+    collection["links"] = [link for link in collection["links"] if link["rel"] != "item"]
+    documents = {group / "catalog.json": catalog, group / "collection.json": collection}
+    for name in ("a", "b"):
+        path = group / name / f"{name}.json"
+        item = documents[path] = _json(path)
+        item["links"] = [link for link in item["links"] if link["rel"] != "collection"]
+        for link in item["links"]:
+            if link["rel"] == "parent":
+                link["href"] = "../catalog.json"
+    for path, document in documents.items():
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    _assert_items_are_linked(group)

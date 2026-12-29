@@ -71,8 +71,21 @@ _CELL_SIZE = "raster:spatial_resolution"
 # --- shared plumbing ---
 
 
+class _Graph(CatalogGraph):
+    """A catalog tree where an item belongs to the collection of a directory that also has a catalog.
+
+    rashid gives such an item to the catalog, so its collection would lose the link.
+    """
+
+    def parent_of(self, node: Node) -> Node | None:
+        parent = super().parent_of(node)
+        if node.kind != "item" or parent is None or parent.kind != "catalog":
+            return parent
+        return self.nodes.get(parent.path.with_name("collection.json"), parent)
+
+
 def _graph(root: Path) -> CatalogGraph:
-    return CatalogGraph.load(root)
+    return _Graph.load(root)
 
 
 def _write_node(node: Node, *, dry_run: bool) -> None:
