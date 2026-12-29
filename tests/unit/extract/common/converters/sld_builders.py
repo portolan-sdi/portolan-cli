@@ -162,7 +162,8 @@ _LAZY: dict[str, Callable[[list[Any], dict[str, Any]], Any]] = {
 
 def evaluate(expression: Any, feature: dict[str, Any]) -> Any:
     """Return the value of a MapLibre expression for one feature."""
-    if not isinstance(expression, list):
+    # A list of numbers, such as the dashes of a line, is a value.
+    if not isinstance(expression, list) or not isinstance(expression[0], str):
         return expression
     operator, *arguments = expression
     if operator in _LAZY:

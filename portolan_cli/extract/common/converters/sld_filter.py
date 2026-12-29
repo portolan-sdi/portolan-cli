@@ -180,22 +180,26 @@ class FilterReader:
             operator = _FLIPPED.get(operator, operator)
         return [(self._column(element), operator, element.findtext("Literal") or "")]
 
-    def _equality(self, column: str, literal: str) -> tuple[Expression, Any]:
-        """Return the input and the label that compare a column with a literal."""
+    def _equality(self, column: str, literal: str) -> tuple[Expression, list[Any]]:
+        """Return the input and the labels that compare a column with a literal."""
         source: Expression = ["get", column]
         kind = self.columns.get(column)
         # The text of a null is empty, so an empty literal is compared with the value itself.
         if kind is str or not literal:
-            return source, literal
+            return source, [literal]
         number = parse_number(literal)
         if kind is bool:
             literal = literal.lower()
         elif kind in (int, float) and number is not None:
             if kind is int and isinstance(json_number(number), int):
-                return source, int(number)
+                return source, [int(number)]
             # A match label is an integer or a string, so a decimal is compared as text.
             literal = _number_text(number)
-        return ["to-string", source], literal
+        labels = [literal]
+        if kind is None and number is not None:
+            # The column can hold the text of the SLD or the number.
+            labels = list(dict.fromkeys([literal, _number_text(number)]))
+        return ["to-string", source], labels
 
     def _order(self, column: str) -> Expression:
         """Return the numeric input that an order comparison reads."""
@@ -210,8 +214,12 @@ class FilterReader:
         if operator in ("==", "!="):
             if kind in (int, float) and number is not None:
                 return [operator, ["get", column], json_number(number)]
-            source, label = self._equality(column, literal)
-            compared: Expression = [operator, source, label]
+            source, labels = self._equality(column, literal)
+            compared: Expression = [operator, source, labels[0]]
+            if len(labels) > 1:
+                compared = ["in", source, ["literal", labels]]
+                if operator == "!=":
+                    compared = ["!", compared]
             # ``<> ''`` asks for a value, and a null has none.
             has_value = operator == "!=" and not literal
             return ["all", ["!=", source, None], compared] if has_value else compared
@@ -223,8 +231,7 @@ class FilterReader:
 
     def _classify(self, column: str, operator: str, literal: str) -> ValueTest | RangeTest | None:
         if operator == "==":
-            source, label = self._equality(column, literal)
-            return ValueTest(source, [label])
+            return ValueTest(*self._equality(column, literal))
         number = parse_number(literal)
         if number is None or operator == "!=":
             return None

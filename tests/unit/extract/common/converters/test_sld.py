@@ -164,7 +164,7 @@ class TestCategories:
             ({"line": str}, ["get", "line"], ["227", "1.0"]),
             ({"line": int}, ["get", "line"], [227, 1]),
             ({"line": float}, ["to-string", ["get", "line"]], ["227", "1"]),
-            ({}, ["to-string", ["get", "line"]], ["227", "1.0"]),
+            ({}, ["to-string", ["get", "line"]], ["227", "1.0", "1"]),
         ],
     )
     def test_labels_follow_the_column_type(
@@ -179,6 +179,16 @@ class TestCategories:
         assert color[1] == source
         assert color[2:-1:2] == labels
         assert [type(label) for label in color[2:-1:2]] == [type(label) for label in labels]
+
+    @pytest.mark.parametrize("value", [1, 1.0, "1.0"])
+    def test_a_number_matches_a_column_of_unknown_type(self, value: float | str) -> None:
+        same = {"layers": convert(rule(line(RED), equal("v", "1.0")))[0]}
+        other = {"layers": convert(rule(line(RED), compare("NotEqualTo", "v", "1.0")))[0]}
+
+        assert drawn(same, {"v": value}) == [{"line-color": RED, "line-width": 1}]
+        assert drawn(other, {"v": value}) == []
+        assert drawn(same, {"v": 2}) == []
+        assert drawn(other, {"v": 2}) == [{"line-color": RED, "line-width": 1}]
 
     def test_a_column_that_the_data_lacks_is_reported(self) -> None:
         _, warnings = convert(rule(line(RED), equal("gone", 1)), other=int)
@@ -367,6 +377,37 @@ class TestGraduated:
         assert len(style["layers"]) == 1
         assert drawn(style, {"nbi": 5}) == [{"fill-color": BLUE if order == 1 else RED}]
 
+    @pytest.mark.parametrize(
+        ("first", "second", "layers"),
+        [
+            (line(RED, 2), line(BLUE, 2), 1),
+            (line(RED, 1), line(BLUE, 3), 1),
+            (line(RED, 6), line(BLUE, 2), 2),
+            (line(RED), line(BLUE, stroke_opacity=0.5), 2),
+            (line(RED), line(BLUE, stroke_dasharray="4 2"), 2),
+            (line(RED) + line(GREY), line(BLUE), 3),
+            (line(RED) + line(GREY, 3), line(BLUE, 2), 3),
+            (polygon(RED), polygon(BLUE), 1),
+            (polygon(RED), polygon(BLUE, fill_opacity=0.5), 2),
+            (polygon(RED, css(stroke=GREY, stroke_width=4)), polygon(BLUE), 3),
+            (point("circle", "<Size>4</Size>"), point("circle", "<Size>8</Size>"), 1),
+            (point("circle", "<Size>8</Size>"), point("circle", "<Size>4</Size>"), 2),
+        ],
+    )
+    def test_classes_share_a_layer_when_the_later_one_covers_the_shared_bound(
+        self, first: str, second: str, layers: int
+    ) -> None:
+        rules = rule(first, between("nbi", 0, 5)) + rule(second, between("nbi", 5, 10))
+        style = {"layers": convert(rules, nbi=float)[0]}
+
+        assert len(style["layers"]) == layers
+        assert drawn(style, {"nbi": 5})[-1] == drawn(style, {"nbi": 6})[-1]
+        if layers > 1:
+            assert drawn(style, {"nbi": 5}) == [
+                *drawn(style, {"nbi": 4}),
+                *drawn(style, {"nbi": 6}),
+            ]
+
     def test_a_class_with_no_integer_leaves_one_value(self) -> None:
         """MapLibre rejects a ``step`` with no break."""
         (layer,), _ = convert(
@@ -546,10 +587,19 @@ class TestPaint:
         assert layers[0]["paint"]["circle-opacity"] == 0
 
     def test_a_hairline_outline_needs_no_line_layer(self) -> None:
-        layers, _ = convert(rule(polygon(RED, css(stroke=GREY, stroke_width=0.26))))
+        layers, _ = convert(rule(polygon(RED, css(stroke=GREY, stroke_width=1))))
 
         assert [layer["paint"] for layer in layers] == [
             {"fill-color": RED, "fill-outline-color": GREY}
+        ]
+
+    def test_an_outline_below_one_pixel_keeps_its_width(self) -> None:
+        """The outline of a MapLibre fill is always one pixel wide."""
+        layers, _ = convert(rule(polygon(RED, css(stroke=GREY, stroke_width=0.26))))
+
+        assert [layer["paint"] for layer in layers] == [
+            {"fill-color": RED},
+            {"line-color": GREY, "line-width": 0.26},
         ]
 
     def test_a_polygon_without_a_fill_is_only_an_outline(self) -> None:

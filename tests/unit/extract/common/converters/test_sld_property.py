@@ -141,10 +141,11 @@ def test_a_feature_gets_the_symbolizers_of_its_rules(
         assume(value is None or (isinstance(value, int) or value == 1e15))
     elif kind is float:
         assume(not isinstance(value, str))
-    elif isinstance(value, float | int):
-        # A text or untyped column compares equality as text, in the spelling of the SLD.
+    number_as_text = kind is str and isinstance(value, float | int)
+    if number_as_text:
+        # A text column compares equality as text, in the spelling of the SLD.
         assume(all(name != "EqualTo" for case in cases for name, _ in case.tests))
-        value = str(value) if kind is str else value
+        value = str(value)
     columns = {"v": kind} if kind else {}
     colors = [f"#0000{index:02x}" for index in range(len(cases))]
     sld = document("".join(case.xml(color) for case, color in zip(cases, colors, strict=True)))
@@ -153,18 +154,24 @@ def test_a_feature_gets_the_symbolizers_of_its_rules(
     except SLDConverterError:
         style = {"layers": []}
 
-    expected = [
+    expected: list[dict[str, Any]] = [
         {"line-color": colors[index], "line-width": width + 1}
         for index in _expected(cases, value, zoom)
         for width in range(cases[index].lines)
     ]
     got = drawn(style, {"v": value}, zoom)
+    # A line that a later line of the same width or more covers can be left out.
+    seen = [
+        paint
+        for index, paint in enumerate(expected)
+        if all(later["line-width"] < paint["line-width"] for later in expected[index + 1 :])
+    ]
+    assert [paint for paint in expected if paint in got] == got
+    assert all(paint in got for paint in seen)
     bounds = {bound for case in cases for _, bound in case.tests}
-    if value in bounds or (isinstance(value, str) and kind is str):
-        # Two classes can share a bound. The later one covers the earlier one, which is left out.
-        assert got[-1:] == expected[-1:]
-        assert [paint for paint in expected if paint in got] == got
-    else:
+    if (
+        float(value) if isinstance(value, str) and value not in ("n/a", "") else value
+    ) not in bounds:
         assert got == expected
 
 

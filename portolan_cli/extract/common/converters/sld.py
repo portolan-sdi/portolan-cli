@@ -297,8 +297,8 @@ def _polygon_parts(symbolizer: Element, warn: Warn) -> list[_Part]:
     paint = _with_opacity(paint, "fill-opacity", opacity)
     if outline is None:
         return [_Part("fill", paint)]
-    # A fill draws its own hairline outline, at the opacity of the fill.
-    hairline = outline.paint["line-width"] <= 1 and "line-dasharray" not in outline.fixed
+    # A fill draws its own outline, one pixel wide and at the opacity of the fill.
+    hairline = outline.paint["line-width"] == 1 and "line-dasharray" not in outline.fixed
     if hairline and outline.value("line-opacity") == opacity:
         return [_Part("fill", {**paint, "fill-outline-color": outline.paint["line-color"]})]
     return [_Part("fill", paint), outline]
@@ -556,17 +556,45 @@ def _active(rules: list[_Rule], zoom: tuple[float, float]) -> list[_Rule]:
 # Grouping rules into data-driven layers
 
 
+def _hides(top: _Part, under: _Part) -> bool:
+    """Say whether nothing of ``under`` shows below ``top``."""
+    name = "line" if top.type == "outline" else top.type
+    if name != ("line" if under.type == "outline" else under.type):
+        return False
+    if name == "symbol":
+        # MapLibre and a WMS both drop a label that another label covers.
+        return True
+    if top.value(f"{name}-opacity") != 1 or "line-dasharray" in top.fixed:
+        return False
+    return name == "fill" or _extent(top, name) >= _extent(under, name)
+
+
+def _extent(part: _Part, name: str) -> float:
+    """Return the width of a line, or the radius of a circle with its stroke."""
+    if name == "line":
+        return float(part.paint["line-width"])
+    stroke = part.value("circle-stroke-width") if part.value("circle-stroke-opacity") == 1 else 0
+    return float(part.paint["circle-radius"] + stroke)
+
+
+def _covers(later: _Rule, earlier: _Rule) -> bool:
+    """Say whether a feature of both rules looks as if only the later rule drew it."""
+    return _align(earlier.parts, later.parts) is not None and all(
+        any(_hides(top, part) for top in later.parts) for part in earlier.parts
+    )
+
+
 def _exclusive(first: _Rule, second: _Rule) -> bool:
-    """Say whether the two filters classify one column, and no feature matches both."""
+    """Say whether two rules classify one column, and one of them alone draws each feature."""
     one, two = first.selects, second.selects
     if isinstance(one, ValueTest) and isinstance(two, ValueTest):
         return one.input == two.input and not set(one.labels) & set(two.labels)
     if isinstance(one, RangeTest) and isinstance(two, RangeTest):
         low, high = sorted((one, two), key=lambda interval: interval.lower)
-        # Two classes can share one bound. The rule that draws last wins it.
-        return one.input == two.input and (
-            low.lower[0] < low.upper[0] <= high.lower[0] < high.upper[0]
-        )
+        apart = low.lower[0] < low.upper[0] <= high.lower[0] < high.upper[0]
+        # Two classes can hold one shared bound. The rule that draws last wins it.
+        shared = low.upper > high.lower
+        return one.input == two.input and apart and (not shared or _covers(second, first))
     return False
 
 
