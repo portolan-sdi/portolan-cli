@@ -166,25 +166,25 @@ def test_the_notice_gives_the_command_that_shifts_a_copy(
 
     assert notice is not None
     assert notice.startswith("1 raster has longitudes outside -180 to 180, for example sst.tif.")
-    assert f"run: gdalwarp {command} sst.tif sst-shifted.tif" in notice
+    assert f"run: gdalwarp {command} a/sst.tif a/sst-shifted.tif" in notice
     assert result in notice
 
 
 @pytest.mark.parametrize(
     ("header", "commands"),
     [
-        (_grid(540, 180, 1), ["gdal_translate -a_ullr -180 10 0 -10 sst.tif sst-shifted.tif"]),
+        (_grid(540, 180, 1), ["gdal_translate -a_ullr -180 10 0 -10 a/sst.tif a/sst-shifted.tif"]),
         (_grid(180.0, 361, 1), [
-            "gdal_translate -a_ullr -180 10 181 -10 sst.tif sst-moved.tif",
-            "gdalwarp -te -180 -10 181 10 sst-moved.tif sst-shifted.tif",
+            "gdal_translate -a_ullr -180 10 181 -10 a/sst.tif a/sst-moved.tif",
+            "gdalwarp -te -180 -10 181 10 a/sst-moved.tif a/sst-shifted.tif",
         ]),
         (_grid(500, 100, 1), [
-            "gdal_translate -a_ullr 140 10 240 -10 sst.tif sst-moved.tif",
-            "gdalwarp -te -180 -10 180 10 sst-moved.tif sst-shifted.tif",
+            "gdal_translate -a_ullr 140 10 240 -10 a/sst.tif a/sst-moved.tif",
+            "gdalwarp -te -180 -10 180 10 a/sst-moved.tif a/sst-shifted.tif",
         ]),
         (_grid(360, 360, 1), [
-            "gdal_translate -a_ullr 0 10 360 -10 sst.tif sst-moved.tif",
-            "gdalwarp -te -180 -10 180 10 sst-moved.tif sst-shifted.tif",
+            "gdal_translate -a_ullr 0 10 360 -10 a/sst.tif a/sst-moved.tif",
+            "gdalwarp -te -180 -10 180 10 a/sst-moved.tif a/sst-shifted.tif",
         ]),
     ],
 )  # fmt: skip
@@ -200,7 +200,7 @@ def test_a_grid_that_has_no_whole_turn_to_remove_needs_one_command() -> None:
 
     assert notice is not None
     assert "gdal_translate" not in notice
-    assert "gdalwarp -te -180.5 -10 180.5 10 sst.tif" in notice
+    assert "gdalwarp -te -180.5 -10 180.5 10 a/sst.tif" in notice
 
 
 def test_the_command_keeps_the_row_order_of_a_south_up_grid() -> None:
@@ -209,14 +209,29 @@ def test_the_command_keeps_the_row_order_of_a_south_up_grid() -> None:
     notice = shift_notice({Path("a/sst.tif"): grid})
 
     assert notice is not None
-    assert "gdal_translate -a_ullr -180 -10 0 10 sst.tif" in notice
+    assert "gdal_translate -a_ullr -180 -10 0 10 a/sst.tif" in notice
+
+
+def test_the_command_runs_from_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    inside, outside = (
+        shift_notice({folder / "g" / "sst.tif": _grid(0, 360, 1)})
+        for folder in (tmp_path, tmp_path.parent)
+    )
+
+    assert inside is not None
+    assert " g/sst.tif g/sst-shifted.tif (" in inside
+    assert outside is not None
+    assert f" {(tmp_path.parent / 'g' / 'sst.tif').as_posix()} " in outside
 
 
 def test_the_command_quotes_a_name_with_a_space() -> None:
     notice = shift_notice({Path("a/sea temp.tif"): _grid(0, 360, 1)})
 
     assert notice is not None
-    assert "gdalwarp -te -180 -10 180 10 'sea temp.tif' 'sea temp-shifted.tif' (" in notice
+    assert "gdalwarp -te -180 -10 180 10 'a/sea temp.tif' 'a/sea temp-shifted.tif' (" in notice
 
 
 def test_a_raster_that_ends_at_180_needs_no_notice() -> None:

@@ -275,6 +275,11 @@ def shift_notice(rasters: Mapping[Path, COGMetadata]) -> str | None:
     )
 
 
+def _shown(path: Path) -> str:
+    """The path that a command in the working directory needs."""
+    return (path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path).as_posix()
+
+
 def _turn_command(header: COGMetadata, turns: float, names: list[str]) -> str:
     """The command that moves a grid by whole turns and keeps the order of its rows."""
     west, south, east, north = header.bbox
@@ -291,11 +296,11 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
     result = "Each value stays the same."
     turns = _TURN * ((west - LON_MIN + 1e-6) // _TURN)
     commands = []
-    source, target = path.name, f"{path.stem}-shifted{path.suffix}"
+    source, target = _shown(path), _shown(path.with_stem(f"{path.stem}-shifted"))
     is_inside = east - turns <= LON_MAX + 1e-6
     if turns and east > LON_MAX + _TURN + 1e-6:
         # gdalwarp moves a longitude by one turn only, and it drops the rest without an error.
-        moved = target if is_inside else f"{path.stem}-moved{path.suffix}"
+        moved = target if is_inside else _shown(path.with_stem(f"{path.stem}-moved"))
         commands.append(_turn_command(header, turns, [source, moved]))
         source, west, east, turns = moved, west - turns, east - turns, 0.0
         if is_inside:
