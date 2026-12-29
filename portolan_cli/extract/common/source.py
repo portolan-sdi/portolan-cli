@@ -25,6 +25,7 @@ from portolan_cli.extract.common.completeness import (
     IncompleteLayerError,
     RowCheck,
 )
+from portolan_cli.extract.common.report import source_options_digest
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
 from portolan_core.errors import PortolanError
@@ -473,7 +474,7 @@ def _result(layer: LayerRef, status: str, **fields: Any) -> LayerResult:
         name=layer.name,
         status=status,
         source_identity=layer.source_identity,
-        source_options=layer.source_options,
+        source_options_sha256=source_options_digest(layer.source_options),
         **values,
     )
 
@@ -774,7 +775,7 @@ def _resumed_result(
     if (
         previous is None
         or previous.source_identity != layer.source_identity
-        or previous.source_options != layer.source_options
+        or previous.source_options_sha256 != source_options_digest(layer.source_options)
     ):
         return None
     if previous.status == "empty":

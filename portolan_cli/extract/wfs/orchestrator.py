@@ -173,6 +173,8 @@ class WFSLayerSource:
                         "output_crs": self.options.output_crs,
                         "sort_by": self.options.sort_by,
                         "wfs_version": version,
+                        "page_size": self.options.page_size,
+                        "auto_tile": self.options.auto_tile,
                     },
                 )
                 for layer in found.layers

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from portolan_cli.extract.common.report import source_options_digest
 from portolan_cli.extract.common.source import (
     LayerRef,
     build_catalog,
@@ -398,6 +399,8 @@ class TestWFSResume:
             {"bbox": (1.0, 2.0, 3.0, 4.0)},
             {"output_crs": "EPSG:4326"},
             {"sort_by": "id"},
+            {"page_size": 5},
+            {"auto_tile": False},
         ],
     )
     def test_resume_refetches_with_changed_content_options(
@@ -408,7 +411,7 @@ class TestWFSResume:
             patch("portolan_cli.extract.wfs.orchestrator.discover_layers", return_value=discovery),
             patch.object(WFSLayerSource, "fetch", side_effect=copy_fixture_fetch(rows=10)) as fetch,
         ):
-            extract_wfs_catalog(
+            first = extract_wfs_catalog(
                 "https://example.com/wfs", tmp_path, options=ExtractionOptions(raw=True, **changed)
             )
             extract_wfs_catalog(
@@ -424,7 +427,7 @@ class TestWFSResume:
             )
 
         assert fetch.call_count == 2
-        assert report.layers[0].to_dict()["source_options"][next(iter(changed))] is None
+        assert report.layers[0].source_options_sha256 != first.layers[0].source_options_sha256
 
     def test_resume_skips_completed_layers(self, tmp_path: Path) -> None:
         """Resume mode skips layers that already succeeded."""
@@ -455,13 +458,17 @@ class TestWFSResume:
             ],
         )
         existing_report.layers[0].source_identity = ("https://example.com/wfs", "buildings")
-        existing_report.layers[0].source_options = {
-            "limit": None,
-            "bbox": None,
-            "output_crs": None,
-            "sort_by": None,
-            "wfs_version": "1.1.0",
-        }
+        existing_report.layers[0].source_options_sha256 = source_options_digest(
+            {
+                "limit": None,
+                "bbox": None,
+                "output_crs": None,
+                "sort_by": None,
+                "wfs_version": "1.1.0",
+                "page_size": 100000,
+                "auto_tile": True,
+            }
+        )
         report_path = output_dir / ".portolan" / "extraction-report.json"
         report_path.write_text(json.dumps(existing_report.to_dict()))
 

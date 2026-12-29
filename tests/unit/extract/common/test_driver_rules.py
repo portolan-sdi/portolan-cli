@@ -319,7 +319,7 @@ class TestRunState:
         path = tmp_path / ".portolan" / "extraction-report.json"
         if change in {"legacy", "legacy-options"}:
             data = json.loads(path.read_text())
-            key = "source_identity" if change == "legacy" else "source_options"
+            key = "source_identity" if change == "legacy" else "source_options_sha256"
             data["layers"][0].pop(key, None)
             path.write_text(json.dumps(data))
         if change == "missing":

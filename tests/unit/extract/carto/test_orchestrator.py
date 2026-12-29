@@ -21,7 +21,7 @@ from portolan_cli.extract.carto.orchestrator import (
     ExtractionOptions,
     extract_carto_catalog,
 )
-from portolan_cli.extract.common.report import LayerResult, save_report
+from portolan_cli.extract.common.report import LayerResult, save_report, source_options_digest
 from tests.support.extract import make_report
 
 if TYPE_CHECKING:
@@ -202,14 +202,16 @@ def test_resume_skips_previously_succeeded_tables(
                 error=None,
                 attempts=1,
                 source_identity=("https://phl.carto.com/api/v2/sql", "done"),
-                source_options={
-                    "limit": None,
-                    "bbox": None,
-                    "where": None,
-                    "include_cols": None,
-                    "exclude_cols": None,
-                    "geometry": True,
-                },
+                source_options_sha256=source_options_digest(
+                    {
+                        "limit": None,
+                        "bbox": None,
+                        "where": None,
+                        "include_cols": None,
+                        "exclude_cols": None,
+                        "geometry": True,
+                    }
+                ),
             )
         ],
         "https://phl.carto.com/api/v2/sql",
@@ -290,7 +292,7 @@ def _named_fetch(self: CartoLayerSource, source: str, layer: Any, dest: Path) ->
 @pytest.mark.parametrize(
     "changed",
     [
-        {"where": "id > 4"},
+        {"where": "source_url = 'https://example.com/data?token=SECRET'"},
         {"bbox": (1.0, 2.0, 3.0, 4.0)},
         {"limit": 10},
         {"include_cols": "id"},
@@ -309,7 +311,8 @@ def test_resume_refetches_with_changed_content_options(
 
     monkeypatch.setattr(CartoLayerSource, "fetch", fetch)
     url = "https://phl.carto.com"
-    extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, **changed))
+    first = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, **changed))
+    assert "SECRET" not in (tmp_path / ".portolan/extraction-report.json").read_text()
     extract_carto_catalog(
         url, tmp_path, options=ExtractionOptions(raw=True, resume=True, **changed)
     )
@@ -317,7 +320,7 @@ def test_resume_refetches_with_changed_content_options(
     report = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, resume=True))
 
     assert calls == ["roads", "roads"]
-    assert report.layers[0].to_dict()["source_options"][next(iter(changed))] is None
+    assert report.layers[0].source_options_sha256 != first.layers[0].source_options_sha256
 
 
 def test_resume_checks_the_identity_of_a_colliding_table(

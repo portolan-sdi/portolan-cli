@@ -127,7 +127,7 @@ def test_resume_refetches_with_changed_output_crs(tmp_path: Path) -> None:
         patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found),
         patch.object(ArcGISLayerSource, "fetch", autospec=True, side_effect=_fake_fetch()) as fetch,
     ):
-        extract_arcgis_catalog(
+        first = extract_arcgis_catalog(
             TEST_FEATURE_SERVER_URL,
             tmp_path,
             options=ExtractionOptions(raw=True, output_crs="EPSG:4326"),
@@ -143,7 +143,7 @@ def test_resume_refetches_with_changed_output_crs(tmp_path: Path) -> None:
         )
 
     assert fetch.call_count == 2
-    assert report.layers[0].to_dict()["source_options"]["output_crs"] == "native"
+    assert report.layers[0].source_options_sha256 != first.layers[0].source_options_sha256
 
 
 @pytest.mark.usefixtures("no_extract_side_requests")

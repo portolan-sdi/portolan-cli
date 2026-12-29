@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,11 @@ from portolan_core.json_io import write_json_atomic
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+
+def source_options_digest(options: dict[str, Any]) -> str:
+    """Fingerprint effective extraction options without storing their values."""
+    return hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass
@@ -30,7 +36,7 @@ class LayerResult:
     completeness: dict[str, Any] | None = None
     request: dict[str, Any] | None = None
     source_identity: tuple[str, str] | None = None
-    source_options: dict[str, Any] | None = None
+    source_options_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -51,7 +57,7 @@ class LayerResult:
             "completeness": self.completeness,
             "request": self.request,
             "source_identity": list(self.source_identity) if self.source_identity else None,
-            "source_options": self.source_options,
+            "source_options_sha256": self.source_options_sha256,
         }
         result |= {name: value for name, value in optional.items() if value is not None}
         return result
@@ -79,7 +85,7 @@ class LayerResult:
             completeness=data.get("completeness"),
             request=data.get("request"),
             source_identity=identity,
-            source_options=data.get("source_options"),
+            source_options_sha256=data.get("source_options_sha256"),
         )
 
 
