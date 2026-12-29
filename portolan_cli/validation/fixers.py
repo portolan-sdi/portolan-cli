@@ -644,11 +644,13 @@ def _write_mirror(collection_dir: Path, root: Path, state: RunState | None) -> N
     from portolan_cli.stac_parquet import (
         generate_items_parquet,
         register_mirror_asset,
+        require_mirror_destination,
         track_parquet_in_versions,
     )
     from portolan_cli.version_ops import owned_run
 
     with owned_run(root, state) as run:
+        require_mirror_destination(collection_dir, run)
         generate_items_parquet(collection_dir, state=run)
         register_mirror_asset(collection_dir, state=run)
         if (collection_dir / "versions.json").exists():
@@ -969,15 +971,18 @@ def _collection_dir_of(path: Path, root: Path) -> Path | None:
 
 def _retire_mirror(collection: Path, root: Path, state: RunState | None) -> None:
     """Remove an empty collection's obsolete mirror and version record."""
-    from portolan_cli.stac_parquet import remove_mirror_from_collection
+    from portolan_cli.stac_parquet import (
+        has_mirror_asset,
+        mirror_version_keys,
+        remove_mirror_from_collection,
+    )
     from portolan_cli.version_ops import owned_run
 
     with owned_run(root, state) as run:
         target = collection / _MIRROR_FILENAME
-        href = target.relative_to(root.resolve()).as_posix()
-        removed = {
-            key for key, asset in run.tracked_assets(collection).items() if asset.href == href
-        }
+        removed = mirror_version_keys(collection, run)
+        if not removed and not has_mirror_asset(collection):
+            return
         if removed:
             if run.backend(collection) == "file":
                 run.stage(collection.relative_to(root.resolve()).as_posix(), removed=removed)
@@ -1007,32 +1012,27 @@ def _refresh_mirrors(
     *,
     dry_run: bool,
     state: RunState | None,
-    owned_only: bool,
 ) -> list[FixResult]:
     """Refresh existing mirrors and retire those with no remaining owned items."""
-    from portolan_cli.stac_parquet import count_items, has_mirror_asset
+    from portolan_cli.stac_parquet import count_items, owns_mirror
+    from portolan_core.run_state import RunState
 
+    run = state or RunState.open(root)
     results: list[FixResult] = []
     for collection in sorted(collections):
         target = collection / _MIRROR_FILENAME
         if not (collection / "collection.json").is_file():
             continue
-        registered = has_mirror_asset(collection)
-        if owned_only:
-            href = target.relative_to(root.resolve()).as_posix()
-            tracked = state is not None and any(
-                asset.href == href for asset in state.tracked_assets(collection).values()
-            )
-            if not (registered or tracked):
-                continue
-        elif not (target.exists() or registered):
-            continue
-        if dry_run:
-            results.append(
-                FixResult(target, FixAction.UPDATED, True, "Would refresh the items.parquet mirror")
-            )
-            continue
         try:
+            if not owns_mirror(collection, run):
+                continue
+            if dry_run:
+                results.append(
+                    FixResult(
+                        target, FixAction.UPDATED, True, "Would refresh the items.parquet mirror"
+                    )
+                )
+                continue
             if count_items(collection, catalog_root=root):
                 _write_mirror(collection, root, state)
                 message = "Refreshed the items.parquet mirror"
@@ -1056,6 +1056,7 @@ def repair_written_items(
     state: RunState | None = None,
     owned_items: frozenset[Path] | None = None,
     collections: set[Path] | None = None,
+    mirror_exclusions: set[Path] | None = None,
 ) -> list[FixResult]:
     """Bring items a freshness pass just wrote up to the same standard as the rest."""
     changed = list(changed)
@@ -1084,7 +1085,7 @@ def repair_written_items(
     results.extend(_refresh_collection_fields(root, collections, dry_run=dry_run, state=state))
     results.extend(
         _refresh_mirrors(
-            root, collections, dry_run=dry_run, state=state, owned_only=owned_items is not None
+            root, collections - (mirror_exclusions or set()), dry_run=dry_run, state=state
         )
     )
     return results

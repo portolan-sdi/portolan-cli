@@ -19,6 +19,7 @@ from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
     is_stac_item,
     iter_links,
+    local_file,
     owned_item_hrefs,
     published_base,
     resolve_href,
@@ -84,31 +85,56 @@ def count_items(collection_path: Path, *, catalog_root: Path | None = None) -> i
     return len(_mirror_items(collection_path, catalog_root or _mirror_root(collection_path)))
 
 
-def _is_mirror_asset(key: str, asset: Any) -> bool:
-    """Identify a mirror registration by its reserved key or local href."""
-    return isinstance(asset, dict) and (
-        key in ("geoparquet-items", "items_parquet")
-        or asset.get("href") in (PARQUET_FILENAME, f"./{PARQUET_FILENAME}")
+def _names_local_mirror(collection_path: Path, entry: Any) -> bool:
+    """Whether an asset or link names this collection's local mirror file."""
+    href = entry.get("href") if isinstance(entry, dict) else None
+    if not _is_relative_href(href):
+        return False
+    try:
+        return local_file(collection_path, href) == collection_path.resolve() / PARQUET_FILENAME
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _is_local_mirror_link(collection_path: Path, link: Any) -> bool:
+    """Whether a legacy items link registers the local mirror."""
+    return (
+        _names_local_mirror(collection_path, link)
+        and link.get("type") == PARQUET_MEDIA_TYPE
+        and link.get("rel") == "items"
     )
 
 
 def has_mirror_asset(collection_path: Path) -> bool:
-    """Check if collection.json registers the item mirror."""
+    """Check if collection.json registers the local item mirror."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
         return False
-
     data = json.loads(collection_json_path.read_text(encoding="utf-8"))
-
-    assets = data.get("assets", {})
-    if any(_is_mirror_asset(key, asset) for key, asset in assets.items()):
-        return True
-
-    # Legacy link-only registration
-    links = data.get("links", [])
     return any(
-        link.get("type") == PARQUET_MEDIA_TYPE and link.get("rel") == "items" for link in links
-    )
+        _names_local_mirror(collection_path, asset) for asset in data.get("assets", {}).values()
+    ) or any(_is_local_mirror_link(collection_path, link) for link in data.get("links", []))
+
+
+def mirror_version_keys(collection_path: Path, state: RunState) -> set[str]:
+    """The latest version records that name the local item mirror."""
+    target = collection_path.resolve() / PARQUET_FILENAME
+    href = target.relative_to(state.catalog_root.resolve()).as_posix()
+    return {
+        key for key, asset in state.tracked_assets(collection_path).items() if asset.href == href
+    }
+
+
+def owns_mirror(collection_path: Path, state: RunState) -> bool:
+    """Whether the collection registers or tracks its local mirror."""
+    return has_mirror_asset(collection_path) or bool(mirror_version_keys(collection_path, state))
+
+
+def require_mirror_destination(collection_path: Path, state: RunState) -> None:
+    """Refuse to replace an occupied mirror destination without local ownership."""
+    target = collection_path / PARQUET_FILENAME
+    if (target.exists() or target.is_symlink()) and not owns_mirror(collection_path, state):
+        raise ValueError(f"{target} exists without a local mirror registration or version record")
 
 
 def _load_item_dicts(collection_path: Path, owned: list[tuple[str, Path]]) -> list[dict[str, Any]]:
@@ -173,7 +199,12 @@ def _mirror_is_current(run: RunState, collection_path: Path, fingerprint: str) -
     record = run.tracked_assets(collection_path).get(
         versions_asset_key(output_path, collection_path)
     )
-    if record is None or record.source_fingerprint != fingerprint:
+    href = (
+        (collection_path.resolve() / PARQUET_FILENAME)
+        .relative_to(run.catalog_root.resolve())
+        .as_posix()
+    )
+    if record is None or record.source_fingerprint != fingerprint or record.href != href:
         return False
     return run.unchanged(output_path, record)
 
@@ -412,11 +443,7 @@ def register_mirror_asset(collection_path: Path, *, state: RunState | None = Non
 
     # --- Remove the legacy rel="items" link ---
     links = data.get("links", [])
-    kept_links = [
-        link
-        for link in links
-        if not (link.get("type") == PARQUET_MEDIA_TYPE and link.get("rel") == "items")
-    ]
+    kept_links = [link for link in links if not _is_local_mirror_link(collection_path, link)]
     if len(kept_links) != len(links):
         data["links"] = kept_links
         modified = True
@@ -424,10 +451,7 @@ def register_mirror_asset(collection_path: Path, *, state: RunState | None = Non
     # --- Register the collection-level asset ---
     # Key follows the community convention; the roles are spec-normative.
     assets = data.get("assets", {})
-    asset_key = "geoparquet-items"
-
-    # Match by key or href and set every match to the spec role (PTL-MIR-002).
-    matching = [asset for key, asset in assets.items() if _is_mirror_asset(key, asset)]
+    matching = [asset for asset in assets.values() if _names_local_mirror(collection_path, asset)]
     if matching:
         for asset in matching:
             if asset.get("roles") != [ROLE_COLLECTION_MIRROR]:
@@ -444,6 +468,11 @@ def register_mirror_asset(collection_path: Path, *, state: RunState | None = Non
             "roles": [ROLE_COLLECTION_MIRROR],
         }
         stamp_file_fields(asset, collection_path, state=state)
+        asset_key = "geoparquet-items"
+        suffix = 2
+        while asset_key in assets:
+            asset_key = f"geoparquet-items-{suffix}"
+            suffix += 1
         assets[asset_key] = asset
         data["assets"] = assets
         modified = True
@@ -468,18 +497,14 @@ def remove_mirror_from_collection(collection_path: Path) -> bool:
     # Remove link
     links = data.get("links", [])
     original_link_count = len(links)
-    links = [
-        link
-        for link in links
-        if not (link.get("type") == PARQUET_MEDIA_TYPE and link.get("rel") == "items")
-    ]
+    links = [link for link in links if not _is_local_mirror_link(collection_path, link)]
     if len(links) != original_link_count:
         data["links"] = links
         modified = True
 
     assets = data.get("assets", {})
     for key, asset in list(assets.items()):
-        if _is_mirror_asset(key, asset):
+        if _names_local_mirror(collection_path, asset):
             del assets[key]
             modified = True
     if modified:
@@ -576,6 +601,7 @@ def generate_parquet_mirrors(
             try:
                 if count_items(coll_path, catalog_root=run.catalog_root) == 0:
                     continue
+                require_mirror_destination(coll_path, run)
                 generate_items_parquet(coll_path, state=run)
                 register_mirror_asset(coll_path, state=run)
                 track_parquet_in_versions(
@@ -697,6 +723,7 @@ def _mirror_collection(
 
     try:
         with owned_run(catalog_root) as run:
+            require_mirror_destination(collection_path, run)
             parquet_path = generate_items_parquet(collection_path, state=run)
             register_mirror_asset(collection_path, state=run)
             track_parquet_in_versions(collection_path, catalog_root, state=run)

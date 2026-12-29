@@ -464,6 +464,7 @@ def remove_files(
 
     if removed and not dry_run:
         from portolan_cli.finalization import refresh_table_facts
+        from portolan_cli.stac_parquet import PARQUET_FILENAME
         from portolan_cli.validation.fixers import repair_written_items
         from portolan_cli.version_ops import commit_run
 
@@ -480,6 +481,9 @@ def remove_files(
             state=state,
             owned_items=state.owned_item_paths(),
             collections=set(counts),
+            mirror_exclusions={
+                path.parent for path in removed if keep and path.name == PARQUET_FILENAME
+            },
         ):
             if not result.success:
                 logger.warning("%s: %s", result.file_path, result.message)

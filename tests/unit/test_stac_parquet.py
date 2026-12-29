@@ -1721,6 +1721,7 @@ def _stale_collection(tmp_path: Path) -> Path:
     stale = {"file:size": 1, "file:checksum": "1220" + "0" * 64}
     item = {
         "type": "Feature",
+        "stac_version": "1.1.0",
         "id": "scene",
         "stac_extensions": [],
         "properties": {"table:column_statistics": {}},

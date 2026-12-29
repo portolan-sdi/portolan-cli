@@ -427,7 +427,10 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
             "notes": {"href": "./notes.xml", "roles": ["metadata"]},
             "broken": {"title": "an asset that an author wrote without an href"},
         }
-        _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
+        _dump(
+            scenes / f"{name}.json",
+            {"type": "Feature", "stac_version": "1.1.0", "id": name, "assets": assets},
+        )
     tracked = {}
     for name in ("a.parquet", "b.parquet", "notes.xml"):
         (scenes / name).write_bytes(b"data")
@@ -465,7 +468,10 @@ def test_rm_of_a_companion_keeps_two_items_of_one_file(tmp_path: Path) -> None:
         "notes": {"href": "./notes.xml", "roles": ["metadata"]},
     }
     for name in ("bar", "foo"):
-        _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
+        _dump(
+            scenes / f"{name}.json",
+            {"type": "Feature", "stac_version": "1.1.0", "id": name, "assets": assets},
+        )
 
     remove_files(paths=[scenes / "notes.xml"], catalog_root=tmp_path)
 

@@ -218,10 +218,8 @@ def is_stac_item(data: object) -> bool:
         isinstance(data, dict)
         and data.get("type") == "Feature"
         and isinstance(data.get("assets"), dict)
-        and (
-            (isinstance(data.get("stac_version"), str) and bool(data["stac_version"]))
-            or (isinstance(data.get("id"), str) and bool(data["id"]))
-        )
+        and isinstance(data.get("stac_version"), str)
+        and bool(data["stac_version"].strip())
     )
 
 

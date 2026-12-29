@@ -415,14 +415,14 @@ def _linked_items(collection: pystac.Collection, catalog_root: Path) -> list[pys
     members: dict[Path, pystac.Item] = {}
     href = collection.get_self_href()
     if href is not None:
-        for _href, path in owned_item_hrefs(Path(href), within=catalog_root):
+        for _href, path in owned_item_hrefs(Path(href), within=catalog_root, strict=True):
             item = ItemFile.read_stac(path)
             if item is None:
-                continue
+                raise ValueError(f"Cannot read STAC Item {path}")
             try:
                 members[path] = pystac.Item.from_dict(item.item, href=str(path))
-            except (*_UNREADABLE, ValueError, OSError):
-                continue
+            except (*_UNREADABLE, ValueError, OSError) as exc:
+                raise ValueError(f"Cannot read STAC Item {path}: {exc}") from exc
     for link in collection.get_item_links():
         if isinstance(link.target, pystac.Item):
             item_href = link.target.get_self_href()
@@ -473,7 +473,11 @@ def derive_and_apply_fields(
     state: RunState | None = None,
 ) -> None:
     """Replace the derived fields of an in-memory collection from its members."""
-    items = _linked_items(collection, catalog_root or collection_dir.parent)
+    try:
+        items = _linked_items(collection, catalog_root or collection_dir.parent)
+    except (ValueError, OSError) as exc:
+        logger.warning("%s keeps its extent and summaries: %s", collection_dir, exc)
+        return
     declare_file_extension(collection, items=items)
     members = collection_members(
         collection,
