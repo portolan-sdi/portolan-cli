@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import obstore as obs
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from obstore.store import MemoryStore
 
 from tests.conftest import aws_files_environ, cleared_environ
 
@@ -1764,7 +1767,18 @@ class TestPutObject:
             ("col/dem.TIFF", "image/tiff; application=geotiff; profile=cloud-optimized"),
             ("col/map.pmtiles", "application/vnd.pmtiles"),
             ("col/thumbnail.png", "image/png"),
-            ("README.md", "text/markdown"),
+            ("README.md", "text/markdown; charset=utf-8"),
+            ("llms.txt", "text/plain; charset=utf-8"),
+            ("a/index.html", "text/html; charset=utf-8"),
+            ("a/table.csv", "text/csv; charset=utf-8"),
+            ("roads/styles/default.json", "application/vnd.mapbox.style+json"),
+            ("roads/style.json", "application/vnd.mapbox.style+json"),
+            ("roads/styles/sprite@2x.json", "application/json"),
+            ("styles/collection.json", "application/json"),
+            ("roads/styles/styles.json", "application/json"),
+            ("a/features.jsonl", "application/x-ndjson"),
+            ("a/features.ndjson", "application/x-ndjson"),
+            ("a/crs.projjson", "application/json"),
             ("col/photo.jpg", "image/jpeg"),
             ("col/scene/rgb.tif.aux.xml", "application/xml"),
             ("col/blob.unknownext", "application/octet-stream"),
@@ -1838,8 +1852,58 @@ class TestPutObject:
         assert kwargs["chunk_size"] == 7 * MIB
         assert kwargs["max_concurrency"] == 3
         assert kwargs["attributes"] == {
-            "Content-Type": "image/tiff; application=geotiff; profile=cloud-optimized"
+            "Content-Type": "image/tiff; application=geotiff; profile=cloud-optimized",
+            "sha256": hashlib.sha256(b"x" * 1000).hexdigest(),
         }
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("size", [0, 3, 11 * MIB], ids=["empty", "small", "multipart"])
+    @pytest.mark.parametrize("from_file", [True, False], ids=["file", "bytes"])
+    async def test_every_put_records_the_digest_of_all_bytes(
+        self, tmp_path: Path, size: int, from_file: bool
+    ) -> None:
+        from portolan_cli.sync.upload import put_object, put_object_async, stat_object_async
+
+        content = b"x" * size
+        (tmp_path / "a.parquet").write_bytes(content)
+        data = tmp_path / "a.parquet" if from_file else content
+        store = MemoryStore()
+        put_object(store, "sync", data)
+        await put_object_async(store, "async", data)
+        for key in ("sync", "async"):
+            stat = await stat_object_async(store, key)
+            assert (stat.size, stat.sha256) == (size, hashlib.sha256(content).hexdigest())
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "recorded", [None, "", "abc", "0" * 63 + "g", "0" * 64 + "-3", "x3nMz1Yr+A0=-2"]
+    )
+    async def test_a_value_that_is_no_full_digest_is_ignored(self, recorded: str | None) -> None:
+        """A composite multipart checksum covers the part digests, so it cannot match the bytes."""
+        from portolan_cli.sync.upload import stat_object_async
+
+        store = MemoryStore()
+        attributes = {} if recorded is None else {"sha256": recorded}
+        obs.put(store, "a", b"data", attributes=attributes)
+        stat = await stat_object_async(store, "a")
+        assert (stat.size, stat.sha256, stat.content_type) == (4, None, None)
+        assert stat.etag == obs.head(store, "a")["e_tag"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("served", "drifted"),
+        [
+            (None, False),
+            ("text/markdown; charset=utf-8", False),
+            ("text/markdown;charset=UTF-8", False),
+            ("text/markdown", True),
+            ("text/plain; charset=utf-8", True),
+        ],
+    )
+    def test_content_type_drift(self, served: str | None, drifted: bool) -> None:
+        from portolan_cli.sync.upload import content_type_drifted
+
+        assert content_type_drifted("README.md", served) is drifted
 
     @pytest.mark.unit
     async def test_async_put_passes_the_mode(self) -> None:

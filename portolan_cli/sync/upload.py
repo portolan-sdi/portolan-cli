@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import configparser
+import hashlib
 import mimetypes
 import os
 import re
@@ -24,6 +26,7 @@ from obstore.store import (
 )
 
 from portolan_cli.sync.report import Report, tell
+from portolan_core.checksums import compute_checksum
 from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsError
 from portolan_core.trace import submit
 
@@ -651,6 +654,13 @@ _CONTENT_TYPES: dict[str, str] = {
     ".pmtiles": "application/vnd.pmtiles",
     ".png": "image/png",
     ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".html": "text/html",
+    ".csv": "text/csv",
+    ".jsonl": "application/x-ndjson",
+    ".ndjson": "application/x-ndjson",
+    # PROJJSON has no media type of its own.
+    ".projjson": "application/json",
     # The stdlib reads the Windows registry, which maps .xml to text/xml.
     ".xml": "application/xml",
 }
@@ -661,11 +671,42 @@ MIN_PART_SIZE = 5 * 1024 * 1024
 _MAX_PARTS = 9000
 
 
+_STYLE_CONTENT_TYPE = "application/vnd.mapbox.style+json"
+_STAC_DOCUMENTS = frozenset({"catalog.json", "collection.json", "versions.json"})
+
+
+def _is_style_key(path: PurePosixPath) -> bool:
+    """Report whether a key holds a MapLibre style: ``style.json`` or ``styles/<name>.json``."""
+    if path.name == "style.json":
+        return True
+    # A collection or an item can have the id "styles", and a sprite index is plain JSON.
+    return (
+        path.suffix == ".json"
+        and path.parent.name == "styles"
+        and path.name not in _STAC_DOCUMENTS
+        and path.stem != "styles"
+        and not path.name.startswith("sprite")
+    )
+
+
 def content_type_for(key: str) -> str:
-    """Return the Content-Type for an object key, from its extension."""
-    suffix = PurePosixPath(key).suffix.lower()
-    guessed = _CONTENT_TYPES.get(suffix) or mimetypes.guess_type(key)[0]
+    """Return the Content-Type for an object key. A text type states UTF-8."""
+    path = PurePosixPath(key)
+    if _is_style_key(path):
+        return _STYLE_CONTENT_TYPE
+    guessed = _CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(key)[0]
+    if guessed is not None and guessed.startswith("text/"):
+        return f"{guessed}; charset=utf-8"
     return guessed or "application/octet-stream"
+
+
+def content_type_drifted(key: str, served: str | None) -> bool:
+    """Report whether a store serves another Content-Type than a put writes. No type is no drift."""
+
+    def parts(value: str) -> set[str]:
+        return {part.strip().lower() for part in value.split(";")}
+
+    return served is not None and parts(served) != parts(content_type_for(key))
 
 
 def multipart_chunk_size(size: int) -> int:
@@ -673,13 +714,47 @@ def multipart_chunk_size(size: int) -> int:
     return max(MIN_PART_SIZE, -(-size // _MAX_PARTS))
 
 
+# The object metadata name for the SHA-256 of all bytes, such as x-amz-meta-sha256 on S3.
+# Azure takes C# identifiers only, so the name has no hyphen.
+SHA256_ATTRIBUTE = "sha256"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class ObjectStat:
+    """What one HEAD tells about an object. ``sha256`` is None when the object does not record it."""
+
+    size: int
+    etag: str | None
+    content_type: str | None
+    sha256: str | None
+
+
+async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
+    """Read the size, the ETag, the Content-Type, and the recorded SHA-256 with one HEAD."""
+    # obs.head returns no attributes. A get with this option sends a HEAD and returns them.
+    result = await obs.get_async(store, key, options={"head": True})
+    attributes = result.attributes
+    recorded = attributes.get(SHA256_ATTRIBUTE, "").lower()
+    return ObjectStat(
+        size=result.meta["size"],
+        etag=result.meta.get("e_tag"),
+        content_type=attributes.get("Content-Type"),
+        # A composite multipart checksum ("<value>-<parts>") does not match, so it is no digest.
+        sha256=recorded if _SHA256_HEX.fullmatch(recorded) else None,
+    )
+
+
 def _put_kwargs(
     key: str, data: bytes | Path, mode: PutMode | None, max_concurrency: int | None
 ) -> dict[str, Any]:
     """Build the obstore put arguments. The parameters are those of ``put_object``."""
-    size = data.stat().st_size if isinstance(data, Path) else len(data)
+    if isinstance(data, Path):
+        size, sha256 = data.stat().st_size, compute_checksum(data)
+    else:
+        size, sha256 = len(data), hashlib.sha256(data).hexdigest()
     kwargs: dict[str, Any] = {
-        "attributes": {"Content-Type": content_type_for(key)},
+        "attributes": {"Content-Type": content_type_for(key), SHA256_ATTRIBUTE: sha256},
         "chunk_size": multipart_chunk_size(size),
     }
     if mode is not None:
@@ -713,7 +788,12 @@ async def put_object_async(
 
     The arguments are those of ``put_object``.
     """
-    return await obs.put_async(store, key, data, **_put_kwargs(key, data, mode, max_concurrency))
+    if isinstance(data, Path):
+        # The hash of a large file must not block the other uploads.
+        kwargs = await asyncio.to_thread(_put_kwargs, key, data, mode, max_concurrency)
+    else:
+        kwargs = _put_kwargs(key, data, mode, max_concurrency)
+    return await obs.put_async(store, key, data, **kwargs)
 
 
 # S3 CopyObject refuses a source above 5 GiB. A larger object streams through

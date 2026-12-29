@@ -87,13 +87,18 @@ uploaded.
 
 `_stale_files` in `push.py` is the only test for a file that `versions.json`
 does not track: each STAC document, `README.md`, `AGENTS.md`, style, thumbnail,
-and `items.parquet`. A file is stale when its object is missing or holds other
-bytes than push would write. Push uploads the stale files and no others, with a
+and `items.parquet`. A file is stale when its object is missing, holds other
+bytes than push would write, or is served with another Content-Type. Push uploads the stale files and no others, with a
 new version, without one, and with `--force`.
 
 - The comparison uses the published bytes. `collection.json` gets its
   `partition:glob`, and the root `catalog.json` gets the child links of other
   writers.
+- Each put stores the SHA-256 of all bytes in the object metadata `sha256`
+  (`x-amz-meta-sha256` on S3). One HEAD reads it with the size and the type
+  (`stat_object_async`). Push downloads an object only when it records no such
+  digest, or when it is the root `catalog.json`. A value that is not 64 hex
+  digits, such as a composite multipart checksum, is not a digest.
 - When push cannot read the object, the file is stale. An extra upload is safe,
   and a silent skip is not.
 - A push without a new version runs the same phases in the same order (items,

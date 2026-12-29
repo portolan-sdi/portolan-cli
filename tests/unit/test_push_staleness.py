@@ -491,3 +491,75 @@ def test_root_document_named_like_the_catalog_directory_uploads(tmp_path: Path) 
     with memory_remote() as store:
         push_all(root)
         assert json.loads(stored(store, "legend.json")) == {"legend": []}
+
+
+def put_document(
+    store: MemoryStore, root: Path, href: str, attributes: dict[str, str], content: bytes = b""
+) -> None:
+    """Store an object as another client wrote it, with the local bytes unless given others."""
+    obs.put(store, f"catalog/{href}", content or (root / href).read_bytes(), attributes=attributes)
+
+
+@PUSHES
+def test_published_document_with_an_old_content_type_uploads_again(
+    catalog: Path, push: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with memory_remote() as store:
+        push(catalog)
+        put_document(store, catalog, "roads/README.md", {"Content-Type": "text/markdown"})
+        put_document(
+            store, catalog, "roads/styles/default.json", {"Content-Type": "application/json"}
+        )
+        with monkeypatch.context() as scoped:
+            puts = record_puts(scoped)
+            push(catalog)
+        assert sorted(puts) == ["catalog/roads/README.md", "catalog/roads/styles/default.json"]
+        types = {
+            key: obs.get(store, f"catalog/roads/{key}").attributes["Content-Type"]
+            for key in ("README.md", "styles/default.json")
+        }
+        assert types == {
+            "README.md": "text/markdown; charset=utf-8",
+            "styles/default.json": "application/vnd.mapbox.style+json",
+        }
+        puts = record_puts(monkeypatch)
+        push(catalog)
+        assert puts == []
+
+
+@pytest.mark.parametrize("same_bytes", [True, False])
+def test_object_without_a_digest_is_compared_by_its_bytes(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch, same_bytes: bool
+) -> None:
+    """An older portolan recorded no digest."""
+    content = (catalog / "roads" / "thumbnail.png").read_bytes()
+    with memory_remote() as store:
+        push_one(catalog)
+        put_document(
+            store,
+            catalog,
+            "roads/thumbnail.png",
+            {"Content-Type": "image/png"},
+            content if same_bytes else content[::-1],
+        )
+        puts = record_puts(monkeypatch)
+        push_one(catalog)
+    assert puts == ([] if same_bytes else ["catalog/roads/thumbnail.png"])
+
+
+def test_document_with_a_digest_is_not_downloaded(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: list[str] = []
+    real_get = obs.get_async
+
+    async def get(store: Any, key: str, **options: Any) -> Any:
+        if not (options.get("options") or {}).get("head"):
+            downloads.append(key)
+        return await real_get(store, key, **options)
+
+    with memory_remote():
+        push_one(catalog)
+        monkeypatch.setattr(obs, "get_async", get)
+        push_one(catalog)
+    assert sorted(downloads) == ["catalog/catalog.json", "catalog/roads/versions.json"]

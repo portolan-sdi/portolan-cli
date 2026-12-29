@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import contextvars
 import fnmatch  # Module-level import for performance (used in hot path)
+import hashlib
 import json
 import posixpath
 import threading
@@ -32,10 +33,12 @@ from portolan_cli.sync.drift import drifted_assets
 from portolan_cli.sync.report import Report, tell
 from portolan_cli.sync.upload import (
     ObjectStore,
+    content_type_drifted,
     copy_object_async,
     put_object,
     put_object_async,
     setup_store,
+    stat_object_async,
 )
 from portolan_core.checksums import compute_checksum
 from portolan_core.constants import LEGACY_GLOB_FIELD
@@ -896,7 +899,6 @@ def _get_effective_exclude_patterns(
 def _load_versioned_asset_paths(catalog_root: Path, collection: str) -> set[str]:
     """Return the hrefs of the current versions.json snapshot, which the asset phase uploads."""
     try:
-        count("versions_json.reads")
         return set(
             _snapshot_entries(_current_snapshot(_read_local_versions(catalog_root, collection)))
         )
@@ -1349,7 +1351,7 @@ async def _stale_files(
     destination: str,
     concurrency: int,
 ) -> list[Path]:
-    """Return the files whose remote object is missing or holds other bytes."""
+    """Return the files whose remote object is missing, holds other bytes, or has another type."""
     semaphore = asyncio.Semaphore(concurrency)
     root_catalog = _target_key(catalog_root, prefix, catalog_root / "catalog.json")
 
@@ -1358,9 +1360,16 @@ async def _stale_files(
         async with semaphore:
             try:
                 content = _published_bytes(catalog_root, destination, path)
-                remote = await obs.get_async(store, key)
-                if key != root_catalog and remote.meta["size"] != len(content):
+                remote_stat = await stat_object_async(store, key)
+                if content_type_drifted(key, remote_stat.content_type):
                     return True
+                if key != root_catalog:
+                    if remote_stat.size != len(content):
+                        return True
+                    if remote_stat.sha256 is not None:
+                        return remote_stat.sha256 != hashlib.sha256(content).hexdigest()
+                # Push merges the root catalog.json, and an older object records no digest.
+                remote = await obs.get_async(store, key)
                 held = bytes(await remote.bytes_async())
                 if key == root_catalog:
                     content = _merge_child_links(content, held)

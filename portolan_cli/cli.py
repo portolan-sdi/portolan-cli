@@ -3116,8 +3116,11 @@ def push(
     If --collection is omitted, pushes all collections in the catalog.
 
     Push compares each STAC file, README, style, thumbnail, and other metadata
-    file with the store. It uploads each one that differs, with or without a
-    new version.
+    file with the store. It uploads each one that differs in its bytes or its
+    Content-Type, with or without a new version.
+
+    Push stores the SHA-256 of each uploaded file in the object metadata
+    (x-amz-meta-sha256 on S3).
 
     Push first compares each tracked file on disk with the size and checksum
     that the catalog records. When one differs, push names each such file,

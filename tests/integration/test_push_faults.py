@@ -33,7 +33,7 @@ CONTENT_TYPES = {
     ".tif": "image/tiff; application=geotiff; profile=cloud-optimized",
     ".png": "image/png",
     ".jpg": "image/jpeg",
-    ".md": "text/markdown",
+    ".md": "text/markdown; charset=utf-8",
     ".pmtiles": "application/vnd.pmtiles",
     ".xml": "application/xml",
 }
