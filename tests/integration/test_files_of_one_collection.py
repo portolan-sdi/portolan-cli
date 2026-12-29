@@ -1015,8 +1015,10 @@ def test_an_item_written_over_a_loose_file_is_no_asset(tmp_path: Path, flat: boo
     document = {**_ITEM, "id": loose.stem, "assets": {"data": {"href": f"./{raster.name}"}}}
     loose.write_text(json.dumps(document), encoding="utf-8")
 
-    _add(root, zones, raster, workers=1)
+    _add(root, zones, raster, workers=1, collection_id="scenes" if flat else None)
 
+    # The batch wrote the item of the raster over the loose file.
+    assert "bbox" in json.loads(loose.read_text("utf-8"))
     versions = json.loads((zones.parent / "versions.json").read_text("utf-8"))
     assert zones.name in versions["versions"][-1]["assets"]
     assert loose.name not in versions["versions"][-1]["assets"]
