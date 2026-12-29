@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.formats import CLOUD_NATIVE_EXTENSIONS, RASTER, RASTER_EXTENSIONS
+from portolan_cli.formats import CLOUD_NATIVE_EXTENSIONS, RASTER, RASTER_EXTENSIONS, parquet_footer
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
 from portolan_core.versions import (
@@ -133,12 +133,10 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
 
 def _has_extent(path: Path) -> bool:
     """Whether a file states where it is. True for a file that does not open."""
-    import pyarrow.parquet as pq
-
     if path.suffix.lower() not in {".parquet", ".geoparquet"}:
         return path.suffix.lower() in RASTER_EXTENSIONS | CLOUD_NATIVE_EXTENSIONS
     try:
-        return b"geo" in (pq.read_metadata(path).metadata or {})
+        return b"geo" in (parquet_footer(path).metadata.metadata or {})
     except Exception:  # the reader that needs the file reports the error
         logger.debug("Cannot read the extent of %s", path, exc_info=True)
         return True

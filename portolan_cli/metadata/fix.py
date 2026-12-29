@@ -9,7 +9,6 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.metadata.detection import find_registering_item
 from portolan_cli.metadata.models import (
     MetadataCheckResult,
     MetadataReport,
@@ -473,6 +472,9 @@ def _fix_single_file(
             success=True,
             message=message,
         )
+
+    # `detection` loads rasterio, which the import of the validation package must not.
+    from portolan_cli.metadata.detection import find_registering_item
 
     collection_dir = _resolve_collection_dir(file_path, directory)
 
