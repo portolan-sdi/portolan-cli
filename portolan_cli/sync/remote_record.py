@@ -8,6 +8,7 @@ import posixpath
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from portolan_cli.utils import redact_credentials
 from portolan_core.json_io import write_json_atomic, write_text_atomic
 
 if TYPE_CHECKING:
@@ -64,21 +65,34 @@ class RemoteRecord:
 
     def __init__(self, catalog_root: Path, remote_url: str, server: str = "") -> None:
         """Open the record of a URL on ``server``. Two servers can hold the same bucket name."""
-        self._remote = " ".join(filter(None, [remote_url.rstrip("/"), server]))
+        self._remote = redact_credentials(" ".join(filter(None, [remote_url.rstrip("/"), server])))
         name = hashlib.sha256(self._remote.encode()).hexdigest()[:16]
         self._root = catalog_root
         self._path = catalog_root / RECORD_DIR / f"{name}.json"
-        self._documents, self._sent = self._read()
+        if not self._path.exists():
+            self._path = self._legacy_path()
+        self._documents, self._sent, _ = self._read()
 
-    def _read(self) -> tuple[dict[str, str], dict[str, list[str]]]:
+    def _legacy_path(self) -> Path:
+        """Keep the old record name, which also identifies any open conflicts of that remote."""
+        for path in sorted(self._path.parent.glob("*.json")):
+            try:
+                remote = json.loads(path.read_text(encoding="utf-8"))["remote"]
+                if isinstance(remote, str) and redact_credentials(remote) == self._remote:
+                    return path
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return self._path
+
+    def _read(self) -> tuple[dict[str, str], dict[str, list[str]], str | None]:
         try:
             held = json.loads(self._path.read_text(encoding="utf-8"))
             documents = {str(rel): str(digest) for rel, digest in held["documents"].items()}
             sent = {str(rel): [str(d) for d in some] for rel, some in held.get("sent", {}).items()}
-            return documents, sent
+            return documents, sent, held.get("remote")
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # Without a record, push and pull cannot tell the sides apart, and they say so.
-            return {}, {}
+            return {}, {}, None
 
     def get(self, rel: str, remote: str | None = None) -> str | None:
         """Return the recorded digest. ``remote`` counts too when a stopped push sent it."""
@@ -86,14 +100,14 @@ class RemoteRecord:
 
     def begin(self, digests: Mapping[str, str]) -> None:
         """Note the documents that a push is about to send, in case it stops before the end."""
-        documents, sent = self._read()
+        documents, sent, _ = self._read()
         for rel, digest in digests.items():
             sent[rel] = sorted({*sent.get(rel, []), digest})
         self._write(documents, sent)
 
     def save(self, digests: Mapping[str, str]) -> None:
         """Add ``digests`` to the record. Another collection of the same push can write it too."""
-        documents, sent = self._read()
+        documents, sent, _ = self._read()
         documents.update(digests)
         self._write(documents, {rel: some for rel, some in sent.items() if rel not in digests})
 
@@ -114,7 +128,7 @@ class RemoteRecord:
                 copy.replace(kept)
 
     def _write(self, documents: dict[str, str], sent: dict[str, list[str]]) -> None:
-        if (documents, sent) == self._read() and self._path.exists():
+        if (documents, sent, self._remote) == self._read() and self._path.exists():
             return
         self._documents, self._sent = documents, sent
         make_local_dir(self._path.parent)
