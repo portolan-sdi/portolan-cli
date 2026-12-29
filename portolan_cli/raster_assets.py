@@ -102,6 +102,8 @@ class DataFiles:
                 headers[key] = header
                 if (box := raster_footprint(header)) is not None:
                     boxes[key] = box
+                elif header.crs is not None:
+                    unread.add(key)
             elif (box := _read_wgs84_bbox(path, catalog_root, state)) is not None:
                 boxes[key] = box
             elif states_a_place(path):

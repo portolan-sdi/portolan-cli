@@ -85,7 +85,7 @@ def update_item_metadata(
             _refresh_other_rasters(item_data, data_key, files)
     # A table has no extent, so it changes a bbox only when the item has none.
     if files is not None and (states_a_place(file_path) or not item_data.get("bbox")):
-        _refresh_extent(item_data, file_path, key, files)
+        _refresh_extent(item_data, file_path, key, files, is_first=key == data_key)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -152,7 +152,9 @@ def _data_files(item_data: dict[str, Any], item_dir: Path) -> DataFiles:
     return DataFiles.read(paths, find_catalog_root(item_dir), None)
 
 
-def _refresh_extent(item_data: dict[str, Any], file_path: Path, key: str, files: DataFiles) -> None:
+def _refresh_extent(
+    item_data: dict[str, Any], file_path: Path, key: str, files: DataFiles, *, is_first: bool
+) -> None:
     """Make the item bbox hold the changed file and the footprints of the other files."""
     from portolan_cli.item import _extract_geometry_from_file
     from portolan_cli.raster_assets import covering_bbox
@@ -167,7 +169,8 @@ def _refresh_extent(item_data: dict[str, Any], file_path: Path, key: str, files:
         # The stored bbox is the only record of a file that was not read.
         boxes.append(item_data.get("bbox"))
     whole = covering_bbox(boxes)
-    if whole is None and files.count > 1 and item_data.get("bbox"):
+    if whole is None and not is_first and item_data.get("bbox"):
+        # No file states a CRS, so the bbox of the first one stands.
         return
     if whole is None or whole == bbox:
         item_data["bbox"], item_data["geometry"] = bbox, geometry

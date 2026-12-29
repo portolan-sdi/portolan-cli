@@ -1031,8 +1031,8 @@ def describe_item_rasters(items: list[PreparedItem], state: RunState, catalog_ro
         changed = state_grids(fields, item.properties, files, first)
         item.stac_extensions = declare_grid_extensions(item.stac_extensions, changed)
         placed = [prepared.bbox for prepared in group if _is_placed(prepared)]
-        # Without a CRS on any file, the bbox of the first file stands.
-        bbox = covering_bbox([*placed, *files.boxes.values()]) or group[0].bbox
+        # Without a CRS on any file, the bbox of the first file stands. The shared item holds it.
+        bbox = covering_bbox([*placed, *files.boxes.values()]) or item.bbox or group[0].bbox
         item.bbox, item.geometry = bbox, bbox_geometry(bbox)
 
 

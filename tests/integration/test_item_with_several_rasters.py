@@ -17,6 +17,7 @@ from shapely.geometry import box
 
 from portolan_cli.cli import cli
 from portolan_cli.metadata.update import update_item_metadata
+from portolan_cli.validation.fixers import FIXERS
 from portolan_core.errors import CRSMismatchError
 
 if TYPE_CHECKING:
@@ -395,6 +396,44 @@ def test_a_data_raster_without_a_crs_never_widens_the_bbox(scene: Path, command:
 
     assert _json(scene / "scene.json")["bbox"] == expected
     assert _facts(_json(scene / "scene.json"), "b.tif")["proj:code"] is None
+
+
+def test_an_item_without_any_crs_keeps_the_bbox_of_its_first_raster(scene: Path) -> None:
+    root = str(scene.parents[1])
+    first, second = ((None, Affine(1, 0, x, 0, -1, 60), (5, 5)) for x in (10, 100))
+    _add(scene, first, second)
+    assert _json(scene / "scene.json")["bbox"] == [10.0, 55.0, 15.0, 60.0]
+
+    _raster(scene / "b.tif", (None, Affine(1, 0, 120, 0, -1, 60), (5, 5)))
+    _portolan("add", str(scene / "b.tif"), "--portolan-dir", root)
+    assert _json(scene / "scene.json")["bbox"] == [10.0, 55.0, 15.0, 60.0]
+
+    _raster(scene / "a.tif", (None, Affine(1, 0, 20, 0, -1, 60), (5, 5)))
+    update_item_metadata(scene / "scene.json", scene / "a.tif")
+    assert _json(scene / "scene.json")["bbox"] == [20.0, 55.0, 25.0, 60.0]
+
+
+def test_a_broken_bbox_takes_no_place_from_a_picture(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+    broken = _picture(scene) | {"bbox": [500_000, 0, 500_100, 10]}
+    (scene / "scene.json").write_text(json.dumps(broken), encoding="utf-8")
+    for name in ("a.tif", "b.tif"):
+        _register(scene, name, href=f"https://example.com/{name}")
+
+    [result] = FIXERS["bbox"](scene.parents[1], False)
+
+    assert "Cannot recompute the bbox" in result.message
+    assert _json(scene / "scene.json")["bbox"] == broken["bbox"]
+
+
+def test_a_raster_with_a_wrong_crs_stays_in_the_bbox(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+    _raster(scene / "a.tif", MOVED)
+    _raster(scene / "b.tif", ("EPSG:32618", DEGREES[1], DEGREES[2]))
+
+    update_item_metadata(scene / "scene.json", scene / "a.tif")
+
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx([-75, 39.7466637, -59.84, 45])
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:

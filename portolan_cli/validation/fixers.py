@@ -267,14 +267,17 @@ def _fix_item_bbox(
 ) -> FixResult | None:
     """Recompute one item's bbox (and, if absent, its geometry) from its assets."""
     from portolan_cli.raster_assets import covering_bbox
-    from portolan_core.bbox import bbox_geometry, compute_bbox_union
+    from portolan_core.bbox import bbox_geometry
 
     declared = "bbox" in node.data
     if declared and _looks_valid(node.data["bbox"]):
         return None
-    union = covering_bbox(_data_files(node, root, state).boxes.values())
-    if union is None:
-        union = compute_bbox_union(_asset_bboxes(node), wgs84_only=True).bbox
+    files = _data_files(node, root, state)
+    union = covering_bbox(files.boxes.values())
+    if union is None and files.headers and not files.unread:
+        # No file states a CRS, so the first one gives the bbox, as for `add`.
+        first = _wgs84_bbox_from_asset(node, _assets_of(node)[next(iter(files.headers))])
+        union = covering_bbox([first])
     if union is None:
         # An item with no bbox key at all is another rule's finding; only a
         # declared-but-broken bbox is this fixer's to report.
@@ -543,7 +546,9 @@ def _repair_raster_item(node: Node, root: Path, state: RunState | None) -> tuple
                 _add_asset_grids(node, first, files),
                 _cover_every_file(node, first, files),
             ]
-        is_read = bool(files.headers) and not any(_is_raster(assets[key]) for key in files.unread)
+        is_read = bool(files.headers) and not any(
+            _is_raster(assets[key]) for key in files.unread - files.headers.keys()
+        )
         checked = checked and (_grid_is_plain(properties) or is_read or first is not None)
     return list(dict.fromkeys(change for change in changes if change)), checked
 
