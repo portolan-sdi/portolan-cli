@@ -303,6 +303,42 @@ def test_document_that_cannot_be_compared_stops_the_push(
     assert (text(bucket, "imagery/README.md") == before) is not bool(flags)
 
 
+@pytest.mark.parametrize("status", [404, 503])
+def test_checkout_without_a_record_lists_a_file_that_it_could_not_compare(
+    second: Path,
+    push: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    from portolan_cli.sync.upload import stat_object_async as real
+
+    async def stat(store: Any, key: str) -> Any:
+        if key.endswith("imagery/README.md"):
+            raise FileNotFoundError(key) if status == 404 else OSError("503 Slow Down")
+        return await real(store, key)
+
+    shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
+    monkeypatch.setattr("portolan_cli.sync.push.stat_object_async", stat)
+    output = push(second)
+    assert ("Replaced 1" in output and "imagery/README.md" in output) is (status == 503)
+
+
+def test_forced_push_after_a_conflict_names_every_newer_remote_file(
+    first: Path, second: Path, push: Callable[..., str]
+) -> None:
+    edit(first, "imagery/collection.json", "First edit")
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+    edit(second, "imagery/collection.json", "Second edit")
+
+    refusal = push(second, expect=1)
+    assert "The remote also has a newer copy of imagery/README.md" in refusal
+    assert "--force replaces" in refusal
+    forced = push(second, "--force")
+    assert "Replaced 2" in forced
+    assert "imagery/README.md" in forced
+
+
 def test_conflict_in_a_checkout_with_an_unpushed_version_has_a_way_out(
     first: Path,
     second: Path,

@@ -281,7 +281,7 @@ def test_failed_item_upload_fails_the_push_and_keeps_the_old_collection(
 def test_unreadable_remote_object_is_uploaded(
     catalog: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Push cannot prove that the object is current, so it uploads the file."""
+    """A checkout that never saw the object cannot tell which side is newer."""
     real_get = obs.get_async
 
     async def deny(store: Any, key: str, **options: Any) -> Any:
@@ -292,6 +292,8 @@ def test_unreadable_remote_object_is_uploaded(
     with memory_remote():
         push_one(catalog)
         monkeypatch.setattr(obs, "get_async", deny)
+        for record in (catalog / ".portolan" / "remotes").glob("*.json"):
+            record.unlink()
         puts = record_puts(monkeypatch)
 
         push_one(catalog)

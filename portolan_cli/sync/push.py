@@ -1499,11 +1499,18 @@ class _Comparison:
     def check(self, report: Report | None) -> None:
         """Raise when both sides changed a document, and list the ones that only the remote changed."""
         if self.conflicts:
+            newer = (
+                f". The remote also has a newer copy of {', '.join(sorted(self.behind))}, "
+                "which --force replaces"
+                if self.behind
+                else ""
+            )
             raise PushConflictError(
                 "These files changed here and on the remote: "
                 f"{', '.join(sorted(self.conflicts))}. Run 'portolan pull' to take the remote "
                 "files, which keeps your copies in .portolan/replaced/. With an unpushed version, "
                 "pull refuses: copy the remote changes into your files and push with --force"
+                f"{newer}"
             )
         if self.behind:
             tell(
@@ -1523,8 +1530,13 @@ class _Comparison:
             tell(
                 report,
                 "info",
-                f"Replaced {len(replaced)} remote file(s) that differed: {', '.join(replaced)}. "
-                "This checkout has no record of the remote, so it cannot tell which copy is newer",
+                f"Replaced {len(replaced)} remote file(s): {', '.join(replaced)}. "
+                + (
+                    "Another writer changed them"
+                    if self.force
+                    else "They differed or could not be compared, and this checkout has no record "
+                    "of the remote that tells which copy is newer"
+                ),
             )
 
 
@@ -1560,7 +1572,9 @@ async def _compare_files(
             except Exception as error:
                 stale = True
                 missing = isinstance(error, FileNotFoundError) or _is_not_found(error)
-                if not missing and not force and found.record.get(rel) is not None:
+                if not missing and found.record.get(rel) is None:
+                    found.replaced.append(rel)
+                elif not missing and not force:
                     # The object was there, so it can hold the edit of another writer.
                     raise PushConflictError(
                         f"Could not compare {rel} with the remote: {error}. Push again, or use "
