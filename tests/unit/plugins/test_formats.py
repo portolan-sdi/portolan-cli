@@ -375,6 +375,16 @@ def test_dry_run_preview_names_the_handler_output(
     assert [r.output for r in report.conversion_report.results] == [tmp_path / "points.points"]
 
 
+class _BrokenSidecarOutput(StubHandler):
+    def __init__(self) -> None:
+        super().__init__("broken", frozenset({".dbf"}))
+        self.calls: list[Path] = []
+
+    def output_path(self, source: Path, output_dir: Path) -> Path:
+        self.calls.append(source)
+        raise RuntimeError("cannot plan output")
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("handler_error", ["ambiguous", "runtime"])
 def test_scan_plugin_sidecar_error_preserves_physical_inventory(
@@ -385,18 +395,12 @@ def test_scan_plugin_sidecar_error_preserves_physical_inventory(
     from portolan_cli.scan.classify import SkippedFile
     from portolan_cli.scan.core import IssueType, scan_directory
 
-    calls: list[Path] = []
-
-    class BrokenOutput(StubHandler):
-        def output_path(self, source: Path, output_dir: Path) -> Path:
-            calls.append(source)
-            raise RuntimeError("cannot plan output")
-
+    handler = _BrokenSidecarOutput()
     if handler_error == "ambiguous":
         register_plugin(_Plugin(StubHandler("one", frozenset({".dbf"}))), "one-plugin")
         register_plugin(_Plugin(StubHandler("two", frozenset({".dbf"}))), "two-plugin")
     else:
-        register_plugin(_Plugin(BrokenOutput("broken", frozenset({".dbf"}))), "broken-plugin")
+        register_plugin(_Plugin(handler), "broken-plugin")
     init_catalog(tmp_path, license_id="CC0-1.0")
     roads = tmp_path / "roads"
     roads.mkdir()
@@ -416,7 +420,7 @@ def test_scan_plugin_sidecar_error_preserves_physical_inventory(
     assert {file.path.name for file in result.ready} == (
         {"roads.shp", "data.geojson"} if nested else {"roads.shp"}
     )
-    assert calls == ([roads / "roads.dbf"] if handler_error == "runtime" else [])
+    assert handler.calls == ([roads / "roads.dbf"] if handler_error == "runtime" else [])
     skipped = [file.path if isinstance(file, SkippedFile) else file for file in result.skipped]
     assert {file.name for file in skipped if file.parent == roads} == {"roads.dbf", "roads.shx"}
     assert not any(
@@ -425,3 +429,42 @@ def test_scan_plugin_sidecar_error_preserves_physical_inventory(
     )
     with pytest.raises(AmbiguousFormatError if handler_error == "ambiguous" else RuntimeError):
         add_files(paths=[roads / "roads.dbf"], catalog_root=tmp_path)
+
+
+def test_scan_fallback_reports_hidden_linked_sidecar_handler_error(
+    register_plugin: Callable[..., None], tmp_path: Path
+) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.classify import SkippedFile
+    from portolan_cli.scan.core import IssueType, scan_directory
+
+    init_catalog(tmp_path, license_id="CC0-1.0")
+    roads = tmp_path / "roads"
+    (roads / "sub").mkdir(parents=True)
+    hidden = roads / ".hidden"
+    hidden.mkdir()
+    dbf = _touch(hidden, "roads.dbf")
+    (roads / "roads.dbf").symlink_to(dbf)
+    _touch(roads, "roads.shp")
+    _touch(roads, "roads.shx")
+    (roads / "sub/data.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    handler = _BrokenSidecarOutput()
+    register_plugin(_Plugin(handler), "broken-plugin")
+
+    result = scan_directory(tmp_path)
+    assert {file.path for file in result.ready} == {
+        roads / "roads.shp",
+        roads / "sub/data.geojson",
+    }
+    skipped = [file.path if isinstance(file, SkippedFile) else file for file in result.skipped]
+    assert roads / "roads.shx" in skipped
+    assert handler.calls == [dbf], result.issues
+    assert [
+        issue.path for issue in result.issues if issue.issue_type == IssueType.FORMAT_HANDLER
+    ] == [dbf]
+    assert any(
+        issue.issue_type == IssueType.NESTED_COLLECTION
+        and "'roads/sub'" in issue.message
+        and "'roads'" in issue.message
+        for issue in result.issues
+    )

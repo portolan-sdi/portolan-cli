@@ -43,7 +43,7 @@ from portolan_cli.stac import (
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
-from portolan_cli.utils import href_root, local_stac_href, relative_href
+from portolan_cli.utils import LOCAL_STAC_LINK_RELS, href_root, local_stac_href, relative_href
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
@@ -199,12 +199,12 @@ def _update_catalog_links(catalog_root: Path, collection_id: str) -> None:
 
 
 class _LocalStacIO(DefaultStacIO):
-    """Read local STAC files with each encoded item or child href as the path that it names."""
+    """Read local STAC files with each encoded structural href as the path that it names."""
 
     def read_json(self, source: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
         document = super().read_json(source, *args, **kwargs)
         base = Path(str(source)).parent
-        for link, href, path in iter_links(document, base, ("item", "child")):
+        for link, href, path in iter_links(document, base, LOCAL_STAC_LINK_RELS):
             link["href"] = local_stac_href(base, href, path)
         return document
 

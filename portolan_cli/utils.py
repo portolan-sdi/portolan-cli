@@ -41,6 +41,9 @@ def relative_href(from_dir: PurePath, to_file: PurePath) -> str:
     )
 
 
+LOCAL_STAC_LINK_RELS = ("item", "child", "root", "parent", "collection")
+
+
 def local_stac_href(base: Path, href: str, decoded: Path) -> str:
     """Return the href PySTAC should use for an existing encoded local target."""
     if "%" in href and "://" not in href and decoded.exists():

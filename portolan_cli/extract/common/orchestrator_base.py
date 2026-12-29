@@ -216,6 +216,7 @@ def _validate_linked_documents(
     known: dict[Path, bool] | None,
 ) -> None:
     """Check local documents that finalization saves or scaffolding reads."""
+    from portolan_cli.utils import LOCAL_STAC_LINK_RELS
     from portolan_core.stac_links import iter_links
 
     root = output_dir.resolve()
@@ -228,6 +229,7 @@ def _validate_linked_documents(
         visited.add(relative)
         if relative not in validated:
             validate_extraction_destinations(output_dir, [relative], known=known, stac=True)
+            validated.add(relative)
         node = root / relative
         if not node.exists():
             continue
@@ -237,10 +239,16 @@ def _validate_linked_documents(
             continue
         if not isinstance(data, dict):
             continue
-        for _, href, decoded in iter_links(data, node.parent, ("item", "child")):
+        for link, href, decoded in iter_links(data, node.parent, LOCAL_STAC_LINK_RELS):
             target = _local_stac_target(output_dir, node, href, decoded)
-            if target is not None:
+            if target is None:
+                continue
+            if link["rel"] in ("item", "child"):
                 pending.append(target)
+            elif target not in validated:
+                # Backlinks name documents PySTAC reads without walking their children.
+                validate_extraction_destinations(output_dir, [target], known=known, stac=True)
+                validated.add(target)
 
 
 def validate_extraction_thumbnail(output_dir: Path, path: Path) -> None:
@@ -288,6 +296,7 @@ def init_extracted_catalog(
     from portolan_cli.extract.common.progress import emit_message
     from portolan_cli.formats import run_scope
 
+    output_dir = output_dir.resolve()
     parquet_files = collect_successful_parquet_files(output_dir, report)
     if not parquet_files:
         return None

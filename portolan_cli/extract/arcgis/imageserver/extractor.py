@@ -750,7 +750,6 @@ def _validate_tile_preparation(
     from portolan_cli.plugins.formats import handler_for
     from portolan_cli.preparation import _derive_item_id_and_asset_level, _item_document
     from portolan_cli.viz.thumbnail import thumbnail_path_for
-    from portolan_core.errors import ItemFileTakenError, OutputExistsError
 
     def validate(path: Path) -> None:
         validate_extraction_destinations(root, [_relative_write_path(root, path)])
@@ -765,20 +764,17 @@ def _validate_tile_preparation(
     derived, flat = _derive_item_id_and_asset_level(data, collection_dir, item_id)
     collection_level = flat and handler.asset_level == "collection"
     validate_extraction_json_candidates(root, data.parent.relative_to(root))
-    try:
-        target = claim_output(
-            data, handler.output_path(data, data.parent), state=state, validate_candidate=validate
-        )
-        item, _ = _item_document(
-            target,
-            data.parent,
-            derived,
-            reuse=item_id is None and not flat,
-            collection_level=collection_level,
-            state=state,
-        )
-    except (ItemFileTakenError, OutputExistsError):
-        return None
+    target = claim_output(
+        data, handler.output_path(data, data.parent), state=state, validate_candidate=validate
+    )
+    item, _ = _item_document(
+        target,
+        data.parent,
+        derived,
+        reuse=item_id is None and not flat,
+        collection_level=collection_level,
+        state=state,
+    )
     validate(thumbnail_path_for(target))
     if collection_level:
         return None
@@ -792,6 +788,7 @@ def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> Non
     from portolan_cli.discovery import get_sidecars
     from portolan_cli.preparation import _data_file_of, ignored_by
     from portolan_core.config import get_ignored_files
+    from portolan_core.errors import ItemFileTakenError, OutputExistsError
     from portolan_core.run_state import RunState
 
     root = output_dir.resolve()
@@ -815,7 +812,8 @@ def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> Non
             continue
         earlier = _data_file_of(item)
         if earlier is not None and earlier != data and not ignored_by(earlier, ignored):
-            _validate_tile_preparation(root, earlier, collection_id, state, item_id=item.stem)
+            with contextlib.suppress(ItemFileTakenError, OutputExistsError):
+                _validate_tile_preparation(root, earlier, collection_id, state, item_id=item.stem)
 
 
 def _validate_extraction_tiles(
@@ -1079,6 +1077,7 @@ def _auto_init_catalog(
     from portolan_cli.extract.common.orchestrator_base import add_extracted_files
 
     # Get list of extracted COG files (nested in item directories)
+    output_dir = output_dir.resolve()
     validate_collection_id(collection_name)
     collection_dir = output_dir / collection_name
     validate_extraction_destinations(output_dir, [Path(collection_name)], directory=True)
@@ -1484,6 +1483,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     on_message: MessageCallback | None = None,
 ) -> ExtractionResult:
     """Extract raster tiles from ImageServer to COG files."""
+    output_dir = output_dir.resolve()
     if config is None:
         config = ExtractionConfig()
 

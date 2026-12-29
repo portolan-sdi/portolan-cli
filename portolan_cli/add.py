@@ -497,6 +497,18 @@ def _ignore_reason(
     return f"its output {output.name} matches ignored_files pattern {pattern!r}"
 
 
+def _checked_ignore_reason(
+    file_path: Path, catalog_root: Path, patterns: list[str], state: RunState | None = None
+) -> str | None:
+    """Translate a handler's output-planning exception for per-file scan diagnostics."""
+    try:
+        return _ignore_reason(file_path, catalog_root, patterns, state)
+    except ConversionError:
+        raise
+    except Exception as error:
+        raise ConversionError(f"Cannot plan output for {file_path}: {error}") from error
+
+
 def _unchanged_for_add(
     file_path: Path, collection_dir: Path, catalog_root: Path, state: RunState | None
 ) -> bool:
@@ -538,6 +550,7 @@ def _collect_files_for_add(
 
     geo_extensions = GEOSPATIAL_EXTENSIONS | plugin_extensions()
     ignored_patterns = get_ignored_files(catalog_root, state=state)
+    ignore_reason_for = _ignore_reason if on_handler_error is None else _checked_ignore_reason
 
     for path in paths:
         files = iter_files_with_sidecars(path) if path.is_dir() else [path, *get_sidecars(path)]
@@ -556,7 +569,7 @@ def _collect_files_for_add(
 
             try:
                 # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
-                ignore_reason = _ignore_reason(file_path, catalog_root, ignored_patterns, state)
+                ignore_reason = ignore_reason_for(file_path, catalog_root, ignored_patterns, state)
                 if ignore_reason is not None:
                     skip(file_path, ignore_reason)
                     continue

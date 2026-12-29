@@ -1001,7 +1001,13 @@ def test_output_root_alias_and_unrelated_readonly_file_are_allowed(tmp_path: Pat
     operator = tmp_path / "readme.txt"
     operator.write_bytes(b"operator data")
     (output / "roads/notes.txt").symlink_to(operator)
-    report = run_layer_extraction(_FakeSource(_refs(["roads"])), "src", alias, _options())
+
+    class CanonicalSource(_FakeSource):
+        def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
+            assert dest.is_relative_to(output)
+            return super().fetch(source, layer, dest)
+
+    report = run_layer_extraction(CanonicalSource(_refs(["roads"])), "src", alias, _options())
     assert report.summary.succeeded == 1
     assert pq.read_table(output / "roads/roads.parquet").num_rows == 2
     assert operator.read_bytes() == b"operator data"

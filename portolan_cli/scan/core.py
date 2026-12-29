@@ -1300,7 +1300,7 @@ def _handler_check(root: Path, pins: dict[str, str]) -> Callable[[Path], None] |
     if not extensions:
         return None
 
-    from portolan_cli.add import _ignore_reason
+    from portolan_cli.add import _checked_ignore_reason
     from portolan_core.config import get_ignored_files
     from portolan_core.run_state import RunState
 
@@ -1314,12 +1314,7 @@ def _handler_check(root: Path, pins: dict[str, str]) -> Callable[[Path], None] |
             return
         if extension == ".json" and _json_skip(candidate, candidate.name, root) is not None:
             return
-        try:
-            _ignore_reason(candidate, root, patterns, state)
-        except ConversionError:
-            raise
-        except Exception as error:  # an outside handler must not stop the scan
-            raise ConversionError(f"Cannot plan output for {candidate}: {error}") from error
+        _checked_ignore_reason(candidate, root, patterns, state)
 
     return check
 

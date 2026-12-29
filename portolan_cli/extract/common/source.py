@@ -1048,6 +1048,7 @@ def build_catalog(
     from portolan_cli.version_ops import commit_run
     from portolan_core.run_state import RunState
 
+    output_dir = output_dir.resolve()
     # One run state holds the add and the thumbnails. The commit at the end
     # writes one version per collection and the catalog index once.
     state = RunState.open(output_dir)
@@ -1138,7 +1139,7 @@ def run_layer_extraction(
         return _run_layers(
             layer_source,
             source,
-            output_dir,
+            output_dir.resolve(),
             options or LayerSourceOptions(),
             on_progress=on_progress,
             on_message=on_message,

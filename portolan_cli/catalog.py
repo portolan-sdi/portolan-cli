@@ -665,6 +665,8 @@ def _link_title_from_target(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
+    if not isinstance(data, dict):
+        return None
     if link.get("rel") == "item":
         properties = data.get("properties", {})
         title = properties.get("title") if isinstance(properties, dict) else None
