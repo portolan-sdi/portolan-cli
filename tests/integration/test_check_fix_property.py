@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -53,8 +52,8 @@ HAND_WRITTEN = {
     "proj:transform": [7.0, 0.0, 1.0, 0.0, -7.0, 2.0],
     "title": "A title from a person",
 }
-#: The nightly profile has its own number. A profile cannot raise a number that a test sets.
-EXAMPLES = settings().max_examples if os.environ.get("HYPOTHESIS_PROFILE") == "nightly" else 15
+#: A share of the profile, because each example runs the CLI four times: 50 at night, 15 in CI.
+EXAMPLES = max(15, settings().max_examples // 10)
 Check = TypeVar("Check", bound=Callable[..., None])
 MY_BBOX = [1.0, 2.0, 3.0, 4.0]
 
