@@ -16,6 +16,7 @@ import pytest
 from portolan_cli.extract.arcgis.discovery import ArcGISClient, ArcGISDiscoveryError
 from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions as ArcGISOptions
 from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog, list_services
+from portolan_cli.extract.csw.client import fetch_metadata_record
 from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
 from portolan_cli.extract.wfs.discovery import WFSDiscoveryError
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions as WFSOptions
@@ -118,6 +119,15 @@ def test_the_token_of_a_service_list_reaches_no_log(
         assert [query.get("token") for query in server.requests] == [MARKER]
 
     assert "httpx" in _loggers(every_record)
+    assert MARKER not in every_record.text
+
+
+def test_a_key_in_a_metadata_url_reaches_no_log(every_record: pytest.LogCaptureFixture) -> None:
+    with FakeArcGIS([]) as server:
+        fetch_metadata_record(f"{server.base}/csw?token={MARKER}")
+        assert [query.get("token") for query in server.requests] == [MARKER]
+
+    assert "urllib3.connectionpool" in _loggers(every_record)
     assert MARKER not in every_record.text
 
 
