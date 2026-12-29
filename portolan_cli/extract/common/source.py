@@ -456,6 +456,9 @@ class _Run:
     output_dir: Path
     options: LayerSourceOptions
     on_progress: LayerProgressCallback | None
+    # Index of each layer in the run, by data file, for the progress events of a worker.
+    positions: dict[str, int] = field(default_factory=dict)
+    total: int = 0
     # Data files of the layers that timed out. Their retries stop.
     abandoned: set[str] = field(default_factory=set)
     # Set after the fetch step. A late worker then removes the staging root.
@@ -522,9 +525,7 @@ class _Run:
                 max_attempts=max(self.options.retries, 1), initial_delay=self.options.retry_delay
             ),
             give_up_on=(EmptyLayerError, PermanentError),
-            on_retry=lambda count, err: logger.debug(
-                "Retry %d for layer %s: %s", count, layer.name, redact_credentials(str(err))
-            ),
+            on_retry=lambda attempt, err: self._report_retry(layer, attempt, err),
         )
         if outcome.success and outcome.value is not None and relative not in self.abandoned:
             self._styles(layer, staged.parent)
@@ -605,12 +606,52 @@ class _Run:
                 "Style extraction failed for layer '%s'; skipping style.", layer.name, exc_info=True
             )
 
+    def _report_retry(self, layer: LayerRef, attempt: int, err: Exception) -> None:
+        """Report the failed attempt that a retry follows."""
+        relative, error = layer_path(layer), redact_credentials(str(err))
+        logger.debug("Retry %d for layer %s: %s", attempt, layer.name, error)
+        if relative in self.positions and relative not in self.abandoned:
+            index = self.positions[relative]
+            self.emit(index, self.total, layer, "retry", error, attempt=attempt)
+
     def emit(
-        self, index: int, total: int, layer: LayerRef, status: str, error: str | None = None
+        self,
+        index: int,
+        total: int,
+        layer: LayerRef,
+        status: str,
+        error: str | None = None,
+        *,
+        attempt: int | None = None,
+        feature_count: int | None = None,
     ) -> None:
+        """Send one progress event of a layer."""
         from portolan_cli.extract.common.progress import emit_progress
 
-        emit_progress(self.on_progress, index, total, layer.name, status, error=error)
+        emit_progress(
+            self.on_progress,
+            index,
+            total,
+            layer.name,
+            status,
+            error=error,
+            attempt=attempt,
+            max_attempts=max(self.options.retries, 1),
+            feature_count=feature_count,
+        )
+
+    def emit_end(self, index: int, total: int, layer: LayerRef, result: LayerResult) -> None:
+        """Send the event that ends a layer, with its rows and attempts."""
+        error = result.error if result.status == "failed" else None
+        self.emit(
+            index,
+            total,
+            layer,
+            result.status,
+            error,
+            attempt=result.attempts,
+            feature_count=result.features,
+        )
 
 
 def _previous_results(report_path: Path) -> tuple[dict[str, LayerResult], dict[str, LayerResult]]:
@@ -682,9 +723,7 @@ def _fetch_sequential(
         run.emit(index, total, layer, "starting")
         run.emit(index, total, layer, "extracting")
         result = run.fetch_layer(layer)
-        run.emit(
-            index, total, layer, result.status, result.error if result.status == "failed" else None
-        )
+        run.emit_end(index, total, layer, result)
         results.append((index, result))
     return results
 
@@ -736,13 +775,7 @@ def _fetch_parallel(  # noqa: PLR0914 - one ordered fetch sequence
                 except Exception as err:  # one layer must not stop the run
                     logger.error("Layer %s failed: %s", layer.name, redact_credentials(str(err)))
                     result = _result(layer, "failed", error=str(err), attempts=1)
-                run.emit(
-                    index,
-                    total,
-                    layer,
-                    result.status,
-                    result.error if result.status == "failed" else None,
-                )
+                run.emit_end(index, total, layer, result)
                 results.append((index, result))
             now = time.monotonic()
             # A future that ended while the main thread was busy counts as done.
@@ -1005,8 +1038,11 @@ def run_layer_extraction(
         _previous_results(report_path) if options.resume and report_path.exists() else ({}, {})
     )
 
-    run = _Run(layer_source, discovery, output_dir, options, on_progress)
     total = len(layers)
+    positions = {
+        layer_path(layer): index for index, layer in enumerate(layers) if layer.skip_reason is None
+    }
+    run = _Run(layer_source, discovery, output_dir, options, on_progress, positions, total)
     plan = [
         (
             index,

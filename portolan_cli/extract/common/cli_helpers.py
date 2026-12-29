@@ -135,12 +135,34 @@ def print_message(level: str, text: str) -> None:
 def make_extract_progress_callback(
     *,
     skipped_message: str = "  ↪ Skipped (already extracted)",
+    verbose: bool = False,
 ) -> LayerProgressCallback:
     """Build the text-mode progress callback that every extract command shares."""
     from portolan_cli.output import detail, info, warn
 
+    current: list[int] = []
+
+    def on_verbose(progress: ExtractionProgress) -> bool:
+        """Print a retry, or a success with its counts. Report whether it printed."""
+        # Parallel workers print no "[i/N]" line, so name the layer.
+        name = "" if progress.layer_index in current else f"{progress.layer_name}: "
+        if progress.status == "retry":
+            reason = (progress.error or "unknown error").splitlines()[0]
+            detail(f"  ↻ {name}Retry {progress.attempt}/{progress.max_attempts}: {reason}")
+            return True
+        if progress.status == "success" and progress.feature_count is not None:
+            retries = (progress.attempt or 1) - 1
+            tail = f", {retries} {'retry' if retries == 1 else 'retries'}" if retries else ""
+            noun = "feature" if progress.feature_count == 1 else "features"
+            detail(f"  ✓ {name}Success ({progress.feature_count:,} {noun}{tail})")
+            return True
+        return False
+
     def on_progress(progress: ExtractionProgress) -> None:
+        if verbose and on_verbose(progress):
+            return
         if progress.status == "starting":
+            current[:] = [progress.layer_index]
             info(f"[{progress.layer_index + 1}/{progress.total_layers}] {progress.layer_name}")
         elif progress.status == "success":
             detail("  ✓ Success")
@@ -342,7 +364,7 @@ def source_arguments(command: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def run_options(unit: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Add ``--resume``, ``--dry-run``, ``--json``, ``--auto``, and ``--raw``."""
+    """Add the options that control a run and its output, the same for each source."""
     decorators = [
         click.option(
             "--resume",
@@ -358,6 +380,12 @@ def run_options(unit: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]
             "--raw",
             is_flag=True,
             help="Skip auto-init: create only extraction files, no STAC catalog.",
+        ),
+        click.option(
+            "--verbose",
+            "-v",
+            is_flag=True,
+            help=f"Show each retry and the feature count of the {unit}. Ignored with --json.",
         ),
     ]
     return lambda command: _apply(command, decorators)

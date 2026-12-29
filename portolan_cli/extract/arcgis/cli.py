@@ -437,6 +437,7 @@ def extract_arcgis_cmd(
     json_output: bool,
     auto: bool,
     raw: bool,
+    verbose: bool,
     tile_size: int,
     coarse_scan: bool,
     bbox: str | None,
@@ -617,7 +618,7 @@ def extract_arcgis_cmd(
         include_tables=include_tables,
     )
 
-    on_progress = cli_helpers.make_extract_progress_callback()
+    on_progress = cli_helpers.make_extract_progress_callback(verbose=verbose)
 
     cli_helpers.confirm_extraction(
         url=url,
