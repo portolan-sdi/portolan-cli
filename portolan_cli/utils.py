@@ -85,6 +85,13 @@ _CREDENTIAL_VALUE = re.compile(
     + r")=)(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
+# The same parameter in a percent-encoded URL, such as "/login?next=%2Fwfs%3Ftoken%3DK".
+_ENCODED_CREDENTIAL = re.compile(
+    r"((?:%3F|%26|%3B)(?:"
+    + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
+    + r")%3D)(?:(?!%26)[^&\s<>\"'`])+",
+    re.IGNORECASE,
+)
 _URL_IN_TEXT = re.compile(
     r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
 )
@@ -101,7 +108,8 @@ def redact_credentials(text: str) -> str:
     """Return ``text`` with no credential in any URL that it quotes."""
     text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
     text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
-    return _CREDENTIAL_VALUE.sub(r"\1***", text)
+    text = _CREDENTIAL_VALUE.sub(r"\1***", text)
+    return _ENCODED_CREDENTIAL.sub(r"\1***", text)
 
 
 # One character of an XML text, as it is or as a numeric reference.

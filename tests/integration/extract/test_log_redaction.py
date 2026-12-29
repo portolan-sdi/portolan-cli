@@ -6,6 +6,7 @@ import logging
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -18,6 +19,7 @@ from portolan_cli.extract.wfs.orchestrator import extract_wfs_catalog
 from tests.support.feature_servers import FakeArcGIS, FakeWFS, WFSType, moldova_rows
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.integration
@@ -50,14 +52,15 @@ def test_arcgis_token_reaches_no_log(
     assert SECRET not in every_record.text
 
 
+@pytest.mark.parametrize("encode", [str, lambda path: f"/login?next={quote(path)}%26x%3D1"])
 def test_a_redirect_that_repeats_the_token_reaches_no_log(
-    every_record: pytest.LogCaptureFixture,
+    every_record: pytest.LogCaptureFixture, encode: Callable[[str], str]
 ) -> None:
     """httpcore logs the headers of the response."""
 
     def redirect(handler: BaseHTTPRequestHandler) -> None:
         handler.send_response(302)
-        handler.send_header("Location", handler.path)
+        handler.send_header("Location", encode(handler.path))
         handler.end_headers()
 
     methods = {"do_GET": redirect, "log_message": lambda *_: None}
