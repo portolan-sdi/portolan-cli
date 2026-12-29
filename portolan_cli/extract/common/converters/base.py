@@ -6,6 +6,11 @@ from typing import Any
 
 _RGBA_LEN = 4
 
+# The one font of every label. The glyph server has to hold it.
+LABEL_FONT = "Noto Sans Regular"
+# MapLibre Native cannot draw a symbol layer without a glyph server.
+GLYPHS_URL = "https://protomaps.github.io/basemaps-assets/fonts/{fontstack}/{range}.pbf"
+
 # Type alias for Mapbox GL expressions
 Expression = list[Any]
 ColorValue = str | Expression
@@ -38,13 +43,17 @@ def hex_to_rgba(hex_color: str, opacity: float) -> str:
     return f"rgba({r}, {g}, {b}, {opacity})"
 
 
+def _input(field: str | Expression) -> Expression:
+    return ["get", field] if isinstance(field, str) else field
+
+
 def make_match_expression(
-    field: str,
+    field: str | Expression,
     cases: list[tuple[Any, Any]],
     default: Any,
 ) -> Expression:
     """Build a Mapbox GL match expression for categorical styling."""
-    expr: list[Any] = ["match", ["get", field]]
+    expr: list[Any] = ["match", _input(field)]
     for value, output in cases:
         expr.append(value)
         expr.append(output)
@@ -53,18 +62,18 @@ def make_match_expression(
 
 
 def make_step_expression(
-    field: str,
+    field: str | Expression,
     breaks: list[tuple[Any, Any]],
-) -> Expression:
-    """Build a Mapbox GL step expression for graduated styling."""
+) -> Any:
+    """Build a Mapbox GL step expression, or return the one value that a single break draws."""
     if not breaks:
         raise ValueError("make_step_expression requires at least one break point")
 
-    expr: list[Any] = ["step", ["get", field]]
-
     # First tuple provides the initial value (output below first break)
     _, initial = breaks[0]
-    expr.append(initial)
+    if len(breaks) == 1:
+        return initial
+    expr: list[Any] = ["step", _input(field), initial]
 
     # Remaining tuples are break points
     for threshold, value in breaks[1:]:
@@ -148,51 +157,6 @@ def make_line_layer(
     }
 
 
-def make_symbol_layer(  # noqa: PLR0917 - one argument per Mapbox layer property
-    layer_id: str,
-    source_layer: str,
-    text_field: str | Expression,
-    text_color: ColorValue = "#000000",
-    text_size: NumericValue = 12,
-    text_font: list[str] | None = None,
-    text_halo_color: ColorValue | None = None,
-    text_halo_width: NumericValue = 1.0,
-    text_anchor: str = "center",
-    text_offset: tuple[float, float] | None = None,
-) -> dict[str, Any]:
-    """Build a Mapbox GL symbol layer for text labels."""
-    layout: dict[str, Any] = {
-        "text-field": text_field,
-        "text-size": text_size,
-        "text-anchor": text_anchor,
-    }
-
-    if text_font:
-        layout["text-font"] = text_font
-    else:
-        layout["text-font"] = ["Noto Sans Regular"]
-
-    if text_offset:
-        layout["text-offset"] = list(text_offset)
-
-    paint: dict[str, Any] = {
-        "text-color": text_color,
-    }
-
-    if text_halo_color is not None:
-        paint["text-halo-color"] = text_halo_color
-        paint["text-halo-width"] = text_halo_width
-
-    return {
-        "id": layer_id,
-        "type": "symbol",
-        "source": "data",
-        "source-layer": source_layer,
-        "layout": layout,
-        "paint": paint,
-    }
-
-
 def make_mapbox_style(
     name: str,
     layers: list[dict[str, Any]],
@@ -209,11 +173,7 @@ def make_mapbox_style(
     if max_zoom is not None:
         source["maxzoom"] = max_zoom
 
-    return {
-        "version": 8,
-        "name": name,
-        "sources": {
-            "data": source,
-        },
-        "layers": layers,
-    }
+    style: dict[str, Any] = {"version": 8, "name": name, "sources": {"data": source}}
+    if any(layer["type"] == "symbol" for layer in layers):
+        style["glyphs"] = GLYPHS_URL
+    return {**style, "layers": layers}

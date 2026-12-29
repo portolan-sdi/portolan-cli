@@ -597,12 +597,12 @@ class ArcGISLayerSource:
             source_url=arcgis_layer.url,
         )
 
-    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:  # noqa: ARG002 - LayerSource signature
-        """Convert the layer's ESRI drawingInfo to a style."""
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> list[str]:  # noqa: ARG002 - LayerSource signature
+        """Convert the layer's ESRI drawingInfo to a style. Return what the style lost."""
         from portolan_cli.extract.arcgis.discovery import fetch_layer_details
 
         if self.options.no_styles or layer.kind == "table":
-            return
+            return []
         arcgis_layer: ArcGISLayer = layer.data
         try:
             # The client sends the token, so a secured layer has a style too.
@@ -611,10 +611,11 @@ class ArcGISLayerSource:
             )
         except ArcGISDiscoveryError as err:
             logger.warning("Could not fetch the ESRI layer JSON for %s: %s", layer.name, err)
-            return
+            return []
         style = extract_esri_style(layer_json, collection_dir, source_layer=slugify(layer.name))
         if style:
             logger.debug("Extracted style for %s: %s", layer.name, style.path)
+        return style.warnings if style else []
 
     def source_link(self, source: str, layer: LayerRef) -> SourceLink:  # noqa: ARG002 - LayerSource signature
         """Link to the layer's REST endpoint."""

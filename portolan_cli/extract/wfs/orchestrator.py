@@ -183,10 +183,10 @@ class WFSLayerSource:
             source_url=layer_url,
         )
 
-    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
-        """Write the WMS style and legend of the layer."""
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> list[str]:
+        """Write the WMS style and legend of the layer. Return what the style lost."""
         if self.options.no_styles:
-            return
+            return []
         style = extract_wms_style(
             wfs_url=source,
             layer_name=layer.name,
@@ -195,11 +195,16 @@ class WFSLayerSource:
         )
         if style:
             logger.debug("Extracted style for %s: %s", layer.name, style.path)
-        legend = extract_wms_legend(
-            wfs_url=source, layer_name=layer.name, collection_path=collection_dir
-        )
+        warnings = list(style.warnings) if style else []
+        try:
+            legend = extract_wms_legend(
+                wfs_url=source, layer_name=layer.name, collection_path=collection_dir
+            )
+        except OSError as error:
+            return [*warnings, f"The legend is not written: {error}"]
         if legend:
             logger.debug("Extracted legend for %s: %s", layer.name, legend.path)
+        return warnings
 
     def source_link(self, source: str, layer: LayerRef) -> SourceLink:
         """Link to a GetFeature request for the layer."""

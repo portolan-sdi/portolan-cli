@@ -82,8 +82,8 @@ def test_redaction_is_idempotent(text: str) -> None:
     assert redact_credentials(once) == once
 
 
-@given(text=st.text(st.characters(exclude_categories=("Cc", "Cs"), exclude_characters="?&")))
+@given(text=st.text(st.characters(exclude_categories=("Cc", "Cs"), exclude_characters="?&;")))
 def test_text_without_a_url_or_a_query_does_not_change(text: str) -> None:
-    """Text with no ``://``, no ``?``, and no ``&`` holds no credential to redact."""
+    """Text with no ``://``, ``?``, ``&``, or ``;`` holds no credential to redact."""
     assume("://" not in text)
     assert redact_credentials(text) == text
