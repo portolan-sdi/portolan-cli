@@ -137,6 +137,9 @@ def _local_asset_path(node: Node, asset: dict[str, Any]) -> Path | None:
 # --- links: PTL-LNK-001..006 ---
 
 
+_CONTAINED = ("child", "item")
+
+
 def _rebuilt_rels() -> frozenset[str]:
     """The rels the rebuild re-emits itself, so stale copies are dropped first."""
     return frozenset(STRUCTURAL_RELS) | {"self"}
@@ -157,9 +160,31 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
             if isinstance(title, str) and title:
                 link["title"] = title
         made.append(link)
-    rebuilt = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
+    made = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
+    rebuilt = _in_the_old_order(made, existing, node, graph)
     rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
     return rebuilt
+
+
+def _in_the_old_order(
+    made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
+) -> list[dict[str, Any]]:
+    """Put the child and item links in the order of the old ones, with each external one."""
+    contained = {
+        (link["rel"], _target(graph, node, link["href"])): link
+        for link in made
+        if link["rel"] in _CONTAINED
+    }
+    ordered = [link for link in made if link["rel"] not in _CONTAINED]
+    for link in existing:
+        rel, href = link.get("rel"), link.get("href")
+        if rel not in _CONTAINED or not isinstance(href, str):
+            continue
+        if not graph.resolve_structural_link(node, href)[0]:
+            ordered.append(link)
+        elif (known := contained.pop((rel, _target(graph, node, href)), None)) is not None:
+            ordered.append(known)
+    return [*ordered, *contained.values()]
 
 
 def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:

@@ -1,4 +1,4 @@
-"""A directory with ``catalog.json`` and ``collection.json`` keeps its items in the collection."""
+"""``check --fix`` keeps the item links that a collection and a person gave."""
 
 from __future__ import annotations
 
@@ -63,6 +63,27 @@ def test_check_fix_keeps_the_item_links(group: Path, run_cli: RunCli) -> None:
     run_cli("check", str(group.parent), "--fix", expect=None)
 
     _assert_items_are_linked(group)
+
+
+def _all_hrefs(path: Path, rel: str) -> list[str]:
+    return [link["href"] for link in _json(path)["links"] if link["rel"] == rel]
+
+
+def test_check_fix_keeps_the_order_and_an_external_item(group: Path, run_cli: RunCli) -> None:
+    """The dropped parent link gives the repair of the links work to do."""
+    path = group / "collection.json"
+    collection = _json(path)
+    external = {"rel": "item", "href": "https://example.com/c.json", "title": "Far away"}
+    items = [link for link in collection["links"] if link["rel"] == "item"]
+    others = [link for link in collection["links"] if link["rel"] not in {"item", "parent"}]
+    collection["links"] = [*others, items[1], external, items[0]]
+    path.write_text(json.dumps(collection), encoding="utf-8")
+
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    assert _all_hrefs(path, "parent") == ["../catalog.json"]
+    assert _all_hrefs(path, "item") == ["./b/b.json", external["href"], "./a/a.json"]
+    assert external in _json(path)["links"]
 
 
 def test_check_fix_restores_the_item_links(group: Path, run_cli: RunCli) -> None:
