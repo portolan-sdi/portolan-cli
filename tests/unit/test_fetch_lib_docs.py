@@ -213,6 +213,7 @@ class TestRepoMapping:
         assert url is None
 
 
+@pytest.mark.usefixtures("gitingest_without_logging_setup")
 class TestFetchDocs:
     """Tests for the main fetch_docs function."""
 

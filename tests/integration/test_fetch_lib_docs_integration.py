@@ -12,7 +12,10 @@ from unittest.mock import patch
 
 import pytest
 
-pytestmark = pytest.mark.integration
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.usefixtures("gitingest_without_logging_setup"),
+]
 
 
 class TestProcessHookInput:

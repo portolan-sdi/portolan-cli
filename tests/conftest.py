@@ -11,6 +11,7 @@ try:
 except ModuleNotFoundError:
     pass  # Iceberg tests don't need matplotlib
 
+import logging
 import os
 import sys
 from collections import Counter
@@ -784,9 +785,35 @@ def isolate_trace_and_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
         monkeypatch.delenv(name, raising=False)
     trace.reset()
     logging_setup.reset_logging()
+    root, package = logging.getLogger(), logging.getLogger("portolan_cli")
+    before = (root.level, list(package.handlers))
     yield
     trace.reset()
     logging_setup.reset_logging()
+    after = (root.level, list(package.handlers))
+    if after != before:
+        root.setLevel(before[0])
+        package.handlers[:] = before[1]
+        pytest.fail(
+            "The test changed the root logger level or the portolan_cli handlers "
+            f"and did not restore them: {before} became {after}"
+        )
+
+
+@pytest.fixture
+def gitingest_without_logging_setup() -> None:
+    """Import gitingest, then undo the logging setup that its import does.
+
+    It sets the root level to 0 and takes the handlers off every logger.
+    """
+    loggers = [logging.getLogger(), *map(logging.getLogger, list(logging.root.manager.loggerDict))]
+    saved = [(each, each.level, list(each.handlers), each.propagate) for each in loggers]
+    import gitingest  # noqa: F401 - the import is the side effect
+
+    for each, level, handlers, propagate in saved:
+        each.setLevel(level)
+        each.handlers[:] = handlers
+        each.propagate = propagate
 
 
 @pytest.fixture(autouse=True)
