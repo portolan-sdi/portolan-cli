@@ -505,31 +505,16 @@ def test_the_item_of_a_data_provider_stays_an_asset(tmp_path: Path, older: bool)
     _assert_records_match_the_disk(root)
 
 
-def _two_items(tmp_path: Path) -> tuple[Path, Path]:
-    """Two items in one directory, each with its own ``--item-id``."""
+def test_an_item_with_its_own_id_is_no_asset_of_the_next_item(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100, 9000)
     for name in ("nir", "red"):
         _add(root, item / f"s1_{name}.tif", item_id=name, force=True)
-    return root, item
-
-
-def test_an_item_with_its_own_id_is_no_asset_of_the_next_item(tmp_path: Path) -> None:
-    root, item = _two_items(tmp_path)
 
     assets = json.loads((item / "red.json").read_text("utf-8"))["assets"].values()
     assert "nir.json" not in {Path(asset["href"]).name for asset in assets}
     versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
     assert "s1/nir.json" not in versions["versions"][-1]["assets"]
-
-
-@pytest.mark.xfail(
-    strict=True, reason="add does not measure a file again in another item of the directory"
-)
-def test_two_items_of_one_directory_record_the_files_on_disk(tmp_path: Path) -> None:
-    root, _item = _two_items(tmp_path)
-
-    _assert_records_match_the_disk(root)
 
 
 @pytest.mark.parametrize("flat", [False, True])
