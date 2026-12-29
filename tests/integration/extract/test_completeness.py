@@ -531,6 +531,23 @@ def test_wfs_rows_above_the_count(
         assert any(f"counts 39 rows, and the download has {size}" in w for w in layer.warnings)
 
 
+@pytest.mark.parametrize("paging", [True, False])
+def test_extra_rows_without_an_answer_say_that_rows_may_be_missing(
+    tmp_path: Path, paging: bool
+) -> None:
+    def no_paging(query: dict[str, str]) -> tuple[int, str, str] | None:
+        return (400, "text/plain", "no startIndex") if "startindex" in query else None
+
+    server = _places(moldova_rows(45), counts=["20"])
+    if not paging:
+        server.fail = no_paging
+    layer = _wfs(server, tmp_path)
+
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == "extra"
+    assert ("may miss rows" in layer.warnings[0]) == (not paging)
+
+
 @pytest.mark.usefixtures("no_extract_side_requests")
 def test_json_output_has_the_mismatch(tmp_path: Path) -> None:
     result = _cli(_mismatched("wfs"), "wfs", tmp_path, "--allow-incomplete", "--json")

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -49,6 +48,7 @@ from portolan_cli.extract.common.source import (
 )
 from portolan_cli.extract.common.styles import extract_esri_style
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_core.licensing import license_url_from_text
 from portolan_core.trace import count
 
@@ -70,7 +70,7 @@ if TYPE_CHECKING:
 
 _WGS84_EPSG = 4326
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 
 def _coverage_from_traversal(traversal: FolderTraversal) -> FolderCoverage:

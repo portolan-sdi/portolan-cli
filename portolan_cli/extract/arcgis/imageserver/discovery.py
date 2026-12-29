@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -15,8 +14,9 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
     parse_tile_info,
 )
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacting_logger
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 # ArcGIS Server defaults for a service JSON that omits maxImageHeight and maxImageWidth,
 # as hosted tiled imagery layers on ArcGIS Online do.
@@ -59,15 +59,13 @@ class ImageServerMetadata:
 
     def get_crs_string(self) -> str:
         """Get CRS as EPSG string from spatial reference."""
-        import logging
-
         sr = self.full_extent.get("spatialReference", {})
         wkid = sr.get("latestWkid") or sr.get("wkid")
         if wkid:
             return f"EPSG:{wkid}"
 
         # Log warning when falling back to WGS84
-        logger = logging.getLogger(__name__)
+        logger = redacting_logger(__name__)
         logger.warning(
             "Could not determine CRS from ImageServer metadata for '%s'. "
             "Falling back to EPSG:4326 (WGS84). Coordinates may be incorrect "

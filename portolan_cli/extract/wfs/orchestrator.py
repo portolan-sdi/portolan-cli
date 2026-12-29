@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -27,6 +26,7 @@ from portolan_cli.extract.common.source import (
 )
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
+from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, discover_layers
 from portolan_cli.extract.wfs.metadata import public_keywords
 from portolan_cli.extract.wfs.placement import (
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from portolan_cli.extract.csw.models import ISOMetadata
     from portolan_cli.extract.wfs.metadata import WFSMetadata
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 _ROW_OPTIONS = (
     "--sort-by sets the order of the pages, --page-size their size, and --limit the rows. "

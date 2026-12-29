@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import logging
 import math
 import re
 import time
@@ -50,6 +49,7 @@ from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_til
 from portolan_cli.extract.common.progress import emit_message
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, permanent_status
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_cli.metadata_seeding import seed_metadata_yaml
 from portolan_core.licensing import (
     ResolvedLicense,
@@ -79,7 +79,7 @@ class TileProgress:
     status: str
 
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 # TIFF magic bytes for validation
 TIFF_MAGIC_LE = b"II\x2a\x00"  # Little-endian TIFF

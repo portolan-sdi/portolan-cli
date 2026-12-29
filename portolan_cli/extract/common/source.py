@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import importlib
 import itertools
-import logging
 import re
 import shutil
 import threading
@@ -26,6 +25,7 @@ from portolan_cli.extract.common.completeness import (
     RowCheck,
 )
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_core.errors import PortolanError
 from portolan_core.trace import count, span, submit
 
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from portolan_cli.metadata_extraction import ExtractedMetadata
     from portolan_core.licensing import ResolvedLicense
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 # Collection metadata fetches run in parallel, as WFS ISO record fetches did.
 _METADATA_WORKERS = 4

@@ -42,6 +42,9 @@ paths:
   gives layers that slugify alike their own paths. `check_rows` in
   `extract/common/completeness.py` compares a paged download with the count
   of the source. A new paged source calls it and returns a `LayerFetch`.
+  `check_rows` returns the check and an optional error. Pass that error as
+  `LayerFetch(incomplete=...)`, so the driver can retry, fail, or keep the
+  layer.
 
 ## The public surface is a contract
 

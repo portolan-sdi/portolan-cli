@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
@@ -28,6 +27,7 @@ from portolan_cli.extract.common.source import (
     run_layer_extraction,
     separate_layers,
 )
+from portolan_cli.extract.redacted_logging import redacting_logger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     )
     from portolan_cli.extract.common.report import ExtractionReport
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 _GLOB_CHARS = ("*", "?", "[")
 

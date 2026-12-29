@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 import requests
 
+from portolan_cli.extract.redacted_logging import redacting_logger
+
 if TYPE_CHECKING:
     from portolan_cli.extract.csw.models import ISOMetadata
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 # Default timeout for metadata fetches (seconds)
 DEFAULT_TIMEOUT = 30.0

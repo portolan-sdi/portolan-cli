@@ -57,6 +57,8 @@ class RowCheck:
         kept = "--allow-incomplete kept the layer, and it may miss rows."
         if self.outcome == "extra":
             kept = "The count can be old or an estimate, so the download is not verified."
+            if self.next_row != "none":
+                kept += " The server did not say if it has more rows, so the layer may miss rows."
         elif self.outcome == "changed":
             source = f"The source changed during the download and now counts {count} rows"
         elif self.outcome != "short":

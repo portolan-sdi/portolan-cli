@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from urllib.parse import parse_qsl, urlparse
@@ -11,12 +10,13 @@ import httpx
 
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, is_transient_status
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
+from portolan_cli.extract.redacted_logging import redacting_logger
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 from http import HTTPStatus
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 
 class ArcGISDiscoveryError(Exception):

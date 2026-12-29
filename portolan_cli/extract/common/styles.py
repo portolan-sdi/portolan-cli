@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from dataclasses import dataclass
@@ -23,6 +22,7 @@ from portolan_cli.extract.common.urls import (
     merge_query,
     redact_credentials,
 )
+from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS, mask_credentials
 from portolan_core.json_io import write_json_atomic
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-logger = logging.getLogger(__name__)
+logger = redacting_logger(__name__)
 
 # An element of a WMS or an OWS error, with or without a namespace prefix.
 _ERROR_PAGE = re.compile(r"<(?:[\w.-]+:)?(?:Service)?Exception(?:Report)?[\s/>]")
