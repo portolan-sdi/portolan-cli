@@ -274,6 +274,14 @@ def _item_member(item: pystac.Item) -> CollectionMember:
         start=start,
         end=end,
         properties=props,
+        asset_properties=[
+            {
+                name: asset.extra_fields[name]
+                for name in ("proj:code", "raster:spatial_resolution")
+                if name in asset.extra_fields
+            }
+            for asset in item.assets.values()
+        ],
     )
 
 
@@ -1102,6 +1110,9 @@ def _finalize_collection(
 
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
+    from portolan_cli.preparation import describe_item_rasters
+
+    describe_item_rasters(items, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
 

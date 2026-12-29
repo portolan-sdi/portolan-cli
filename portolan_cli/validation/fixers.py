@@ -442,6 +442,45 @@ def _describes(header: COGMetadata, properties: dict[str, Any]) -> bool:
     )
 
 
+def _add_asset_grids(node: Node, headers: dict[str, COGMetadata]) -> str | None:
+    """Give each raster its own grid where it differs from the item. A stated grid stays."""
+    from portolan_cli.raster_assets import declare_grid_extensions, has_own_grid, set_asset_grid
+
+    assets = _assets_of(node)
+    added = [
+        assets[key]
+        for key, header in headers.items()
+        if not has_own_grid(assets[key])
+        and set_asset_grid(assets[key], node.data["properties"], header)
+    ]
+    if not added:
+        return None
+    declare_grid_extensions(node.data.setdefault("stac_extensions", []), added)
+    return "each raster states its own grid"
+
+
+def _cover_every_raster(
+    node: Node, first: COGMetadata, headers: Iterable[COGMetadata]
+) -> str | None:
+    """Widen a bbox that holds only the raster that the item properties describe."""
+    from portolan_cli import item, stac
+    from portolan_cli.raster_assets import covering_bbox, is_about, raster_footprint
+
+    stored, footprint = node.data.get("bbox"), raster_footprint(first)
+    if footprint is None or not isinstance(stored, list) or not is_about(stored, footprint):
+        return None
+    bbox = covering_bbox([stored, *(raster_footprint(header) for header in headers)])
+    if bbox is None or is_about(bbox, stored):
+        return None
+    # A geometry that is not the box of the bbox is from a person.
+    geometry = node.data.get("geometry")
+    boxes = (stac._bbox_to_polygon, item._bbox_to_polygon)
+    if not any(geometry == to_polygon(stored) for to_polygon in boxes):
+        return None
+    node.data["bbox"], node.data["geometry"] = bbox, stac._bbox_to_polygon(bbox)
+    return "the bbox holds every raster"
+
+
 def _repair_raster_item(node: Node, state: RunState | None) -> tuple[list[str], bool]:
     """Repair the raster facts of an item in place: the changes, and whether each was checked."""
     properties = node.data.get("properties")
@@ -460,11 +499,11 @@ def _repair_raster_item(node: Node, state: RunState | None) -> tuple[list[str], 
             repair(properties, header)
             for repair in (_repair_transform, _repair_cell_size, _repair_native_bbox)
         ]
-    grid_checked = (
-        _grid_is_plain(properties)
-        or bool(headers and not unread)
-        or any(_describes(header, properties) for header in headers.values())
-    )
+    first = next((h for h in headers.values() if _describes(h, properties)), None)
+    if first is not None and len(headers) > 1:
+        changes.append(_add_asset_grids(node, headers))
+        changes.append(_cover_every_raster(node, first, headers.values()))
+    grid_checked = _grid_is_plain(properties) or bool(headers and not unread) or first is not None
     nodata_checked = not any(_null_nodata_bands(assets[key]) for key in unread)
     done = list(dict.fromkeys(change for change in changes if change))
     return done, grid_checked and nodata_checked

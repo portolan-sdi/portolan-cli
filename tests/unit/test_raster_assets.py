@@ -1,0 +1,92 @@
+"""The grid fields of the rasters of one item."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from portolan_cli.metadata.cog import COGMetadata
+from portolan_cli.raster_assets import (
+    GRID_FIELDS,
+    covering_bbox,
+    is_about,
+    raster_footprint,
+    set_asset_grid,
+)
+from portolan_cli.stac import projection_properties
+
+pytestmark = pytest.mark.unit
+
+
+@st.composite
+def _headers(draw: st.DrawFn, crs: tuple[str | None, ...] = ("EPSG:4326", "EPSG:32618")) -> Any:
+    size = draw(st.sampled_from([0.01, 0.02, 0.5]))
+    width, height = draw(st.integers(1, 40)), draw(st.integers(1, 40))
+    west, north = draw(st.integers(-100, 100)), draw(st.integers(-40, 60))
+    return COGMetadata(
+        bbox=(west, north - size * height, west + size * width, north),
+        crs=draw(st.sampled_from(crs)),
+        width=width,
+        height=height,
+        band_count=1,
+        dtype="uint8",
+        nodata=None,
+        resolution=(size, size),
+        transform=(size, 0.0, west, 0.0, -size, north),
+    )
+
+
+def _item_properties(header: COGMetadata) -> dict[str, Any]:
+    return projection_properties(header) | {"raster:spatial_resolution": header.resolution[0]}
+
+
+@given(first=_headers(), second=_headers(("EPSG:4326", "EPSG:32618", None)))
+def test_a_client_reads_the_facts_of_the_asset_header(
+    first: COGMetadata, second: COGMetadata
+) -> None:
+    properties = _item_properties(first)
+    asset: dict[str, Any] = {"href": "./b.tif", "title": "kept"}
+
+    changed = set_asset_grid(asset, properties, second)
+
+    read = properties | asset
+    assert read["proj:code"] == second.crs
+    assert read["proj:bbox"] == list(second.bbox)
+    assert read["proj:shape"] == [second.height, second.width]
+    assert read["proj:transform"] == list(second.transform or ())
+    assert read["raster:spatial_resolution"] == pytest.approx(second.resolution[0])
+    assert changed == bool(set(GRID_FIELDS) & asset.keys())
+    assert asset["title"] == "kept"
+
+    again = dict(asset)
+    assert not set_asset_grid(again, properties, second)
+    assert again == asset
+
+
+@given(headers=st.lists(_headers(("EPSG:4326",)), min_size=1, max_size=4))
+def test_the_covering_bbox_holds_each_footprint(headers: list[COGMetadata]) -> None:
+    boxes = [raster_footprint(header) for header in headers]
+
+    west, south, east, north = covering_bbox(boxes) or []
+
+    for box in boxes:
+        assert box is not None
+        assert west <= box[0] <= box[2] <= east
+        assert south <= box[1] <= box[3] <= north
+
+
+@pytest.mark.parametrize(
+    ("box", "expected"),
+    [
+        ([0.0, 0.0, 10.0, 10.0], True),
+        ([0.05, 0.0, 10.0, 10.0], True),
+        ([0.5, 0.0, 10.0, 10.0], False),
+        ([0.0, 0.0, 10.0], False),
+        (None, False),
+    ],
+)
+def test_two_releases_agree_within_a_hundredth(box: object, expected: bool) -> None:
+    assert is_about(box, [0.0, 0.0, 10.0, 10.0]) is expected

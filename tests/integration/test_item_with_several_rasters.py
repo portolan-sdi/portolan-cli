@@ -1,0 +1,155 @@
+"""An item with several rasters describes each of them."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pytest
+import rasterio
+from click.testing import CliRunner
+from rasterio.transform import Affine
+
+from portolan_cli.cli import cli
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.integration
+
+UTM = ("EPSG:32618", Affine(30, 0, 500_000, 0, -30, 4_400_000), (12, 16))
+DEGREES = ("EPSG:4326", Affine(0.01, 0, -70, 0, -0.01, 45), (20, 8))
+Grid = tuple[str, Affine, tuple[int, int]]
+
+GRID_FIELDS = (
+    "proj:code",
+    "proj:bbox",
+    "proj:shape",
+    "proj:transform",
+    "raster:spatial_resolution",
+)
+
+
+def _portolan(*args: str, passes: bool = True) -> str:
+    """Run the CLI and return its output. ``check`` exits 1 here, because the catalog has no human-written titles."""
+    result = CliRunner().invoke(cli, list(args))
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.output
+    assert not passes or result.exit_code == 0, result.output
+    return result.output
+
+
+def _raster(path: Path, grid: Grid) -> None:
+    crs, transform, (height, width) = grid
+    with rasterio.open(
+        path, "w", driver="GTiff", width=width, height=height, count=1, dtype="float32",
+        crs=crs, transform=transform,
+    ) as dst:  # fmt: skip
+        dst.write(np.arange(width * height, dtype="float32").reshape(1, height, width))
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> Path:
+    """The directory of an item, with no files yet."""
+    root = tmp_path / "cat"
+    _portolan("init", "--auto", str(root), "--license", "CC-BY-4.0")
+    directory = root / "grid" / "scene"
+    directory.mkdir(parents=True)
+    return directory
+
+
+def _add(scene: Path, first: Grid, second: Grid) -> None:
+    _raster(scene / "a.tif", first)
+    _raster(scene / "b.tif", second)
+    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+
+
+def _json(path: Path) -> dict[str, Any]:
+    document: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return document
+
+
+def _facts(item: dict[str, Any], name: str) -> dict[str, Any]:
+    """What a STAC client reads for one file: its own fields, then those of the item."""
+    asset = next(a for a in item["assets"].values() if a["href"].endswith(name))
+    return {field: (item["properties"] | asset).get(field) for field in GRID_FIELDS}
+
+
+def _header(path: Path) -> dict[str, Any]:
+    with rasterio.open(path) as src:
+        return {
+            "proj:code": f"EPSG:{src.crs.to_epsg()}",
+            "proj:bbox": list(src.bounds),
+            "proj:shape": list(src.shape),
+            "proj:transform": list(src.transform)[:6],
+            "raster:spatial_resolution": src.res[0],
+        }
+
+
+def _assert_describes_both(scene: Path) -> None:
+    item = _json(scene / "scene.json")
+    for name in ("a.tif", "b.tif"):
+        header = _header(scene / name)
+        facts = _facts(item, name)
+        assert facts.pop("proj:code") == header.pop("proj:code")
+        for field, value in header.items():
+            assert facts[field] == pytest.approx(value), (name, field)
+
+
+def test_add_gives_each_raster_its_own_grid(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+
+    _assert_describes_both(scene)
+    item = _json(scene / "scene.json")
+    first = next(a for a in item["assets"].values() if a["href"].endswith("a.tif"))
+    assert not set(GRID_FIELDS) & first.keys()
+
+
+def test_rasters_on_one_grid_inherit_it_from_the_item(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+
+    _assert_describes_both(scene)
+    for asset in _json(scene / "scene.json")["assets"].values():
+        assert not set(GRID_FIELDS) & asset.keys()
+
+
+def test_the_bbox_holds_each_raster(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+
+    bbox = _json(scene / "scene.json")["bbox"]
+    assert bbox == pytest.approx([-75.0, 39.746664, -69.92, 45.0], abs=1e-4)
+    collection = _json(scene.parent / "collection.json")
+    assert collection["extent"]["spatial"]["bbox"] == [pytest.approx(bbox)]
+    assert set(collection["summaries"]["proj:code"]) == {"EPSG:32618", "EPSG:4326"}
+
+
+def test_check_fix_completes_an_item_of_an_older_release(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+    root, item_path = scene.parents[1], scene / "scene.json"
+    collection_path = scene.parent / "collection.json"
+    item, collection = _json(item_path), _json(collection_path)
+    # Older releases described the first raster only.
+    west, south, east, north = old_bbox = [-75.0, 39.7466637, -74.9943971, 39.7499075]
+    ring = [[west, south], [west, north], [east, north], [east, south], [west, south]]
+    old = item | {"bbox": old_bbox, "geometry": {"type": "Polygon", "coordinates": [ring]}}
+    old["assets"] = {
+        key: {name: value for name, value in asset.items() if name not in GRID_FIELDS}
+        for key, asset in item["assets"].items()
+    }
+    item_path.write_text(json.dumps(old, indent=2), encoding="utf-8")
+    broken = item_path.read_bytes()
+
+    _portolan("check", str(root), "--fix", "--dry-run", passes=False)
+    assert item_path.read_bytes() == broken
+
+    _portolan("check", str(root), "--fix", passes=False)
+    _assert_describes_both(scene)
+    assert _json(item_path)["bbox"] == pytest.approx(item["bbox"], abs=1e-6)
+    repaired = _json(collection_path)
+    assert repaired["extent"]["spatial"]["bbox"][0] == pytest.approx(
+        collection["extent"]["spatial"]["bbox"][0], abs=1e-6
+    )
+
+    settled = item_path.read_bytes()
+    _portolan("check", str(root), "--fix", passes=False)
+    assert item_path.read_bytes() == settled

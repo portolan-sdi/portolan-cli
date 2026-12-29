@@ -197,6 +197,10 @@ pystac fights this in two ways.
   only when a `raster:`-prefixed field was actually written — v2.0.0 requires
   a declared item to carry at least one `raster:` field, and the unified
   `bands` array holds only core fields.
+- The `proj:` fields and `raster:spatial_resolution` of an item describe its
+  first raster. Each other raster asset states the fields that differ, and the
+  item bbox holds every file. `raster_assets.py` writes both, for `add` and for
+  `check --fix`.
 - Collection CRS is `proj:code` (e.g. `"EPSG:4269"`) on the **data asset**,
   matching the portolan-spec reference catalog. Never write `proj:epsg`
   (removed in projection v2.0.0) or a top-level collection projection field.

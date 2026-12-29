@@ -1283,6 +1283,8 @@ class CollectionMember:
     start: datetime | None = None
     end: datetime | None = None
     properties: Mapping[str, Any] = field(default_factory=dict)
+    #: What each asset states in place of the item properties.
+    asset_properties: Sequence[Mapping[str, Any]] = ()
 
 
 @dataclass(frozen=True)
@@ -1353,7 +1355,9 @@ def derive_collection_fields(
     return CollectionFields(
         spatial=spatial,
         temporal=_temporal_extent(members),
-        summaries=summarize_properties(m.properties for m in members if m.properties),
+        summaries=summarize_properties(
+            props for m in members for props in (m.properties, *m.asset_properties) if props
+        ),
     )
 
 
