@@ -1635,6 +1635,8 @@ def _source_path(catalog_root: Path, path: Path) -> Path:
     if _security_excluded(rel) or (
         target.is_relative_to(root) and _security_excluded(target.relative_to(root))
     ):
+        if rel.name.casefold() in {"collection.json", "catalog.json", "versions.json"}:
+            raise PushConflictError(f"Refused unpublished structural document: {rel.as_posix()}")
         raise UnpublishedPathError(rel.as_posix())
     if not target.is_relative_to(root):
         raise LinkOutsideCatalogError(rel.as_posix(), str(target))
@@ -1674,7 +1676,7 @@ async def _compare_files(
                 stale = await found.is_stale(store, rel, key, content)
             except UnpublishedPathError:
                 return
-            except LinkOutsideCatalogError:
+            except (LinkOutsideCatalogError, PushConflictError):
                 raise
             except Exception as error:
                 stale = True

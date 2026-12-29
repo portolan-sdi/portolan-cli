@@ -62,30 +62,35 @@ def changed_side(local: str, remote: str, seen: str | None) -> Side:
     return "remote" if local == seen else "both"
 
 
+def safe_remote_url(remote_url: str) -> str:
+    """Remove HTTP credentials while retaining literal object-store paths."""
+    if remote_url.casefold().startswith(("http://", "https://")):
+        parts = urlsplit(remote_url)
+        query = "&".join(
+            part
+            for part in parts.query.split("&")
+            if unquote_plus(part.partition("=")[0]).casefold()
+            not in CREDENTIAL_QUERY_PARAMS | {"user", "username"}
+        )
+        return urlunsplit(
+            parts._replace(
+                netloc=parts.netloc.rsplit("@", 1)[-1],
+                path=parts.path.rstrip("/"),
+                query=query,
+                fragment="",
+            )
+        )
+    return remote_url.rstrip("/")
+
+
 class RemoteRecord:
     """The digest of each document as this checkout last read it from, or wrote it to, a remote."""
 
     def __init__(self, catalog_root: Path, remote_url: str, server: str = "") -> None:
         """Open the record of a URL on ``server``. Two servers can hold the same bucket name."""
-        if remote_url.casefold().startswith(("http://", "https://")):
-            parts = urlsplit(remote_url)
-            query = "&".join(
-                part
-                for part in parts.query.split("&")
-                if unquote_plus(part.partition("=")[0]).casefold()
-                not in CREDENTIAL_QUERY_PARAMS | {"user", "username"}
-            )
-            remote_url = urlunsplit(
-                parts._replace(
-                    netloc=parts.netloc.rsplit("@", 1)[-1],
-                    path=parts.path.rstrip("/"),
-                    query=query,
-                    fragment="",
-                )
-            )
-        else:
-            remote_url = remote_url.rstrip("/")
-        self._remote = " ".join(filter(None, [remote_url, _redact_endpoint(server)]))
+        self._remote = " ".join(
+            filter(None, [safe_remote_url(remote_url), _redact_endpoint(server)])
+        )
         name = hashlib.sha256(self._remote.encode()).hexdigest()[:16]
         self._root = catalog_root
         self._path = catalog_root / RECORD_DIR / f"{name}.json"

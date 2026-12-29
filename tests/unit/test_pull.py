@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -1202,9 +1203,10 @@ async def test_download_assets_counts_missing_metadata_and_failed_objects(tmp_pa
 
     store = MemoryStore()
     obstore.put(store, "catalog/existing.parquet", b"data")
+    digest = hashlib.sha256(b"data").hexdigest()
     assets: dict[str, dict[str, str | int]] = {
-        "existing.parquet": {"href": "existing.parquet", "sha256": "x", "size_bytes": 4},
-        "absent.parquet": {"href": "absent.parquet", "sha256": "x", "size_bytes": 4},
+        "existing.parquet": {"href": "existing.parquet", "sha256": digest, "size_bytes": 4},
+        "absent.parquet": {"href": "absent.parquet", "sha256": digest, "size_bytes": 4},
     }
     downloaded, failed = await _download_assets_async(
         store,

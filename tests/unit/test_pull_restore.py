@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +21,9 @@ pytestmark = pytest.mark.usefixtures(no_document_refresh.__name__)
 
 
 @pytest.fixture
-def catalog_with_matching_versions(tmp_path: Path) -> Path:
+def catalog_with_matching_versions(
+    tmp_path: Path, matching_remote_versions: dict[str, Any]
+) -> Path:
     """Create a catalog where local and remote versions match."""
     catalog_root = tmp_path / "catalog"
     catalog_root.mkdir()
@@ -44,32 +47,7 @@ def catalog_with_matching_versions(tmp_path: Path) -> Path:
     collection_dir.mkdir(parents=True)
 
     # Create versions.json with version 1.0.0
-    versions_data = {
-        "spec_version": "1.0.0",
-        "current_version": "1.0.0",
-        "versions": [
-            {
-                "version": "1.0.0",
-                "created": "2024-01-15T10:00:00Z",
-                "breaking": False,
-                "message": "Initial version",
-                "assets": {
-                    "data.parquet": {
-                        "sha256": "abc123def456",
-                        "size_bytes": 1000,
-                        "href": "test-collection/data.parquet",
-                    },
-                    "metadata.json": {
-                        "sha256": "meta789xyz",
-                        "size_bytes": 500,
-                        "href": "test-collection/metadata.json",
-                    },
-                },
-                "changes": ["data.parquet", "metadata.json"],
-            }
-        ],
-    }
-    (collection_dir / "versions.json").write_text(json.dumps(versions_data, indent=2))
+    (collection_dir / "versions.json").write_text(json.dumps(matching_remote_versions, indent=2))
 
     # Create the actual data files (they exist initially)
     (collection_dir / "data.parquet").write_bytes(b"x" * 1000)
@@ -92,13 +70,13 @@ def matching_remote_versions() -> dict[str, Any]:
                 "message": "Initial version",
                 "assets": {
                     "data.parquet": {
-                        "sha256": "abc123def456",
+                        "sha256": hashlib.sha256(b"x" * 1000).hexdigest(),
                         "size_bytes": 1000,
                         "href": "test-collection/data.parquet",
                     },
                     "metadata.json": {
-                        "sha256": "meta789xyz",
-                        "size_bytes": 500,
+                        "sha256": hashlib.sha256(b'{"test": true}').hexdigest(),
+                        "size_bytes": len(b'{"test": true}'),
                         "href": "test-collection/metadata.json",
                     },
                 },
@@ -209,8 +187,8 @@ def remote_store(
         "catalog/test-collection/versions.json",
         json.dumps(matching_remote_versions).encode(),
     )
-    obstore.put(store, "catalog/test-collection/data.parquet", b"restored")
-    obstore.put(store, "catalog/test-collection/metadata.json", b"other metadata")
+    obstore.put(store, "catalog/test-collection/data.parquet", b"x" * 1000)
+    obstore.put(store, "catalog/test-collection/metadata.json", b'{"test": true}')
     monkeypatch.setattr(
         "portolan_cli.sync.pull._setup_store_and_kwargs", lambda *a, **kw: (store, {})
     )
@@ -254,7 +232,7 @@ class TestPullRestore:
         assert result.up_to_date == (restored == 0)
         assert metadata.read_text() == '{"test": true}'
         if restored:
-            assert data.read_bytes() == b"restored"
+            assert data.read_bytes() == b"x" * 1000
         else:
             assert data.exists() == (not missing)
 
@@ -277,13 +255,13 @@ class TestPullRestore:
             "assets": {
                 **old["assets"],
                 "data.parquet": {
-                    "sha256": "updated_checksum",
-                    "size_bytes": 1500,
+                    "sha256": hashlib.sha256(b"restored").hexdigest(),
+                    "size_bytes": len(b"restored"),
                     "href": "test-collection/data.parquet",
                 },
                 "new_file.txt": {
-                    "sha256": "new_file_checksum",
-                    "size_bytes": 200,
+                    "sha256": hashlib.sha256(b"new").hexdigest(),
+                    "size_bytes": len(b"new"),
                     "href": "test-collection/new_file.txt",
                 },
             },
@@ -294,6 +272,7 @@ class TestPullRestore:
         obstore.put(
             remote_store, "catalog/test-collection/versions.json", json.dumps(manifest).encode()
         )
+        obstore.put(remote_store, "catalog/test-collection/data.parquet", b"restored")
         obstore.put(remote_store, "catalog/test-collection/new_file.txt", b"new")
         result = pull("s3://test-bucket/catalog", root, "test-collection", restore=True, force=True)
         assert result.success

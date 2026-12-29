@@ -21,7 +21,7 @@ from portolan_cli.sync.pull import (
     _warn_refused,
     pull,
 )
-from portolan_cli.sync.remote_record import RemoteRecord
+from portolan_cli.sync.remote_record import RemoteRecord, safe_remote_url
 from portolan_cli.sync.report import Report, silent
 from portolan_core.json_io import json_bytes
 from portolan_core.stac_links import validate_stac_document
@@ -465,10 +465,11 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
     # Initialize catalog
     report("info", "Initializing catalog...")
     try:
+        safe_url = safe_remote_url(remote_url)
         init_catalog(
             local_path,
-            title=f"Clone of {remote_url}",
-            description=f"Cloned from {remote_url}",
+            title=f"Clone of {safe_url}",
+            description=f"Cloned from {safe_url}",
             # No license here: each cloned collection.json arrives carrying the
             # license the publisher set, and a local default would misstate it.
             license_id=None,

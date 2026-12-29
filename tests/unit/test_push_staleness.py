@@ -706,3 +706,17 @@ def test_link_inside_the_catalog_publishes_the_name_of_the_link(catalog: Path) -
         assert push_one(catalog).success
         assert "catalog/roads/north/north.parquet" in stored_keys(store)
         assert "catalog/roads/north/real.parquet" not in stored_keys(store)
+
+
+@PUSHES
+def test_required_collection_document_cannot_resolve_to_control_file(
+    catalog: Path, push: Callable[[Path], object]
+) -> None:
+    document = catalog / "roads/collection.json"
+    private = catalog / ".portolan/collection.json"
+    document.rename(private)
+    document.symlink_to(private)
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match=r"roads/collection\.json"):
+            push(catalog)
+        assert not stored_keys(store)

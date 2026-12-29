@@ -277,9 +277,9 @@ def find_missing_files(
 
 
 def _holds_other_data(local: Version, remote: Version) -> bool:
-    """Report whether one version number names different bytes on the two sides."""
-    return {name: asset.sha256 for name, asset in local.assets.items()} != {
-        name: asset.sha256 for name, asset in remote.assets.items()
+    """Report whether one version number names different bytes or destinations."""
+    return {name: (asset.href, asset.sha256) for name, asset in local.assets.items()} != {
+        name: (asset.href, asset.sha256) for name, asset in remote.assets.items()
     }
 
 
@@ -313,12 +313,16 @@ def diff_versions(
         name: {"sha256": asset.sha256, "size_bytes": asset.size_bytes, "href": asset.href}
         for name, asset in _current_assets(remote_versions).items()
     }
-    local_assets = {name: asset.sha256 for name, asset in _current_assets(local_versions).items()}
+    local_assets = _current_assets(local_versions)
 
-    # Download new files and files whose checksum differs.
+    # Download new files and files whose checksum or destination differs.
     files_to_download = []
     for name, remote_asset in remote_assets.items():
-        if name not in local_assets or local_assets[name] != remote_asset["sha256"]:
+        local = local_assets.get(name)
+        if local is None or (local.sha256, local.href) != (
+            remote_asset["sha256"],
+            remote_asset["href"],
+        ):
             files_to_download.append(name)
 
     return VersionDiff(
@@ -402,6 +406,31 @@ def _known_paths(root: Path, versions: VersionsFile) -> dict[Path, str]:
     return known
 
 
+def _local_item_paths(root: Path, collection: str) -> set[Path]:
+    """Find linked items even when a sibling grouping catalog cannot be read."""
+    pending = [f"{collection}/collection.json"]
+    visited: set[Path] = set()
+    items: set[Path] = set()
+    while pending:
+        rel = pending.pop()
+        with suppress(OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            path = _validate_safe_path(root, rel)
+            if path in visited:
+                continue
+            visited.add(path)
+            document = json.loads(path.read_bytes())
+            _, below = published_files_with_types(
+                {"links": document.get("links", [])}, rel, in_collection=True
+            )
+            for name, kind in below.items():
+                with suppress(ValueError):
+                    if kind == "Feature":
+                        items.add(_validate_safe_path(root, name))
+                    else:
+                        pending.append(name)
+    return items
+
+
 def _is_stac_document(path: Path) -> bool:
     with suppress(ValueError, OSError), path.open("rb") as stream:
         while chunk := stream.read(4096):
@@ -428,6 +457,8 @@ class _PullWriter:
     report: Report = silent
     refused: set[str] = field(default_factory=set)
     known: dict[Path, str] = field(default_factory=dict)
+    asset_paths: set[Path] = field(default_factory=set)
+    item_paths: set[Path] = field(default_factory=set)
     pull_id: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))
     replaced: list[str] = field(default_factory=list)
 
@@ -443,11 +474,21 @@ class _PullWriter:
             expected = reserved.get(path.name.casefold())
             if expected is not None and (kind != expected or Path(rel) != resolved):
                 raise ValueError(f"Refused structural document {rel}: expected {expected}")
+            if (
+                kind == "asset"
+                and path.suffix.casefold() == ".json"
+                and path.stem.casefold() == path.parent.name.casefold()
+            ):
+                raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
+        if kind in (None, "asset") and target in self.item_paths:
+            raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
+        if kind in ("Catalog", "Collection", "Feature") and target in self.asset_paths:
+            raise ValueError(f"Refused STAC document overwrite of manifest asset: {rel}")
         return target
 
     def validate(self, rel: str, content: bytes, kind: str | None) -> Path:
         target = self.destination(rel, kind)
-        if kind is not None and kind != "versions":
+        if kind is not None and kind not in ("asset", "versions"):
             validate_stac_document(json.loads(content), kind)
         elif kind == "versions":
             data = json.loads(content)
@@ -459,6 +500,8 @@ class _PullWriter:
                 or not isinstance(data["collections"], (dict, type(None)))
             ):
                 raise ValueError("Catalog versions.json must contain a collections index")
+        elif kind is None and Path(rel).suffix.casefold() == ".json":
+            json.loads(content)
         return target
 
     def knows(self, rel: str, target: Path, digest: str) -> bool:
@@ -480,18 +523,28 @@ class _PullWriter:
         return False
 
     def write(
-        self, rel: str, content: bytes, kind: str | None = None, *, merge_root: bool = False
+        self,
+        rel: str,
+        content: bytes,
+        kind: str | None = None,
+        *,
+        merge_root: bool = False,
+        expected_checksum: str | None = None,
     ) -> None:
         """Validate the destination and preserve unknown local bytes before replacing it."""
         target = self.validate(rel, content, kind)
         if merge_root and target.exists():
             content = with_child_links_of(content, target.read_bytes())
         digest = hashlib.sha256(content).hexdigest()
+        if expected_checksum is not None and digest != expected_checksum:
+            raise ValueError(
+                f"Checksum mismatch for {rel}: expected {expected_checksum}, got {digest}"
+            )
         if target.is_file():
             local = compute_checksum(target)
             if local == digest:
                 return
-            if kind is None and _is_stac_document(target):
+            if kind in (None, "asset") and _is_stac_document(target):
                 raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
             if not self.knows(rel, target, local):
                 make_local_dir(self.root / REPLACED_DIR)
@@ -511,9 +564,7 @@ class _PullWriter:
             self.replaced.clear()
 
 
-def _plan_downloads(
-    writer: _PullWriter, collection: str, diff: VersionDiff, restore: bool
-) -> list[str]:
+def _plan_downloads(writer: _PullWriter, diff: VersionDiff, restore: bool) -> list[str]:
     def allowed(name: str) -> bool:
         try:
             _validate_safe_path(writer.root, str(diff.remote_assets[name]["href"]))
@@ -525,15 +576,14 @@ def _plan_downloads(
         return True
 
     diff.files_to_download = [name for name in diff.files_to_download if allowed(name)]
-    return (
-        [
-            name
-            for name in find_missing_files(writer.root, collection)
-            if name in diff.remote_assets and name not in diff.files_to_download and allowed(name)
-        ]
-        if restore
-        else []
-    )
+    if not restore:
+        return []
+    planned = set(diff.files_to_download)
+    return [
+        name
+        for name, asset in diff.remote_assets.items()
+        if name not in planned and not (writer.root / str(asset["href"])).exists() and allowed(name)
+    ]
 
 
 # Pre-Pull Validation
@@ -657,11 +707,12 @@ async def _download_file_async(
     rel: str,
     *,
     kind: str | None = None,
+    expected_checksum: str | None = None,
 ) -> bytes:
     """Fetch one object, then pass its bytes to the guarded writer."""
     writer.destination(rel, kind)
     content = await _download_bytes(store, remote_key)
-    writer.write(rel, content, kind)
+    writer.write(rel, content, kind, expected_checksum=expected_checksum)
     return content
 
 
@@ -770,7 +821,14 @@ async def _download_assets_async(  # noqa: PLR0915 - one ordered transport seque
 
                 for attempt in range(max_retries):
                     try:
-                        await _download_file_async(store, remote_key, writer, href)
+                        await _download_file_async(
+                            store,
+                            remote_key,
+                            writer,
+                            href,
+                            kind="asset",
+                            expected_checksum=str(asset["sha256"]),
+                        )
                         circuit_breaker.record_success()
                         logger.debug("Downloaded: %s", filename)
                         return filename, True, None, file_size
@@ -1012,75 +1070,76 @@ async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport
     # Diff versions
     diff = diff_versions(local_versions, remote_versions)
     writer.known = _known_paths(local_root, local_versions)
+    writer.asset_paths = set(writer.known) | set(_known_paths(local_root, remote_versions))
+    writer.item_paths = _local_item_paths(local_root, collection)
 
-    def finish(result: PullResult) -> PullResult:
-        writer.finish()
-        _warn_refused(refused_paths if refused is None else None, report)
-        return result
+    try:
+        files_to_restore = _plan_downloads(writer, diff, restore)
 
-    files_to_restore = _plan_downloads(writer, collection, diff, restore)
-
-    # Check if up to date (considering restore mode)
-    versions_match = diff.local_version == diff.remote_version and not (
-        diff.is_behind or diff.is_local_ahead or diff.is_diverged
-    )
-
-    refresh = partial(
-        _refresh_collection,
-        store,
-        writer,
-        collection,
-        diff,
-        documents=documents,
-        new_version=not versions_match and not diff.is_local_ahead,
-        force=force,
-        concurrency=concurrency,
-        profile=profile,
-    )
-
-    # An unpushed version is no reason to refuse the documents. --force discards it.
-    unpushed = diff.is_local_ahead and not diff.is_diverged and not force
-    if (versions_match or unpushed) and not files_to_restore:
-        ok, changed = await refresh()
-        conflicts = _report_conflicts(local_root, collection, documents, report)
-        return finish(_document_result(ok, changed, diff, conflicts, report))
-
-    # Merge restore files into download list
-    all_files_to_download = diff.files_to_download + files_to_restore
-
-    # Data loss prevention checks
-    sync_conflict = _check_sync_state_conflicts(diff, force, report)
-    if sync_conflict is not None:
-        return finish(sync_conflict)
-
-    uncommitted_conflict = _check_uncommitted_conflicts(local_root, collection, diff, force, report)
-    if uncommitted_conflict is not None:
-        return finish(uncommitted_conflict)
-
-    # Report what will be downloaded
-    _report_pull_plan(remote_url, diff.files_to_download, files_to_restore, concurrency, report)
-
-    # Download assets concurrently (reuses store connection)
-    with span(
-        "pull.download_assets", collection=collection, files=len(all_files_to_download)
-    ) as stage:
-        downloaded, failed = await _download_assets_async(
-            store=store,
-            prefix=base_prefix,
-            writer=writer,
-            files_to_download=all_files_to_download,
-            remote_assets=diff.remote_assets,
-            concurrency=concurrency,
-            show_progress=show_progress,
+        # Check if up to date (considering restore mode)
+        versions_match = diff.local_version == diff.remote_version and not (
+            diff.is_behind or diff.is_local_ahead or diff.is_diverged
         )
-        restored = len(downloaded.intersection(files_to_restore))
-        stage.set(downloaded=len(downloaded), failed=failed)
 
-    # Handle failures
-    if failed > 0:
-        report("error", f"Failed to download {failed} file(s)")
-        return finish(
-            PullResult(
+        refresh = partial(
+            _refresh_collection,
+            store,
+            writer,
+            collection,
+            diff,
+            documents=documents,
+            new_version=not versions_match and not diff.is_local_ahead,
+            force=force,
+            concurrency=concurrency,
+            profile=profile,
+        )
+
+        # An unpushed version is no reason to refuse the documents. --force discards it.
+        unpushed = diff.is_local_ahead and not diff.is_diverged and not force
+        if (versions_match or unpushed) and not files_to_restore:
+            ok, changed = await refresh()
+            if ok and versions_match:
+                _update_root_index(writer, collection, remote_versions)
+            conflicts = _report_conflicts(local_root, collection, documents, report)
+            return _document_result(ok, changed, diff, conflicts, report)
+
+        # Merge restore files into download list
+        all_files_to_download = diff.files_to_download + files_to_restore
+
+        # Data loss prevention checks
+        sync_conflict = _check_sync_state_conflicts(diff, force, report)
+        if sync_conflict is not None:
+            return sync_conflict
+
+        uncommitted_conflict = _check_uncommitted_conflicts(
+            local_root, collection, diff, force, report
+        )
+        if uncommitted_conflict is not None:
+            return uncommitted_conflict
+
+        # Report what will be downloaded
+        _report_pull_plan(remote_url, diff.files_to_download, files_to_restore, concurrency, report)
+
+        # Download assets concurrently (reuses store connection)
+        with span(
+            "pull.download_assets", collection=collection, files=len(all_files_to_download)
+        ) as stage:
+            downloaded, failed = await _download_assets_async(
+                store=store,
+                prefix=base_prefix,
+                writer=writer,
+                files_to_download=all_files_to_download,
+                remote_assets=diff.remote_assets,
+                concurrency=concurrency,
+                show_progress=show_progress,
+            )
+            restored = len(downloaded.intersection(files_to_restore))
+            stage.set(downloaded=len(downloaded), failed=failed)
+
+        # Handle failures
+        if failed > 0:
+            report("error", f"Failed to download {failed} file(s)")
+            return PullResult(
                 success=False,
                 files_downloaded=len(downloaded),
                 files_skipped=0,
@@ -1088,16 +1147,14 @@ async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport
                 remote_version=diff.remote_version,
                 files_restored=restored,
             )
-        )
 
-    changed = 0
-    replaces_version = not versions_match and bool(diff.remote_version)
-    if replaces_version or versions_match:
-        current, changed = await refresh()
-        if not current:
-            # The versions.json stays old, so the next pull does this work again.
-            return finish(
-                PullResult(
+        changed = 0
+        replaces_version = not versions_match and bool(diff.remote_version)
+        if replaces_version or versions_match:
+            current, changed = await refresh()
+            if not current:
+                # The versions.json stays old, so the next pull does this work again.
+                return PullResult(
                     success=False,
                     files_downloaded=len(downloaded) + changed,
                     files_skipped=0,
@@ -1105,21 +1162,20 @@ async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport
                     remote_version=diff.remote_version,
                     files_restored=restored,
                 )
-            )
 
-    # Populate missing file:size values via HTTP HEAD
-    with span("pull.populate_sizes", collection=collection):
-        await _enrich_file_sizes_safe(writer, collection)
+        # Populate missing file:size values via HTTP HEAD
+        with span("pull.populate_sizes", collection=collection):
+            await _enrich_file_sizes_safe(writer, collection)
 
-    # Update local versions.json (only if version actually changed)
-    if replaces_version:
-        _publish_manifest(writer, collection, remote_versions)
-        report("success", f"Updated to version {diff.remote_version}")
-    elif restored > 0:
-        report("success", f"Restored {restored} missing file(s)")
+        # Update local versions.json (only if version actually changed)
+        if replaces_version:
+            _publish_manifest(writer, collection, remote_versions)
+            report("success", f"Updated to version {diff.remote_version}")
+        elif restored > 0:
+            _update_root_index(writer, collection, remote_versions)
+            report("success", f"Restored {restored} missing file(s)")
 
-    return finish(
-        PullResult(
+        return PullResult(
             success=True,
             files_downloaded=len(downloaded) + changed,
             files_skipped=len(all_files_to_download) - len(downloaded),
@@ -1128,7 +1184,9 @@ async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport
             files_restored=restored,
             conflicts=_report_conflicts(local_root, collection, documents, report),
         )
-    )
+    finally:
+        writer.finish()
+        _warn_refused(refused_paths if refused is None else None, report)
 
 
 def _publish_manifest(writer: _PullWriter, collection: str, versions: VersionsFile) -> None:
@@ -1137,7 +1195,12 @@ def _publish_manifest(writer: _PullWriter, collection: str, versions: VersionsFi
     content = json_bytes(_serialize_versions_file(versions))
     writer.write(rel, content, "versions")
     writer.record.save({rel: document_digest(rel, content)})
+    _update_root_index(writer, collection, versions)
+
+
+def _update_root_index(writer: _PullWriter, collection: str, versions: VersionsFile) -> None:
     if (current := versions.current_snapshot) is not None:
+        writer.destination("versions.json", "versions")
         update_catalog_index(
             writer.root,
             {collection: CollectionSummary.of(current)},
@@ -1531,17 +1594,41 @@ async def _download_stac_tree(
         report,
         refused,
     )
+    manifest_rel = f"{collection}/versions.json"
+    local_snapshot = None
+    with suppress(FileNotFoundError):
+        local_versions = read_versions(writer.destination(manifest_rel, "versions"))
+        local_snapshot = local_versions.current_snapshot
+        writer.asset_paths = set(_known_paths(local_root, local_versions))
+    writer.item_paths = _local_item_paths(local_root, collection)
     semaphore = asyncio.Semaphore(concurrency)
     counts = {"written": 0, "failed": 0}
     seen: dict[str, str] = {}
+    changed = False
 
     async def fetch(rel: str, kind: str | None = None) -> bool:
         """Download one object. A missing object is skipped."""
+        nonlocal changed
         async with semaphore:
             try:
-                content = await _download_file_async(
-                    store, f"{prefix}/{rel}".lstrip("/"), writer, rel, kind=kind
-                )
+                key = f"{prefix}/{rel}".lstrip("/")
+                if rel == manifest_rel:
+                    writer.destination(rel, kind)
+                    content = await _download_bytes(store, key)
+                    manifest = _parse_versions_file(json.loads(content))
+                    if manifest.current_version != expected_version or (
+                        expected_version is not None
+                        and (
+                            local_snapshot is None
+                            or (remote_snapshot := manifest.current_snapshot) is None
+                            or _holds_other_data(local_snapshot, remote_snapshot)
+                        )
+                    ):
+                        changed = True
+                        return False
+                    writer.write(rel, content, kind)
+                else:
+                    content = await _download_file_async(store, key, writer, rel, kind=kind)
                 seen[rel] = document_digest(rel, content)
             except UnpublishedPathError:
                 refused.add(rel)
@@ -1564,20 +1651,21 @@ async def _download_stac_tree(
             if posixpath.basename(rel) in SIDE_FILES or not (local_root / rel).exists()
         }
 
-    documents = _catalogs_above([collection])
-    _, _, ok = await asyncio.gather(
-        fetch("versions.json", "versions"),
-        fetch(f"{collection}/versions.json", "versions"),
-        _walk_documents(
-            writer,
-            [*documents, f"{collection}/collection.json"],
-            fetch,
-            wanted,
-        ),
-    )
-    writer.record.save(seen)
-    writer.finish()
-    return counts["written"], counts["failed"] + int(not ok), False
+    try:
+        _, ok = await asyncio.gather(
+            fetch("versions.json", "versions"),
+            _walk_documents(
+                writer,
+                [*_catalogs_above([collection]), f"{collection}/collection.json"],
+                fetch,
+                wanted,
+            ),
+        )
+        await fetch(manifest_rel, "versions")
+        writer.record.save(seen)
+        return counts["written"], counts["failed"] + int(not ok), changed
+    finally:
+        writer.finish()
 
 
 # Catalog-wide Pull (Async)
@@ -1763,16 +1851,25 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
             report,
             refused,
         )
-        ok, changed = await _refresh_documents(
-            shared_store,
-            writer,
-            _catalogs_above(collections),
-            assets=set(),
-            new_version=False,
-            force=force,
-            concurrency=file_concurrency or DEFAULT_CONCURRENCY,
-        )
-        writer.finish()
+        for collection in collections:
+            with suppress(FileNotFoundError, ValueError):
+                local_versions = read_versions(
+                    writer.destination(f"{collection}/versions.json", "versions")
+                )
+                writer.asset_paths.update(_known_paths(local_root, local_versions))
+            writer.item_paths.update(_local_item_paths(local_root, collection))
+        try:
+            ok, changed = await _refresh_documents(
+                shared_store,
+                writer,
+                _catalogs_above(collections),
+                assets=set(),
+                new_version=False,
+                force=force,
+                concurrency=file_concurrency or DEFAULT_CONCURRENCY,
+            )
+        finally:
+            writer.finish()
         total_files += changed
         if not ok:
             collection_errors["root_files"] = ["Failed to download the catalog documents"]
