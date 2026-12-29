@@ -889,8 +889,25 @@ async def put_object_async(
 COPY_SOURCE_LIMIT = 5 * 2**30
 
 
-async def copy_object_async(store: ObjectStore, src: str, dst: str, size: int | None) -> None:
-    """Copy ``src`` to ``dst``. A source of unknown size tries the server copy."""
+async def copy_object_async(
+    store: ObjectStore,
+    src: str,
+    dst: str,
+    size: int | None,
+    *,
+    mode: PutMode | None = None,
+    required_digest: str | None = None,
+) -> None:
+    """Copy an object, optionally requiring its bytes and a destination generation."""
+    if mode is not None:
+        source = await obs.get_async(store, src)
+        if source.meta["size"] > COPY_SOURCE_LIMIT:
+            raise NotImplementedError("conditional multipart restoration is unavailable")
+        content = bytes(await source.bytes_async())
+        if required_digest is not None and hashlib.sha256(content).hexdigest() != required_digest:
+            raise ValueError("backup does not match the newer manifest's digest")
+        await obs.put_async(store, dst, content, attributes=source.attributes, mode=mode)
+        return
     if size is None or size <= COPY_SOURCE_LIMIT:
         await obs.copy_async(store, src, dst)
         return
@@ -946,6 +963,19 @@ def _s3_client(store: S3Store) -> Any:
         aws_secret_access_key=credential.get("secret_access_key"),
         aws_session_token=credential.get("token") or credential.get("session_token"),
         config=Config(**settings),
+    )
+
+
+async def delete_object_if_match(store: ObjectStore, key: str, etag: str) -> None:
+    """Delete only the observed object, or refuse if conditional deletion is unavailable."""
+    if not isinstance(store, S3Store):
+        raise NotImplementedError("the store does not support conditional deletion")
+    try:
+        client = _s3_client(store)
+    except ImportError:
+        raise NotImplementedError("conditional deletion requires the aws extra") from None
+    await asyncio.to_thread(
+        client.delete_object, Bucket=store.config["bucket"], Key=key, IfMatch=etag
     )
 
 

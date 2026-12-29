@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from portolan_cli.input_hardening import validate_safe_path
 from portolan_cli.sync.remote_record import REPLACED_DIR, make_local_dir
 from portolan_cli.sync.upload import UnpublishedPathError
-from portolan_core.checksums import compute_checksum
+from portolan_core.checksums import compute_checksum, normalized_sha256
 from portolan_core.stac_links import (
     STRUCTURAL_FILE_TYPES,
     published_files_with_types,
@@ -134,6 +134,16 @@ class PullPlan:
             participants = (old.keys() | new.keys()) & self.replacing
             if new and len(participants) > 1 and set(old.values()) != set(new.values()):
                 self.coordinated.update(participants)
+        unreadable = sorted(
+            c for c, manifest in self.local.items() if isinstance(manifest, Exception)
+        )
+        if self.coordinated and unreadable:
+            for collection in self.coordinated:
+                self.blocked[collection] = [
+                    f"Could not establish shared asset ownership: {', '.join(unreadable)}"
+                ]
+            self.replacing.difference_update(self.coordinated)
+            self.coordinated.clear()
 
     def capture(self, target: Path) -> None:
         """Keep the original inode until every shared owner has installed its snapshot."""
@@ -157,31 +167,15 @@ class PullPlan:
         """Restore the prior snapshots if an owner failed, keeping backups on rollback errors."""
         problems: list[str] = []
 
-        def restore(target: Path, protected: dict[Path, str]) -> None:
-            if target not in self.written:
-                return
-            try:
-                if target in protected:
-                    raise OSError(protected[target])
-                if not target.is_file() or compute_checksum(target) != self.written[target]:
-                    raise OSError("the file changed during rollback")
-                backup = self.backups[target]
-                if backup is None:
-                    target.unlink()
-                else:
-                    backup.replace(target)
-            except OSError as error:
-                problems.append(f"Could not restore {target}: {error}. Backups: {self.backup_dir}")
-
         if not keep:
             self.replacing.difference_update(self.coordinated)
             manifests = {target for target in self.backups if target.name == "versions.json"}
             for target in sorted(manifests):
-                restore(target, {})
+                self._restore(target, set(), problems)
             protected = self._current_claims(report) if self.written.keys() - manifests else {}
             for target in reversed(self.backups):
                 if target not in manifests:
-                    restore(target, protected)
+                    self._restore(target, protected.get(target, set()), problems)
         if self.backup_dir is not None and not problems:
             try:
                 shutil.rmtree(self.backup_dir)
@@ -191,9 +185,28 @@ class PullPlan:
             report("error", problem)
         return problems
 
-    def _current_claims(self, report: Report) -> dict[Path, str]:
-        """Find assets referenced by manifests that could not be restored or changed concurrently."""
-        protected: dict[Path, str] = {}
+    def _restore(self, target: Path, claims: set[str | None], problems: list[str]) -> None:
+        if target not in self.written:
+            return
+        try:
+            if not target.is_file() or compute_checksum(target) != self.written[target]:
+                raise OSError("the file changed during rollback")
+            backup = self.backups[target]
+            if claims:
+                if claims == {self.written[target]}:
+                    raise OSError("a newer manifest references this asset")
+                if backup is None or claims != {compute_checksum(backup)}:
+                    raise OSError("current manifest ownership conflicts or could not be verified")
+            if backup is None:
+                target.unlink()
+            else:
+                backup.replace(target)
+        except (OSError, ValueError) as error:
+            problems.append(f"Could not restore {target}: {error}. Backups: {self.backup_dir}")
+
+    def _current_claims(self, report: Report) -> dict[Path, set[str | None]]:
+        """Find claims of manifests that could not be restored or changed concurrently."""
+        protected: dict[Path, set[str | None]] = defaultdict(set)
         try:
             for collection in sorted(set(versioned_collections(self.root)) | self.local.keys()):
                 try:
@@ -202,18 +215,45 @@ class PullPlan:
                     )
                 except FileNotFoundError:
                     continue
-                if current != self.local.get(collection) and current.current_snapshot is not None:
+                if current == self.local.get(collection):
+                    continue
+                for target in self._current_documents(collection):
+                    protected[target].add(None)
+                if current.current_snapshot is not None:
                     for asset in current.current_snapshot.assets.values():
                         with suppress(UnpublishedPathError):
-                            protected[safe_path(self.root, asset.href)] = (
-                                "a newer manifest references this asset"
+                            protected[safe_path(self.root, asset.href)].add(
+                                normalized_sha256(asset.sha256)
                             )
         except (OSError, ValueError, RuntimeError) as error:
             report(
                 "error", f"Could not recheck current manifest ownership during rollback: {error}"
             )
-            return dict.fromkeys(self.written, "current manifest ownership could not be verified")
+            return {target: {None} for target in self.written}
         return protected
+
+    def _current_documents(self, collection: str) -> set[Path]:
+        """Keep documents of a surviving publication, including its linked items."""
+        documents = {
+            safe_path(self.root, (parent / "catalog.json").as_posix())
+            for parent in Path(collection).parents
+        }
+        pending = [(f"{collection}/collection.json", "Collection")]
+        while pending:
+            rel, kind = pending.pop()
+            with suppress(UnpublishedPathError):
+                target = destination_path(self.root, rel, kind)
+                if target in documents:
+                    continue
+                documents.add(target)
+                if target.is_file():
+                    try:
+                        document = validate_stac_document(json.loads(target.read_bytes()), kind)
+                        _, below = published_files_with_types(document, rel, in_collection=True)
+                    except (OSError, ValueError, RecursionError):
+                        return documents | self.structural.keys()
+                    pending.extend(below.items())
+        return documents
 
     def read_local(self) -> None:
         for collection in sorted(set(self.collections) | set(versioned_collections(self.root))):
@@ -417,6 +457,14 @@ class PullPlan:
         ready = self.wanted(self.deferred_named)
         self.deferred_named.difference_update(ready)
         return ready
+
+    def matches_retired_asset(self, target: Path, digest: str) -> bool:
+        return any(
+            normalized_sha256(claim.digest) == digest
+            and not claim.incoming
+            and claim.collection in self.installed
+            for claim in self.assets.get(target, ())
+        ) and not self._named_claims(target)
 
     def validate_collection(self, collection: str, roots: list[str], report: Report) -> bool:
         """Check every selected asset and structural or named destination before writes."""

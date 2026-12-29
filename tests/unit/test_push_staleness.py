@@ -1084,3 +1084,50 @@ def test_push_reports_asset_drift_before_invalid_asset_shape(
             with pytest.raises(PushDriftError, match=r"north\.parquet"):
                 push(catalog, dry_run=dry_run)
         assert not stored_keys(store)
+
+
+@PUSHES
+@pytest.mark.parametrize(
+    "manifest", [{}, {"spec_version": 1, "current_version": None, "versions": []}]
+)
+def test_first_push_rejects_malformed_empty_manifest(
+    catalog: Path, push: Any, manifest: dict[str, Any]
+) -> None:
+    write_json(catalog / "roads/versions.json", manifest)
+    with memory_remote() as store:
+        with pytest.raises((ValueError, PushConflictError), match=r"versions\.json"):
+            push(catalog)
+        assert not stored_keys(store)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_catalog_dry_run_validates_organizer_assets(catalog: Path, nested: bool) -> None:
+    if nested:
+        write_json(catalog / "group/catalog.json", {"type": "Catalog", "assets": []})
+        (catalog / "roads").rename(catalog / "group/roads")
+        manifest = catalog / "group/roads/versions.json"
+        manifest.write_text(manifest.read_text().replace('"roads/', '"group/roads/'))
+        edit_json(catalog / "catalog.json", links=[{"rel": "child", "href": "group/catalog.json"}])
+    else:
+        edit_json(catalog / "catalog.json", assets=[])
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match="STAC assets"):
+            push_all(catalog, dry_run=True)
+        assert not stored_keys(store)
+
+
+@PUSHES
+@pytest.mark.parametrize("force", [False, True])
+def test_no_list_allows_creation_and_unchanged_objects(
+    catalog: Path, push: Any, monkeypatch: pytest.MonkeyPatch, force: bool
+) -> None:
+    from obstore.exceptions import PermissionDeniedError
+
+    def denied(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionDeniedError("listing denied")
+
+    with memory_remote() as store:
+        monkeypatch.setattr(obs, "list", denied)
+        assert push(catalog, force=force).success
+        assert stored(store, "roads/README.md") == b"roads old"
+        assert push(catalog, force=force).success

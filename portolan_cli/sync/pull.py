@@ -1060,7 +1060,7 @@ async def _process_stac_file_sizes(
     modified = False
 
     for asset_key, asset in assets.items():
-        if "file:size" in asset:
+        if asset is None or "file:size" in asset:
             continue
         href = asset.get("href", "")
         asset_url = _resolve_asset_url(href, base_url)
@@ -1223,14 +1223,14 @@ async def _apply_pull(  # noqa: PLR0913 - command options
 
     if collection in plan.blocked:
         for error in plan.blocked[collection]:
-            report("error", error)
+            report("error", safe_remote_message(writer.remote_url, error))
         return PullResult(
             False,
             0,
             0,
             diff.local_version,
             diff.remote_version,
-            error=". ".join(plan.blocked[collection]),
+            error=safe_remote_message(writer.remote_url, ". ".join(plan.blocked[collection])),
         )
     if not plan.validate_collection(collection, selected, report):
         return PullResult(False, 0, 0, diff.local_version, diff.remote_version)
@@ -1525,9 +1525,11 @@ class _DocumentRefresh:
         from portolan_cli.sync.push import _published_bytes
 
         content = _published_bytes(self.writer.root.resolve(), self.writer.remote_url, target)
-        return changed_side(
-            document_digest(rel, content), remote, self.writer.record.get(rel, remote)
-        )
+        local = document_digest(rel, content)
+        seen = self.writer.record.get(rel, remote)
+        if self.writer.plan is not None and self.writer.plan.matches_retired_asset(target, local):
+            seen = local
+        return changed_side(local, remote, seen)
 
     async def _holds_the_newer(self, rel: str, key: str, target: Path) -> bool:
         """Report whether the SHA-256 of the object shows that the local document stays."""
@@ -2020,7 +2022,9 @@ def _finish_coordinated_pull(
             ):
                 result = outcome[1]
                 result.success = False
-                result.error = ". ".join(filter(None, (result.error, *problems)))
+                result.error = safe_remote_message(
+                    remote_url, ". ".join(filter(None, (result.error, *problems)))
+                )
     return writer if keep else None
 
 
@@ -2219,7 +2223,10 @@ async def pull_all_collections_async(  # noqa: C901, PLR0914, PLR0915 - one orde
         successful_collections=successful,
         failed_collections=failed,
         total_files_downloaded=total_files,
-        collection_errors=collection_errors,
+        collection_errors={
+            collection: [safe_remote_message(remote_url, error) for error in errors]
+            for collection, errors in collection_errors.items()
+        },
         conflicts=conflicts,
     )
 

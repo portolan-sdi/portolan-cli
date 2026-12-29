@@ -721,3 +721,61 @@ def test_clone_skips_an_object_that_no_document_names(
         != bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
     ]
     assert differ == []
+
+
+@pytest.mark.parametrize("competing", [False, True])
+def test_shared_first_push_rolls_back_with_conditional_s3_delete(
+    tmp_path: Path,
+    bucket: Bucket,
+    fault_store: PutFaults,
+    monkeypatch: pytest.MonkeyPatch,
+    competing: bool,
+) -> None:
+    import asyncio
+
+    from portolan_cli.sync.push import push_all_collections_async
+    from tests.integration.test_writers_model import World, _newer_manifest, _record_shared_snapshot
+    from tests.unit.test_push_staleness import write_catalog
+
+    root = write_catalog(tmp_path / "catalog")
+    World.nest(root)
+    _record_shared_snapshot(root, b"first")
+    manifest_key = bucket.key("roads/versions.json")
+    failed = False
+    won = False
+
+    def fail() -> None:
+        nonlocal failed
+        failed = True
+        raise OSError("injected failure")
+
+    fault_store.arm(1, when=lambda key: key == bucket.key("roads/sub/versions.json"), action=fail)
+    real_head = obs.head_async
+
+    async def head(store: Any, key: str, **kwargs: Any) -> Any:
+        nonlocal won
+        meta = await real_head(store, key, **kwargs)
+        if competing and failed and not won and key == manifest_key:
+            newer = json.loads(bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read())
+            bucket.second_writer(key, json.dumps(_newer_manifest(newer)).encode())
+            won = True
+        return meta
+
+    monkeypatch.setattr(obs, "head_async", head)
+    result = asyncio.run(push_all_collections_async(root, bucket.url, concurrency=1))
+    assert not result.success
+    if competing:
+        assert won
+        assert (
+            json.loads(
+                bucket.client.get_object(Bucket=bucket.name, Key=manifest_key)["Body"].read()
+            )["current_version"]
+            == "3.0.0"
+        )
+        assert {
+            manifest_key,
+            bucket.key("roads/collection.json"),
+            bucket.key("shared.txt"),
+        } <= bucket.keys()
+    else:
+        assert not bucket.keys()
