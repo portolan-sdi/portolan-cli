@@ -108,13 +108,14 @@ from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from datetime import datetime
 
     import pyarrow.parquet as pq
 
     from portolan_cli.plugins.formats import FormatHandler
     from portolan_core.config import ConfigSource
+    from portolan_core.versions import Asset
 
 logger = logging.getLogger(__name__)
 
@@ -833,20 +834,33 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
                 bands = bands or _read_bands(file, catalog_root, collection_dir, state)
                 if bands:
                     asset.extra_fields["bands"] = bands
-        tracked = state.tracked_assets(collection_dir)
-        sources = {} if lead is None else dict(lead[0].source_paths)
-        for file, _checksum, _size in first.asset_files.values():
-            key = versions_asset_key(file, collection_dir)
-            source = tracked[key].source_path if key in tracked else None
-            # Its own key means "added as is", which says less than the lead does.
-            if source and (source != key or file not in sources):
-                sources[file] = source
-        for prepared, _item in group:
-            sources.update(prepared.source_paths)
+        members = [prepared for prepared, _item in ([lead] if lead else []) + group]
+        sources = _merged_sources(members, state.tracked_assets(collection_dir), collection_dir)
         for prepared, _item in group:
             prepared.stac_item = item
             # Every copy lists all files, so every copy needs their sources.
             prepared.source_paths = sources
+
+
+def _merged_sources(
+    members: list[PreparedItem], tracked: Mapping[str, Asset], collection_dir: Path
+) -> dict[Path, str]:
+    """The source of each file of an item, from the copies of the item and the last version.
+
+    A file that is its own source was added as is. Another source says more, so it stays.
+    """
+    sources: dict[Path, str] = {}
+    for member in members:
+        for file, source in member.source_paths.items():
+            if file not in sources or source != versions_asset_key(file, collection_dir):
+                sources[file] = source
+    for file, _checksum, _size in members[-1].asset_files.values():
+        key = versions_asset_key(file, collection_dir)
+        recorded = tracked[key].source_path if key in tracked else None
+        known = sources.get(file)
+        if recorded and (known is None or (known == key and (collection_dir / recorded).exists())):
+            sources[file] = recorded
+    return sources
 
 
 def _earlier_lead(

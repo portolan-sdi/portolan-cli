@@ -886,10 +886,12 @@ def _files_for_one_worker(
     """
     groups: dict[Path, list[tuple[Path, str]]] = {}
     for path, collection_id in files:
-        # A raster in the collection directory is an item of its own.
-        own_item = opts.item_id is None and path.parent == opts.catalog_root / collection_id
-        together = path.suffix.lower() in RASTER_EXTENSIONS and not own_item
-        groups.setdefault(path.parent if together else path, []).append((path, collection_id))
+        key = path
+        if path.suffix.lower() in RASTER_EXTENSIONS:
+            # In the collection directory, the stem is the item ID.
+            flat = opts.item_id is None and path.parent == opts.catalog_root / collection_id
+            key = path.with_suffix("") if flat else path.parent
+        groups.setdefault(key, []).append((path, collection_id))
     return list(groups.values())
 
 

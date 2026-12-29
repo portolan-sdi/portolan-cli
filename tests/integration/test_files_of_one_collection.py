@@ -452,6 +452,39 @@ def test_a_second_add_keeps_the_source_of_each_raster(tmp_path: Path) -> None:
     assert sources == [f"s1/{name}.tiff" for name in names]
 
 
+def test_a_forced_add_keeps_the_source_of_a_converted_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    # The .jp2 name sorts before .tif, so its output comes second in a forced add.
+    rasterio.shutil.copy(item / "s1_nir.tif", item / "s1_nir.jp2", driver="JP2OpenJPEG")
+    (item / "s1_nir.tif").unlink()
+    _add(root, item)
+
+    _add(root, item, force=True)
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.jp2"
+
+
+def test_two_rasters_with_one_stem_share_a_worker(tmp_path: Path) -> None:
+    flat = tmp_path / "scenes"
+    paths = [flat / "a.jp2", flat / "a.tiff", flat / "b.tiff", flat / "s" / "c.tif"]
+    paths += [flat / "s" / "d.tif", flat / "s" / "e.parquet", flat / "s" / "f.parquet"]
+    options = add_module._PrepareOptions(tmp_path, None, None, False, False, False, frozenset())
+
+    groups = add_module._files_for_one_worker([(path, "scenes") for path in paths], options)
+
+    names = [[path.name for path, _collection in group] for group in groups]
+    assert names == [
+        ["a.jp2", "a.tiff"],
+        ["b.tiff"],
+        ["c.tif", "d.tif"],
+        ["e.parquet"],
+        ["f.parquet"],
+    ]
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 @pytest.mark.parametrize(
     ("changed", "force"),
