@@ -7,6 +7,7 @@ import logging
 import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 
 from portolan_cli.input_hardening import InputValidationError, validate_safe_path
 
@@ -30,6 +31,8 @@ def _validate_write_path(
     """Reject linked components and incompatible filesystem entries below the output root."""
     if relative.is_absolute() or ".." in relative.parts:
         raise InputValidationError(f"Extraction destination '{relative}' is outside {root}")
+    if relative == Path() and not directory:
+        raise InputValidationError(f"Extraction destination '{root}' must be a regular file")
     if not private and ".portolan" in relative.parts:
         raise InputValidationError(
             f"Extraction destination '{relative}' uses the reserved .portolan directory"
@@ -38,12 +41,18 @@ def _validate_write_path(
         if component == Path():
             continue
         path = root / component
+        target = validate_safe_path(component, root)
         try:
             entry = path.lstat()
         except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(entry.st_mode):
-            target = validate_safe_path(component, root)
+            entry = None
+        if target != path or (
+            entry is not None
+            and (
+                stat.S_ISLNK(entry.st_mode)
+                or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+        ):
             if not private and ".portolan" in target.relative_to(root).parts:
                 raise InputValidationError(
                     f"Extraction destination '{relative}' uses the reserved .portolan directory"
@@ -51,6 +60,8 @@ def _validate_write_path(
             raise InputValidationError(
                 f"Extraction destination '{relative}' aliases '{target}' via '{component}'"
             )
+        if entry is None:
+            continue
         if component != relative or directory:
             if not stat.S_ISDIR(entry.st_mode):
                 raise InputValidationError(
@@ -62,6 +73,14 @@ def _validate_write_path(
             )
 
 
+def _validate_stac_path(path: Path) -> None:
+    """Require the literal local path to survive PySTAC's URL parsing."""
+    from pystac.utils import make_posix_style, safe_urlparse
+
+    if Path(safe_urlparse(make_posix_style(path)).path) != path:
+        raise InputValidationError(f"STAC destination '{path}' changes during URL parsing")
+
+
 def validate_extraction_destinations(
     output_dir: Path,
     relatives: Iterable[Path],
@@ -69,12 +88,16 @@ def validate_extraction_destinations(
     known: dict[Path, bool] | None = None,
     reuse: Path | None = None,
     directory: bool = False,
+    stac: bool = False,
 ) -> dict[Path, bool]:
     """Validate file and directory destinations; True in the plan denotes a directory."""
     root = output_dir.resolve()
     destinations: dict[Path, bool] = {}
     for relative in relatives:
         _validate_write_path(root, relative, directory=directory)
+        if stac:
+            _validate_stac_path(output_dir.absolute() / relative)
+            _validate_stac_path(root / relative)
         for path in (*relative.parents, relative):
             is_directory = path != relative or directory
             previous = destinations.get(path, known.get(path) if known is not None else None)
@@ -104,26 +127,125 @@ def validate_extraction_state(
 
 
 def validate_extraction_catalog(
-    output_dir: Path, collections: Iterable[Path], *, known: dict[Path, bool] | None = None
+    output_dir: Path,
+    collections: Iterable[Path],
+    *,
+    known: dict[Path, bool] | None = None,
+    data_paths: Iterable[Path] = (),
 ) -> None:
     """Check catalog and collection metadata destinations before catalog extraction."""
+    from portolan_cli.viz.thumbnail import thumbnail_path_for
+    from portolan_core.stac_links import visible_stac_files
+
+    root = output_dir.resolve()
     validate_extraction_state(output_dir, "metadata.yaml", "config.yaml", ".versions.lock")
-    paths = {Path("versions.json")}
+    paths = {Path("versions.json"), *(thumbnail_path_for(path) for path in data_paths)}
     collection_dirs = set(collections)
     catalogs = {parent for collection in collection_dirs for parent in collection.parents}
+    documents = {path.relative_to(root) for path in visible_stac_files(root)}
     for collection in collection_dirs:
         validate_extraction_state(output_dir / collection, "metadata.yaml")
-        paths.update(
-            collection / name for name in ("collection.json", "versions.json", "items.parquet")
-        )
-    paths.update(catalog / "catalog.json" for catalog in catalogs)
-    paths.update(
+        paths.update(collection / name for name in ("versions.json", "items.parquet"))
+        documents.add(collection / "collection.json")
+        validate_extraction_json_candidates(root, collection)
+    documents.update(catalog / "catalog.json" for catalog in catalogs)
+    validate_extraction_destinations(output_dir, sorted(documents), known=known, stac=True)
+    guides = {
         directory / name
-        for directory in catalogs | collection_dirs
+        for directory in {document.parent for document in documents}
         for name in ("AGENTS.md", "README.md")
         if not (output_dir / directory / name).exists()
+    }
+    scaffold_dirs = {path.parent for path in guides}
+    starting_docs = {collection / "collection.json" for collection in collection_dirs}
+    starting_docs.update(doc for doc in documents if doc.parent in scaffold_dirs)
+    _validate_linked_documents(output_dir, starting_docs, documents, known)
+    validate_extraction_destinations(output_dir, sorted(paths | guides), known=known)
+
+
+def validate_extraction_json_candidates(output_dir: Path, directory: Path) -> None:
+    """Check JSON candidates before item discovery can stat or read them."""
+    root = output_dir.resolve()
+    _validate_write_path(root, directory, directory=True)
+    validate_extraction_destinations(
+        root, (path.relative_to(root) for path in (root / directory).glob("*.json"))
     )
-    validate_extraction_destinations(output_dir, sorted(paths), known=known)
+
+
+def _relative_write_path(output_dir: Path, path: Path) -> Path:
+    """Relativize an actual local path while checking any components canceled by '..'."""
+    root = output_dir.resolve()
+    absolute = path.absolute()
+    for base in (output_dir.absolute(), root):
+        if absolute.is_relative_to(base):
+            relative = Path()
+            for part in absolute.relative_to(base).parts:
+                if part == "..":
+                    if relative == Path():
+                        break
+                    _validate_write_path(root, relative, directory=True)
+                    relative = relative.parent
+                else:
+                    relative /= part
+            else:
+                return relative
+    raise InputValidationError(f"Extraction destination '{path}' is outside {root}")
+
+
+def _local_stac_target(output_dir: Path, node: Path, href: str, decoded: Path) -> Path | None:
+    """Use the local path PySTAC finalization will resolve, including existing encoded hrefs."""
+    from pystac.utils import make_absolute_href, safe_urlparse
+
+    parsed = safe_urlparse(href)
+    if parsed.scheme not in ("", "file"):
+        return None
+    if "%" in href and "://" not in href and decoded.exists():
+        href = unquote(href)
+    if parsed.scheme == "":
+        _validate_stac_path(Path(href))
+    elif "#" in href or "?" in href or parsed.params:
+        raise InputValidationError(f"STAC link '{href}' contains a URL delimiter")
+    target = Path(safe_urlparse(make_absolute_href(href, str(node))).path)
+    return _relative_write_path(output_dir, target)
+
+
+def _validate_linked_documents(
+    output_dir: Path,
+    starting_docs: set[Path],
+    validated: set[Path],
+    known: dict[Path, bool] | None,
+) -> None:
+    """Check local documents that finalization saves or scaffolding reads."""
+    from portolan_core.stac_links import iter_links
+
+    root = output_dir.resolve()
+    pending = sorted(starting_docs)
+    visited: set[Path] = set()
+    while pending:
+        relative = pending.pop()
+        if relative in visited:
+            continue
+        visited.add(relative)
+        if relative not in validated:
+            validate_extraction_destinations(output_dir, [relative], known=known, stac=True)
+        node = root / relative
+        if not node.exists():
+            continue
+        try:
+            data = json.loads(node.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for _, href, decoded in iter_links(data, node.parent, ("item", "child")):
+            target = _local_stac_target(output_dir, node, href, decoded)
+            if target is not None:
+                pending.append(target)
+
+
+def validate_extraction_thumbnail(output_dir: Path, path: Path) -> None:
+    """Validate the actual thumbnail chosen for rendering, including its containing path."""
+    validate_extraction_destinations(output_dir, [_relative_write_path(output_dir, path)])
 
 
 def collect_successful_parquet_files(
@@ -169,6 +291,12 @@ def init_extracted_catalog(
     parquet_files = collect_successful_parquet_files(output_dir, report)
     if not parquet_files:
         return None
+
+    relatives = [path.relative_to(output_dir) for path in parquet_files]
+    planned = validate_extraction_destinations(output_dir, relatives)
+    validate_extraction_catalog(
+        output_dir, (path.parent for path in relatives), known=planned, data_paths=relatives
+    )
 
     # An existing catalog gets the new collections added. It already has a license for the add gate.
     fresh = detect_state(output_dir) is not CatalogState.MANAGED

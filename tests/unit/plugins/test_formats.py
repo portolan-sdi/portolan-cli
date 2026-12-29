@@ -373,3 +373,30 @@ def test_dry_run_preview_names_the_handler_output(
 
     assert report.conversion_report is not None
     assert [r.output for r in report.conversion_report.results] == [tmp_path / "points.points"]
+
+
+def test_scan_plugin_sidecar_ambiguity_preserves_physical_inventory(
+    register_plugin: Callable[..., None], tmp_path: Path
+) -> None:
+    from portolan_cli.add import add_files
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.classify import SkippedFile
+    from portolan_cli.scan.core import IssueType, scan_directory
+
+    register_plugin(_Plugin(StubHandler("one", frozenset({".dbf"}))), "one-plugin")
+    register_plugin(_Plugin(StubHandler("two", frozenset({".dbf"}))), "two-plugin")
+    init_catalog(tmp_path, license_id="CC0-1.0")
+    roads = tmp_path / "roads"
+    roads.mkdir()
+    for suffix in ("shp", "dbf", "shx"):
+        _touch(roads, f"roads.{suffix}")
+    result = scan_directory(roads)
+    assert [(issue.path.name, issue.issue_type) for issue in result.issues] == [
+        ("roads.dbf", IssueType.FORMAT_HANDLER)
+    ]
+    assert [file.path.name for file in result.ready] == ["roads.shp"]
+    assert {
+        file.path.name if isinstance(file, SkippedFile) else file.name for file in result.skipped
+    } == {"roads.dbf", "roads.shx"}
+    with pytest.raises(AmbiguousFormatError):
+        add_files(paths=[roads / "roads.dbf"], catalog_root=tmp_path)

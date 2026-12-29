@@ -29,6 +29,7 @@ from portolan_cli.extract.common.orchestrator_base import (
     validate_extraction_catalog,
     validate_extraction_destinations,
     validate_extraction_state,
+    validate_extraction_thumbnail,
 )
 from portolan_cli.extract.common.report import source_options_digest
 from portolan_cli.extract.common.urls import redact_credentials
@@ -606,9 +607,13 @@ class _Run:
         attempts = itertools.count(1)
 
         def attempt() -> tuple[LayerFetch, float]:
-            last = next(attempts) >= self.options.retries
+            number = next(attempts)
+            last = number >= self.options.retries
             if relative in self.abandoned:
                 raise TimeoutError(f"Layer {layer.name} timed out")
+            if number > 1:
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(root)
             staged.parent.mkdir(parents=True, exist_ok=True)
             start = time.monotonic()
             fetched = self._fetch_once(layer, staged, last=last)
@@ -1080,7 +1085,11 @@ def build_catalog(
         collection_ids = {path.parent.relative_to(output_dir).as_posix() for path in files}
         with reporting(_without_detail(on_message)):
             ensure_collection_thumbnails(
-                output_dir, collection_ids, versioned_collections=versioned, state=state
+                output_dir,
+                collection_ids,
+                versioned_collections=versioned,
+                state=state,
+                validate_destination=lambda path: validate_extraction_thumbnail(output_dir, path),
             )
     finally:
         commit_run(state)
@@ -1143,9 +1152,13 @@ def _validate_layer_destinations(
     destinations = [Path(layer_path(layer)) for layer in layers if not layer.skip_reason]
     planned = validate_extraction_destinations(output_dir, destinations)
     validate_extraction_state(output_dir, "extraction-report.json", directories=("staging",))
-    if not raw:
+    if not raw and destinations:
+        from portolan_cli.input_hardening import validate_collection_id
+
         collections = [path.parent for path in destinations]
-        validate_extraction_catalog(output_dir, collections, known=planned)
+        for collection in collections:
+            validate_collection_id(collection.as_posix())
+        validate_extraction_catalog(output_dir, collections, known=planned, data_paths=destinations)
         require_flat_collections(output_dir, (path.as_posix() for path in collections))
     return planned
 

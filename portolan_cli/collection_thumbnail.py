@@ -8,6 +8,7 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.formats import is_geoparquet, run_scope
+from portolan_cli.input_hardening import InputValidationError
 from portolan_cli.stac_parquet import sync_file_extension
 from portolan_core import extension_registry as _reg
 from portolan_core.checksums import compute_checksum, multihash_sha256
@@ -17,6 +18,8 @@ from portolan_core.trace import span
 from portolan_core.versions import track_generated_assets
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
 from portolan_cli.report import emit
@@ -24,6 +27,7 @@ from portolan_cli.viz.thumbnail import (
     generate_vector_thumbnail,
     get_thumbnail_config,
     is_generated_thumbnail,
+    thumbnail_path_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -270,6 +274,7 @@ def _resolve_for_collection(
     *,
     force: bool = False,
     state: ConfigSource | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> tuple[Path, bool] | None:
     """Return (thumbnail path, was_rendered), or None when there is nothing to do."""
     source = _find_source(collection_path, data, force=force)
@@ -281,6 +286,8 @@ def _resolve_for_collection(
 
     from portolan_cli.viz.pmtiles import _discover_style_for_thumbnail
 
+    if validate_destination is not None:
+        validate_destination(thumbnail_path_for(path))
     rendered = generate_vector_thumbnail(
         pmtiles_path=None,
         geoparquet_path=path,
@@ -331,6 +338,7 @@ def ensure_collection_thumbnail(
     force: bool = False,
     amend_latest: bool = False,
     state: RunState | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> Path | None:
     """Give one collection a thumbnail asset, if it needs and can have one."""
     if not _thumbnails_wanted(catalog_root, generate, state):
@@ -345,9 +353,16 @@ def ensure_collection_thumbnail(
 
     try:
         resolved = _resolve_for_collection(
-            collection_path, catalog_root, data, force=force, state=state
+            collection_path,
+            catalog_root,
+            data,
+            force=force,
+            state=state,
+            validate_destination=validate_destination,
         )
     except Exception as exc:
+        if validate_destination is not None and isinstance(exc, InputValidationError):
+            raise
         emit("warn", f"Thumbnail generation failed for {collection_path.name}: {exc}")
         return None
     if resolved is None:
@@ -384,6 +399,7 @@ def ensure_collection_thumbnails(
     force: bool = False,
     versioned_collections: set[str] | None = None,
     state: RunState | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> None:
     """Ensure every affected collection carries a thumbnail asset."""
     # Each footer read goes through the run memo.
@@ -407,6 +423,7 @@ def ensure_collection_thumbnails(
                     force=force,
                     amend_latest=collection_id in (versioned_collections or set()),
                     state=state,
+                    validate_destination=validate_destination,
                 )
 
 

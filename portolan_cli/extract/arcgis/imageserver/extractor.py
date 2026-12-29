@@ -51,6 +51,7 @@ from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_til
 from portolan_cli.extract.common.orchestrator_base import (
     validate_extraction_catalog,
     validate_extraction_destinations,
+    validate_extraction_json_candidates,
     validate_extraction_state,
 )
 from portolan_cli.extract.common.progress import emit_message
@@ -740,6 +741,7 @@ def _validate_tile_destinations(
 def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> None:
     """Check the actual item documents add will use, including reused names."""
     from portolan_cli.preparation import _item_for, _items_in
+    from portolan_cli.viz.thumbnail import thumbnail_path_for
     from portolan_core.run_state import RunState
 
     root = output_dir.resolve()
@@ -750,10 +752,12 @@ def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> Non
     for relative in files:
         data = root / relative
         item_id = data.parent.name
+        validate_extraction_json_candidates(root, relative.parent)
         existing = _item_for(data, item_id, _items_in(data.parent, state))
         item = existing.path if existing is not None else data.parent / f"{item_id}.json"
         items.add(item.relative_to(root))
-    validate_extraction_destinations(root, sorted(items))
+    validate_extraction_destinations(output_dir, sorted(items), stac=True)
+    validate_extraction_destinations(root, (thumbnail_path_for(path) for path in files))
 
 
 def _validate_extraction_tiles(
@@ -1018,11 +1022,13 @@ def _auto_init_catalog(
 
     # Get list of extracted COG files (nested in item directories)
     collection_dir = output_dir / collection_name
+    validate_extraction_destinations(output_dir, [Path(collection_name)], directory=True)
     cog_files = list(collection_dir.glob("*/*.tif"))
 
     if not cog_files:
         return False  # Nothing to add
 
+    validate_extraction_catalog(output_dir, [Path(collection_name)])
     _validate_catalog_tile_items(output_dir, (path.relative_to(output_dir) for path in cog_files))
 
     # An existing catalog gets the rasters added. It already has a license for the add gate.

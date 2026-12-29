@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -79,6 +80,19 @@ class _StyledSource(_FakeSource):
         styles = collection_dir / "styles"
         styles.mkdir()
         (styles / "default.json").write_text("{}")
+
+
+class _SpatialSource(_FakeSource):
+    def __init__(self, layers: list[LayerRef], source_file: Path) -> None:
+        super().__init__(layers)
+        self.source_file = source_file
+
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+        import shutil
+
+        self.fetched.append(layer.name)
+        shutil.copyfile(self.source_file, dest)
+        return int(pq.read_metadata(dest).num_rows)
 
 
 def _refs(names: list[str], ids: list[int] | None = None) -> list[LayerRef]:
@@ -1014,3 +1028,114 @@ def test_staged_data_cannot_introduce_a_linked_destination(tmp_path: Path, hardl
     assert operator.read_bytes() == b"operator data"
     assert not (output / "roads/roads.parquet").exists()
     assert not (output / ".portolan/staging").exists()
+
+
+@pytest.mark.parametrize("second_writes", [False, True])
+def test_retry_cannot_promote_an_earlier_attempt(tmp_path: Path, second_writes: bool) -> None:
+    class PartialSource(_FakeSource):
+        def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+            self.fetched.append(layer.name)
+            if len(self.fetched) == 1:
+                dest.write_bytes(b"partial output")
+                (dest.parent / "partial.txt").write_bytes(b"partial sidecar")
+                raise RuntimeError("interrupted")
+            if second_writes:
+                pq.write_table(pa.table({"value": [3, 4]}), dest)
+            return 2
+
+    source = PartialSource(_refs(["roads"]))
+    report = run_layer_extraction(source, "src", tmp_path, _options(retries=2))
+    assert source.fetched == ["roads", "roads"]
+    if second_writes:
+        assert report.layers[0].status == "success"
+        assert pq.read_table(tmp_path / "roads/roads.parquet").to_pydict() == {"value": [3, 4]}
+        assert not (tmp_path / "roads/partial.txt").exists()
+    else:
+        assert report.layers[0].status == "failed"
+        assert not (tmp_path / "roads").exists()
+    assert not (tmp_path / ".portolan/staging").exists()
+
+
+@pytest.mark.parametrize("destination", ["thumbnail", "readme", "agents", "hive"])
+def test_catalog_refuses_unsafe_generated_paths_before_fetch(
+    tmp_path: Path, destination: str, valid_points_parquet: Path
+) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    init_catalog(output, license_id="CC0-1.0")
+    external = tmp_path / "operator"
+    layer = LayerRef(0, "roads", path="roads")
+    if destination == "thumbnail":
+        path = output / "roads/roads.thumb.jpg"
+    elif destination == "hive":
+        layer = LayerRef(0, "roads", path="col/year=2024")
+        path = output / "col/year=2024/year=2024.json"
+        external.write_bytes(b"{}")
+    else:
+        directory = output / "water"
+        directory.mkdir()
+        (directory / "collection.json").write_text('{"type":"Collection","links":[]}')
+        path = directory / ("README.md" if destination == "readme" else "AGENTS.md")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(external)
+    source = _SpatialSource([layer], valid_points_parquet)
+    with pytest.raises(InputValidationError, match=r"outside|partition|Collection ID"):
+        run_layer_extraction(source, "src", output, _options(raw=False, license="CC0-1.0"))
+    assert source.fetched == []
+    if destination == "hive":
+        assert external.read_bytes() == b"{}"
+    else:
+        assert not external.exists()
+
+
+@pytest.mark.integration
+def test_catalog_validates_the_thumbnail_source_selected_after_add(
+    tmp_path: Path, valid_points_parquet: Path
+) -> None:
+    import shutil
+
+    from portolan_cli.add import add_files
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    init_catalog(output, license_id="CC0-1.0")
+    existing = output / "roads/aaa.parquet"
+    existing.parent.mkdir()
+    shutil.copyfile(valid_points_parquet, existing)
+    added, _, failures = add_files(paths=[existing], catalog_root=output)
+    assert len(added) == 1
+    assert failures == []
+    external = tmp_path / "operator.jpg"
+    existing.with_name("aaa.thumb.jpg").symlink_to(external)
+    source = _SpatialSource(_refs(["roads"]), valid_points_parquet)
+    with pytest.raises(InputValidationError, match="outside"):
+        run_layer_extraction(source, "src", output, _options(raw=False, license="CC0-1.0"))
+    assert source.fetched == ["roads"]
+    assert not external.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junctions require Windows")
+def test_windows_junction_is_not_an_extraction_directory(tmp_path: Path) -> None:
+    import subprocess
+
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    external = tmp_path / "external"
+    output.mkdir()
+    external.mkdir()
+    target = external / "roads.parquet"
+    target.write_bytes(b"operator data")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(output / "roads"), str(external)],
+        check=True,
+        capture_output=True,
+    )
+    source = _FakeSource(_refs(["roads"]))
+    with pytest.raises(InputValidationError, match="outside"):
+        run_layer_extraction(source, "src", output, _options())
+    assert source.fetched == []
+    assert target.read_bytes() == b"operator data"

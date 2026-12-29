@@ -1304,7 +1304,7 @@ def _handler_check(root: Path, pins: dict[str, str]) -> Callable[[Path], None] |
     def check(path: Path) -> None:
         candidate = path.resolve() if path.is_symlink() else path
         extension = extension_of(candidate)
-        if extension not in extensions or _is_sidecar_extension(extension):
+        if extension not in extensions:
             return
         if extension == ".json" and _json_skip(candidate, candidate.name, root) is not None:
             return
@@ -1358,6 +1358,8 @@ def scan_directory(
         except ConversionError as error:
             if file_path.suffix.lower() == ".shp":
                 ctx.shapefile_primaries.add(f"{file_path.parent}/{file_path.stem}")
+            elif _is_sidecar_extension(file_path.suffix):
+                _process_file(ctx, file_path, file_size)
             _report_handler_error(ctx, file_path, error)
 
     # Check incomplete shapefiles
