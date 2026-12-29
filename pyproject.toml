@@ -595,6 +595,8 @@ source_modules = [
     "portolan_core.status",
     "portolan_core.catalog_list",
     "portolan_core.agents_md",
+    "portolan_core.collection_facts",
+    "portolan_core.markdown",
     # The run state of one command. Every read module may take it.
     "portolan_core.run_state",
 ]

@@ -119,14 +119,8 @@ def stored_baseline_mtime(entry: dict[str, Any]) -> float | None:
     return baseline if isinstance(baseline, (int, float)) else None
 
 
-def _item_registering(file_path: Path) -> dict[str, Any] | None:
-    """The STAC item beside ``file_path`` that registers it, or None."""
-    found = find_registering_item(file_path)
-    return None if found is None else found[1]
-
-
-def find_registering_item(file_path: Path) -> tuple[Path, dict[str, Any]] | None:
-    """The path and the content of the STAC item beside ``file_path`` that registers it."""
+def registering_item(file_path: Path) -> tuple[Path, dict[str, Any]] | None:
+    """The STAC item beside ``file_path`` that registers it with its path, or None."""
     named = file_path.parent / f"{file_path.stem}.json"
     candidates = [named] if named.exists() else sorted(file_path.parent.glob("*.json"))
     target = file_path.resolve()
@@ -158,9 +152,10 @@ def get_stored_metadata(
 ) -> StoredMetadata | None:
     """Read existing STAC item and versions.json metadata."""
     # Item JSON sits at {item_dir}/{item_id}.json; the flat sibling layout is reported as ORPHANED.
-    item_data = _item_registering(file_path)
-    if item_data is None:
+    registered = registering_item(file_path)
+    if registered is None:
         return None
+    _item_path, item_data = registered
 
     # Extract bbox from item (None if not explicitly provided)
     bbox = item_data.get("bbox")

@@ -157,7 +157,7 @@ from portolan_core.errors import (
     NoGeometryError,
     PartitionCollisionError,
 )
-from portolan_core.format_families import VECTOR
+from portolan_core.format_families import RASTER_EXTENSIONS, VECTOR
 from portolan_core.json_io import write_json_atomic
 from portolan_core.licensing import LICENSE_REL, license_gap, resolve_license
 from portolan_core.query import (  # noqa: F401 - reexport
@@ -200,7 +200,7 @@ def _batch_sibling_names(sources: list[Path]) -> frozenset[str]:
     names: set[str] = set()
     for src in sources:
         names.add(src.name)
-        names.add(f"{src.stem}.parquet")
+        names.update((f"{src.stem}.parquet", f"{src.stem}.tif"))
         try:
             layers = list_layers(src)
         except Exception:
@@ -430,7 +430,7 @@ def _sweep_catalog(catalog_root: Path, state: RunState) -> None:
 
     apply_catalog_human_titles(catalog_root, state=state)
     ensure_link_titles(catalog_root)
-    ensure_agents_md_tree(catalog_root)
+    ensure_agents_md_tree(catalog_root, state=state)
     ensure_schema_uris(catalog_root)
     ensure_readmes(catalog_root, state=state)
     update_catalog_provenance(catalog_root)
@@ -877,6 +877,29 @@ def _record_prepared(
             )
 
 
+def _files_for_one_worker(
+    files: list[tuple[Path, str]], opts: _PrepareOptions
+) -> list[list[tuple[Path, str]]]:
+    """Keep the rasters of one item together.
+
+    Each one reads the others, and Windows cannot replace a file that another thread reads.
+    """
+    groups: dict[Path, list[tuple[Path, str]]] = {}
+    for path, collection_id in files:
+        key = path
+        if path.suffix.lower() in RASTER_EXTENSIONS:
+            # In the collection directory, the stem is the item ID.
+            flat = opts.item_id is None and path.parent == opts.catalog_root / collection_id
+            key = path.with_suffix("") if flat else path.parent
+        groups.setdefault(key, []).append((path, collection_id))
+    return list(groups.values())
+
+
+def _prepare_files(files: list[tuple[Path, str]], opts: _PrepareOptions) -> list[_FileOutcome]:
+    """Prepare files one after the other."""
+    return [_prepare_single_file(path, collection_id, opts) for path, collection_id in files]
+
+
 def _phase_process(
     files_to_process: list[tuple[Path, str]],
     opts: _PrepareOptions,
@@ -914,17 +937,18 @@ def _phase_process(
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_file = {
-            submit(executor, _prepare_single_file, fp, cid, opts): (fp, cid)
-            for fp, cid in files_to_process
+            submit(executor, _prepare_files, files, opts): files
+            for files in _files_for_one_worker(files_to_process, opts)
         }
         # Process results as they complete (main thread)
         for future in as_completed(future_to_file):
-            file_path, coll_id = future_to_file[future]
-            # Call progress callback from the main thread (thread-safe) so the
-            # CLI's AddProgressReporter works in parallel mode.
-            if on_progress is not None:
-                on_progress(file_path)
-            _fold_prepared(result, future.result(), file_path, coll_id, opts.catalog_root)
+            for (file_path, coll_id), outcome in zip(
+                future_to_file[future], future.result(), strict=True
+            ):
+                # The main thread calls this, so the CLI reporter needs no lock.
+                if on_progress is not None:
+                    on_progress(file_path)
+                _fold_prepared(result, outcome, file_path, coll_id, opts.catalog_root)
 
     return result
 
@@ -1506,7 +1530,9 @@ def _write_companion_collection(
     def finish(data: dict[str, Any]) -> None:
         add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 
-    _save_collection_with_links(collection, collection_dir, catalog_root, coll_id, finish)
+    _save_collection_with_links(
+        collection, collection_dir, catalog_root, coll_id, finish, state=state
+    )
     return True
 
 

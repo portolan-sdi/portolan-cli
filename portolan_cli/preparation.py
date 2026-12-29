@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import functools
+import json
 import logging
 import shutil
 from dataclasses import dataclass, field, replace
@@ -26,6 +27,7 @@ from portolan_cli.conversion_config import (
 )
 from portolan_cli.convert import (
     REWRITE_TEMP_INFIX,
+    _produced_by,
     apply_vector_settings,
     claim_output,
     convert_with_handler,
@@ -49,10 +51,11 @@ from portolan_cli.metadata import (
     read_spatial_layout,
 )
 from portolan_cli.metadata.cog import COGMetadata
-from portolan_cli.metadata.flatgeobuf import FlatGeobufMetadata
+from portolan_cli.metadata.flatgeobuf import FlatGeobufMetadata, extract_flatgeobuf_metadata
 from portolan_cli.metadata.geoparquet import (
     GeoParquetMetadata,
     RewriteFidelity,
+    extract_geoparquet_metadata,
     geoparquet_metadata_of,
     open_footer,
 )
@@ -86,6 +89,8 @@ from portolan_cli.stac import (
     add_raster_extension,
     add_vector_extension,
     create_item,
+    proj_code,
+    projjson_of,
     stem_rank,
 )
 from portolan_cli.stac_parquet import (
@@ -112,7 +117,7 @@ from portolan_core.errors import (
     NoGeometryError,
     RewriteFidelityError,
 )
-from portolan_core.format_families import RASTER, VECTOR
+from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import GDAL_PAM_SUFFIX
 from portolan_core.trace import count, span
@@ -388,6 +393,8 @@ class PreparedItem:
     # Versions.json source_path of each output, by output path: its source key, or its own key
     # if added as is. convert.claim_output reads it to tell a 0.8.0 output (no field) from an operator file.
     source_paths: dict[Path, str] = field(default_factory=dict)
+    #: The file of the ``data`` asset in the item that this preparation replaced.
+    earlier_data: Path | None = None
 
 
 def _pre_validate_geometry(path: Path) -> None:
@@ -707,8 +714,8 @@ def _create_and_save_item(
     describe: Callable[[pystac.Item], None],
     metadata: AllMetadata,
     item_dir: Path,
-) -> tuple[pystac.Item, Path]:
-    """Create a STAC item, let the format handler describe it, and save it."""
+) -> tuple[pystac.Item, Path, Path | None]:
+    """Create, describe, and save a STAC item. The last value is the data file of the item it replaced."""
     item = create_item(
         item_id=item_id,
         bbox=bbox,
@@ -725,9 +732,10 @@ def _create_and_save_item(
 
     item_json_path = item_dir / f"{item_id}.json"
     item.set_self_href(str(item_json_path))
+    earlier_data = _data_file_of(item_json_path)
     item.save_object()
 
-    return item, item_json_path
+    return item, item_json_path, earlier_data
 
 
 def _apply_nodata_defaults_to_bands(
@@ -823,38 +831,209 @@ def warn_about_longitudes_past_180(items: list[PreparedItem], state: RunState) -
         emit("warn", notice)
 
 
-def describe_item_rasters(
-    items: list[PreparedItem], state: RunState, catalog_root: Path | None = None
-) -> None:
-    """Make each item describe all of its files, once they are all converted.
+def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:
+    """Describe every file of each item, once all of its files are converted.
 
-    The item properties describe one raster. Each other raster states the grid fields that differ.
+    ``prepare_item`` runs per file, so each file has its own copy of the item. All get one item.
     """
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
-        boxes = [prepared.bbox for prepared, _item in group if _is_placed(prepared)]
-        # pystac saves any one of the items that share an ID, so each of them must be right.
-        for _prepared, item in group:
-            paths = {
-                key: path.parent / PurePosixPath(asset.href).name
-                for key, asset in item.assets.items()
-                if is_data_asset({"href": asset.href, "roles": asset.roles})
-            }
-            if len(paths) <= 1 and len(group) == 1:
-                continue
-            files = DataFiles.read(paths, catalog_root, state)
-            fields = {key: asset.extra_fields for key, asset in item.assets.items()}
-            first = described_raster(files.headers, item.properties)
-            changed = state_grids(fields, item.properties, files, first)
-            item.stac_extensions = declare_grid_extensions(item.stac_extensions, changed)
-            boxes += files.boxes.values()
+        # Workers finish in any order, and the data asset must not depend on it.
+        group.sort(key=lambda entry: min(entry[0].source_paths, default=path))
+        lead = _earlier_lead(group, catalog_root, state)
+        first, item = lead or group[0]
+        collection_dir = catalog_root / Path(*first.collection_id.split("/"))
+        if (len(group) > 1 or lead) and first.source_paths:
+            files = _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
+            for prepared, _item in group:
+                prepared.asset_files.update(files)
+        recorded = {
+            asset.href: asset.extra_fields["bands"]
+            for _prepared, other in group
+            for asset in other.assets.values()
+            if "bands" in asset.extra_fields
+        }
+        for asset in item.assets.values():
+            file = path.parent / PurePosixPath(asset.href).name
+            is_raster = file.suffix.lower() in RASTER_EXTENSIONS and "data" in (asset.roles or [])
+            if is_raster and "bands" not in asset.extra_fields:
+                bands = recorded.get(asset.href)
+                bands = bands or _read_bands(file, catalog_root, collection_dir, state)
+                if bands:
+                    asset.extra_fields["bands"] = bands
+        sources = _merged_sources(
+            [prepared for prepared, _item in group], lead and lead[0], collection_dir, state
+        )
+        for prepared, _item in group:
+            prepared.stac_item = item
+            # Every copy lists all files, so every copy needs their sources.
+            prepared.source_paths = sources
+
+
+def _comes_from(output: Path, source: Path, state: RunState) -> bool:
+    """Whether the file says that ``source`` made it. A source can be gone since then."""
+    try:
+        return bool(_produced_by(output, source, state))
+    except OSError:
+        return False
+
+
+def _merged_sources(
+    members: list[PreparedItem], lead: PreparedItem | None, collection_dir: Path, state: RunState
+) -> dict[Path, str]:
+    """The source of each file of an item, from the copies of the item and the last version.
+
+    A file that is its own source was added as is. The batch and the last version can say more.
+    """
+    tracked = state.tracked_assets(collection_dir)
+    sources: dict[Path, str] = {}
+    for member in members:
+        for file, source in member.source_paths.items():
+            if file not in sources or source != versions_asset_key(file, collection_dir):
+                sources[file] = source
+    for file, checksum, _size in members[0].asset_files.values():
+        key = versions_asset_key(file, collection_dir)
+        recorded = tracked[key].source_path if key in tracked else None
+        if not recorded or recorded == sources.get(file):
+            continue
+        if file not in sources or (
+            sources[file] == key
+            and (
+                checksum == tracked[key].sha256
+                or _comes_from(file, collection_dir / recorded, state)
+            )
+        ):
+            sources[file] = recorded
+    for file, source in (lead.source_paths if lead else {}).items():
+        if source != versions_asset_key(file, collection_dir):
+            sources[file] = source
+        sources.setdefault(file, source)
+    return sources
+
+
+def _earlier_lead(
+    group: list[tuple[PreparedItem, pystac.Item]], catalog_root: Path, state: RunState
+) -> tuple[PreparedItem, pystac.Item] | None:
+    """Prepare the earlier data file of an item when this batch holds only its other files."""
+    batch = {path for prepared, _item in group for path in prepared.source_paths}
+    earlier = {
+        prepared.earlier_data
+        for prepared, _item in group
+        if prepared.earlier_data is not None and prepared.earlier_data not in batch
+    }
+    ignored = get_ignored_files(catalog_root, state=state)
+    first, item = group[0]
+    for path in sorted(p for p in earlier if not ignored_by(p, ignored)):
+        try:
+            lead = prepare_item(
+                path=path,
+                catalog_root=catalog_root,
+                collection_id=first.collection_id,
+                title=item.properties.get("title"),
+                description=item.properties.get("description"),
+                item_id=first.item_id,
+                item_datetime=item.datetime,
+                state=state,
+            )
+        except Exception:
+            logger.warning("Cannot read %s again; it is no longer the data asset", path)
+            logger.debug("Preparation failed", exc_info=True)
+            continue
+        if lead.stac_item is not None:
+            return lead, lead.stac_item
+    return None
+
+
+def _data_file_of(item_json_path: Path) -> Path | None:
+    """The file of the ``data`` asset of a saved item, when both exist."""
+    try:
+        href = json.loads(item_json_path.read_text(encoding="utf-8"))["assets"]["data"]["href"]
+        path = item_json_path.parent / PurePosixPath(href).name
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return path if path.is_file() else None
+
+
+def _rescan_assets(
+    item: pystac.Item,
+    item_dir: Path,
+    first: PreparedItem,
+    collection_dir: Path,
+    catalog_root: Path,
+    state: RunState,
+) -> dict[str, tuple[Path, str, int]]:
+    """List and measure the files of an item again. A later file of the batch changed them."""
+    assets, files, _paths = _scan_item_assets(
+        item_dir,
+        first.item_id,
+        next(iter(first.source_paths)),
+        collection_dir,
+        collection_id=first.collection_id,
+        ignored_patterns=get_ignored_files(catalog_root, state=state),
+        state=state,
+    )
+    enrich_cog_assets(assets, catalog_root, state=state)
+    for key, asset in assets.items():
+        known = item.assets.get(key)
+        if known is None or known.href != asset.href:
+            item.add_asset(key, asset)
+        else:
+            known.roles, known.media_type = asset.roles, asset.media_type
+            known.extra_fields.update(asset.extra_fields)
+    for key in item.assets.keys() - assets.keys():
+        if not (item_dir / PurePosixPath(item.assets[key].href).name).exists():
+            del item.assets[key]
+    return files
+
+
+def _read_bands(
+    path: Path, catalog_root: Path, collection_dir: Path, state: RunState
+) -> list[dict[str, Any]]:
+    """Read the bands of a raster that this batch did not prepare."""
+    from portolan_cli.metadata.update import extract_raster_bands
+
+    bands = extract_raster_bands(path, state, scope=(catalog_root, collection_dir))
+    defaults = state.metadata(collection_dir).get("defaults") or {}
+    # A default that lists another number of bands does not apply to this file.
+    with contextlib.suppress(NodataMismatchError):
+        stated = tuple(band.get("nodata") for band in bands)
+        values = apply_raster_nodata_defaults(defaults, stated, len(bands))
+        for band, value in zip(bands, values, strict=True):
+            if value is not None:
+                band.setdefault("nodata", value)
+    return bands
+
+
+def describe_item_rasters(items: list[PreparedItem], state: RunState, catalog_root: Path) -> None:
+    """Make each item describe all of its files. ``complete_items`` gives one item per path first.
+
+    The item properties describe one raster. Each other raster states the grid fields that differ.
+    """
+    groups: dict[Path, list[PreparedItem]] = {}
+    for prepared in items:
+        if prepared.item_json_path is not None and prepared.stac_item is not None:
+            groups.setdefault(prepared.item_json_path, []).append(prepared)
+    for path, group in groups.items():
+        item = cast("pystac.Item", group[0].stac_item)
+        paths = {
+            key: path.parent / PurePosixPath(asset.href).name
+            for key, asset in item.assets.items()
+            if is_data_asset({"href": asset.href, "roles": asset.roles})
+        }
+        if len(paths) <= 1 and len(group) == 1:
+            continue
+        files = DataFiles.read(paths, catalog_root, state)
+        fields = {key: asset.extra_fields for key, asset in item.assets.items()}
+        first = described_raster(files.headers, item.properties)
+        changed = state_grids(fields, item.properties, files, first)
+        item.stac_extensions = declare_grid_extensions(item.stac_extensions, changed)
+        placed = [prepared.bbox for prepared in group if _is_placed(prepared)]
         # Without a CRS on any file, the bbox of the first file stands.
-        bbox = covering_bbox(boxes) or group[0][0].bbox
-        for _prepared, item in group:
-            item.bbox, item.geometry = bbox, bbox_geometry(bbox)
+        bbox = covering_bbox([*placed, *files.boxes.values()]) or group[0].bbox
+        item.bbox, item.geometry = bbox, bbox_geometry(bbox)
 
 
 def _is_placed(prepared: PreparedItem) -> bool:
@@ -886,6 +1065,42 @@ def describe_vector_item(
         item.properties, VECTOR, [], parquet_stats, _stats_enabled(context)
     )
     add_vector_extension(item, metadata)
+
+
+def _with_own_proj_codes(
+    assets: dict[str, pystac.Asset],
+    directory: Path,
+    primary: Path,
+    metadata: AllMetadata,
+    state: RunState,
+) -> dict[str, pystac.Asset]:
+    """Give each data asset the CRS of its own file. The files of a collection can differ."""
+    readers: dict[str, tuple[str, Callable[[Path], object]]] = {
+        ".parquet": ("geoparquet.metadata", extract_geoparquet_metadata),
+        ".fgb": ("flatgeobuf.metadata", extract_flatgeobuf_metadata),
+    }
+    for asset in assets.values():
+        path = directory / PurePosixPath(asset.href).name
+        kind, read = readers.get(path.suffix.lower(), ("", None))
+        if "data" not in (asset.roles or []):
+            continue
+        own: object = metadata if path == primary else None
+        if own is None and read is not None:
+            try:
+                own = state.memo(kind, path, read)
+            except Exception:
+                # A damaged sibling must not stop this add. Its own add reports it.
+                logger.debug("No CRS for %s", path, exc_info=True)
+        code = proj_code(own)
+        if code is not None:
+            asset.extra_fields["proj:code"] = code
+        elif hasattr(own, "crs") and getattr(own, "has_geo", True):
+            # The projection extension gives null to a file whose CRS is unknown or has no code.
+            asset.extra_fields["proj:code"] = None
+            projjson = projjson_of(own.crs)
+            if projjson is not None:
+                asset.extra_fields["proj:projjson"] = projjson
+    return assets
 
 
 def _item_bbox(
@@ -1051,7 +1266,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
             item_json_path=None,  # No item.json for collection-level vector
             is_collection_level_asset=True,
             stac_item=None,
-            stac_assets=stac_assets,
+            stac_assets=_with_own_proj_codes(stac_assets, item_dir, output_path, metadata, state),
             metadata=metadata,
             format_name=handler.name,
             created_output=created_output,
@@ -1059,7 +1274,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         )
 
     # Item-level: create STAC item and save item.json
-    item, item_json_path = _create_and_save_item(
+    item, item_json_path, earlier_data = _create_and_save_item(
         item_id=item_id_resolved,
         bbox=bbox,
         item_datetime=effective_datetime,
@@ -1094,6 +1309,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         format_name=handler.name,
         created_output=created_output,
         source_paths=source_paths,
+        earlier_data=earlier_data,
     )
 
 

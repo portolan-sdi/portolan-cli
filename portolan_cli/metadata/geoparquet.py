@@ -61,6 +61,8 @@ class GeoParquetMetadata:
     feature_count: int
     schema: dict[str, str]
     schema_fingerprint: str | None = None
+    #: False for a plain Parquet table, which has no ``geo`` key in its footer.
+    has_geo: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -178,6 +180,7 @@ def geoparquet_metadata_of(pf: pq.ParquetFile) -> GeoParquetMetadata:
         feature_count=feature_count,
         schema=schema,
         schema_fingerprint=schema_fingerprint(pf.schema_arrow),
+        has_geo=bool(geo_metadata),
     )
 
 
@@ -385,6 +388,9 @@ def _extract_bbox(column_meta: dict[str, Any]) -> tuple[float, float, float, flo
 
 def _extract_crs(column_meta: dict[str, Any]) -> str | dict[str, Any] | None:
     """Extract CRS from column metadata."""
+    if column_meta and "crs" not in column_meta:
+        # GeoParquet: no key means OGC:CRS84, and an explicit null means an undefined CRS.
+        return "OGC:CRS84"
     crs = column_meta.get("crs")
     if crs is None:
         return None

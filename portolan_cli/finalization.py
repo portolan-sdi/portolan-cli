@@ -25,6 +25,7 @@ from portolan_cli.stac import (
     MergeStrategy,
     add_asset_to_collection,
     add_collection_properties_from_metadata,
+    add_geoparquet_facts,
     add_item_to_collection,
     add_partition_metadata_to_collection,
     add_table_extension,
@@ -38,6 +39,7 @@ from portolan_cli.stac import (
     create_collection,
     declare_file_extension,
     derive_collection_fields,
+    summarize_tables,
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
@@ -228,6 +230,7 @@ def _save_collection_with_links(
     finish: Callable[[dict[str, Any]], None] | None = None,
     *,
     readme_link: bool = True,
+    state: RunState | None = None,
 ) -> None:
     """Write ``collection.json`` once, with its links and conformance links."""
     collection_json_path = collection_dir / "collection.json"
@@ -251,7 +254,7 @@ def _save_collection_with_links(
 
     from portolan_core.agents_md import ensure_agents_md
 
-    ensure_agents_md(collection_json_path)
+    ensure_agents_md(collection_json_path, catalog_root=catalog_root, state=state)
 
 
 # Roles of collection-level assets that describe the collection itself, not data.
@@ -535,9 +538,8 @@ def _add_prepared_items_to_collection(
                 add_asset_to_collection(collection, asset_key, asset, merge_strategy=merge_strategy)
             # Add format-specific properties (proj:code, pmtiles:*, flatgeobuf:*)
             if p.metadata is not None:
-                add_collection_properties_from_metadata(
-                    collection, p.metadata, asset_keys=p.stac_assets.keys()
-                )
+                # prepare_item already gave each asset the CRS of its own file.
+                add_collection_properties_from_metadata(collection, p.metadata, asset_keys=())
         elif p.stac_item is not None:
             # Item-level: add item link to collection
             add_item_to_collection(collection, p.stac_item)
@@ -1020,6 +1022,9 @@ def _describe_collection(
             handler.describe_collection(collection, metadata, context)
 
 
+_TABLE_FACTS = ("table:row_count", "table:primary_geometry", "table:columns")
+
+
 def aggregate_table_extension(
     collection: pystac.Collection, metadata: list[Any], context: FormatContext
 ) -> None:
@@ -1043,6 +1048,51 @@ def aggregate_table_extension(
     if all_parquet_metadata:
         aggregated = aggregate_table_metadata(all_parquet_metadata)
         add_table_extension(collection, aggregated, merge_strategy=context.merge_strategy)
+        add_geoparquet_facts(collection, all_parquet_metadata)
+
+
+def refresh_table_facts(collection_dir: Path) -> bool:
+    """Read the ``table:*`` and ``geoparquet:*`` fields again, after a file left the collection."""
+    path = collection_dir / "collection.json"
+    if not path.is_file():
+        return False
+    data = json.loads(path.read_text(encoding="utf-8"))
+    stated = {k for k in data if k.startswith("geoparquet:") or k in _TABLE_FACTS}
+    assets = [a for a in (data.get("assets") or {}).values() if isinstance(a, dict)]
+    # A partition field or pattern stands for files that this function does not read.
+    partitioned = any(key.startswith("partition:") for key in data)
+    if not stated or partitioned or any("*" in str(asset.get("href")) for asset in assets):
+        return False
+    try:
+        collection = pystac.Collection.from_file(str(path))
+    except (pystac.STACError, pystac.STACTypeError) as exc:
+        raise ValueError(f"{path} is not a STAC collection: {exc}") from exc
+    metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    counted = {
+        asset.href.removeprefix("./")
+        for asset in collection.assets.values()
+        if asset.href.lower().endswith(".parquet")
+        and not {"collection-mirror", "stac-items"} & set(asset.roles or [])
+        and ("://" not in asset.href or "data" in (asset.roles or []))
+    }
+    if len(metadata) < len(counted):
+        logger.warning("%s keeps its counts, because some files are not here", path)
+        return False
+    if not any(m.has_geo for m in metadata):
+        # Beside spatial files, a plain table holds its columns on its own asset.
+        for key in [k for k, a in collection.assets.items() if "table:columns" in a.extra_fields]:
+            del collection.assets[key]
+        metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    fresh = pystac.Collection("fresh", "", collection.extent)
+    if metadata:
+        fresh.extra_fields["table:columns"] = data.get("table:columns", [])
+        add_table_extension(fresh, summarize_tables(metadata))
+        add_geoparquet_facts(fresh, metadata)
+    updated = {k: v for k, v in data.items() if k not in stated} | fresh.extra_fields
+    if updated == data:
+        return False
+    write_json_atomic(path, updated)
+    return True
 
 
 def _emit_partition_warnings(
@@ -1110,8 +1160,9 @@ def _finalize_collection(
 
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
-    from portolan_cli.preparation import describe_item_rasters
+    from portolan_cli.preparation import complete_items, describe_item_rasters
 
+    complete_items(items, catalog_root, state)
     describe_item_rasters(items, state, catalog_root)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
@@ -1142,7 +1193,9 @@ def _finalize_collection(
         if companions:
             add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 
-    _save_collection_with_links(collection, collection_dir, catalog_root, collection_id, finish)
+    _save_collection_with_links(
+        collection, collection_dir, catalog_root, collection_id, finish, state=state
+    )
 
     # Run the enrichment hooks on the saved files. A backend may upload the
     # STAC JSON when it publishes, so the hooks run first.
@@ -1239,7 +1292,7 @@ def _finalize_batch(
     from portolan_core.agents_md import ensure_agents_md_tree
 
     ensure_schema_uris(catalog_root)
-    ensure_agents_md_tree(catalog_root)
+    ensure_agents_md_tree(catalog_root, state=state)
     ensure_readmes(catalog_root, state=state)
 
     # A catalog whose collections are all mirrors carries the sync time. It needs the whole tree.

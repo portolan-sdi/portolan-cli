@@ -1,0 +1,651 @@
+"""``portolan add`` describes each file of a collection or item from the file itself."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import geopandas
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import rasterio
+import rasterio.shutil
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from rasterio.transform import from_origin
+from shapely.geometry import LineString, Point
+
+from portolan_cli import add as add_module
+from portolan_cli.add import add, add_files
+from portolan_cli.convert import write_cog
+from portolan_cli.finalization import finalize_items
+from portolan_cli.metadata.fix import fix_metadata
+from portolan_cli.metadata.scan import scan_catalog_metadata
+from portolan_cli.preparation import prepare_item
+from portolan_cli.readme import generate_readmes
+from portolan_cli.remove import remove_files
+from portolan_core.collection_facts import spatial_lines
+from portolan_core.run_state import RunState
+
+pytestmark = pytest.mark.integration
+
+CODES = {"dutch": "EPSG:28992", "none": "OGC:CRS84", "utm": "EPSG:32631"}
+
+
+def _catalog(root: Path) -> Path:
+    (root / ".portolan").mkdir(parents=True)
+    (root / ".portolan" / "config.yaml").write_text("version: 1\n", encoding="utf-8")
+    (root / ".portolan" / "metadata.yaml").write_text("license: CC-BY-4.0\n", encoding="utf-8")
+    catalog = {"type": "Catalog", "id": "c", "stac_version": "1.1.0", "description": "d"}
+    (root / "catalog.json").write_text(json.dumps({**catalog, "links": []}), encoding="utf-8")
+    return root
+
+
+def _write_vector(path: Path) -> None:
+    """Write one file in the CRS that ``CODES`` gives for its name."""
+    path.parent.mkdir(exist_ok=True)
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+    if path.stem == "none":
+        frame.to_parquet(path)
+        table = pq.read_table(path)
+        geo = json.loads(table.schema.metadata[b"geo"])
+        del geo["columns"]["geometry"]["crs"]
+        pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), path)
+    else:
+        frame.to_crs(CODES[path.stem]).to_parquet(path)
+
+
+def _add(root: Path, *paths: Path, **options: Any) -> None:
+    _added, _skipped, failures = add_files(paths=list(paths), catalog_root=root, **options)
+    assert not failures
+
+
+def _collection(root: Path) -> dict[str, Any]:
+    found: dict[str, Any] = json.loads((root / "v" / "collection.json").read_text("utf-8"))
+    return found
+
+
+@settings(max_examples=4, deadline=None)
+@given(st.permutations(sorted(CODES)), st.booleans())
+@example(["dutch", "none"], False)
+@example(["none", "dutch"], False)
+@example(["dutch", "none"], True)
+def test_each_file_keeps_its_own_crs_in_any_order(order: list[str], together: bool) -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        root = _catalog(Path(folder) / "c")
+        paths = [root / "v" / f"{name}.parquet" for name in order]
+        for group in [paths] if together else [[path] for path in paths]:
+            for path in group:
+                _write_vector(path)
+            _add(root, *group)
+        stac = _collection(root)
+
+    assert {
+        key: asset["proj:code"] for key, asset in stac["assets"].items() if "data" in asset["roles"]
+    } == {name: CODES[name] for name in order}
+    [crs] = [line for line in spatial_lines(stac) if "Native CRS" in line]
+    listed = crs.removeprefix("- **Native CRS**: ").removesuffix(" (the files differ)")
+    assert sorted(listed.split(", ")) == sorted(CODES[name] for name in order)
+
+
+def test_a_flatgeobuf_sibling_keeps_its_crs(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nconversion:\n  extensions:\n    preserve: [fgb]\n", encoding="utf-8"
+    )
+    dutch = root / "v" / "dutch.fgb"
+    dutch.parent.mkdir()
+    line = LineString([(155000, 463000), (155900, 463900)])
+    geopandas.GeoDataFrame(geometry=[line], crs="EPSG:28992").to_file(dutch)
+    _add(root, dutch)
+    _write_vector(root / "v" / "none.parquet")
+    _add(root, root / "v" / "none.parquet")
+
+    codes = {Path(a["href"]).name: a.get("proj:code") for a in _collection(root)["assets"].values()}
+
+    assert codes["dutch.fgb"] == "EPSG:28992"
+    assert codes["none.parquet"] == "OGC:CRS84"
+
+
+def test_a_damaged_sibling_does_not_stop_an_add(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    good = root / "v" / "dutch.parquet"
+    _write_vector(good)
+    (root / "v" / "bad.parquet").write_bytes(b"PAR1 not a file")
+
+    _add(root, good)
+
+    assert _collection(root)["assets"]["dutch"]["proj:code"] == "EPSG:28992"
+
+
+def test_a_null_crs_is_null_and_a_plain_table_has_no_crs_field(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    dutch, unknown = root / "v" / "dutch.parquet", root / "v" / "unknown.parquet"
+    _write_vector(dutch)
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)]).to_parquet(unknown)
+    pq.write_table(pa.table({"code": [1]}), root / "v" / "plain.parquet")
+
+    _add(root, dutch, unknown)
+
+    stac = _collection(root)
+    assert stac["assets"]["unknown"]["proj:code"] is None
+    assert "proj:code" not in stac["assets"]["plain"]
+    line = "- **Native CRS**: EPSG:28992 (1 file states no CRS code)"
+    assert line in spatial_lines(stac)
+
+
+def test_a_crs_without_an_epsg_code_is_still_described(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    dutch, esri, custom = (root / "v" / f"{n}.parquet" for n in ("dutch", "esri", "custom"))
+    _write_vector(dutch)
+    frame = geopandas.GeoDataFrame(geometry=[Point(-100, 40)], crs="EPSG:4326")
+    frame.to_crs("ESRI:102003").to_parquet(esri)
+    frame.to_crs("+proj=laea +lat_0=41 +lon_0=-99 +datum=WGS84").to_parquet(custom)
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nconversion:\n  extensions:\n    preserve: [fgb]\n", encoding="utf-8"
+    )
+    line = geopandas.GeoDataFrame(geometry=[LineString([(-100, 40), (-99, 41)])], crs="EPSG:4326")
+    line.to_crs("+proj=laea +lat_0=41 +lon_0=-99 +datum=WGS84").to_file(custom.with_name("w.fgb"))
+
+    line.to_crs("ESRI:102003").to_file(custom.with_name("albers.fgb"))
+
+    _add(root, dutch, esri, custom, custom.with_name("w.fgb"), custom.with_name("albers.fgb"))
+
+    stac = _collection(root)
+    for key in ("esri", "albers"):
+        assert stac["assets"][key]["proj:code"] == "ESRI:102003"
+    for key in ("custom", "w"):
+        assert stac["assets"][key]["proj:code"] is None
+        assert stac["assets"][key]["proj:projjson"]["type"] == "ProjectedCRS"
+    [crs] = [line for line in spatial_lines(stac) if "Native CRS" in line]
+    assert crs.endswith("(the files differ, and 2 files state no CRS code)")
+
+
+def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    points, line = root / "v" / "points.parquet", root / "v" / "line.parquet"
+    points.parent.mkdir()
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52), Point(6, 52)], crs="EPSG:4326")
+    frame.rename_geometry("geom").to_parquet(points)
+    _add(root, points)
+    frame = geopandas.GeoDataFrame(geometry=[LineString([(5, 52), (6, 53)])], crs="EPSG:4326")
+    frame.rename_geometry("geom").to_parquet(line)
+    # This table sorts first, and its text column has the default name of a geometry column.
+    table = pa.table({"code": [1, 2], "geometry": ["POINT (5 52)", "POINT (6 52)"]})
+    pq.write_table(table, root / "v" / "areas.parquet")
+    _add(root, line, root / "v" / "areas.parquet")
+    geopandas.read_parquet(line).to_parquet(root / "v" / "line2.parquet")
+    _add(root, root / "v" / "line2.parquet")
+
+    stac = _collection(root)
+
+    assert "areas" in stac["assets"]
+    assert stac["table:primary_geometry"] == "geom"
+    assert stac["geoparquet:feature_count"] == 4
+    assert stac["geoparquet:geometry_types"] == ["LineString", "Point"]
+    assert "geoparquet:geometry_type" not in stac
+
+
+def test_a_removal_updates_the_table_facts(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    points, line, plain = (root / "v" / f"{name}.parquet" for name in ("points", "line", "plain"))
+    points.parent.mkdir()
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52), Point(6, 52)], crs="EPSG:4326")
+    frame.to_parquet(points)
+    frame = geopandas.GeoDataFrame({"n": [1]}, geometry=[LineString([(5, 52), (6, 53)])], crs=4326)
+    frame.rename_geometry("geom").to_parquet(line)
+    _add(root, points, line)
+    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), plain)
+    _add(root, plain)
+    before = _collection(root)
+    assert before["geoparquet:feature_count"] == 3
+
+    remove_files(paths=[points], catalog_root=root, dry_run=True)
+    assert _collection(root) == before
+    remove_files(paths=[points], catalog_root=root)
+    stac = _collection(root)
+
+    assert stac["geoparquet:feature_count"] == 1
+    assert stac["geoparquet:geometry_type"] == "LineString"
+    assert "geoparquet:geometry_types" not in stac
+    assert stac["table:row_count"] == 5
+    assert stac["table:primary_geometry"] == "geom"
+    assert {column["name"] for column in stac["table:columns"]} == {"n", "geom", "code"}
+
+    remove_files(paths=[line], catalog_root=root)
+    stac = _collection(root)
+
+    assert not [key for key in stac if key.startswith(("geoparquet:", "table:"))]
+    assert stac["assets"]["plain"]["table:row_count"] == 4
+
+
+def test_a_removal_leaves_the_facts_of_a_plain_table(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    (root / ".portolan" / "config.yaml").write_text("tabular:\n  enabled: true\n", encoding="utf-8")
+    plain, points = root / "v" / "plain.parquet", root / "v" / "points.parquet"
+    plain.parent.mkdir()
+    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), plain)
+    _add(root, plain)
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(points)
+    _add(root, points)
+
+    remove_files(paths=[points], catalog_root=root)
+
+    stac = _collection(root)
+    assert [column["name"] for column in stac["table:columns"]] == ["code"]
+    assert stac["table:row_count"] == 4
+    assert "table:primary_geometry" not in stac
+    assert not [key for key in stac if key.startswith("geoparquet:")]
+
+
+def test_a_removal_keeps_the_facts_of_a_partitioned_collection(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    paths = [root / "v" / f"{name}.parquet" for name in CODES]
+    for path in paths:
+        _write_vector(path)
+    _add(root, *paths)
+    # The partition files are not collection assets, so the counts cover more than the assets.
+    stac = {**_collection(root), "partition:keys": [{"name": "s"}], "table:row_count": 500}
+    stac["geoparquet:feature_count"] = 500
+    (root / "v" / "collection.json").write_text(json.dumps(stac), encoding="utf-8")
+
+    remove_files(paths=[paths[0]], catalog_root=root)
+
+    after = _collection(root)
+    assert paths[0].stem not in after["assets"]
+    assert (after["table:row_count"], after["geoparquet:feature_count"]) == (500, 500)
+
+
+def test_a_removal_beside_an_absent_file_keeps_the_facts(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    paths = [root / "v" / f"{name}.parquet" for name in CODES]
+    for path in paths:
+        _write_vector(path)
+    _add(root, *paths)
+    before = _collection(root)
+    paths[1].unlink()
+
+    remove_files(paths=[paths[0]], catalog_root=root)
+
+    stac = _collection(root)
+    assert paths[0].stem not in stac["assets"]
+    assert stac["table:columns"] == before["table:columns"]
+    assert stac["geoparquet:feature_count"] == 3
+
+
+def test_a_removal_keeps_the_columns_of_the_last_plain_table(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    (root / ".portolan" / "config.yaml").write_text("tabular:\n  enabled: true\n", encoding="utf-8")
+    first, second = root / "v" / "a.parquet", root / "v" / "b.parquet"
+    first.parent.mkdir()
+    for path in (first, second):
+        pq.write_table(pa.table({path.stem: [1, 2]}), path)
+        _add(root, path)
+    before = _collection(root)
+
+    remove_files(paths=[second], catalog_root=root)
+
+    stac = _collection(root)
+    assert stac["table:columns"] == before["table:columns"]
+    assert stac["table:row_count"] == 2
+    assert "table:primary_geometry" not in stac
+
+
+def _scene(root: Path, *highest: int | None) -> Path:
+    """Write rasters of one item. One pixel, which a sample can miss, has the highest value."""
+    item = root / "scenes" / "s1"
+    item.mkdir(parents=True, exist_ok=True)
+    for name, value in zip(("nir", "red", "tir"), highest, strict=False):
+        if value is None:
+            continue
+        pixels = np.random.default_rng(1).integers(0, 50, (1, 1000, 1000), dtype="int16")
+        pixels[0, 777, 333] = value
+        with rasterio.open(
+            item / f"s1_{name}.tif",
+            "w",
+            driver="GTiff",
+            width=1000,
+            height=1000,
+            count=1,
+            dtype="int16",
+            crs="EPSG:4326",
+            transform=from_origin(5, 52, 0.001, 0.001),
+        ) as raster:
+            raster.write(pixels)
+    return item
+
+
+def _raster_assets(item: Path) -> dict[str, dict[str, Any]]:
+    assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"].values()
+    return {Path(a["href"]).name: a for a in assets if "data" in a["roles"]}
+
+
+@pytest.mark.parametrize("default", [None, -1])
+def test_every_raster_of_an_item_records_its_own_file(tmp_path: Path, default: int | None) -> None:
+    root = _catalog(tmp_path / "c")
+    if default is not None:
+        (root / ".portolan" / "metadata.yaml").write_text(
+            f"license: CC-BY-4.0\ndefaults:\n  raster:\n    nodata: {default}\n", encoding="utf-8"
+        )
+    item = _scene(root, 100, 9000)
+
+    _add(root, item)
+    generate_readmes(root)
+
+    assets = _raster_assets(item)
+    assert {n: a["bands"][0]["statistics"]["maximum"] for n, a in assets.items()} == {
+        "s1_nir.tif": 100,
+        "s1_red.tif": 9000,
+    }
+    assert {a["bands"][0].get("nodata") for a in assets.values()} == {default}
+    for name, asset in assets.items():
+        assert asset["file:size"] == (item / name).stat().st_size
+        assert asset["file:checksum"].endswith(sha256((item / name).read_bytes()).hexdigest())
+    readme = (root / "scenes" / "README.md").read_text("utf-8")
+    note = "This table describes `s1/s1_nir.tif`. The collection has other data files too."
+    assert note in readme
+
+
+def test_a_converted_source_is_no_data_file(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    with rasterio.open(item / "s1_red.tif") as raster:
+        profile = {**raster.profile, "driver": "JP2OpenJPEG", "tiled": True}
+        pixels = raster.read()
+    for key in ("blockxsize", "blockysize", "compress", "interleave"):
+        profile.pop(key, None)
+    with rasterio.open(item / "s1_red.jp2", "w", QUALITY="100", REVERSIBLE="YES", **profile) as out:
+        out.write(pixels)
+    (item / "s1_red.tif").unlink()
+    (item / "s1_red.j2w").write_text("0.001\n0\n0\n-0.001\n5\n52\n", encoding="utf-8")
+
+    _add(root, item)
+
+    assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+    files = {Path(asset["href"]).name: asset for asset in assets.values()}
+    assert files["s1_red.jp2"]["roles"] == ["source"]
+    assert "bands" not in files["s1_red.jp2"]
+    assert files["s1_red.tif"]["bands"][0]["statistics"]["maximum"] == 9000
+
+
+def test_versions_json_records_the_published_bytes_in_any_worker_order(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    state = RunState.open(root)
+    # With several workers, the item that hashed the raw red file can finish last.
+    prepared = [
+        prepare_item(path=path, catalog_root=root, collection_id="scenes", state=state)
+        for path in sorted(item.glob("*.tif"))
+    ]
+
+    finalize_items(root, prepared[::-1])
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))["versions"]
+    red = versions[-1]["assets"]["s1/s1_red.tif"]
+    assert red["sha256"] == sha256((item / "s1_red.tif").read_bytes()).hexdigest()
+
+
+def _highest(item: Path) -> dict[str, float]:
+    assets = _raster_assets(item)
+    return {name: a["bands"][0]["statistics"]["maximum"] for name, a in sorted(assets.items())}
+
+
+def _data_file(item: Path) -> str:
+    asset = json.loads((item / "s1.json").read_text("utf-8"))["assets"]["data"]
+    return Path(asset["href"]).name
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_one_worker_prepares_all_rasters_of_an_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flat: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    if flat:
+        # Each raster in the collection directory is an item of its own.
+        for path in item.glob("*.tif"):
+            path.rename(root / "scenes" / path.name)
+        item.rmdir()
+    running: list[Path] = []
+    overlaps: list[Path] = []
+    prepare = add_module._prepare_single_file
+
+    def watched(path: Path, *args: Any) -> Any:
+        overlaps.extend(running)
+        running.append(path)
+        time.sleep(0.05)
+        try:
+            return prepare(path, *args)
+        finally:
+            running.remove(path)
+
+    monkeypatch.setattr(add_module, "_prepare_single_file", watched)
+
+    _add(root, root / "scenes", workers=4, collection_id="scenes")
+
+    # Windows cannot replace a raster while another worker reads it.
+    assert bool(overlaps) is flat
+
+
+def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    # Another tool can write an item whose data asset has the .tiff suffix.
+    (item / "s1_nir.tif").rename(item / "s1_nir.tiff")
+    text = (item / "s1.json").read_text("utf-8")
+    (item / "s1.json").write_text(text.replace("s1_nir.tif", "s1_nir.tiff"), encoding="utf-8")
+    assert _data_file(item) == "s1_nir.tiff"
+    _scene(root, None, 800)
+
+    _add(root, item / "s1_red.tif")
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    stac = json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+    names = {Path(asset["href"]).name for asset in stac.values() if "data" in asset["roles"]}
+    assert "s1_nir.tif" in names
+    assert {f"s1/{name}" for name in names} <= tracked.keys()
+    assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.tiff"
+
+
+def test_a_second_add_keeps_the_source_of_each_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    for path in item.glob("*.tif"):
+        path.rename(path.with_suffix(".tiff"))
+    _add(root, item)
+    _scene(root, None, 800)
+    (item / "s1_red.tif").replace(item / "s1_red.tiff")
+
+    _add(root, item / "s1_red.tiff")
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    names = ("s1_nir", "s1_red", "s1_tir")
+    sources = [tracked[f"s1/{name}.tif"]["source_path"] for name in names]
+    assert sources == [f"s1/{name}.tiff" for name in names]
+
+
+def test_a_forced_add_keeps_the_source_of_a_converted_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    # The .jp2 name sorts before .tif, so its output comes second in a forced add.
+    rasterio.shutil.copy(item / "s1_nir.tif", item / "s1_nir.jp2", driver="JP2OpenJPEG")
+    (item / "s1_nir.tif").unlink()
+    _add(root, item)
+
+    _add(root, item, force=True)
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.jp2"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_the_source_of_a_converted_raster_follows_the_file(tmp_path: Path, replaced: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    (item / "s1_nir.tif").rename(item / "s1_nir.tiff")
+    _add(root, item)
+    if replaced:
+        # The new s1_nir.tif does not come from s1_nir.tiff.
+        _scene(root, 700)
+        _add(root, item / "s1_nir.tif")
+    else:
+        (item / "s1_nir.tiff").unlink()
+        _scene(root, None, 800)
+        _add(root, item / "s1_red.tif")
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    source = "s1/s1_nir.tif" if replaced else "s1/s1_nir.tiff"
+    assert tracked["s1/s1_nir.tif"]["source_path"] == source
+
+
+def test_an_unchanged_copy_keeps_its_deleted_source(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    path = item / "s1_nir.tif"
+    # A COG with statistics is copied, so the output has no provenance tag.
+    write_cog(path, item, target=path)
+    path.rename(item / "s1_nir.tiff")
+    _add(root, item)
+    (item / "s1_nir.tiff").unlink()
+
+    _add(root, path, force=True)
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.tiff"
+
+
+def test_two_rasters_with_one_stem_share_a_worker(tmp_path: Path) -> None:
+    flat = tmp_path / "scenes"
+    paths = [flat / "a.jp2", flat / "a.tiff", flat / "b.tiff", flat / "s" / "c.tif"]
+    paths += [flat / "s" / "d.tif", flat / "s" / "e.parquet", flat / "s" / "f.parquet"]
+    options = add_module._PrepareOptions(tmp_path, None, None, False, False, False, frozenset())
+
+    groups = add_module._files_for_one_worker([(path, "scenes") for path in paths], options)
+
+    names = [[path.name for path, _collection in group] for group in groups]
+    assert names == [
+        ["a.jp2", "a.tiff"],
+        ["b.tiff"],
+        ["c.tif", "d.tif"],
+        ["e.parquet"],
+        ["f.parquet"],
+    ]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize(
+    ("changed", "force"),
+    [
+        ((None, None, None), True),
+        ((200, None, None), False),
+        ((None, 800, None), False),
+        ((200, 800, None), False),
+        ((None, 800, 700), False),
+    ],
+)
+def test_a_second_add_describes_every_raster(
+    tmp_path: Path, workers: int, changed: tuple[int | None, ...], force: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    _add(root, item, workers=workers)
+    assert _highest(item) == {"s1_nir.tif": 100, "s1_red.tif": 9000, "s1_tir.tif": 300}
+    _scene(root, *changed)
+
+    _add(root, item, workers=workers, force=force)
+
+    expected = [new or old for new, old in zip(changed, (100, 9000, 300), strict=True)]
+    names = ["s1_nir.tif", "s1_red.tif", "s1_tir.tif"]
+    assert _highest(item) == dict(zip(names, expected, strict=True))
+    assert _data_file(item) == "s1_nir.tif"
+    for name, asset in _raster_assets(item).items():
+        assert asset["file:checksum"].endswith(sha256((item / name).read_bytes()).hexdigest())
+
+
+def test_an_ignored_data_raster_leaves_the_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    (root / ".portolan" / "config.yaml").write_text(
+        "ignored_files: ['*_nir.tif']\n", encoding="utf-8"
+    )
+    _scene(root, None, 800)
+
+    _add(root, item)
+
+    assert _highest(item) == {"s1_red.tif": 800}
+
+
+def test_the_title_of_an_added_raster_reaches_the_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+
+    add(
+        path=item / "s1_red.tif",
+        catalog_root=root,
+        collection_id="scenes",
+        title="Scene one",
+        description="Two bands",
+        force=True,
+    )
+
+    properties = json.loads((item / "s1.json").read_text("utf-8"))["properties"]
+    assert (properties["title"], properties["description"]) == ("Scene one", "Two bands")
+    assert _data_file(item) == "s1_nir.tif"
+
+
+@pytest.mark.parametrize(("name", "changed"), [("nir", (800,)), ("red", (None, 800))])
+def test_check_fix_refreshes_a_changed_raster(
+    tmp_path: Path, name: str, changed: tuple[int | None, ...]
+) -> None:
+    root = _catalog(tmp_path / "c")
+    exact = "statistics:\n  raster_mode: exact\n"
+    (root / ".portolan" / "config.yaml").write_text(exact, encoding="utf-8")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    path = item / f"s1_{name}.tif"
+    before = json.loads((item / "s1.json").read_text("utf-8"))["bbox"]
+    _scene(root, *changed)
+    with rasterio.open(path, "r+") as raster:
+        raster.transform = from_origin(7, 53, 0.001, 0.001)
+    # The changed file is a COG already, so only its metadata is stale.
+    rasterio.shutil.copy(path, tmp_path / "new.tif", driver="COG")
+    (tmp_path / "new.tif").replace(path)
+
+    results = fix_metadata(root, scan_catalog_metadata(root)).results
+
+    assert [(r.file_path.name, r.success) for r in results] == [(path.name, True)]
+    assert _highest(item) == {"s1_nir.tif": 100, "s1_red.tif": 9000} | {path.name: 800}
+    bbox = json.loads((item / "s1.json").read_text("utf-8"))["bbox"]
+    # The item holds the raster that moved and the one that stayed.
+    assert before == pytest.approx([5, 51, 6, 52])
+    assert bbox == pytest.approx([5, 51, 8, 53])
+    assert _data_file(item) == "s1_nir.tif"
+
+
+def test_the_collection_setting_turns_off_the_statistics_of_each_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    config = root / "scenes" / ".portolan" / "config.yaml"
+    config.parent.mkdir()
+    config.write_text("statistics:\n  enabled: false\n", encoding="utf-8")
+
+    # The first add has no collection.json yet. The second one reads the red file again.
+    for _ in range(2):
+        _add(root, item)
+        bands = [asset["bands"][0] for asset in _raster_assets(item).values()]
+        assert [set(band) for band in bands] == [{"name", "data_type"}] * 2
+        _scene(root, 200)

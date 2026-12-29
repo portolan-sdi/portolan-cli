@@ -56,10 +56,10 @@ def update_item_metadata(
     properties = item_data.setdefault("properties", {})
     properties.setdefault("datetime", None)
 
-    # Refresh the data asset's href/type in place, leaving any human-authored
+    # Refresh the href/type of the file's asset in place, leaving any human-authored
     # title and all other assets untouched.
     assets: dict[str, Any] = item_data.setdefault("assets", {})
-    named = _asset_key_of(assets, file_path)
+    named = _asset_key_naming(assets, file_path)
     data_key = _find_data_asset_key(assets) or named or "data"
     key = named or data_key
     data_asset = assets.setdefault(key, {})
@@ -193,7 +193,7 @@ def _refresh_raster_bands(
     state: ConfigSource | None,
 ) -> None:
     """Refresh raster band metadata on the asset."""
-    fresh = [] if raster is None else _extract_raster_bands(file_path, raster, state)
+    fresh = [] if raster is None else extract_raster_bands(file_path, state, raster=raster)
     if not fresh:
         logger.warning(
             "Could not re-extract bands from '%s'; keeping the recorded array",
@@ -211,8 +211,11 @@ def _refresh_raster_bands(
     data_asset["bands"] = fresh
 
 
-def _extract_raster_bands(
-    file_path: Path, raster: COGMetadata, state: ConfigSource | None
+def extract_raster_bands(
+    file_path: Path,
+    state: ConfigSource | None,
+    scope: tuple[Path, Path] | None = None,
+    raster: COGMetadata | None = None,
 ) -> list[dict[str, Any]]:
     """The ``bands`` array ``portolan add`` would write for this raster."""
     # Imported here: `preparation` imports this package (cycle), and `portolan check` must not load rasterio early.
@@ -223,6 +226,9 @@ def _extract_raster_bands(
         _extract_statistics_best_effort,
     )
 
+    raster = raster or _raster_metadata(file_path)
+    if raster is None:
+        return []
     with rasterio.Env(GDAL_PAM_ENABLED="NO"):
         try:
             stac_properties = raster.to_stac_properties()
@@ -232,7 +238,7 @@ def _extract_raster_bands(
 
         # Statistics are a configured enrichment, so they need the catalog whose
         # settings gate them. A raster outside any catalog gets the band shape only.
-        catalog_root, collection_dir = _statistics_scope(file_path)
+        catalog_root, collection_dir = scope or _statistics_scope(file_path)
         if catalog_root is not None:
             band_stats, parquet_stats = _extract_statistics_best_effort(
                 file_path, RASTER, catalog_root, collection_path=collection_dir, state=state
@@ -302,30 +308,21 @@ def _href_names(href: Any, file_path: Path) -> bool:
     return resolved == file_path.resolve()
 
 
-def _asset_key_of(assets: dict[str, Any], file_path: Path) -> str | None:
-    """The key of the asset that points at ``file_path``, or None."""
-    return next(
-        (
-            key
-            for key, asset in assets.items()
-            if isinstance(asset, dict) and _href_names(asset.get("href"), file_path)
-        ),
-        None,
-    )
+def _asset_key_naming(assets: dict[str, Any], file_path: Path) -> str | None:
+    """The key of the asset whose href names ``file_path``, or None."""
+    for key, asset in assets.items():
+        if isinstance(asset, dict) and _href_names(asset.get("href"), file_path):
+            return key
+    return None
 
 
 def _find_data_asset_key(assets: dict[str, Any]) -> str | None:
     """The key of the first asset with the data role, or None."""
-    return next(
-        (
-            key
-            for key, asset in assets.items()
-            if isinstance(asset, dict)
-            and isinstance(asset.get("roles"), list)
-            and "data" in asset["roles"]
-        ),
-        None,
-    )
+    for key, asset in assets.items():
+        roles = asset.get("roles") if isinstance(asset, dict) else None
+        if isinstance(roles, list) and "data" in roles:
+            return key
+    return None
 
 
 def prepare_missing_item(
