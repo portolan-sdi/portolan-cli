@@ -193,10 +193,9 @@ def derive_cog_defaults(source: Path | Any) -> tuple[int, str]:
         logger.debug("Could not inspect %s for COG defaults (%s); using fallback", source, exc)
         return FALLBACK_PREDICTOR, FALLBACK_RESAMPLING
 
-    if dtype.startswith("complex"):
-        return 1, "average"
-    if dtype.startswith("float"):
-        return 3, "average"
+    if dtype.startswith(("float", "complex")):
+        # GDAL takes the float predictor for these two types only.
+        return (3 if dtype in {"float32", "float64"} else 1), "average"
     # GDAL applies a predictor to whole samples only.
     if bits not in {"8", "16", "32", "64"}:
         return 1, FALLBACK_RESAMPLING
