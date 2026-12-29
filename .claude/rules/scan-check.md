@@ -161,12 +161,15 @@ an item JSON takes one of these two paths.
 `fixers.repair_header_facts` runs on every `check --fix`, with no finding. It
 corrects facts that an older Portolan recorded wrongly and that no rashid rule
 reports: `proj:transform` in GDAL order, a cell size that ignores rotation, an
-unsorted `proj:bbox`, a null `nodata`, and a list under
-`geoparquet:geometry_type`. It reads the header of the local raster and changes
+unsorted `proj:bbox`, a null `nodata`, WKT in `proj:code`, the bbox without
+width of a whole-turn raster, and a list under `geoparquet:geometry_type`. It reads the header of the local raster and changes
 a value only when it equals what the older code wrote for that header. Leave any
-other value alone. It also gives each raster of an item its own grid, and widens an
-item bbox that holds the first raster only. It cuts the box of a bbox that crosses
-the antimeridian. One warning counts the items it could not check.
+other value alone. An item value that differs from the header of the first raster
+came from a person, so no asset states that field. It also gives each raster of an
+item its own grid, and widens an item bbox that holds the first raster only. Only
+`data` assets with a CRS count for the bbox. It cuts the box of a bbox that crosses
+the antimeridian. The terminal counts the files for each kind of correction, for a
+dry run too. One warning counts the items it could not check.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
