@@ -1013,6 +1013,55 @@ def _record_again(
         write_json_atomic(item.path, document)
 
 
+def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root: Path) -> bool:
+    """Describe an item from another of its data files. The fields that a person wrote stay."""
+    before = json.loads(item_path.read_text(encoding="utf-8"))
+    state = RunState.open(root)
+    try:
+        prepared = prepare_item(
+            path=data_file,
+            catalog_root=root,
+            collection_id=collection_dir.relative_to(root).as_posix(),
+            item_id=item_path.stem,
+            state=state,
+        )
+        complete_items([prepared], root, state)
+    except Exception:
+        logger.warning("Cannot describe %s from %s", item_path, data_file, exc_info=True)
+        write_json_atomic(item_path, before)
+        return False
+    if prepared.stac_item is None:
+        return False
+    after = prepared.stac_item.to_dict(include_self_link=False, transform_hrefs=False)
+    # A file that no add has seen is in no version, so the item does not list it yet.
+    keys = ItemFile(item_path, before).keys
+    assets = dict(before["assets"])
+    described = {}
+    for key, asset in after["assets"].items():
+        for old in keys.get(PurePosixPath(asset["href"]).name, ()):
+            described[key] = {**assets.pop(old, {}), **asset}
+    stated = before.get("properties") or {}
+    document = {
+        **before,
+        "bbox": after["bbox"],
+        "geometry": after["geometry"],
+        "properties": {
+            **after["properties"],
+            **{key: value for key, value in stated.items() if not key.startswith(_FILE_FIELDS)},
+        },
+        "assets": {**assets, **described},
+        "stac_extensions": sorted(
+            {*before.get("stac_extensions", ()), *after.get("stac_extensions", ())}
+        ),
+    }
+    write_json_atomic(item_path, document)
+    return True
+
+
+#: The prefixes of the item properties that come from the primary file.
+_FILE_FIELDS = ("proj:", "table:", "vector:", "raster:", "geoparquet:", "flatgeobuf:", "pmtiles:")
+
+
 def _comes_from(output: Path, source: Path, state: RunState) -> bool:
     """Whether the file says that ``source`` made it. A source can be gone since then."""
     try:

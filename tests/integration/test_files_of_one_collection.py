@@ -33,6 +33,7 @@ from portolan_cli.preparation import prepare_item
 from portolan_cli.readme import generate_readmes
 from portolan_cli.remove import remove_files
 from portolan_cli.sync.push import push
+from portolan_cli.viz.thumbnail import thumbnail_path_for
 from portolan_core.collection_facts import spatial_lines
 from portolan_core.run_state import RunState
 
@@ -835,3 +836,67 @@ def test_the_collection_setting_turns_off_the_statistics_of_each_raster(tmp_path
         bands = [asset["bands"][0] for asset in _raster_assets(item).values()]
         assert [set(band) for band in bands] == [{"name", "data_type"}] * 2
         _scene(root, 200)
+
+
+def test_an_item_describes_the_next_raster_after_a_removal(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    with rasterio.open(item / "s1_red.tif", "r+") as raster:
+        raster.transform = from_origin(7, 53, 0.002, 0.002)
+    _add(root, item)
+    nir, red = item / "s1_nir.tif", item / "s1_red.tif"
+    thumbnail = thumbnail_path_for(nir)
+    thumbnail.write_bytes(b"jpeg")
+    _add(root, item, force=True)
+    path = item / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    assert document["assets"]["data"]["href"].endswith(nir.name)
+    assert thumbnail.name in path.read_text("utf-8")
+    document["properties"]["note"] = "Written by a person."
+    document["assets"]["s1_red"]["title"] = "The red band"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    # No add has seen this file.
+    (item / "new.csv").write_text("a\n1\n", encoding="utf-8")
+
+    plan, _skipped = remove_files(paths=[nir], catalog_root=root, dry_run=True)
+    gone, _skipped = remove_files(paths=[nir], catalog_root=root)
+
+    assert set(gone) == set(plan) == {nir, thumbnail}
+    after = json.loads(path.read_text("utf-8"))
+    names = {Path(asset["href"]).name for asset in after["assets"].values()}
+    assert names == {red.name, thumbnail_path_for(red).name}
+    assert after["assets"]["data"]["href"].endswith(red.name)
+    assert after["assets"]["data"]["title"] == "The red band"
+    assert after["bbox"] == pytest.approx([7, 51, 9, 53])
+    assert after["properties"]["proj:transform"][1] == pytest.approx(0.002)
+    assert after["properties"]["note"] == "Written by a person."
+    assert (after["id"], after["links"]) == (document["id"], document["links"])
+    extent = json.loads((root / "scenes" / "collection.json").read_text("utf-8"))["extent"]
+    assert extent["spatial"]["bbox"][0] == pytest.approx([7, 51, 9, 53])
+    _assert_records_match_the_disk(root)
+
+
+def test_an_item_describes_the_next_partition_file_after_a_removal(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    partition = root / "v" / "s=1"
+    partition.mkdir(parents=True)
+    for name, x in (("a", 1), ("b", 20)):
+        frame = geopandas.GeoDataFrame({name: [x]}, geometry=[Point(x, 52)], crs="EPSG:4326")
+        frame.to_parquet(partition / f"{name}.parquet")
+    _add(root, root / "v")
+    path = partition / "s=1.json"
+    before = json.loads(path.read_text("utf-8"))
+    assert before["bbox"][0] == 1
+
+    remove_files(paths=[partition / "a.parquet"], catalog_root=root)
+
+    after = json.loads(path.read_text("utf-8"))
+    assert after["bbox"] == [20, 52, 20, 52]
+    assert after["geometry"] != before["geometry"]
+    assert Path(after["assets"]["data"]["href"]).name == "b.parquet"
+    assert "a" not in after["properties"]["table:column_statistics"]
+    assert "b" in after["properties"]["table:column_statistics"]
+    assert after["links"] == before["links"]
+    assert _collection(root)["extent"]["spatial"]["bbox"][0] == [20, 52, 20, 52]
+    _assert_records_match_the_disk(root)

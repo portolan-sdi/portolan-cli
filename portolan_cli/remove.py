@@ -104,6 +104,8 @@ class _Removal:
     """Files that stay on disk, but that no document names after the removal."""
     documents: list[Path]
     """The STAC documents that stay and can name a removed file."""
+    successors: dict[Path, list[Path]]
+    """Each item that stays without its primary file, with the data files that can replace it."""
 
     @property
     def gone(self) -> list[Path]:
@@ -126,14 +128,25 @@ def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Re
     gone = set(named)
     lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
     kept = [item.path for item in items if item not in lost]
-    used = {file for path in kept for file in _asset_files(path)}
+    successors = {
+        item.path: _own_data(item, gone, primary_files)
+        for item in items
+        if item not in lost
+        and item.primary is not None
+        and item.primary not in _without(item.path.parent, item.assets, gone)
+    }
+    used = {file for path in kept if path not in successors for file in _asset_files(path)}
+    # The thumbnail of an item shows its primary file.
+    used |= {
+        f for path in successors for f in _asset_files(path) if f != thumbnail_path_for(target)
+    }
     generated = [item.path for item in lost]
     generated += [f for f in _derived_files(target) if f not in used and f not in gone]
     collection_path = collection_dir / "collection.json"
     documents = [*kept, collection_path]
     companions = {file for item in lost for file in _asset_files(item.path)}
     companions -= used | gone | set(generated) | _asset_files(collection_path)
-    return _Removal(named, generated, sorted(companions), documents)
+    return _Removal(named, generated, sorted(companions), documents, successors)
 
 
 def _primary_files(directory: Path) -> set[Path]:
@@ -208,6 +221,7 @@ def _remove_target(
         for path in [*files, *plan.generated]:
             # missing_ok handles another process that deletes the file first.
             path.unlink(missing_ok=True)
+        _describe_successors(plan, collection_dir, root)
         _prune_empty_directories(target, root)
         _tell_untracked(plan, root)
     return [*files, *plan.generated], []
@@ -231,6 +245,17 @@ def _prune_empty_directories(target: Path, root: Path) -> None:
             break
         if _is_tree(directory):
             directory.rmdir()
+
+
+def _describe_successors(plan: _Removal, collection_dir: Path, root: Path) -> None:
+    """Describe each item that lost its primary file from the next data file that it has."""
+    from portolan_cli.preparation import describe_again
+
+    for item_path, files in plan.successors.items():
+        local = [file for file in files if file.exists()]
+        if not any(describe_again(item_path, file, collection_dir, root) for file in local):
+            name = item_path.relative_to(root).as_posix()
+            emit("warn", f"{name} still describes the removed file. Run portolan add --force")
 
 
 def _tell_untracked(plan: _Removal, root: Path) -> None:
@@ -269,6 +294,8 @@ def _forget_missing_file(
             _drop_assets(path, gone)
         for path in generated:
             path.unlink(missing_ok=True)
+        if not keep:
+            _describe_successors(plan, collection_dir, catalog_root_of(collection_dir))
         if generated:
             _prune_empty_directories(target, catalog_root_of(collection_dir))
         if keep:
@@ -287,12 +314,19 @@ def _loses_its_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -
         return False
     if item.primary is None or item.primary in left:
         return all(_is_thumbnail(asset) for asset in left.values())
-    own = {
-        key: asset
-        for key, asset in left.items()
-        if not primary_files & {file.resolve() for file in _local_files(base_dir, [asset])}
-    }
-    return data_asset_key(own) is None
+    return not _own_data(item, gone, primary_files)
+
+
+def _own_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -> list[Path]:
+    """The data files that an item has left, without the primary files of other items."""
+    base_dir = item.path.parent
+    own = [
+        asset
+        for key, asset in _without(base_dir, item.assets, gone).items()
+        if data_asset_key({key: asset}) is not None
+        and not primary_files & {file.resolve() for file in _local_files(base_dir, [asset])}
+    ]
+    return [local_file(base_dir, asset["href"]) for asset in own if asset.get("href")]
 
 
 def _is_thumbnail(asset: object) -> bool:
