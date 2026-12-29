@@ -317,6 +317,30 @@ def test_wfs_extraction_keeps_the_root_index_in_step(tmp_path: Path, run_cli: Ru
     assert _index_mismatches(out) == {}
 
 
+@GPIO_WFS_OOM
+def test_wfs_keeps_the_sld_and_reports_its_losses(
+    tmp_path: Path, run_cli: RunCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SLD is an asset of the collection, and the report lists what the style lost."""
+    from portolan_cli.extract.common import styles
+
+    fetch = styles._fetch_wms_style
+    lossy = b'<sld:VendorOption name="composite">multiply</sld:VendorOption></sld:FeatureTypeStyle>'
+    monkeypatch.setattr(
+        styles,
+        "_fetch_wms_style",
+        lambda url, timeout: fetch(url, timeout).replace(b"</sld:FeatureTypeStyle>", lossy),
+    )
+    result, server, out = _run("workspace_layer-layers", tmp_path, run_cli)
+
+    assert server.unmatched == []
+    assert result.exit_code == 0, result.output
+    collection = json.loads((out / "gs_us_states" / "collection.json").read_text())
+    assert collection["assets"]["styles/default.sld"]["roles"] == ["source"]
+    report = json.loads((out / ".portolan" / "extraction-report.json").read_text())
+    assert report["layers"][0]["warnings"] == ["VendorOption 'composite' is not supported"]
+
+
 def test_wfs_named_layer_with_no_features_fails(tmp_path: Path, run_cli: RunCli) -> None:
     result, server, out = _run("empty_collection", tmp_path, run_cli)
 

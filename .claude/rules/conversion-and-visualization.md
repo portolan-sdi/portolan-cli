@@ -251,6 +251,15 @@ change there reaches both paths. Do not add a second render function.
   extension, reusing `stac_parquet.stamp_file_fields`/`sync_file_extension`
   (which is why the `viz-is-a-leaf` contract carries one scoped `ignore_imports`).
 - Vary default colors across a catalog so it is not monotone.
+- `extract` keeps a publisher's SLD at `styles/{stem}.sld`, with the asset key
+  `styles/{stem}.sld` and the role `source`. It has no `style` role, because
+  PTL-VIZ-005 requires a MapLibre media type for that role.
+- `converters/sld.py` turns each rule into parts, one per MapLibre layer, in
+  drawing order. `_group_rules` then merges the rules whose filters exclude each
+  other into one `match` or `step` layer. A construct that no part carries needs
+  a warning. The extraction report and the style's `metadata` list the warnings.
+- Labels need the `glyphs` URL that `make_mapbox_style` adds. MapLibre Native
+  crashes on a symbol layer without one.
 
 ## Partitioning: let geoparquet-io name things, detect Hive by pattern
 
