@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from shapely.geometry import Point
+from shapely.geometry import LineString, Point
 
 from portolan_cli.add import add_files
 from portolan_core.collection_facts import spatial_lines
@@ -76,3 +76,22 @@ def test_each_file_keeps_its_own_crs_in_any_order(order: list[str], together: bo
     [crs] = [line for line in spatial_lines(stac) if "Native CRS" in line]
     listed = crs.removeprefix("- **Native CRS**: ").removesuffix(" (the files differ)")
     assert sorted(listed.split(", ")) == sorted(CODES[name] for name in order)
+
+
+def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    points, line = root / "v" / "points.parquet", root / "v" / "line.parquet"
+    points.parent.mkdir()
+    geopandas.GeoDataFrame(geometry=[Point(5, 52), Point(6, 52)], crs="EPSG:4326").to_parquet(
+        points
+    )
+    _add(root, points)
+    geopandas.GeoDataFrame(geometry=[LineString([(5, 52), (6, 53)])], crs="EPSG:4326").to_parquet(
+        line
+    )
+    _add(root, line)
+
+    stac = _collection(root)
+
+    assert stac["geoparquet:feature_count"] == stac["table:row_count"] == 3
+    assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]

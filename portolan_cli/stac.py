@@ -811,6 +811,11 @@ def add_table_extension(
             merge_strategy,
         )
 
+    # The fields that one file set must describe every file, like the row count above.
+    for key, value in _get_stac_properties(metadata).items():
+        if key.startswith("geoparquet:") and key in collection.extra_fields:
+            collection.extra_fields[key] = value
+
     # Update stac_extensions if not already present
     ext_url = EXTENSION_URLS["table"]
     if ext_url not in collection.stac_extensions:
