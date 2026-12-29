@@ -26,7 +26,7 @@ from portolan_cli.extract.arcgis.orchestrator import (
     _discover_and_filter_services,
     _ensure_geoparquet_crs,
     _is_wgs84_crs,
-    _service_output_dir,
+    _service_dirs,
     extract_arcgis_catalog,
     list_services,
 )
@@ -1075,15 +1075,78 @@ def test_list_services_no_recurse_skips_coverage(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.unit
-def test_service_output_dir_nests_folders(tmp_path: Path) -> None:
-    assert (
-        _service_output_dir(tmp_path, "ecml/active_faults") == tmp_path / "ecml" / "active_faults"
+def test_service_dirs_nest_folders() -> None:
+    names = ["ecml/active_faults", "Top", "RDH_hazard/Flood Risk"]
+    assert _service_dirs([ServiceInfo(name, "MapServer") for name in names]) == [
+        "ecml/active_faults",
+        "top",
+        "rdh_hazard/flood_risk",
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_root_gives_each_colliding_service_its_own_directory(tmp_path: Path) -> None:
+    services = [
+        ServiceInfo("Flood Risk", "FeatureServer"),
+        ServiceInfo("flood_risk", "FeatureServer"),
+        ServiceInfo("Parks", "FeatureServer"),
+        ServiceInfo("Parks", "MapServer"),
+        ServiceInfo("Roads", "MapServer"),
+    ]
+    found = [
+        ServiceDiscoveryResult(layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")])
+        for _ in services
+    ]
+
+    report, _, _ = _extract_root(tmp_path, services, found)
+
+    paths = [layer.output_path or "" for layer in report.layers]
+    assert paths[-1] == "roads/roads.parquet"
+    assert len(set(paths)) == len(services)
+    assert [path.split("/")[0].rpartition("_")[0] for path in paths[:-1]] == [
+        "flood_risk",
+        "flood_risk",
+        "parks",
+        "parks",
+    ]
+    assert all((tmp_path / path).is_file() for path in paths)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_service_filter_does_not_change_a_colliding_directory(tmp_path: Path) -> None:
+    services = [ServiceInfo("Flood Risk", "MapServer"), ServiceInfo("flood_risk", "MapServer")]
+    one_layer = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")]
     )
-    assert _service_output_dir(tmp_path, "Top") == tmp_path / "top"
-    assert (
-        _service_output_dir(tmp_path, "RDH_hazard/Flood Risk")
-        == tmp_path / "rdh_hazard" / "flood_risk"
+
+    both, _, _ = _extract_root(tmp_path / "both", services, one_layer)
+    second, _, _ = _extract_root(
+        tmp_path / "one", services, one_layer, service_filter=["flood_risk"]
     )
+
+    assert [layer.output_path for layer in second.layers] == [both.layers[1].output_path]
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_layers_that_slugify_alike_in_one_service_keep_their_own_files(tmp_path: Path) -> None:
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=0, name="Labels", layer_type="Feature Layer"),
+            LayerInfo(id=4, name="labels", layer_type="Feature Layer"),
+            LayerInfo(id=5, name="Roads", layer_type="Feature Layer"),
+        ],
+        skipped_layers=[LayerInfo(id=6, name="Roads", layer_type="Raster Layer")],
+        skip_reason="no query",
+    )
+
+    report, _, _ = _extract_root(tmp_path, [ServiceInfo("Base", "MapServer")], found)
+
+    paths = [layer.output_path for layer in report.layers if layer.status == "success"]
+    assert len(set(paths)) == 3
+    assert paths[2] == "base/roads/roads.parquet"
 
 
 # Tasks 8 + 10: recursive folder discovery, scoping, routing, coverage
@@ -1104,7 +1167,7 @@ def test_discover_and_filter_scopes_to_folder(monkeypatch: pytest.MonkeyPatch) -
     services, coverage = _discover_and_filter_services(
         "https://x/rest/services", None, None, client=ArcGISClient(), folder="ecml"
     )
-    assert [s.name for s in services] == ["ecml/active_faults"]
+    assert [s.name for s, _ in services] == ["ecml/active_faults"]
     assert coverage is not None
 
 
@@ -1157,7 +1220,7 @@ def test_discover_and_filter_no_recurse_uses_flat_discovery(
     services, coverage = _discover_and_filter_services(
         "https://x/rest/services", None, None, client=ArcGISClient(token="TKN"), recurse=False
     )
-    assert [s.name for s in services] == ["Top"]
+    assert [s.name for s, _ in services] == ["Top"]
     assert coverage is None
     assert captured["token"] == "TKN"
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import logging
 import re
@@ -10,6 +11,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -65,7 +67,7 @@ class LayerRef:
     Attributes:
         id: Layer id as the source knows it. A numeric filter pattern matches it.
         name: Qualified layer name, such as ``workspace:layer``. Filters match it and its leaf.
-        path: Collection directory relative to the catalog. None uses a slug of the name.
+        path: Collection directory in the catalog. None uses the name. A collision adds a hash.
         data: The source's own data for the layer. The driver does not read it.
         notes: Warnings that a dry run reports for the layer.
         skip_reason: Why the layer cannot be fetched, so it is ``skipped``. None fetches it.
@@ -218,6 +220,38 @@ def slugify(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", name.lower())
     slug = re.sub(r"_+", "_", slug).strip("_")
     return slug or "unnamed"
+
+
+def assign_paths(items: list[tuple[str, str]]) -> list[str]:
+    """Return a path for each ``(path, identity)``, with a hash suffix only on collision."""
+    counts = Counter(path for path, _ in items)
+    taken = set(counts)
+    paths: list[str] = []
+    for path, identity in items:
+        chosen = path
+        digest = identity
+        while counts[path] > 1 and chosen in taken:
+            digest = hashlib.sha256(digest.encode()).hexdigest()
+            chosen = f"{path}_{digest[:6]}"
+        taken.add(chosen)
+        paths.append(chosen)
+    return paths
+
+
+def _separate_layers(layers: list[LayerRef]) -> list[LayerRef]:
+    """Give each layer that the run can fetch its own collection path."""
+    fetched = [layer for layer in layers if layer.skip_reason is None]
+    paths = iter(
+        assign_paths(
+            [(layer.path or slugify(layer.name), f"{layer.name}:{layer.id}") for layer in fetched]
+        )
+    )
+    return [layer if layer.skip_reason else replace(layer, path=next(paths)) for layer in layers]
+
+
+def _layers_by_path(discovery: Discovery) -> dict[str, LayerRef]:
+    """Map each data file to its layer. A skipped layer writes no file."""
+    return {layer_path(layer): layer for layer in discovery.layers if layer.skip_reason is None}
 
 
 def layer_path(layer: LayerRef) -> str:
@@ -786,7 +820,7 @@ def seed_collections(
     report: ExtractionReport,
 ) -> None:
     """Seed ``metadata.yaml`` for each successful layer's collection."""
-    by_path = {layer_path(layer): layer for layer in discovery.layers}
+    by_path = _layers_by_path(discovery)
     done = [
         (result, by_path[result.output_path])
         for result in report.layers
@@ -850,7 +884,7 @@ def build_catalog(
     # their version, so the commit runs in any case.
     try:
         register_collection_styles(output_dir, report, include_legends=True, on_message=on_message)
-        by_path = {layer_path(layer): layer for layer in discovery.layers}
+        by_path = _layers_by_path(discovery)
 
         def link(result: LayerResult) -> SourceLink | None:
             layer = by_path.get(result.output_path or "")
@@ -922,6 +956,7 @@ def run_layer_extraction(
         # any write, because the catalog build reads the unfiltered list too.
         for layer in discovery.layers:
             layer_path(layer)
+        discovery.layers = _separate_layers(discovery.layers)
         stage.set(layers=len(discovery.layers))
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)

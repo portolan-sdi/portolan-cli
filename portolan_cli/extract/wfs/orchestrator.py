@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
-from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -17,9 +15,7 @@ from portolan_cli.extract.common.source import (
     LayerRef,
     LayerSourceOptions,
     SourceLink,
-    filter_refs,
     run_layer_extraction,
-    slugify,
 )
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
@@ -62,20 +58,6 @@ class ExtractionOptions:
     catalog_id: str | None = None
 
 
-def _assign_slugs(layers: list[LayerInfo]) -> dict[int, str]:
-    """Assign a collection slug to each layer, with a hash suffix only on collision."""
-    base = {layer.id: slugify(layer.name) for layer in layers}
-    counts = Counter(base.values())
-    slugs: dict[int, str] = {}
-    for layer in layers:
-        slug = base[layer.id]
-        if counts[slug] > 1:
-            digest = hashlib.sha256(f"{layer.name}:{layer.id}".encode()).hexdigest()[:6]
-            slug = f"{slug}_{digest}"
-        slugs[layer.id] = slug
-    return slugs
-
-
 @dataclass(frozen=True)
 class WFSLayer:
     """What ``fetch`` and the metadata methods need for one WFS layer."""
@@ -93,45 +75,35 @@ class WFSLayerSource:
     def __init__(self, options: ExtractionOptions | None = None) -> None:
         self.options = options or ExtractionOptions()
 
-    def discover(self, source: str, options: LayerSourceOptions) -> Discovery:
+    def discover(self, source: str, options: LayerSourceOptions) -> Discovery:  # noqa: ARG002 - LayerSource signature
         """Negotiate the version, list the layers, and read the service metadata."""
         version = _negotiate_version(source, self.options.wfs_version)
         logger.debug("Using WFS version: %s", version)
-        return self.discovery_from(
-            source, discover_layers(source, version=version), version, options
-        )
+        return self.discovery_from(source, discover_layers(source, version=version), version)
 
     def discovery_from(
         self,
         source: str,
         found: WFSDiscoveryResult,
         version: str,
-        options: LayerSourceOptions,
     ) -> Discovery:
         """Turn a GetCapabilities result into the driver's ``Discovery``."""
-        refs = filter_refs(
-            [
-                LayerRef(id=layer.id, name=layer.name, data=WFSLayer(layer, version))
-                for layer in found.layers
-            ],
-            options.layer_filter,
-            options.layer_exclude,
-        )
-        slugs = _assign_slugs([ref.data.info for ref in refs])
         metadata = _build_metadata(source, found)
         title, description = _derive_catalog_titles(found)
         # GetCapabilities carries the licence in Fees and AccessConstraints.
         license_text = "; ".join(part for part in (found.fees, found.access_constraints) if part)
         return Discovery(
             source_url=source,
-            layers=[replace(ref, path=slugs[ref.id]) for ref in refs],
+            layers=[
+                LayerRef(id=layer.id, name=layer.name, data=WFSLayer(layer, version))
+                for layer in found.layers
+            ],
             metadata=metadata,
             catalog_seed=_report_metadata_to_wfs_metadata(metadata).to_extracted(),
             license_url=license_url_from_text(license_text),
             catalog_title=title,
             catalog_description=description,
             root_metadata=(title, description),
-            filtered=True,
         )
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:

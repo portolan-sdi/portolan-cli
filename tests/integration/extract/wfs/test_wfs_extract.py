@@ -13,7 +13,6 @@ import pytest
 
 from portolan_cli.extract.common.source import (
     LayerRef,
-    LayerSourceOptions,
     build_catalog,
 )
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult
@@ -76,7 +75,7 @@ def _auto_init_catalog(
     found = discovery or make_discovery_result(
         [make_layer_info(r.name, r.id) for r in report.layers], service_url=report.source_url
     )
-    built = WFSLayerSource().discovery_from(report.source_url, found, "1.1.0", LayerSourceOptions())
+    built = WFSLayerSource().discovery_from(report.source_url, found, "1.1.0")
     paths = {
         r.name: PurePath(r.output_path).parent.as_posix() for r in report.layers if r.output_path
     }

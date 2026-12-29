@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import logging
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from portolan_cli.conversion_config import VectorSettings, get_vector_settings
@@ -34,6 +33,7 @@ from portolan_cli.extract.common.source import (
     LayerRef,
     LayerSourceOptions,
     SourceLink,
+    assign_paths,
     run_layer_extraction,
     slugify,
 )
@@ -43,6 +43,7 @@ from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from portolan_cli.extract.arcgis.imageserver.extractor import TileProgress
     from portolan_cli.extract.arcgis.imageserver.orchestrator import (
@@ -145,16 +146,17 @@ def list_services(
     )
 
 
-def _service_output_dir(output_dir: Path, service_name: str) -> Path:
-    """Map a (possibly folder-qualified) service name to a nested directory.
-
-    Known limit: names that slugify alike (``Flood Risk``, ``flood_risk``) share one directory.
-    """
-    parts = [slugify(p) for p in service_name.split("/") if p]
-    result = output_dir
-    for part in parts:
-        result /= part
-    return result
+def _service_dirs(services: list[ServiceInfo]) -> list[str]:
+    """Return the catalog directory of each service, nested by folder and unique."""
+    return assign_paths(
+        [
+            (
+                "/".join(slugify(part) for part in service.name.split("/") if part),
+                f"{service.name}/{service.service_type}",
+            )
+            for service in services
+        ]
+    )
 
 
 @dataclass
@@ -261,8 +263,8 @@ def _discover_and_filter_services(
     client: ArcGISClient,
     folder: str | None = None,
     recurse: bool = True,
-) -> tuple[list[ServiceInfo], FolderCoverage | None]:
-    """Discover services (recursively by default), scope to a folder, and apply filters."""
+) -> tuple[list[tuple[ServiceInfo, str]], FolderCoverage | None]:
+    """Discover services, scope to a folder, and filter. Return each with its directory."""
     from portolan_cli.extract.common.filters import filter_services
 
     coverage: FolderCoverage | None
@@ -276,21 +278,23 @@ def _discover_and_filter_services(
         )
         coverage = None
 
+    # Before the filters, so a second run with another filter cannot reuse a directory.
+    placed = list(zip(services, _service_dirs(services), strict=True))
     if folder:
         prefix = f"{folder.rstrip('/')}/"
-        services = [s for s in services if s.name.startswith(prefix)]
+        placed = [(s, path) for s, path in placed if s.name.startswith(prefix)]
 
     if service_filter or service_exclude:
-        service_names = [s.name for s in services]
+        service_names = [s.name for s, _ in placed]
         filtered_names = filter_services(
             service_names,
             include=service_filter,
             exclude=service_exclude,
             case_sensitive=False,
         )
-        services = [s for s in services if s.name in filtered_names]
+        placed = [(s, path) for s, path in placed if s.name in filtered_names]
 
-    return services, coverage
+    return placed, coverage
 
 
 def _service_metadata(url: str, found: ServiceDiscoveryResult) -> MetadataExtracted:
@@ -407,12 +411,12 @@ class ArcGISLayerSource:
         *,
         tables: bool | None = None,
         service: ServiceInfo | None = None,
+        service_dir: str | None = None,
     ) -> list[LayerRef]:
         """Return a service's layers, then its tables, then its skipped layers."""
         extractable = [(info, "layer") for info in found.layers]
         if self.options.include_tables if tables is None else tables:
             extractable += [(info, "table") for info in found.tables]
-        service_dir = _service_output_dir(Path(), service.name).as_posix() if service else None
         refs: list[LayerRef] = []
         for info, kind in extractable:
             path = None
@@ -459,7 +463,7 @@ class ArcGISLayerSource:
         layers: list[LayerRef] = []
         errors: list[str] = []
         attributions: set[str] = set()
-        for service in services:
+        for service, service_dir in services:
             service_url = service.get_url(base_url)
             try:
                 found = discover_layers(service_url, client)
@@ -467,7 +471,9 @@ class ArcGISLayerSource:
                 errors.append(f"{service.name}: {err}")
                 logger.warning("Failed to discover layers from service '%s': %s", service.name, err)
                 continue
-            layers += self._service_refs(found, service_url, service=service)
+            layers += self._service_refs(
+                found, service_url, service=service, service_dir=service_dir
+            )
             if found.copyright_text and found.copyright_text.strip():
                 attributions.add(found.copyright_text.strip())
         extractable = [ref.data.info for ref in layers if ref.skip_reason is None]
