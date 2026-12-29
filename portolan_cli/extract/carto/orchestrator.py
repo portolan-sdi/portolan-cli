@@ -149,7 +149,20 @@ class CartoLayerSource:
                 sql_api_url, table.name, api_key=self.options.api_key, timeout=self.options.timeout
             )
             notes = () if table.has_geometry else (_NON_SPATIAL_NOTE,)
-            layers.append(replace(ref, notes=notes))
+            layers.append(
+                replace(
+                    ref,
+                    notes=notes,
+                    source_options={
+                        "limit": self.options.limit,
+                        "bbox": list(self.options.bbox) if self.options.bbox else None,
+                        "where": self.options.where,
+                        "include_cols": self.options.include_cols,
+                        "exclude_cols": self.options.exclude_cols,
+                        "geometry": table.has_geometry,
+                    },
+                )
+            )
         return self.discovery_from(found, layers)
 
     @staticmethod

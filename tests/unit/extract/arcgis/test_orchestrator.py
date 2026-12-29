@@ -119,6 +119,34 @@ def test_resume_checks_the_service_identity_of_a_colliding_layer(tmp_path: Path)
 
 
 @pytest.mark.usefixtures("no_extract_side_requests")
+def test_resume_refetches_with_changed_output_crs(tmp_path: Path) -> None:
+    found = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="roads", layer_type="Feature Layer")]
+    )
+    with (
+        patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found),
+        patch.object(ArcGISLayerSource, "fetch", autospec=True, side_effect=_fake_fetch()) as fetch,
+    ):
+        extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL,
+            tmp_path,
+            options=ExtractionOptions(raw=True, output_crs="EPSG:4326"),
+        )
+        extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL,
+            tmp_path,
+            options=ExtractionOptions(raw=True, resume=True, output_crs="EPSG:4326"),
+        )
+        assert fetch.call_count == 1
+        report = extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL, tmp_path, options=ExtractionOptions(raw=True, resume=True)
+        )
+
+    assert fetch.call_count == 2
+    assert report.layers[0].to_dict()["source_options"]["output_crs"] == "native"
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
 def test_resume_refetches_layers_overwritten_by_a_legacy_table(tmp_path: Path) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq

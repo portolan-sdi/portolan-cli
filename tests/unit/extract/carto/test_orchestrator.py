@@ -202,6 +202,14 @@ def test_resume_skips_previously_succeeded_tables(
                 error=None,
                 attempts=1,
                 source_identity=("https://phl.carto.com/api/v2/sql", "done"),
+                source_options={
+                    "limit": None,
+                    "bbox": None,
+                    "where": None,
+                    "include_cols": None,
+                    "exclude_cols": None,
+                    "geometry": True,
+                },
             )
         ],
         "https://phl.carto.com/api/v2/sql",
@@ -277,6 +285,39 @@ def test_another_table_does_not_change_the_path_of_a_colliding_table(
 def _named_fetch(self: CartoLayerSource, source: str, layer: Any, dest: Path) -> int:
     pq.write_table(pa.table({"source_name": [layer.name]}), dest)
     return 1
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"where": "id > 4"},
+        {"bbox": (1.0, 2.0, 3.0, 4.0)},
+        {"limit": 10},
+        {"include_cols": "id"},
+        {"exclude_cols": "name"},
+    ],
+)
+def test_resume_refetches_with_changed_content_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, changed: dict[str, Any]
+) -> None:
+    _patch_discovery(monkeypatch, [CartoTableInfo("roads", id=0, has_geometry=True)])
+    calls: list[str] = []
+
+    def fetch(self: CartoLayerSource, source: str, layer: Any, dest: Path) -> int:
+        calls.append(layer.name)
+        return _named_fetch(self, source, layer, dest)
+
+    monkeypatch.setattr(CartoLayerSource, "fetch", fetch)
+    url = "https://phl.carto.com"
+    extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, **changed))
+    extract_carto_catalog(
+        url, tmp_path, options=ExtractionOptions(raw=True, resume=True, **changed)
+    )
+    assert calls == ["roads"]
+    report = extract_carto_catalog(url, tmp_path, options=ExtractionOptions(raw=True, resume=True))
+
+    assert calls == ["roads", "roads"]
+    assert report.layers[0].to_dict()["source_options"][next(iter(changed))] is None
 
 
 def test_resume_checks_the_identity_of_a_colliding_table(

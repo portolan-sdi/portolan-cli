@@ -167,6 +167,13 @@ class WFSLayerSource:
                     name=layer.name,
                     data=WFSLayer(layer, version),
                     source_identity=(source, layer.typename),
+                    source_options={
+                        "limit": self.options.limit,
+                        "bbox": list(self.options.bbox) if self.options.bbox else None,
+                        "output_crs": self.options.output_crs,
+                        "sort_by": self.options.sort_by,
+                        "wfs_version": version,
+                    },
                 )
                 for layer in found.layers
             ],

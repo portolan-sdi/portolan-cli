@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from portolan_cli.conversion_config import VectorSettings, get_vector_settings
@@ -530,6 +530,10 @@ class ArcGISLayerSource:
                     data=ArcGISLayer(info, service_url),
                     kind="table" if kind == "table" else "layer",
                     source_identity=(service_url, str(info.id)),
+                    source_options={
+                        "output_crs": self.options.output_crs,
+                        "vector": asdict(self.options.vector),
+                    },
                 )
             )
         reason = found.skip_reason

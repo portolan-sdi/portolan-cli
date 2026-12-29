@@ -30,6 +30,7 @@ class LayerResult:
     completeness: dict[str, Any] | None = None
     request: dict[str, Any] | None = None
     source_identity: tuple[str, str] | None = None
+    source_options: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -50,6 +51,7 @@ class LayerResult:
             "completeness": self.completeness,
             "request": self.request,
             "source_identity": list(self.source_identity) if self.source_identity else None,
+            "source_options": self.source_options,
         }
         result |= {name: value for name, value in optional.items() if value is not None}
         return result
@@ -77,6 +79,7 @@ class LayerResult:
             completeness=data.get("completeness"),
             request=data.get("request"),
             source_identity=identity,
+            source_options=data.get("source_options"),
         )
 
 

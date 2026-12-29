@@ -308,27 +308,34 @@ class TestProgressOrder:
 
 
 class TestRunState:
-    @pytest.mark.parametrize("change", ["service", "id", "legacy", "missing", "none"])
+    @pytest.mark.parametrize(
+        "change", ["service", "id", "name", "legacy", "legacy-options", "missing", "none"]
+    )
     def test_resume_requires_the_same_source_identity_and_file(
         self, tmp_path: Path, change: str
     ) -> None:
         url = "https://h.example/service"
         run_layer_extraction(_FakeSource(_refs(["roads"])), url, tmp_path, _options())
         path = tmp_path / ".portolan" / "extraction-report.json"
-        if change == "legacy":
+        if change in {"legacy", "legacy-options"}:
             data = json.loads(path.read_text())
-            data["layers"][0].pop("source_identity", None)
+            key = "source_identity" if change == "legacy" else "source_options"
+            data["layers"][0].pop(key, None)
             path.write_text(json.dumps(data))
         if change == "missing":
             (tmp_path / "roads/roads.parquet").unlink()
-        again = _FakeSource(_refs(["roads"], [1 if change == "id" else 0]))
+        name = "roads!" if change == "name" else "roads"
+        again = _FakeSource(_refs([name], [1 if change == "id" else 0]))
         other = "https://other.example/service" if change == "service" else url
 
         report = run_layer_extraction(again, other, tmp_path, _options(resume=True))
 
-        assert again.fetched == ([] if change == "none" else ["roads"])
+        assert again.fetched == ([] if change == "none" else [name])
         assert report.layers[0].id == (1 if change == "id" else 0)
-        assert report.layers[0].to_dict()["source_identity"] == [other, str(report.layers[0].id)]
+        assert report.layers[0].to_dict()["source_identity"] == [
+            other,
+            f"{report.layers[0].id}:{name}",
+        ]
 
     def test_interrupted_rerun_cannot_leave_a_trusted_report_for_replaced_data(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

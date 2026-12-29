@@ -94,6 +94,8 @@ class LayerRef:
     plain_path: str | None = None
     # Service URL and source-native layer identifier.
     source_identity: tuple[str, str] | None = field(default=None, repr=False)
+    # Content-changing options in a JSON-compatible form.
+    source_options: dict[str, Any] = field(default_factory=dict, repr=False, hash=False)
 
 
 @dataclass
@@ -467,7 +469,12 @@ def _result(layer: LayerRef, status: str, **fields: Any) -> LayerResult:
     values["error"] = values["error"] and redact_credentials(values["error"])
     values["warnings"] = [redact_credentials(warning) for warning in values["warnings"]]
     return LayerResult(
-        id=layer.id, name=layer.name, status=status, source_identity=layer.source_identity, **values
+        id=layer.id,
+        name=layer.name,
+        status=status,
+        source_identity=layer.source_identity,
+        source_options=layer.source_options,
+        **values,
     )
 
 
@@ -764,7 +771,11 @@ def _resumed_result(
     """Return the earlier result that a resumed run keeps, or None to fetch."""
     relative = layer_path(layer)
     previous = done_by_path.get(relative)
-    if previous is None or previous.source_identity != layer.source_identity:
+    if (
+        previous is None
+        or previous.source_identity != layer.source_identity
+        or previous.source_options != layer.source_options
+    ):
         return None
     if previous.status == "empty":
         # A named layer must have data, so a resumed run tries it again.
@@ -1109,7 +1120,10 @@ def _run_layers(
         refs = []
         for layer in discovery.layers:
             layer_path(layer)
-            service, native_id = layer.source_identity or (discovery.source_url, str(layer.id))
+            service, native_id = layer.source_identity or (
+                discovery.source_url,
+                f"{layer.id}:{layer.name}",
+            )
             refs.append(replace(layer, source_identity=(redact_credentials(service), native_id)))
         discovery.layers = separate_layers(refs)
         stage.set(layers=len(discovery.layers))
