@@ -71,6 +71,7 @@ from portolan_cli.raster_assets import (
     declare_grid_extensions,
     raster_footprint,
     set_asset_grid,
+    shift_notice,
 )
 from portolan_cli.readme import README_FILENAME
 from portolan_cli.report import emit
@@ -817,6 +818,20 @@ def _raster_header(path: Path, state: RunState) -> COGMetadata | None:
         # A damaged sibling must not stop this add. Its own add reports it.
         logger.debug("No raster header for %s", path, exc_info=True)
         return None
+
+
+def warn_about_longitudes_past_180(items: list[PreparedItem], state: RunState) -> None:
+    """Say once per run that some web maps cut a raster whose longitudes pass 180 degrees."""
+    files = {
+        path
+        for item in items
+        for path, _checksum, _size in item.asset_files.values()
+        if path.suffix.lower() in RASTER_SUFFIXES
+    }
+    headers = {path: _raster_header(path, state) for path in sorted(files)}
+    notice = shift_notice({path: header for path, header in headers.items() if header is not None})
+    if notice is not None:
+        emit("warn", notice)
 
 
 def describe_item_rasters(

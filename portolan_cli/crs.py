@@ -73,8 +73,10 @@ _METRES_PER_DEGREE = 111_000.0
 # A segment that turns further than this in degrees went the short way over the antimeridian.
 _HALF_TURN = 180.0
 
+_FULL_TURN = 2 * _HALF_TURN
+
 # A bbox at least this wide in degrees holds every meridian of its CRS.
-_WHOLE_TURN = 2 * _HALF_TURN - WGS84_EDGE_TOLERANCE
+_WHOLE_TURN = _FULL_TURN - WGS84_EDGE_TOLERANCE
 
 
 def describe_crs(crs: str | dict[str, Any] | None) -> str:
@@ -108,9 +110,7 @@ def transform_bbox_to_wgs84(
 
     if source_crs is None:
         # No CRS means assume WGS84, but out-of-range coordinates disprove it: fail fast.
-        bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
-        _reject_non_wgs84_magnitudes(bbox, "no CRS (assumed WGS84)", allow_guess)
-        return bbox
+        return _wgs84_range(bbox, "no CRS (assumed WGS84)", cell_size, allow_guess)
 
     label = describe_crs(source_crs)
 
@@ -123,9 +123,7 @@ def transform_bbox_to_wgs84(
 
     # Check if already WGS84
     if _is_wgs84(src_crs):
-        bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
-        _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
-        return bbox
+        return _wgs84_range(bbox, label, cell_size, allow_guess)
 
     # Check for CRS mismatch BEFORE attempting transformation
     # This catches the common bug where data is WGS84 but labeled as a projected CRS
@@ -146,11 +144,10 @@ def transform_bbox_to_wgs84(
             likely_actual_crs=mismatch.likely_actual_crs,
         )
 
-    # A longitude past ±180 wraps in the transform, which would swap west and east.
-    if src_crs.is_geographic and src_crs.axis_info[0].unit_name == "degree":
+    # The longitudes of a rotated-pole grid are not from Greenwich, so any turn is valid.
+    if _is_in_degrees(src_crs) and not src_crs.is_derived:
         bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
-        if bbox[2] - bbox[0] >= _WHOLE_TURN and not allow_guess:
-            # A 0-360 grid fails here as it does in EPSG:4326.
+        if not _is_on_the_globe(bbox, _overshoot(cell_size)[0], -_FULL_TURN):
             _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
 
     # Transform bbox to WGS84 polygon and compute RFC 7946 compliant bbox
@@ -161,19 +158,77 @@ def transform_bbox_to_wgs84(
         raise CRSTransformError(label, str(e)) from e
 
 
+def _is_in_degrees(crs: CRS) -> bool:
+    return bool(crs.is_geographic and crs.axis_info[0].unit_name == "degree")
+
+
+def _overshoot(cell_size: tuple[float, float] | None) -> tuple[float, float]:
+    """How far in degrees a grid of the whole globe can pass its limits, in x and in y."""
+    exact = WGS84_EDGE_TOLERANCE
+    if cell_size is None or not all(0 < cell <= _MAX_CELL_DEGREES for cell in cell_size):
+        return (exact, exact)
+    lon, lat = (max(exact, _GRID_OVERSHOOT_CELLS * cell) for cell in cell_size)
+    return (lon, lat)
+
+
+def _is_on_the_globe(
+    bbox: tuple[float, float, float, float], overshoot: float, least: float = LON_MIN
+) -> bool:
+    """Whether a bbox in degrees can be on the globe, with longitudes from ``least`` to 360."""
+    west, south, east, north = bbox
+    return (
+        LAT_MIN <= south <= LAT_MAX
+        and LAT_MIN <= north <= LAT_MAX
+        and west >= least
+        and east <= _FULL_TURN + overshoot
+        and 0 <= east - west <= _FULL_TURN + overshoot
+    )
+
+
+def _wgs84_range(
+    bbox: tuple[float, float, float, float],
+    declared: str,
+    cell_size: tuple[float, float] | None,
+    allow_guess: bool,
+) -> tuple[float, float, float, float]:
+    """Bring a bbox in WGS84 degrees into ±180 and ±90. West > east crosses the antimeridian."""
+    west, south, east, north = bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
+    if east <= LON_MAX or not _is_on_the_globe(bbox, _overshoot(cell_size)[0]):
+        _reject_non_wgs84_magnitudes(bbox, declared, allow_guess)
+        return bbox
+    if east - west >= _WHOLE_TURN:
+        return (LON_MIN, south, LON_MAX, north)
+    if west >= LON_MAX - WGS84_EDGE_TOLERANCE:
+        west = max(west - _FULL_TURN, LON_MIN)
+    return (west, south, east - _FULL_TURN, north)
+
+
+def has_longitudes_past_180(
+    bbox: tuple[float, float, float, float], crs: str | dict[str, Any] | None
+) -> bool:
+    """Whether a raster counts its longitudes past 180 degrees, as a 0 to 360 grid does."""
+    # A grid that starts at -180 passes 180 by a part of a cell only.
+    if bbox[0] <= LON_MIN + WGS84_EDGE_TOLERANCE or bbox[2] <= LON_MAX + WGS84_EDGE_TOLERANCE:
+        return False
+    try:
+        parsed = WGS84 if crs is None else CRS.from_user_input(crs)
+    except (CRSError, TypeError):
+        return False
+    return _is_in_degrees(parsed) and not parsed.is_derived
+
+
 def _edge_tolerance(
     bbox: tuple[float, float, float, float], cell_size: tuple[float, float] | None
 ) -> tuple[float, float]:
     """How far in degrees a bbox may pass a WGS84 bound: about one cell, for a global grid."""
     exact = WGS84_EDGE_TOLERANCE
-    if cell_size is None or not all(0 < cell <= _MAX_CELL_DEGREES for cell in cell_size):
-        return (exact, exact)
-    lon, lat = (max(exact, _GRID_OVERSHOOT_CELLS * cell) for cell in cell_size)
+    lon, lat = _overshoot(cell_size)
     west, south, east, north = bbox
     # A local grid past a bound holds data there or has the wrong CRS, so it gets no tolerance.
     all_lon = abs(west - LON_MIN) <= lon and abs(east - LON_MAX) <= lon
     all_lat = abs(south - LAT_MIN) <= lat and abs(north - LAT_MAX) <= lat
-    return (lon if all_lon else exact, lat if all_lon or all_lat else exact)
+    whole_turn = abs(east - west - _FULL_TURN) <= lon
+    return (lon if all_lon else exact, lat if all_lon or whole_turn or all_lat else exact)
 
 
 def _snapped(
@@ -252,7 +307,7 @@ def _transform_and_compute_bbox(
     if np.abs(lat).max() > LAT_MAX + WGS84_EDGE_TOLERANCE:
         raise ValueError(f"part of {bbox} lies past a pole")
     # Between two geographic CRSes, the transform can keep a longitude past ±180.
-    wrapped = np.mod(lon + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
+    wrapped = np.mod(lon + _HALF_TURN, _FULL_TURN) - _HALF_TURN
     lon = np.where(np.abs(lon) > LON_MAX, wrapped, lon)
 
     south, north = float(lat.min()), float(lat.max())
@@ -379,7 +434,7 @@ def _pole_points(
         x, y = transformer.transform(lon, np.full_like(lon, pole), direction="INVERSE")
         if in_degrees:
             # One pole can come back as both -180 and 180.
-            x = x[0] + np.mod(x - x[0] + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
+            x = x[0] + np.mod(x - x[0] + _HALF_TURN, _FULL_TURN) - _HALF_TURN
         finite = np.isfinite(x).all() and np.isfinite(y).all()
         if finite and max(np.ptp(x), np.ptp(y)) < limit:
             place = (float(x.mean()), float(y.mean()))
@@ -397,7 +452,7 @@ def _holds_pole(
         if maxx - minx >= _WHOLE_TURN:
             return miny < y < maxy
         # A rotated grid can count its longitudes from 0 to 360.
-        x = minx + (x - minx) % (2 * _HALF_TURN)
+        x = minx + (x - minx) % (_FULL_TURN)
     return minx + spread < x < maxx - spread and miny < y < maxy
 
 
@@ -432,8 +487,8 @@ def _longitude_range(start: Any, end: Any) -> tuple[float, float]:
         west = float(min(start.min(), end.min()))
         east = float(max(start.max(), end.max()))
     else:
-        turn = np.mod(end - start + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
-        lows = np.mod(np.where(turn < 0, end, start), 2 * _HALF_TURN)
+        turn = np.mod(end - start + _HALF_TURN, _FULL_TURN) - _HALF_TURN
+        lows = np.mod(np.where(turn < 0, end, start), _FULL_TURN)
         west, east = shortest_range(lows, np.abs(turn))
     # The transform and the bisection stop a rounding error away from the antimeridian.
     if abs(west - LON_MIN) <= WGS84_EDGE_TOLERANCE:
@@ -450,16 +505,16 @@ def shortest_range(lows: Any, widths: Any) -> tuple[float, float]:
     order = np.argsort(lows)
     lows, highs = lows[order], (lows + widths)[order]
     # The last span can pass 360 and cover the first ones again.
-    reach = np.maximum.accumulate(np.maximum(highs, highs.max() - 2 * _HALF_TURN))
-    gaps = np.append(lows[1:], lows[0] + 2 * _HALF_TURN) - reach
+    reach = np.maximum.accumulate(np.maximum(highs, highs.max() - _FULL_TURN))
+    gaps = np.append(lows[1:], lows[0] + _FULL_TURN) - reach
     widest = int(gaps.argmax())
     if gaps[widest] <= WGS84_EDGE_TOLERANCE:
         return (LON_MIN, LON_MAX)
     west, east = float(lows[(widest + 1) % lows.size]), float(reach[widest])
     if west >= LON_MAX - WGS84_EDGE_TOLERANCE:
-        west -= 2 * _HALF_TURN
+        west -= _FULL_TURN
     if east > LON_MAX + WGS84_EDGE_TOLERANCE:
-        east -= 2 * _HALF_TURN
+        east -= _FULL_TURN
     return (west, east)
 
 

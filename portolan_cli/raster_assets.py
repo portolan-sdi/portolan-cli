@@ -6,8 +6,10 @@ import logging
 import math
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.crs import shortest_range, transform_bbox_to_wgs84
+from portolan_cli.crs import has_longitudes_past_180, shortest_range, transform_bbox_to_wgs84
 from portolan_core.bbox import (
+    LON_MAX,
+    LON_MIN,
     compute_bbox_union,
     filter_valid_bboxes,
     is_antimeridian_crossing,
@@ -16,10 +18,13 @@ from portolan_core.bbox import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+    from pathlib import Path
 
     from portolan_cli.metadata.cog import COGMetadata
 
 logger = logging.getLogger(__name__)
+
+_TURN = 360.0
 
 RASTER_SUFFIXES = (".tif", ".tiff")
 
@@ -89,6 +94,49 @@ def covering_bbox(boxes: Iterable[Sequence[float] | None]) -> list[float] | None
     widths = np.where(easts < wests, easts - wests + 360.0, easts - wests)
     west, east = shortest_range(np.mod(wests, 360.0), widths)
     return [west, float(souths.min()), east, float(norths.max())]
+
+
+def shift_notice(rasters: Mapping[Path, COGMetadata]) -> str | None:
+    """What a run says about rasters with longitudes past 180 degrees. None when it has none."""
+    past = {
+        path: header
+        for path, header in rasters.items()
+        if has_longitudes_past_180(header.bbox, header.crs)
+    }
+    if not past:
+        return None
+    path, header = next(iter(past.items()))
+    count = "1 raster has" if len(past) == 1 else f"{len(past)} rasters have"
+    return (
+        f"{count} longitudes past 180 degrees, for example {path.name}. Portolan keeps the pixels "
+        "and records the bbox from -180 to 180. Some web maps, such as those on rio-tiler, draw "
+        f"only the part below 180 degrees. {_shift_advice(path, header)}"
+    )
+
+
+def _shift_advice(path: Path, header: COGMetadata) -> str:
+    """The command that writes a copy between -180 and 180, and whether the copy is exact."""
+    west, south, east, north = header.bbox
+    cell = header.resolution[0]
+    result = "Each value stays the same."
+    if west >= LON_MAX:
+        west, east = west - _TURN, east - _TURN
+    elif east - west >= _TURN - 1e-6:
+        # Move by whole cells, so that no value changes place inside its cell.
+        moved = math.ceil((west - LON_MIN) / cell - 1e-3) * cell
+        if east - west >= _TURN + cell / 2:
+            result = "Each value stays the same, but the first and last meridian become one."
+        west, east = west - moved, east - moved
+    else:
+        cells = (LON_MAX - west) / cell
+        if not math.isclose(cells, round(cells), abs_tol=1e-3):
+            result = "180 degrees is inside a cell, so values move by up to half a cell."
+        if header.nodata is None:
+            result += " Empty cells become 0, because the file has no nodata value."
+        west, east = LON_MIN, LON_MAX
+    extent = " ".join(f"{value:.12g}" for value in (west, south, east, north))
+    command = f"gdalwarp -te {extent} {path.name} {path.stem}-shifted{path.suffix}"
+    return f"To shift a copy, run: {command} ({result})"
 
 
 def is_about(box: object, other: Sequence[float]) -> bool:

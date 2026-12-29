@@ -235,6 +235,19 @@ def _segments(box: Bbox) -> list[Bbox]:
     return [(west, south, 180.0, north), (-180.0, south, east, north)]
 
 
+def _on_the_globe(box: Bbox) -> Bbox:
+    """Bring longitudes that a file counts past 180 degrees into range."""
+    west, south, east, north = box
+    if west > east:
+        return box
+    if west > -180.0 and 180.0 + TOLERANCE < east <= 365.0:
+        if east - west >= 360.0 - TOLERANCE:
+            return (-180.0, south, 180.0, north)
+        return (west - 360.0 if west >= 180.0 else west, south, east - 360.0, north)
+    # A global grid can hold a cell past the antimeridian. The globe ends there.
+    return (max(west, -180.0), south, min(east, 180.0), north)
+
+
 def _inside(inner: Bbox, outer: Bbox) -> bool:
     return (
         inner[0] >= outer[0] - TOLERANCE
@@ -262,6 +275,9 @@ def _union(boxes: list[Bbox]) -> Bbox:
     west_side = [p for p in parts if p not in east_side]
     west = min(p[0] for p in east_side)
     east = max(p[2] for p in west_side) if west_side else -180.0
+    if west <= east:
+        # The two sides meet, so the union holds every longitude.
+        return (-180.0, south, 180.0, north)
     return (west, south, east, north)
 
 
@@ -305,7 +321,7 @@ def _data_bbox(path: Path) -> tuple[Bbox, bool] | None:
         if box is None:
             return None
         envelope = _footer_envelope(box, column.get("crs"))
-        return (box, True) if envelope is None else (envelope, False)
+        return (_on_the_globe(box), True) if envelope is None else (envelope, False)
     if suffix in {".tif", ".tiff"}:
         import rasterio
         from rasterio.warp import transform_bounds
@@ -313,9 +329,15 @@ def _data_bbox(path: Path) -> tuple[Bbox, bool] | None:
         with rasterio.open(path) as source:
             if source.crs is None:
                 return None
-            west, south, east, north = transform_bounds(source.crs, "EPSG:4326", *source.bounds)
-        # A global grid can hold a cell past the antimeridian. The globe ends there.
-        return (max(west, -180.0), max(south, -90.0), min(east, 180.0), min(north, 90.0)), True
+            bounds: Bbox = tuple(source.bounds)
+            if source.crs.is_geographic:
+                bounds = _on_the_globe(bounds)
+            west, south, east, north = (
+                bounds
+                if bounds[0] > bounds[2]
+                else transform_bounds(source.crs, "EPSG:4326", *bounds)
+            )
+        return _on_the_globe((west, max(south, -90.0), east, min(north, 90.0))), True
     return None
 
 

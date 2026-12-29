@@ -55,13 +55,10 @@ def test_a_grid_one_cell_past_the_globe_snaps_to_it(crs: str | None) -> None:
         ((0.0, 0.0, 500_000.0, 500_000.0), 500_000.0),
         ((-200.0, 0.0, 100.0, 60.0), 30.0),
         ((500_000.0, 4_400_000.0, 500_100.0, 4_400_100.0), 1.0),
-        # Not global, so the overshoot is data past the antimeridian or a wrong CRS.
-        ((180.0, -10.0, 181.0, 0.0), 1.0),
-        ((175.0, -20.0, 181.0, -10.0), 1.0),
-        ((175.0, -20.0, 187.0, -10.0), 5.0),
+        # Not global, so data past a pole or west of -180 has the wrong CRS.
         ((0.0, 0.0, 181.0, 91.0), 1.0),
         ((0.0, 80.0, 10.0, 91.0), 1.0),
-        ((170.0, -90.0, 181.0, 90.0), 1.0),
+        ((-181.0, 0.0, -170.0, 10.0), 1.0),
     ],
 )
 def test_coordinates_out_of_range_still_fail(
@@ -103,12 +100,14 @@ def test_a_pole_to_pole_strip_snaps_its_latitude() -> None:
     lon=st.booleans(),
     high=st.booleans(),
 )
-@example(cell=1.0, past=1.0, gap=360.0, lon=True, high=True)
+@example(cell=1.0, past=1.0, gap=200.0, lon=True, high=False)
 @example(cell=1.0, past=1.0, gap=90.0, lon=False, high=True)
 def test_a_grid_that_is_not_global_gets_no_tolerance(
     cell: float, past: float, gap: float, lon: bool, high: bool
 ) -> None:
     """The grid passes one limit and stops short of the opposite one by over 1.5 cells."""
+    # A longitude past 180 is valid, because a grid can count from 0 to 360.
+    assume(not (lon and high))
     limit = 180.0 if lon else 90.0
     assume(gap * cell < 2 * limit)
     low_edge, high_edge = -limit + gap * cell, limit + past * cell
@@ -250,25 +249,68 @@ def test_a_projected_grid_of_the_whole_world_holds_every_longitude(
     assert bbox[1] < 0 < bbox[3]
 
 
-@pytest.mark.parametrize("crs", ["EPSG:4326", "EPSG:4269", "EPSG:4258"])
-@given(cells=st.integers(72, 43_200), top=st.floats(1.0, 90.0))
-@example(cells=43_200, top=90.0)
-def test_a_grid_from_0_to_360_fails_in_every_geographic_crs(
-    crs: str, cells: int, top: float
+GEOGRAPHIC = ["EPSG:4326", "EPSG:4269", "EPSG:4258", "EPSG:4167", "EPSG:4283"]
+
+
+@pytest.mark.parametrize("crs", GEOGRAPHIC)
+@pytest.mark.parametrize(
+    ("west", "east", "expected"),
+    [
+        (0.0, 360.0, (-180.0, 180.0)),
+        # Half a cell off, and one meridian twice.
+        (-0.5, 359.5, (-180.0, 180.0)),
+        (-0.5, 360.5, (-180.0, 180.0)),
+        (200.0, 300.0, (-160.0, -60.0)),
+        (180.0, 360.0, (-180.0, 0.0)),
+        (100.0, 260.0, (100.0, -100.0)),
+        (175.0, 181.0, (175.0, -179.0)),
+    ],
+)
+def test_longitudes_past_180_wrap(
+    crs: str, west: float, east: float, expected: tuple[float, float]
 ) -> None:
-    # A file can hold a rounded cell size, so the grid ends a little short of 360.
-    for cell in (360.0 / cells, math.floor(360.0 / cells * 1e13) / 1e13):
-        with pytest.raises(CRSMismatchError):
-            transform_bbox_to_wgs84((0.0, -top, cells * cell, top), crs, cell_size=(cell, cell))
+    bbox = transform_bbox_to_wgs84((west, -60.0, east, 70.0), crs, cell_size=(1.0, 1.0))
+
+    assert bbox == pytest.approx((expected[0], -60.0, expected[1], 70.0), abs=1e-4)
 
 
-def test_a_guessed_grid_from_0_to_360_holds_every_longitude(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("crs", GEOGRAPHIC)
+@pytest.mark.parametrize(
+    "bbox",
+    [(0.0, -10.0, 400.0, 10.0), (200.0, 60.0, 210.0, 113.0), (-179.0, 0.0, 200.0, 10.0)],
+)
+def test_coordinates_that_are_no_longitudes_or_latitudes_fail(
+    crs: str, bbox: tuple[float, float, float, float]
 ) -> None:
-    bbox = transform_bbox_to_wgs84((0.0, -80.0, 360.0, 80.0), "EPSG:4269", allow_guess=True)
+    with pytest.raises(CRSMismatchError):
+        transform_bbox_to_wgs84(bbox, crs, cell_size=(1.0, 1.0))
 
-    assert bbox == pytest.approx((-180.0, -80.0, 180.0, 80.0), abs=1e-3)
-    assert "unchanged" not in caplog.text
+
+@given(
+    crs=st.sampled_from(["EPSG:4326", "EPSG:4269"]),
+    west=st.floats(-180.0, 359.0),
+    columns=st.integers(1, 720),
+    cell=st.floats(1e-3, 5.0),
+    south=st.floats(-90.0, 80.0),
+)
+@example(crs="EPSG:4326", west=0.0, columns=43_200, cell=360.0 / 43_200, south=-90.0)
+# A file can hold a rounded cell size, so the grid ends a little short of 360.
+@example(crs="EPSG:4269", west=0.0, columns=719, cell=0.5006954102920, south=-90.0)
+def test_the_wrapped_bbox_holds_every_cell(
+    crs: str, west: float, columns: int, cell: float, south: float
+) -> None:
+    assume(columns * cell <= 360.0 and west + columns * cell <= 360.0)
+    source = (west, south, west + columns * cell, south + 10.0)
+
+    left, bottom, right, top = transform_bbox_to_wgs84(source, crs, cell_size=(cell, cell))
+
+    assert -180.0 <= left <= 180.0
+    assert -180.0 <= right <= 180.0
+    assert (bottom, top) == pytest.approx((south, south + 10.0), abs=1e-4)
+    width = right - left if right >= left else right - left + 360.0
+    for column in {0, columns // 3, columns // 2, columns - 1}:
+        past = (west + (column + 0.5) * cell - left) % 360.0
+        assert past <= width + 1e-4
 
 
 @given(west=st.floats(100.0, 179.0), width=st.floats(82.0, 170.0))
@@ -279,7 +321,7 @@ def test_a_nad83_bbox_past_180_crosses_the_antimeridian(west: float, width: floa
 
 
 def test_a_nad83_bbox_past_the_pole_fails() -> None:
-    with pytest.raises(CRSTransformError, match="past a pole"):
+    with pytest.raises(CRSMismatchError):
         transform_bbox_to_wgs84((-100.0, 60.0, -90.0, 113.0), "EPSG:4269")
 
 

@@ -1220,6 +1220,10 @@ def _finalize_batch(
             )
         )
 
+    from portolan_cli.preparation import warn_about_longitudes_past_180
+
+    warn_about_longitudes_past_180(prepared, state)
+
     from portolan_cli.catalog import (
         apply_catalog_human_titles,
         ensure_link_titles,

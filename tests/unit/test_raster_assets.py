@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from portolan_cli.raster_assets import (
     is_about,
     raster_footprint,
     set_asset_grid,
+    shift_notice,
 )
 from portolan_cli.stac import projection_properties
 
@@ -103,3 +105,49 @@ def test_two_releases_agree_within_a_hundredth(box: object, expected: bool) -> N
 )
 def test_the_covering_bbox_keeps_a_crossing(boxes: list[list[float]], expected: object) -> None:
     assert covering_bbox(boxes) == pytest.approx(expected)
+
+
+def _grid(west: float, columns: int, cell: float, nodata: float | None = -9.0) -> COGMetadata:
+    return COGMetadata(
+        bbox=(west, -10.0, west + columns * cell, 10.0),
+        crs="EPSG:4326",
+        width=columns,
+        height=20,
+        band_count=1,
+        dtype="float32",
+        nodata=nodata,
+        resolution=(cell, 1.0),
+        transform=(cell, 0.0, west, 0.0, -1.0, 10.0),
+    )
+
+
+@pytest.mark.parametrize(
+    ("header", "command", "result"),
+    [
+        (_grid(0, 360, 1), "-te -180 -10 180 10", "(Each value stays the same.)"),
+        (_grid(-0.5, 360, 1), "-te -180.5 -10 179.5 10", "(Each value stays the same.)"),
+        # An odd number of columns has no cell edge at 180, so the copy starts half a cell early.
+        (_grid(0, 45, 8), "-te -184 -10 176 10", "(Each value stays the same.)"),
+        (_grid(-0.5, 361, 1), "-te -180.5 -10 180.5 10", "first and last meridian become one"),
+        (_grid(200, 100, 1), "-te -160 -10 -60 10", "(Each value stays the same.)"),
+        (_grid(100, 160, 1), "-te -180 -10 180 10", "(Each value stays the same.)"),
+        (_grid(100, 107, 1.5), "-te -180 -10 180 10", "up to half a cell"),
+        (_grid(100, 160, 1, None), "-te -180 -10 180 10", "Empty cells become 0"),
+    ],
+)
+def test_the_notice_gives_the_command_that_shifts_a_copy(
+    header: COGMetadata, command: str, result: str
+) -> None:
+    notice = shift_notice({Path("a/sst.tif"): header, Path("a/b.tif"): _grid(-180, 360, 1)})
+
+    assert notice is not None
+    assert notice.startswith("1 raster has longitudes past 180 degrees, for example sst.tif.")
+    assert f"run: gdalwarp {command} sst.tif sst-shifted.tif" in notice
+    assert result in notice
+
+
+def test_a_raster_that_ends_at_180_needs_no_notice() -> None:
+    assert (
+        shift_notice({Path("a.tif"): _grid(-180.5, 361, 1), Path("b.tif"): _grid(0, 180, 1)})
+        is None
+    )
