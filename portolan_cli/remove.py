@@ -12,7 +12,7 @@ from portolan_cli.collection_id import resolve_collection_id
 from portolan_cli.discovery import get_sidecars
 from portolan_cli.partitioning import item_file_count, lower_file_count
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import data_asset_key, item_of, local_file
+from portolan_core.stac_links import ItemIndex, data_asset_key, local_file
 from portolan_core.versions import (
     Version,
     read_versions,
@@ -97,9 +97,10 @@ def _remove_one_file(
     siblings = [f for f in item_dir.rglob("*") if f.is_file()] if drops_item_dir else []
     if not keep:
         gone = [file_path, *get_sidecars(file_path), *siblings]
-        _drop_assets(collection_dir / "collection.json", gone)
-        if not drops_item_dir:
-            siblings = _drop_from_item(file_path, gone)[1]
+        if drops_item_dir:
+            _drop_assets(collection_dir / "collection.json", gone)
+        else:
+            siblings = _drop_from_documents(collection_dir, gone)[1]
     _remove_from_versions(file_path, versions_path, siblings=siblings)
 
     # Remove STAC item and files (unless --keep)
@@ -123,30 +124,50 @@ def _forget_missing_file(
 ) -> bool:
     """Drop a file that is gone from the metadata. No data file on disk is deleted."""
     gone = [file_path, *get_sidecars(file_path)]
-    dropped = _drop_assets(collection_dir / "collection.json", gone, dry_run=dry_run)
+    dropped, companions = _drop_from_documents(collection_dir, gone, dry_run=dry_run)
     if dry_run:
-        found = item_of(file_path)
-        named = found is not None and _drop_assets(found[0], gone, dry_run=True)
-        return dropped or named or _file_is_tracked(file_path, versions_path)
-    named, companions = _drop_from_item(file_path, gone)
-    return _remove_from_versions(file_path, versions_path, siblings=companions) or dropped or named
+        return dropped or _file_is_tracked(file_path, versions_path)
+    return _remove_from_versions(file_path, versions_path, siblings=companions) or dropped
 
 
-def _drop_from_item(file_path: Path, gone: list[Path]) -> tuple[bool, list[Path]]:
-    """Drop ``gone`` from the item of a file, and the item with its last data asset.
+def _drop_from_documents(
+    collection_dir: Path, gone: list[Path], *, dry_run: bool = False
+) -> tuple[bool, list[Path]]:
+    """Drop ``gone`` from the collection and the items beside it, and each item with its last data.
 
-    Returns whether an asset went, and the files that only the deleted item named.
+    Returns whether an asset went, and the companion files that no document names after that.
     """
-    found = item_of(file_path)
-    if found is None or not _drop_assets(found[0], gone):
-        return False, []
-    path, before = found
-    assets = json.loads(path.read_text(encoding="utf-8"))["assets"]
-    if assets and (data_asset_key(assets) or not data_asset_key(before["assets"])):
-        return True, []
-    path.unlink()
-    hrefs = [asset["href"] for asset in assets.values() if "://" not in asset["href"]]
-    return True, [local_file(path.parent, href) for href in hrefs]
+    collection_path = collection_dir / "collection.json"
+    dropped = _drop_assets(collection_path, gone, dry_run=dry_run)
+    kept, companions = [collection_path], set()
+    for item in ItemIndex(gone[0].parent).items.values():
+        kept.append(item.path)
+        if not _drop_assets(item.path, gone, dry_run=dry_run):
+            continue
+        dropped = True
+        assets = _assets_of(item.path)
+        if not dry_run and (not assets or (item.primary and not data_asset_key(assets))):
+            companions |= _asset_files(item.path)
+            kept.pop().unlink()
+    if companions:
+        companions -= set().union(*(_asset_files(path) for path in kept))
+    return dropped, sorted(companions)
+
+
+def _assets_of(path: Path) -> dict[str, Any]:
+    """The assets of the STAC document at ``path``, or nothing without a document."""
+    assets = json.loads(path.read_text(encoding="utf-8")).get("assets") if path.is_file() else None
+    return assets if isinstance(assets, dict) else {}
+
+
+def _asset_files(path: Path) -> set[Path]:
+    """The local files that the assets of the document at ``path`` name."""
+    hrefs = [a.get("href") for a in _assets_of(path).values() if isinstance(a, dict)]
+    return {
+        local_file(path.parent, href).resolve()
+        for href in hrefs
+        if isinstance(href, str) and href and "://" not in href
+    }
 
 
 def _drop_assets(path: Path, files: list[Path], *, dry_run: bool = False) -> bool:

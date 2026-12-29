@@ -348,6 +348,47 @@ def test_rm_updates_an_item_beside_the_collection(
     assert not (scene.parent / "scene.json").exists()
 
 
+@pytest.mark.parametrize("on_disk", [True, False], ids=["on disk", "already deleted"])
+@pytest.mark.parametrize("target", ["a.parquet", "notes.xml"])
+def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_disk: bool) -> None:
+    """The companion stays tracked while an item names it, and leaves every item when it goes."""
+    from portolan_cli.remove import remove_files
+
+    scenes = tmp_path / "scenes"
+    scenes.mkdir()
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text("{}", encoding="utf-8")
+    _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": []})
+    for name in ("a", "b"):
+        assets = {
+            "data": {"href": f"./{name}.parquet", "roles": ["data"]},
+            "notes": {"href": "./notes.xml", "roles": ["metadata"]},
+        }
+        _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
+    tracked = {}
+    for name in ("a.parquet", "b.parquet", "notes.xml"):
+        (scenes / name).write_bytes(b"data")
+        tracked[name] = {"href": f"scenes/{name}", "sha256": "0" * 64, "size_bytes": 4}
+    version = {"version": "1.0.0", "created": "2020-01-01T00:00:00Z", "breaking": False}
+    version |= {"assets": tracked, "changes": sorted(tracked)}
+    _dump(
+        scenes / "versions.json",
+        {"spec_version": "1.0.0", "current_version": "1.0.0", "versions": [version]},
+    )
+    if not on_disk:
+        (scenes / target).unlink()
+
+    removed, _skipped = remove_files(paths=[scenes / target], catalog_root=tmp_path)
+
+    assert removed == [scenes / target]
+    items = {path.name: _load(path) for path in scenes.glob("?.json")}
+    assert sorted(items) == (["b.json"] if target == "a.parquet" else ["a.json", "b.json"])
+    hrefs = {asset["href"] for item in items.values() for asset in item["assets"].values()}
+    assert f"./{target}" not in hrefs
+    latest = _load(scenes / "versions.json")["versions"][-1]["assets"]
+    assert sorted(latest) == sorted({"a.parquet", "b.parquet", "notes.xml"} - {target})
+
+
 @pytest.mark.parametrize(
     ("missing", "kept", "still_tracked"),
     [("01.parquet", False, set()), ("notes.xml", True, {"01.parquet"})],
