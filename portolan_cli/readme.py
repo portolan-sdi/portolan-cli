@@ -341,7 +341,7 @@ def _file_rows(files: list[AssetFile], site: Site, index: str, *, grouped: bool)
         group: tuple[str | None, str | None] = (None, file.href)
         if grouped and file.item is not None:
             alone = crowded and kinds[file.kind, file.family] == 1
-            group = ("" if alone else file.kind, file.family)
+            group = ("", _format_name(file)) if alone else (file.kind, file.family)
         groups.setdefault(group, []).append(file)
     ordered = sorted(groups.items(), key=lambda pair: _role_rank(pair[1]))
     return [

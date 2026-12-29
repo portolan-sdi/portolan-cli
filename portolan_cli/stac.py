@@ -923,7 +923,8 @@ def _canonicalize_crs(crs: object) -> str | None:
     if isinstance(crs, dict):
         # PROJJSON - convert to stable JSON string
         return json.dumps(crs, sort_keys=True)
-    return str(crs)
+    # Both name WGS 84 in longitude and latitude in GeoParquet.
+    return "EPSG:4326" if crs == "OGC:CRS84" else str(crs)
 
 
 def _warn_on_mismatches(metadata_list: Sequence[object]) -> None:

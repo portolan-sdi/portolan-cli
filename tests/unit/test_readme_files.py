@@ -141,12 +141,14 @@ def test_the_second_raster_of_each_item_gets_one_row() -> None:
 def test_one_off_keys_without_the_item_id_share_a_row() -> None:
     stac = _scenes(30, "{}")
     for n, item in enumerate(stac["items"]):
-        item["assets"][f"scan{n:03}x"] = _asset(f"t{n}/scan{n:03}x.tif", "data", type=COG)
+        for suffix in ("csv", "pdf"):
+            item["assets"][f"scan{n:03}{suffix}"] = _asset(f"t{n}/scan{n:03}.{suffix}", "data")
 
     rows = _files(stac)
 
-    assert len(rows) == 3
-    assert "(30 files, each under its own asset key)" in rows[2]
+    assert len(rows) == 4
+    assert rows[2].startswith("| `*.csv` (30 files, each under its own asset key) | data | CSV |")
+    assert rows[3].startswith("| `*.pdf` (30 files, each under its own asset key) | data | PDF |")
 
 
 def test_an_item_id_inside_a_word_does_not_join_other_keys() -> None:

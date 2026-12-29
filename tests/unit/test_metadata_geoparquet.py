@@ -820,3 +820,17 @@ def test_an_absent_crs_is_recorded_and_a_null_crs_is_not(
     assert collection.assets["data"].extra_fields.get("proj:code") == code
     stac = {**collection.to_dict(include_self_link=False), "table:primary_geometry": "geometry"}
     assert f"- **Native CRS**: {code or 'not stated'}" in spatial_lines(stac)
+
+
+@pytest.mark.unit
+def test_two_names_of_wgs84_are_not_a_crs_mismatch(recwarn: pytest.WarningsRecorder) -> None:
+    """A file without a ``crs`` key and one that declares EPSG:4326 agree."""
+    from types import SimpleNamespace
+
+    from portolan_cli.stac import _warn_on_mismatches
+
+    _warn_on_mismatches([SimpleNamespace(crs="OGC:CRS84"), SimpleNamespace(crs="EPSG:4326")])
+    assert not recwarn.list
+
+    _warn_on_mismatches([SimpleNamespace(crs="OGC:CRS84"), SimpleNamespace(crs="EPSG:32631")])
+    assert "CRS mismatch" in str(recwarn.pop(UserWarning).message)
