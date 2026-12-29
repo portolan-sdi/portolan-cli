@@ -1,0 +1,297 @@
+"""One item per Hive partition across ``add``, ``check``, ``check --fix`` and ``push``."""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
+
+import geopandas
+import pytest
+from shapely.geometry import Point
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
+    from click.testing import Result
+
+    RunCli = Callable[..., Result]
+
+pytestmark = pytest.mark.integration
+
+STATES = ("01", "02", "04")
+DATETIME = "2020-04-01"
+REMOTE = "s3://bucket/catalog"
+
+
+def _load(path: Path) -> dict[str, Any]:
+    loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return loaded
+
+
+def _dump(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _write_partition(path: Path, offset: int, rows: int = 3) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    geopandas.GeoDataFrame(
+        {"value": list(range(rows))},
+        geometry=[Point(offset + i / 10, offset) for i in range(rows)],
+        crs="EPSG:4326",
+    ).to_parquet(path)
+
+
+def _build(root: Path, run: RunCli) -> Path:
+    """Add ``blocks/state_fips=NN/NN.parquet``, the layout of the US Census catalog."""
+    run("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    blocks = root / "blocks"
+    for i, state in enumerate(STATES):
+        _write_partition(blocks / f"state_fips={state}" / f"{state}.parquet", i)
+    run("add", "--portolan-dir", str(root), "--datetime", DATETIME, str(blocks))
+    return blocks
+
+
+def _rename_items_to_stems(blocks: Path) -> None:
+    """Turn each ``state_fips=NN.json`` into ``NN.json`` with the id ``NN``."""
+    for state in STATES:
+        directory = blocks / f"state_fips={state}"
+        old = directory / f"state_fips={state}.json"
+        item = _load(old)
+        item["id"] = state
+        _dump(directory / f"{state}.json", item)
+        old.unlink()
+    collection = _load(blocks / "collection.json")
+    for link in collection["links"]:
+        if link["rel"] == "item":
+            state = link["href"].split("=")[1].split("/")[0]
+            link["href"] = f"./state_fips={state}/{state}.json"
+    _dump(blocks / "collection.json", collection)
+
+
+def _items(blocks: Path) -> dict[str, dict[str, Any]]:
+    """Every item document on disk, by its path below the collection."""
+    found = {}
+    for path in sorted(blocks.rglob("*.json")):
+        data = _load(path)
+        if data.get("type") == "Feature":
+            found[path.relative_to(blocks).as_posix()] = data
+    return found
+
+
+def _item_links(blocks: Path) -> list[str]:
+    links = _load(blocks / "collection.json")["links"]
+    return sorted(link["href"].removeprefix("./") for link in links if link["rel"] == "item")
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    files = (path for path in root.rglob("*") if path.is_file())
+    published = (path for path in files if ".portolan" not in path.parts)
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in published}
+
+
+@pytest.fixture(params=["directory name", "file stem"])
+def blocks(request: pytest.FixtureRequest, tmp_path: Path, run_cli: RunCli) -> Path:
+    """The partitioned collection, with either of the two item names in use."""
+    built = _build(tmp_path / "catalog", run_cli)
+    if request.param == "file stem":
+        _rename_items_to_stems(built)
+    return built
+
+
+def _assert_one_item_each(blocks: Path) -> None:
+    items = _items(blocks)
+    assert len(items) == len(STATES), sorted(items)
+    assert _item_links(blocks) == sorted(items)
+    assert {item["properties"]["datetime"] for item in items.values()} == {"2020-04-01T00:00:00Z"}
+
+
+def test_repeated_repairs_keep_one_item_per_partition(blocks: Path, run_cli: RunCli) -> None:
+    """The second repair writes no byte."""
+    root = blocks.parent
+    run_cli("check", str(root), "--fix", expect=None)
+    _assert_one_item_each(blocks)
+
+    before = _tree(root)
+    run_cli("check", str(root), "--fix", expect=None)
+    assert _tree(root) == before
+
+
+def test_check_reports_no_gap_for_a_healthy_collection(blocks: Path, run_cli: RunCli) -> None:
+    result = run_cli("check", str(blocks.parent), "--json", expect=None)
+    assert "workflow" not in json.loads(result.stdout)["data"]
+
+
+def test_a_changed_partition_refreshes_its_own_item(blocks: Path, run_cli: RunCli) -> None:
+    """The STALE repair finds the item by its asset href, whatever the item is called."""
+    changed = blocks / "state_fips=02" / "02.parquet"
+    _write_partition(changed, 40, rows=5)
+    os.utime(changed, (2_000_000_000, 2_000_000_000))
+    before = set(_items(blocks))
+
+    result = run_cli("check", str(blocks.parent), "--fix", "--json", expect=None)
+
+    fix = json.loads(result.stdout)["data"]["fix"]["metadata_fix"]
+    assert fix["failure_count"] == 0, fix
+    items = _items(blocks)
+    assert set(items) == before
+    _assert_one_item_each(blocks)
+    touched = [i for i in items.values() if i["assets"]["data"]["href"].endswith("02.parquet")]
+    assert [item["bbox"] for item in touched] == [[40.0, 40.0, 40.4, 40.0]]
+
+
+def test_a_second_add_reuses_the_item(blocks: Path, run_cli: RunCli) -> None:
+    before = set(_items(blocks))
+    root = str(blocks.parent)
+    run_cli("add", "--portolan-dir", root, "--force", "--datetime", DATETIME, str(blocks))
+    assert set(_items(blocks)) == before
+    _assert_one_item_each(blocks)
+
+
+def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
+    import pyarrow.parquet as pq
+
+    run_cli("check", str(blocks.parent), "--fix", expect=None)
+    run_cli("stac-geoparquet", "--catalog", str(blocks.parent), "--collection", "blocks")
+    ids = pq.read_table(blocks / "items.parquet", columns=["id"]).column("id").to_pylist()
+    assert sorted(map(str, ids)) == sorted(item["id"] for item in _items(blocks).values())
+
+
+@pytest.fixture
+def plain(tmp_path: Path, run_cli: RunCli) -> Path:
+    return _build(tmp_path / "catalog", run_cli)
+
+
+def _workflow(blocks: Path, run_cli: RunCli) -> dict[str, Any]:
+    result = run_cli("check", str(blocks.parent), "--no-data", "--json", expect=None)
+    workflow: dict[str, Any] = json.loads(result.stdout)["data"].get("workflow", {})
+    return workflow
+
+
+@contextmanager
+def _without(*paths: Path) -> Iterator[None]:
+    """Take files away for one block. The catalog checks at teardown need them back."""
+    contents = {path: path.read_bytes() for path in paths}
+    for path in paths:
+        path.unlink()
+    try:
+        yield
+    finally:
+        for path, content in contents.items():
+            path.write_bytes(content)
+
+
+def test_check_separates_no_file_from_no_metadata(plain: Path, run_cli: RunCli) -> None:
+    """A gone file, a file with no item, and an empty pattern are three findings."""
+    original = _load(plain / "collection.json")
+    collection = _load(plain / "collection.json")
+    collection["assets"]["extra"] = {"href": "./old/*.parquet", "roles": ["data"]}
+    collection["assets"]["all"] = {"href": "./state_fips=*/*.parquet", "roles": ["data"]}
+    _dump(plain / "collection.json", collection)
+    _write_partition(plain / "new" / "new.parquet", 9)
+
+    with _without(plain / "state_fips=01" / "01.parquet"):
+        workflow = _workflow(plain, run_cli)
+    _dump(plain / "collection.json", original)
+
+    assert workflow["missing"] == ["blocks/state_fips=01/01.parquet"]
+    assert workflow["no_metadata"] == ["blocks/new/new.parquet"]
+    assert workflow["unmatched_patterns"] == ["blocks/old/*.parquet"]
+
+
+def test_repair_drops_the_glob_asset_and_keeps_the_files(plain: Path, run_cli: RunCli) -> None:
+    collection = _load(plain / "collection.json")
+    assert not [a for a in collection["assets"].values() if "*" in a["href"]]
+    collection["assets"]["partitioned_data"] = {
+        "href": "./state_fips=*/*.parquet",
+        "type": "application/vnd.apache.parquet",
+        "roles": ["data"],
+    }
+    _dump(plain / "collection.json", collection)
+    files = {path: path.read_bytes() for path in plain.rglob("*.parquet")}
+
+    run_cli("check", str(plain.parent), "--fix", expect=None)
+
+    assert "partitioned_data" not in _load(plain / "collection.json")["assets"]
+    kept = {path: path.read_bytes() for path in files}
+    kept.pop(plain / "items.parquet", None)
+    files.pop(plain / "items.parquet", None)
+    assert kept == files
+    _assert_one_item_each(plain)
+
+
+def test_metadata_repair_passes_with_no_remote(plain: Path, run_cli: RunCli) -> None:
+    """Only the operator knows the bucket, so the refresh succeeds and says what to set."""
+    result = run_cli("check", str(plain.parent), "--metadata", "--fix", "--json", expect=None)
+    envelope = json.loads(result.stdout)
+    assert envelope["success"] is True
+    (finding,) = [f for f in envelope["data"]["findings"] if f["rule_id"] == "PTL-PRT-001"]
+    assert finding["remediation"] == "instruct"
+    assert "PORTOLAN_REMOTE" in finding["requirement"]
+
+
+class TestPushPreflight:
+    """``push`` publishes no partition whose file is on neither side."""
+
+    def test_missing_files_stop_the_push(self, plain: Path, run_cli: RunCli) -> None:
+        from tests.memory_remote import memory_remote, stored_keys
+
+        gone = [plain / f"state_fips={state}" / f"{state}.parquet" for state in ("01", "04")]
+        with memory_remote() as store, _without(*gone):
+            result = run_cli(
+                "push",
+                REMOTE,
+                "--catalog",
+                str(plain.parent),
+                "--collection",
+                "blocks",
+                "--json",
+                expect=1,
+            )
+            assert stored_keys(store) == set()
+        error = json.loads(result.stdout)["errors"][0]
+        assert error["type"] == "PartitionFilesMissingError"
+        assert "blocks/state_fips=01/01.parquet" in error["message"]
+        assert "blocks/state_fips=04/04.parquet" in error["message"]
+
+    def test_a_published_partition_needs_no_local_file(self, plain: Path, run_cli: RunCli) -> None:
+        from tests.memory_remote import memory_remote, stored_json
+
+        args = ("push", REMOTE, "--catalog", str(plain.parent), "--collection", "blocks")
+        with memory_remote() as store:
+            run_cli(*args)
+            published = stored_json(store, "catalog/blocks/collection.json")
+            with _without(plain / "state_fips=01" / "01.parquet"):
+                run_cli(*args)
+        assert published["partition:glob"] == f"{REMOTE}/blocks/state_fips=*/*.parquet"
+
+
+class TestNestedPartitions:
+    """``year=YYYY/month=MM`` partitions sit two directories below the collection."""
+
+    @pytest.fixture
+    def series(self, tmp_path: Path, run_cli: RunCli) -> Path:
+        root = tmp_path / "catalog"
+        run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")
+        series = root / "series"
+        for i, part in enumerate(
+            ("year=2023/month=01", "year=2023/month=02", "year=2024/month=01")
+        ):
+            _write_partition(series / part / "part.parquet", i)
+        run_cli("add", "--portolan-dir", str(root), "--datetime", DATETIME, str(series))
+        return series
+
+    def test_repairs_keep_one_item_per_partition(self, series: Path, run_cli: RunCli) -> None:
+        run_cli("check", str(series.parent), "--fix", expect=None)
+        before = _tree(series)
+        run_cli("check", str(series.parent), "--fix", expect=None)
+        assert _tree(series) == before
+        assert len(_items(series)) == len(_item_links(series)) == len(STATES)
+
+    def test_check_sees_an_unregistered_file(self, series: Path, run_cli: RunCli) -> None:
+        _write_partition(series / "year=2024" / "month=02" / "part.parquet", 7)
+        result = run_cli("check", str(series.parent), "--json", expect=None)
+        workflow = json.loads(result.stdout)["data"]["workflow"]
+        assert workflow["unregistered"] == ["series/year=2024/month=02/part.parquet"]

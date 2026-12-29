@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from pathlib import Path, PurePath
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -16,6 +15,8 @@ from portolan_core.errors import InvalidLiveUrlError
 from portolan_core.trace import span
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from rashid_core.api import Report
 
     from portolan_core.config import ConfigSource
@@ -41,6 +42,8 @@ class WorkflowNotice:
     unregistered: list[str]
     missing: list[str]
     message: str
+    no_metadata: list[str] = field(default_factory=list)
+    unmatched_patterns: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -94,7 +97,9 @@ def _live_hint(
     )
 
 
-def _notice_message(unregistered: list[str], missing: list[str]) -> str:
+def _notice_message(
+    unregistered: list[str], missing: list[str], no_metadata: list[str], unmatched: list[str]
+) -> str:
     """Say what is unaccounted for, and who can settle it."""
     parts = []
     if unregistered:
@@ -106,6 +111,16 @@ def _notice_message(unregistered: list[str], missing: list[str]) -> str:
         parts.append(
             f"{len(missing)} registered asset(s) are missing from disk; restore the files, "
             "or remove the assets from the catalog"
+        )
+    if no_metadata:
+        parts.append(
+            f"{len(no_metadata)} data file(s) on disk have no stored metadata; "
+            "run `portolan check --fix` to create their items"
+        )
+    if unmatched:
+        parts.append(
+            f"No files match {len(unmatched)} partition pattern(s): {', '.join(unmatched)}; "
+            "restore the files, or remove the partition fields from the collection"
         )
     return f"{'. '.join(parts)}."
 
@@ -120,23 +135,26 @@ def _workflow_notice(root: Path, *, state: RunState) -> WorkflowNotice | None:
     except FileNotFoundError:
         return None
 
-    def _paths(status: MetadataStatus) -> list[str]:
-        return [
-            PurePath(result.file_path.relative_to(root)).as_posix()
-            if result.file_path.is_absolute() and result.file_path.is_relative_to(root)
-            else PurePath(result.file_path).as_posix()
-            for result in report.results
-            if result.status is status
-        ]
+    def _relative(path: Path) -> str:
+        return (path.relative_to(root) if path.is_relative_to(root) else path).as_posix()
 
-    unregistered = _paths(MetadataStatus.ORPHANED)
-    missing = _paths(MetadataStatus.MISSING)
-    if not unregistered and not missing:
+    def _paths(status: MetadataStatus) -> list[Path]:
+        return [result.file_path for result in report.results if result.status is status]
+
+    unregistered = [_relative(path) for path in _paths(MetadataStatus.ORPHANED)]
+    # MISSING covers a registered file that is gone, and a file with no item.
+    gaps = _paths(MetadataStatus.MISSING)
+    missing = [_relative(path) for path in gaps if not path.exists()]
+    no_metadata = [_relative(path) for path in gaps if path.exists()]
+    unmatched = [_relative(path) for path in report.unmatched_patterns]
+    if not (unregistered or gaps or unmatched):
         return None
     return WorkflowNotice(
         unregistered=unregistered,
         missing=missing,
-        message=_notice_message(unregistered, missing),
+        message=_notice_message(unregistered, missing, no_metadata, unmatched),
+        no_metadata=no_metadata,
+        unmatched_patterns=unmatched,
     )
 
 

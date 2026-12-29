@@ -1201,7 +1201,10 @@ def check(
 
     from portolan_cli.extract.common.cli_helpers import print_message
     from portolan_cli.report import reporting
+    from portolan_cli.scan.check import resolve_catalog_root_for_check
 
+    # A repair writes partition:glob below PORTOLAN_REMOTE.
+    load_dotenv_from_catalog(resolve_catalog_root_for_check(path) or path)
     try:
         # The conversion steps report their notices through this scope.
         with reporting(print_message):
@@ -2911,7 +2914,7 @@ def _warn_push_footprint(
 def _report_push_error(err: Exception, *, collection: str | None, use_json: bool) -> bool:
     """Report an error that a push raised."""
     from portolan_cli.sync.push import PushConflictError
-    from portolan_core.errors import ProfileCredentialsError, PushVerifyError
+    from portolan_core.errors import ProfileCredentialsError, SyncError
 
     if isinstance(err, PushConflictError):
         if use_json:
@@ -2924,7 +2927,7 @@ def _report_push_error(err: Exception, *, collection: str | None, use_json: bool
             error(f"Push conflict: {err}")
             info_output("Use --force to overwrite, or pull remote changes first")
         return True
-    known = (ProfileCredentialsError, PushVerifyError, FileNotFoundError, NotImplementedError)
+    known = (ProfileCredentialsError, SyncError, FileNotFoundError, NotImplementedError)
     if collection is not None and not isinstance(err, known):
         if not isinstance(err, ValueError):
             return False

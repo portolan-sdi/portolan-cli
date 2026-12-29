@@ -35,6 +35,7 @@ PORTOLAN_URI = re.compile(
     r"^https://schemas\.portolan-sdi\.org/portolan/v\d+\.\d+\.\d+/schema\.json$"
 )
 STRUCTURAL = ("root", "parent", "child", "item", "collection")
+PARQUET = "application/vnd.apache.parquet"
 PARTITION_FIELDS = ("partition:scheme", "partition:keys", "partition:glob")
 
 
@@ -52,9 +53,8 @@ def build_core(root: Path, run: RunCli) -> None:
 
 
 def build_partitioned(root: Path, run: RunCli) -> None:
-    """A Hive-partitioned collection after one ``check --fix``, which writes the partition:glob that ``add`` leaves to ``push``."""
-    gen.build_partitioned(root, run)
-    run("check", str(root), "--fix", expect=None)
+    """A Hive-partitioned collection with a remote, so ``add`` writes its partition:glob."""
+    gen.build_partitioned(root, run, "s3://bucket/catalog")
 
 
 BASES: dict[str, Callable[[Path, RunCli], None]] = {
@@ -405,6 +405,15 @@ def drop_partition_field(root: Path, data: DataObject) -> None:
             node.pop(target)
 
     _edit(root / "buildings" / "collection.json", mutate)
+
+
+@breaks("PTL-AST-012", base="partitioned")
+def add_glob_asset(root: Path, data: DataObject) -> None:
+    """Reference the partitions a second time, by a data asset with a glob href."""
+    prefix = _choose(data, ("./", "", "s3://bucket/catalog/buildings/"))
+    key = _choose(data, ("partitioned_data", "all files"))
+    asset = {"href": f"{prefix}kdtree_cell=*/*.parquet", "roles": ["data"], "type": PARQUET}
+    _edit(root / "buildings" / "collection.json", lambda node: node["assets"].update({key: asset}))
 
 
 # item mirror

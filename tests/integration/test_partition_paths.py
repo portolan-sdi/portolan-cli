@@ -94,36 +94,30 @@ def test_versions_json_paths_match_hive_structure(
         )
 
 
-def test_glob_pattern_matches_actual_files(
+def _published_glob(catalog_root: Path) -> str:
+    """The ``partition:glob`` of the collection that a push stores."""
+    from portolan_cli.sync.push import push
+    from tests.memory_remote import memory_remote, stored_json
+
+    with memory_remote() as store:
+        assert push(catalog_root, "points", "s3://bucket/catalog").success
+        published = stored_json(store, "catalog/points/collection.json")
+
+    assert not [a["href"] for a in published["assets"].values() if "*" in a["href"]]
+    glob: str = published["partition:glob"]
+    return glob
+
+
+def test_add_references_partitions_by_items_only(
     partitioned_catalog: tuple[Path, Path],
 ) -> None:
-    """Glob pattern in collection.json should match actual partition files."""
     _catalog_root, collection_dir = partitioned_catalog
+    collection = json.loads((collection_dir / "collection.json").read_text())
 
-    # Check collection.json for glob asset
-    collection_path = collection_dir / "collection.json"
-    collection_data = json.loads(collection_path.read_text())
-
-    # Find glob asset
-    glob_asset = None
-    for asset in collection_data.get("assets", {}).values():
-        if "*" in asset.get("href", ""):
-            glob_asset = asset
-            break
-
-    assert glob_asset is not None, "No glob asset found in collection.json"
-
-    # Extract glob pattern and verify structure (not exact match - allows strategy changes)
-    href = glob_asset["href"]  # e.g., "./kdtree_cell=*/*.parquet"
-    assert href.startswith("./"), f"Glob should be relative: {href}"
-    assert "*" in href, f"Glob should contain wildcard: {href}"
-    assert href.endswith("/*.parquet"), f"Glob should match parquet files: {href}"
-
-    # Verify glob actually matches files
-    pattern = href.lstrip("./")  # "kdtree_cell=*/*.parquet"
-    matched_files = list(collection_dir.glob(pattern))
-
-    assert len(matched_files) > 0, f"Glob pattern {pattern} matched no files"
+    assert not [a["href"] for a in collection["assets"].values() if "*" in a["href"]]
+    items = [link for link in collection["links"] if link["rel"] == "item"]
+    files = list(collection_dir.glob("kdtree_cell=*/*.parquet"))
+    assert len(items) == len(files) == collection["partition:file_count"] > 0
 
 
 def test_glob_excludes_non_parquet_files(
@@ -161,23 +155,10 @@ def test_duckdb_can_read_via_glob(partitioned_catalog: tuple[Path, Path]) -> Non
     pytest.importorskip("duckdb")
     import duckdb
 
-    _catalog_root, collection_dir = partitioned_catalog
+    catalog_root, collection_dir = partitioned_catalog
 
-    # Read collection.json to get glob pattern
-    collection_path = collection_dir / "collection.json"
-    collection_data = json.loads(collection_path.read_text())
-
-    # Find glob asset
-    glob_href = None
-    for asset in collection_data.get("assets", {}).values():
-        if "*" in asset.get("href", ""):
-            glob_href = asset["href"]
-            break
-
-    assert glob_href is not None, "No glob asset found"
-
-    # Convert to absolute path for DuckDB
-    glob_path = str(collection_dir / glob_href.lstrip("./"))
+    pattern = _published_glob(catalog_root).removeprefix("s3://bucket/catalog/points/")
+    glob_path = str(collection_dir / pattern)
 
     # Query via DuckDB
     result = duckdb.sql(f"SELECT count(*) as cnt FROM '{glob_path}'").fetchone()
@@ -188,31 +169,9 @@ def test_duckdb_can_read_via_glob(partitioned_catalog: tuple[Path, Path]) -> Non
     assert row_count == 100_000, f"Expected 100000 rows, got {row_count}"
 
 
-def test_push_dryrun_shows_correct_glob_url(
-    partitioned_catalog: tuple[Path, Path],
-) -> None:
-    catalog_root, _collection_dir = partitioned_catalog
-
-    from portolan_cli.sync.push import push
-    from tests.memory_remote import memory_remote, stored_json
-
-    with memory_remote() as store:
-        assert push(catalog_root, "points", "s3://bucket/catalog").success
-        transformed_data = stored_json(store, "catalog/points/collection.json")
-
-    # Find glob asset and verify partition:glob structure (not exact match)
-    for asset in transformed_data.get("assets", {}).values():
-        if "*" in asset.get("href", ""):
-            assert "partition:glob" in asset, "partition:glob not added"
-            assert "portolan:glob" not in asset, "the removed legacy field is back"
-            glob_url = asset["partition:glob"]
-            # Verify URL structure without hardcoding exact pattern
-            assert glob_url.startswith("s3://bucket/catalog/points/"), f"Wrong base URL: {glob_url}"
-            assert "*" in glob_url, f"Missing wildcard in glob URL: {glob_url}"
-            assert glob_url.endswith("/*.parquet"), f"Wrong suffix: {glob_url}"
-            break
-    else:
-        pytest.fail("No glob asset found in transformed collection")
+def test_push_publishes_the_bucket_glob(partitioned_catalog: tuple[Path, Path]) -> None:
+    glob = _published_glob(partitioned_catalog[0])
+    assert glob == "s3://bucket/catalog/points/kdtree_cell=*/*.parquet"
 
 
 def test_partitioned_collection_gets_a_thumbnail(

@@ -1069,11 +1069,60 @@ class TestPartitionFixer:
 
         fixed = _read_json(collection / "collection.json")
         assert [key["name"] for key in fixed["partition:keys"]] == ["year"]
-        assert fixed["partition:glob"] == "./year=*/*.parquet"
+        assert "partition:glob" not in fixed
         assert any(
             uri.startswith("https://schemas.portolan-sdi.org/incubating/partition/")
             for uri in fixed["stac_extensions"]
         )
+
+    @staticmethod
+    def _with_glob_asset(root: Path, href: str) -> Path:
+        """A Hive collection with one item link and one glob asset."""
+        collection = _tiny_catalog(root)
+        (collection / "year=2024").mkdir()
+        (collection / "year=2024" / "part.parquet").write_bytes(b"x")
+        data = _read_json(collection / "collection.json")
+        data["links"] = [{"rel": "item", "href": "./year=2024/year=2024.json"}]
+        data["assets"] = {"all": {"href": href, "roles": ["data"]}}
+        _write_json(collection / "collection.json", data)
+        return collection
+
+    def test_a_missing_remote_is_reported(self, tmp_path: Path) -> None:
+        self._with_glob_asset(tmp_path, "./year=*/*.parquet")
+
+        messages = [result.message for result in FIXERS["partition"](tmp_path, False)]
+
+        assert any("PORTOLAN_REMOTE" in message for message in messages), messages
+
+    def test_the_remote_gives_the_bucket_glob(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PORTOLAN_REMOTE", "s3://bucket/cat")
+        collection = self._with_glob_asset(tmp_path, "./year=*/*.parquet")
+
+        FIXERS["partition"](tmp_path, False)
+
+        fixed = _read_json(collection / "collection.json")
+        assert fixed["partition:glob"] == "s3://bucket/cat/roads/year=*/*.parquet"
+        before = _snapshot(tmp_path)
+        assert FIXERS["partition"](tmp_path, False) == []
+        assert _snapshot(tmp_path) == before
+
+    def test_a_glob_asset_that_repeats_the_partitions_goes(self, tmp_path: Path) -> None:
+        collection = self._with_glob_asset(tmp_path, "./year=*/*.parquet")
+
+        FIXERS["partition"](tmp_path, False)
+
+        fixed = _read_json(collection / "collection.json")
+        assert fixed["assets"] == {}
+        assert (collection / "year=2024" / "part.parquet").read_bytes() == b"x"
+
+    def test_a_glob_asset_for_other_files_stays(self, tmp_path: Path) -> None:
+        collection = self._with_glob_asset(tmp_path, "./extra/*.csv")
+
+        FIXERS["partition"](tmp_path, False)
+
+        assert "all" in _read_json(collection / "collection.json")["assets"]
 
     def test_unpartitioned_collection_is_untouched(self, tmp_path: Path) -> None:
         _tiny_catalog(tmp_path)

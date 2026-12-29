@@ -21,7 +21,10 @@ from portolan_cli.metadata.models import (
     MetadataReport,
     MetadataStatus,
 )
+from portolan_cli.partitioning import unmatched_patterns
+from portolan_cli.scan.detect import is_hive_partition_dir
 from portolan_core.run_state import RunState, stat_matches
+from portolan_core.stac_links import is_glob_href
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -94,6 +97,9 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
             # The asset is not a local file (scheme-qualified href or backend-managed media type).
             continue
         asset_path = (collection_dir / href).resolve()
+        if is_glob_href(href) and not asset_path.exists():
+            # A file pattern names no single file; unmatched_patterns reports an empty one.
+            continue
         registered.add(asset_path)
         if not asset_path.exists():
             report.results.append(
@@ -110,6 +116,13 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
         result = _check_collection_level_asset(asset_path, collection_dir, state)
         if result is not None:
             report.results.append(result)
+
+    report.unmatched_patterns.extend(
+        (collection_dir / pattern)
+        for pattern in unmatched_patterns(
+            collection, collection_dir, collection_dir.relative_to(state.catalog_root).as_posix()
+        )
+    )
 
     for sub in _iter_significant_subdirs(collection_dir):
         _scan_collection_child(sub, collection_dir, registered, report, state)
@@ -148,6 +161,11 @@ def _scan_collection_child(
         for path in named_items:
             _scan_item(path, child, collection_dir, registered, report, state)
         return
+
+    if is_hive_partition_dir(child.name) is not None:
+        # A multi-level partition holds its items below: year=2024/month=01/.
+        for grandchild in _iter_significant_subdirs(child):
+            _scan_collection_child(grandchild, collection_dir, registered, report, state)
 
     # A subdir needs an item JSON only if it holds a data file named like the dir; else its files are ORPHANED.
     data_files = [p for p in child.iterdir() if p.is_file() and _is_data_file(p)]

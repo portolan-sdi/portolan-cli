@@ -152,6 +152,8 @@ class MetadataReport:
     """Aggregate report of metadata check results."""
 
     results: list[MetadataCheckResult] = field(default_factory=list)
+    # The partition patterns, as absolute paths, that match no file.
+    unmatched_patterns: list[Path] = field(default_factory=list)
 
     @property
     def total_count(self) -> int:

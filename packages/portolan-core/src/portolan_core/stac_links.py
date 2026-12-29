@@ -163,6 +163,11 @@ def contained_link_target(catalog_root: Path, base_dir: Path, href: str) -> Path
     return target if catalog_root.resolve() in target.parents else None
 
 
+def is_glob_href(href: str) -> bool:
+    """Whether an href is a file pattern (PORTO-FMT-065), not the name of one file."""
+    return "*" in href or "[" in href
+
+
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
     """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
     if not isinstance(href, str) or not href:

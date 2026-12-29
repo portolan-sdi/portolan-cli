@@ -264,6 +264,14 @@ change there reaches both paths. Do not add a second render function.
   files with `*.parquet`, never a hardcoded `data.parquet`. After integrating
   gpio output, verify the `versions.json` item paths against the **actual**
   on-disk Hive structure (an integration test reads it back via DuckDB).
+- A collection references its partitions by its items and by `partition:glob`,
+  never by an asset with a glob href (PORTO-FMT-065).
+  `partitioning.reference_partitions` is the one writer of `partition:glob`.
+  `add`, `check --fix`, and `push` call it. It needs an `s3://`, `gs://`, or
+  `az://` remote (PORTO-FMT-064), so a catalog with no remote gets the field at push.
+- `detect_partitioning` declares a key only when a Parquet file sits below it.
+  `require_partitions` stops a push whose partition files are neither on disk
+  nor in the current remote version.
 - Each partition is a STAC item with its own bbox. The collection adds the
   partition extension URL to `stac_extensions` and sets `partition:scheme` and
   `partition:keys`. `partitioning.py` is the reference implementation

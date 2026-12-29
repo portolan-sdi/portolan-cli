@@ -769,6 +769,25 @@ class PushVerifyError(SyncError):
         )
 
 
+class PartitionFilesMissingError(SyncError):
+    """Raised when a push would publish partitions whose files do not exist.
+
+    A file counts when it is on disk or in the current remote version.
+    """
+
+    code = "PRTLN-SYN002"
+    missing: list[str]
+
+    def __init__(self, collection: str, missing: list[str]) -> None:
+        super().__init__(
+            f"Collection '{collection}' declares {len(missing)} partition(s) with no file on disk "
+            f"or in the remote: {', '.join(missing)}. Restore the files, or run "
+            "`portolan rm` on each partition.",
+            collection=collection,
+            missing=missing,
+        )
+
+
 # Extract Errors (PRTLN-EXT*)
 class ArcGISAuthError(PortolanError):
     """Raised when ArcGIS token resolution or authentication fails.

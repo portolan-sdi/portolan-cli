@@ -230,6 +230,8 @@ class TestWorkflowSection:
         assert payload["workflow"] == {
             "unregistered": ["roads/stray.parquet"],
             "missing": [],
+            "no_metadata": [],
+            "unmatched_patterns": [],
             "message": "1 data file(s) on disk are not registered in the catalog.",
         }
 

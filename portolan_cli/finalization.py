@@ -45,7 +45,7 @@ from portolan_cli.utils import href_root, relative_href
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
-from portolan_core.stac_links import contained_link_target, in_link_order, iter_links
+from portolan_core.stac_links import contained_link_target, in_link_order, is_glob_href, iter_links
 from portolan_core.versions import (
     Asset,
     versions_asset_key,
@@ -583,7 +583,8 @@ def _warn_about_stale_assets(
     warnings: list[str] = []
 
     for key, asset in collection.assets.items():
-        if not asset.href:
+        # A file pattern names no single file.
+        if not asset.href or is_glob_href(asset.href):
             continue
 
         # Resolve href relative to collection directory
@@ -606,11 +607,7 @@ def _ensure_partition_metadata(
     items: list[PreparedItem],
 ) -> list[str]:
     """Add partition metadata to collection from items or auto-detection."""
-    from portolan_cli.partitioning import (
-        build_glob_pattern,
-        detect_partitioning,
-        validate_partition_schemas,
-    )
+    from portolan_cli.partitioning import detect_partitioning, validate_partition_schemas
 
     warnings: list[str] = []
 
@@ -630,47 +627,7 @@ def _ensure_partition_metadata(
     detected = detect_partitioning(collection_dir)
     if detected:
         add_partition_metadata_to_collection(collection, detected)
-        partition_keys = detected.get("partition:keys", [])
-        partition_columns = [k["name"] for k in partition_keys]
-        file_count = detected.get("partition:file_count", 0)
-
-        logger.debug("Auto-detected Hive partitions in %s: %s", collection_dir, partition_columns)
-
-        # Create glob asset for bulk access
-        # Only add if not already present (avoid duplicates on re-add)
-        glob_pattern = build_glob_pattern(partition_columns=partition_columns)
-        glob_asset_key = "partitioned_data"
-
-        # Check if glob asset already exists (any asset with * in href)
-        existing_glob = None
-        for key, asset in collection.assets.items():
-            if asset.href and "*" in asset.href:
-                existing_glob = key
-                break
-
-        if existing_glob is None:
-            # Check if target key is occupied by a non-glob asset (avoid clobbering)
-            # Don't overwrite user-defined assets at this key
-            existing_at_key = collection.assets.get(glob_asset_key)
-            if existing_at_key is not None and (
-                not existing_at_key.href or "*" not in existing_at_key.href
-            ):
-                # Key is occupied by non-glob asset - use alternate key
-                glob_asset_key = "partitioned_data_glob"
-                logger.debug(
-                    "Key 'partitioned_data' occupied by non-glob asset, using '%s' instead",
-                    glob_asset_key,
-                )
-
-            glob_asset = pystac.Asset(
-                href=glob_pattern,
-                media_type="application/vnd.apache.parquet",
-                roles=["data"],
-                title="Partitioned GeoParquet",
-                description=f"Glob pattern for {file_count} partitioned files",
-            )
-            collection.assets[glob_asset_key] = glob_asset
-            logger.debug("Added glob asset with pattern: %s", glob_pattern)
+        logger.debug("Auto-detected Hive partitions in %s: %s", collection_dir, detected)
 
         # Validate schema consistency for auto-detected partitions
         validation = validate_partition_schemas(collection_dir)
@@ -1090,6 +1047,8 @@ def _finalize_collection(
     companions: list[CompanionAsset] | None = None,
 ) -> list[ItemInfo]:
     """Assemble and persist a single collection from its prepared items."""
+    from portolan_cli.partitioning import reference_partitions
+
     collection_dir = catalog_root / Path(*collection_id.split("/"))
 
     # Get or create collection, then add all items at once
@@ -1128,6 +1087,8 @@ def _finalize_collection(
 
     # Save collection.json ONCE for all items in this collection
     def finish(data: dict[str, Any]) -> None:
+        remote = state.setting("remote", collection_dir=collection_dir)
+        reference_partitions(data, collection_dir, collection_id, remote)
         if companions:
             add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 

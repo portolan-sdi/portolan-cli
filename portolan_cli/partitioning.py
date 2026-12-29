@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from portolan_core.stac_links import is_glob_href, owned_item_hrefs, resolve_href
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -43,6 +46,9 @@ DEFAULT_STRATEGY = "kdtree"
 # The directory walk stops at this depth. The cap prevents unbounded recursion
 # through a symlink loop or a deeply nested tree.
 MAX_PARTITION_DEPTH = 20
+
+# A Hive-style directory name: column=value
+_HIVE_DIR = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)=.+$")
 
 # Partition column names by strategy
 PARTITION_COLUMNS = {
@@ -253,24 +259,225 @@ def build_glob_pattern(
     return f"./{partition_col}=*/*.parquet"
 
 
-def build_remote_glob(
-    remote_base: str,
-    collection_id: str,
-    strategy: str = DEFAULT_STRATEGY,
-    partition_columns: list[str] | None = None,
-) -> str:
-    """Build absolute remote glob URL for portolan:glob field."""
-    # Normalize: ensure no trailing slash on base
-    base = remote_base.rstrip("/")
+# The URL schemes whose objects a client can list (PORTO-FMT-064).
+_LISTABLE_SCHEMES = ("s3://", "gs://", "az://")
 
-    if partition_columns:
-        # Build multi-level glob pattern from explicit columns
-        pattern_parts = [f"{col}=*" for col in partition_columns]
-        return f"{base}/{collection_id}/" + "/".join(pattern_parts) + "/*.parquet"
 
-    # Backwards compatibility: use strategy to determine column name
-    partition_col = PARTITION_COLUMNS.get(strategy, f"{strategy}_cell")
-    return f"{base}/{collection_id}/{partition_col}=*/*.parquet"
+def _pattern_in(collection_path: str, glob: str) -> str | None:
+    """The part of ``glob`` below the collection directory, or None when it points elsewhere."""
+    if "://" in glob:
+        marker = f"/{collection_path}/"
+        start = glob.rfind(marker)
+        pattern = glob[start + len(marker) :] if start >= 0 else ""
+    else:
+        pattern = glob.removeprefix("./")
+    return None if pattern.startswith(("/", "../")) else pattern or None
+
+
+def _patterns(document: dict[str, Any], collection_path: str) -> list[str]:
+    """The local patterns of a collection's partitions: declared, on a glob asset, from the keys."""
+    found: list[str] = []
+    declared = document.get("partition:glob")
+    if isinstance(declared, str) and (pattern := _pattern_in(collection_path, declared)):
+        found.append(pattern)
+    keys = document.get("partition:keys")
+    names = [key.get("name") for key in keys if isinstance(key, dict)] if _is_list(keys) else []
+    columns = [name for name in names if isinstance(name, str) and name]
+    if columns:
+        layout = build_glob_pattern(partition_columns=columns).removeprefix("./")
+        # A glob asset can pick files of the same Hive layout, such as zone=*/utm*.parquet.
+        for href in _glob_hrefs(document):
+            pattern = _pattern_in(collection_path, href)
+            if pattern and pattern.rpartition("/")[0] == layout.rpartition("/")[0]:
+                found.append(pattern)
+        found.append(layout)
+    return found
+
+
+def _glob_hrefs(document: dict[str, Any]) -> list[str]:
+    """The asset hrefs of a collection that are file patterns."""
+    assets = document.get("assets")
+    hrefs = [
+        asset.get("href")
+        for asset in (assets.values() if isinstance(assets, dict) else ())
+        if isinstance(asset, dict)
+    ]
+    return [href for href in hrefs if isinstance(href, str) and is_glob_href(href)]
+
+
+def _is_list(value: object) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
+
+
+def _matches(collection_dir: Path, pattern: str) -> bool:
+    """Whether at least one local file matches ``pattern``."""
+    try:
+        return any(path.is_file() for path in collection_dir.glob(pattern))
+    except (NotImplementedError, ValueError):  # not a relative pattern pathlib accepts
+        return False
+
+
+def is_partitioned(document: dict[str, Any]) -> bool:
+    """Whether a collection declares any ``partition:`` field."""
+    return any(key.startswith("partition:") for key in document)
+
+
+def has_listable_glob(document: dict[str, Any]) -> bool:
+    """Whether ``partition:glob`` is an absolute URL that a client can list."""
+    glob = document.get("partition:glob")
+    return isinstance(glob, str) and glob.startswith(_LISTABLE_SCHEMES)
+
+
+def reference_partitions(
+    document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object
+) -> bool:
+    """Reference partitions by ``partition:glob`` and drop each glob asset that repeats it.
+
+    The glob is a URL below ``remote``. Without a remote, ``partition:glob`` stays as it is.
+    """
+    if not is_partitioned(document):
+        return False
+    patterns = _patterns(document, collection_path)
+    declared = document.get("partition:glob")
+    assets = document.get("assets")
+    links = document.get("links")
+    changed = False
+
+    # An absolute glob that matches no local file can name data that lives elsewhere.
+    keep = has_listable_glob(document) and not (
+        patterns
+        and _pattern_in(collection_path, str(declared))
+        and _matches(collection_dir, patterns[0])
+    )
+    if patterns and not keep and isinstance(remote, str) and remote.startswith(_LISTABLE_SCHEMES):
+        glob = f"{remote.rstrip('/')}/{collection_path}/{patterns[0]}"
+        if glob != declared:
+            document["partition:glob"] = glob
+            changed = True
+
+    has_items = _is_list(links) and any(
+        isinstance(link, dict) and link.get("rel") == "item" for link in links
+    )
+    # Without items, partition:glob is the only other reference, so the asset must repeat it.
+    repeated = set(patterns)
+    if not has_items:
+        glob = str(document["partition:glob"]) if has_listable_glob(document) else ""
+        repeated = {_pattern_in(collection_path, glob) or ""}
+    if isinstance(assets, dict):
+        for key, asset in list(assets.items()):
+            href = asset.get("href") if isinstance(asset, dict) else None
+            if not isinstance(href, str) or not is_glob_href(href):
+                continue
+            if _pattern_in(collection_path, href) in repeated or (
+                href == declared and has_listable_glob(document)
+            ):
+                del assets[key]
+                changed = True
+    return changed
+
+
+def reference_published_partitions(
+    content: bytes, collection_dir: Path, collection_path: str, destination: str
+) -> bytes:
+    """The bytes of a ``collection.json`` with its partition reference below ``destination``."""
+    try:
+        document = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(document, dict) or not reference_partitions(
+        document, collection_dir, collection_path, destination
+    ):
+        return content
+    return json.dumps(document, indent=2).encode("utf-8")
+
+
+def unmatched_patterns(
+    document: dict[str, Any], collection_dir: Path, collection_path: str
+) -> list[str]:
+    """Each local file pattern of a collection that no file matches."""
+    found = [
+        href.removeprefix("./")
+        for href in _glob_hrefs(document)
+        if "://" not in href
+        and not (collection_dir / href).exists()  # a file name can hold a bracket
+    ]
+    # Items name their own files. Without items, the partition: fields are the only claim.
+    links = document.get("links")
+    external = has_listable_glob(document) and not _pattern_in(
+        collection_path, document["partition:glob"]
+    )
+    if (
+        is_partitioned(document)
+        and not external
+        and not found
+        and not any(isinstance(k, dict) and k.get("rel") == "item" for k in links or ())
+    ):
+        found = _patterns(document, collection_path)[:1]
+    return [
+        pattern
+        for pattern in dict.fromkeys(found)
+        if not pattern.startswith("/") and not _matches(collection_dir, pattern)
+    ]
+
+
+def missing_partitions(catalog_root: Path, collection: str, published: Iterable[str]) -> list[str]:
+    """The partition files a collection declares that neither the disk nor ``published`` holds."""
+    collection_dir = catalog_root / collection
+    path = collection_dir / "collection.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(document, dict) or not is_partitioned(document):
+        return []
+
+    remote = set(published)
+    declared: dict[str, bool] = {}
+    for _href, item_path in owned_item_hrefs(path):
+        for names in _partition_files_of(item_path, catalog_root.resolve()):
+            declared[names[0]] = any(
+                name in remote or (catalog_root / name).exists() for name in names
+            )
+    if declared:
+        return sorted(name for name, exists in declared.items() if not exists)
+    return [
+        name
+        for pattern in unmatched_patterns(document, collection_dir, collection)
+        if not fnmatch.filter(remote, name := f"{collection}/{pattern}")
+    ]
+
+
+def _partition_files_of(item_path: Path, root: Path) -> list[list[str]]:
+    """The data files of an item in a Hive directory, by the paths its href can name below root."""
+    try:
+        item = json.loads(item_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    assets = item.get("assets") if isinstance(item, dict) else None
+    files = []
+    for asset in assets.values() if isinstance(assets, dict) else ():
+        href = asset.get("href") if isinstance(asset, dict) else None
+        if not isinstance(href, str) or "://" in href or "data" not in (asset.get("roles") or ()):
+            continue
+        # A raw href can name a directory whose value holds a percent sign.
+        targets = [(item_path.parent / href).resolve(), resolve_href(item_path.parent, href)]
+        names = [
+            target.relative_to(root)
+            for target in dict.fromkeys(targets)
+            if target.is_relative_to(root)
+        ]
+        if names and any(_HIVE_DIR.match(part) for part in names[0].parts):
+            files.append([name.as_posix() for name in names])
+    return files
+
+
+def require_partitions(catalog_root: Path, collection: str, published: Iterable[str]) -> None:
+    """Refuse to publish a collection that declares partition files nobody holds."""
+    missing = missing_partitions(catalog_root, collection, published)
+    if missing:
+        from portolan_core.errors import PartitionFilesMissingError
+
+        raise PartitionFilesMissingError(collection, missing)
 
 
 def get_partition_metadata(
@@ -350,38 +557,24 @@ def detect_partitioning(directory: Path) -> dict[str, Any] | None:
     if not directory.exists() or not directory.is_dir():
         return None
 
-    # Look for Hive-style directories: column=value
-    hive_pattern = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)=.+$")
-
-    # Detect partition levels by walking the tree
+    # Only a directory that holds a Parquet file below it proves a partition key.
     partition_keys: list[str] = []
-    all_partition_dirs: list[Path] = []
 
-    def _scan_level(current_dir: Path, depth: int = 0) -> None:
-        """Recursively scan for Hive partition directories."""
-        if depth >= MAX_PARTITION_DEPTH:
+    def _scan_level(current_dir: Path, levels: tuple[str, ...] = ()) -> None:
+        """Collect the keys above each Parquet file, outermost first."""
+        if levels and any(current_dir.glob("*.parquet")):
+            partition_keys.extend(key for key in levels if key not in partition_keys)
+        if len(levels) >= MAX_PARTITION_DEPTH:
             return  # Prevent unbounded recursion
-
-        for item in current_dir.iterdir():
-            if item.is_dir():
-                match = hive_pattern.match(item.name)
-                if match:
-                    key_name = match.group(1)
-                    # Track keys in order of first encounter (preserves level order)
-                    if key_name not in partition_keys:
-                        partition_keys.append(key_name)
-                    all_partition_dirs.append(item)
-                    # Recurse to find nested partition levels
-                    _scan_level(item, depth + 1)
+        for item in sorted(current_dir.iterdir()):
+            match = _HIVE_DIR.match(item.name)
+            if match and item.is_dir():
+                _scan_level(item, (*levels, match.group(1)))
 
     _scan_level(directory)
-
-    if not partition_keys:
-        return None
-
-    # Count parquet files at leaf level
-    # Build glob pattern for all partition levels
     file_count = _count_partition_files(directory, partition_keys)
+    if not file_count:
+        return None
 
     # Try to detect strategy from column name
     strategy = None
