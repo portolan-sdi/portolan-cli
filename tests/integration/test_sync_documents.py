@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -130,19 +130,13 @@ def test_failed_document_download_keeps_the_old_version(
     assert (behind / ITEM).read_bytes() == body(bucket, ITEM)
 
 
-def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
-    fault_catalog: Path, bucket: Bucket, run_cli: RunCli
-) -> None:
-    """The conversion in place also updates file:size and file:checksum of the item."""
+def write_striped(path: Path, crs: Any, bounds: Any, value: int = 7) -> None:
+    """Write a GeoTIFF that is not a COG."""
     import rasterio
     from rasterio.transform import from_bounds
 
-    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
-    scene = next((fault_catalog / "imagery" / "scene-a").glob("*.tif"))
-    with rasterio.open(scene) as source:
-        crs, bounds = source.crs, source.bounds
     with rasterio.open(
-        scene,
+        path,
         "w",
         driver="GTiff",
         width=700,
@@ -152,7 +146,41 @@ def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
         crs=crs,
         transform=from_bounds(*bounds, 700, 700),
     ) as target:
-        target.write(np.full((1, 700, 700), 7, dtype="uint8"))
+        target.write(np.full((1, 700, 700), value, dtype="uint8"))
+
+
+def test_preview_refuses_a_changed_raster_that_converts_to_a_new_file(
+    fault_catalog: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    """A scene.tiff converts to scene.tif. Its own record stays old, and the real run stops."""
+    scene = fault_catalog / "imagery" / "wide" / "wide.tiff"
+    scene.parent.mkdir()
+    write_striped(scene, "EPSG:4326", (0, 0, 1, 1))
+    run_cli("add", "--portolan-dir", str(fault_catalog), str(scene))
+    write_striped(scene, "EPSG:4326", (0, 0, 1, 1), value=9)
+
+    command = ("sync", bucket.url, "--fix", "--collection", "imagery")
+    for mode in (["--dry-run"], []):
+        result = run_cli(*command, *mode, "--catalog", str(fault_catalog), expect=None)
+        assert result.exit_code == 1, result.output
+        assert "wide.tiff" in result.output
+
+    # The error names `portolan add`, which records the changed source.
+    run_cli("add", "--portolan-dir", str(fault_catalog), str(scene))
+    run_cli(*command, "--catalog", str(fault_catalog))
+
+
+def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
+    fault_catalog: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    """The conversion in place also updates file:size and file:checksum of the item."""
+    import rasterio
+
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    scene = next((fault_catalog / "imagery" / "scene-a").glob("*.tif"))
+    with rasterio.open(scene) as source:
+        crs, bounds = source.crs, source.bounds
+    write_striped(scene, crs, bounds)
 
     command = ("sync", bucket.url, "--fix", "--collection", "imagery")
     preview = run_cli(*command, "--dry-run", "--catalog", str(fault_catalog))
@@ -198,7 +226,13 @@ def test_items_of_a_catalog_inside_a_collection_push_and_clone(
             "links": below,
         }
         path.write_text(json.dumps(document), encoding="utf-8")
-    documents = [ITEM, "imagery/years/catalog.json", "imagery/years/2024/catalog.json"]
+    (imagery / "years" / "README.md").write_text("# Years", encoding="utf-8")
+    documents = [
+        "imagery/years/README.md",
+        ITEM,
+        "imagery/years/catalog.json",
+        "imagery/years/2024/catalog.json",
+    ]
 
     run_cli("push", bucket.url, "--catalog", str(fault_catalog))
     for rel in documents:

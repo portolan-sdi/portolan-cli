@@ -189,6 +189,16 @@ class AsyncIOExecutor(Generic[T]):
         self._in_flight_lock: asyncio.Lock | None = None
         self._stopped = False
 
+    async def _stop_on_error(
+        self, task: Coroutine[Any, Any, AsyncExecutionResult[T]]
+    ) -> AsyncExecutionResult[T]:
+        """Admit no more items after an error that is not the result of an operation."""
+        try:
+            return await task
+        except BaseException:
+            self._stopped = True
+            raise
+
     def _record_failure(self) -> None:
         self._circuit_breaker.record_failure()
         self._stopped = self._stopped or self._circuit_breaker.is_open
@@ -319,7 +329,7 @@ class AsyncIOExecutor(Generic[T]):
             return exec_result
 
         # Execute all items concurrently with bounded concurrency
-        tasks = [execute_with_callback(item) for item in items]
+        tasks = [self._stop_on_error(execute_with_callback(item)) for item in items]
         return await _gather_ended(tasks)
 
 
@@ -328,10 +338,15 @@ async def _gather_ended(
 ) -> list[AsyncExecutionResult[T]]:
     """Gather ``tasks``, and raise the first error after every running task ended."""
     results: list[AsyncExecutionResult[T]] = []
+    errors: list[BaseException] = []
     for outcome in await asyncio.gather(*tasks, return_exceptions=True):
         if isinstance(outcome, BaseException):
-            raise outcome
-        results.append(outcome)
+            errors.append(outcome)
+        else:
+            results.append(outcome)
+    if errors:
+        # The refused items carry a breaker error. Prefer the error that stopped the run.
+        raise min(errors, key=lambda error: isinstance(error, CircuitBreakerError))
     return results
 
 

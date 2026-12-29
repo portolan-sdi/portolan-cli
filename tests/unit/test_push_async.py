@@ -386,6 +386,26 @@ class TestCircuitBreaker:
         assert len(started) <= 5
         assert sorted(ended) == sorted(started)
 
+    @pytest.mark.asyncio
+    async def test_failed_callback_stops_the_queue_and_keeps_its_error(self) -> None:
+        """A closed pipe under the progress output must not upload the rest of the collection."""
+        started: list[str] = []
+
+        async def operation(item: str) -> str:
+            started.append(item)
+            await asyncio.sleep(0.001)
+            return item
+
+        def on_complete(item: str, *_rest: object) -> None:
+            if item == "1":
+                raise BrokenPipeError("stdout is closed")
+
+        with pytest.raises(BrokenPipeError):
+            await AsyncIOExecutor[str](concurrency=2).execute(
+                [str(i) for i in range(50)], operation, on_complete=on_complete
+            )
+        assert len(started) <= 5
+
 
 # AsyncProgressReporter Tests
 

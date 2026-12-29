@@ -1013,11 +1013,22 @@ def _is_stac_item_file(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool
     return path.parent.parent == base_dir / ctx.collection
 
 
+def _belongs_to_item_group(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
+    """Report a document of a catalog that groups the items of a collection.
+
+    No other step uploads the catalog.json and the README.md of such a catalog.
+    """
+    return (
+        ctx.collection is not None
+        and path.name in {"catalog.json", "README.md"}
+        and path.parent not in {base_dir, base_dir / ctx.collection}
+        and (path.parent / "catalog.json").is_file()
+    )
+
+
 def _should_exclude_from_push(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
     """Report whether the catalog-file discovery must skip this file."""
-    # A catalog.json inside a collection groups its items. No other step uploads it.
-    groups_items = ctx.collection and path.name == "catalog.json" and path.parent != base_dir
-    if path.name in _HANDLED_SEPARATELY and not groups_items:
+    if path.name in _HANDLED_SEPARATELY and not _belongs_to_item_group(path, base_dir, ctx):
         return True
     if path.relative_to(base_dir).as_posix() in ctx.versioned_asset_paths:
         return True

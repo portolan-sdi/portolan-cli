@@ -11,7 +11,6 @@ from portolan_cli.catalog import (
     detect_state,
     init_catalog,
 )
-from portolan_cli.formats import CloudNativeStatus
 from portolan_cli.scan.check import CheckReport, check_directory
 from portolan_cli.scan.core import ScanResult, scan_directory
 from portolan_cli.sync.pull import PullError, PullResult, pull
@@ -389,16 +388,12 @@ def sync(
         )
 
     # Step 5: Push
-    to_convert = (
-        frozenset(
-            status.path.relative_to(catalog_root).as_posix()
-            for status in check_result.files
-            if status.status is CloudNativeStatus.CONVERTIBLE
-            # Only a raster converts in place.
-            and status.path.suffix.lower() in {".tif", ".tiff"}
-        )
-        if check_result is not None and fix and dry_run
-        else frozenset()
+    planned = check_result.conversion_report if check_result and fix and dry_run else None
+    to_convert = frozenset(
+        result.source.relative_to(catalog_root).as_posix()
+        for result in (planned.results if planned else [])
+        # A conversion to a new file leaves the record of the source as it is.
+        if result.output == result.source
     )
     with span("sync.push"):
         push_result, push_error = _step_push(
