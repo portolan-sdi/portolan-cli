@@ -796,29 +796,84 @@ def describe_raster_item(
     if context.defaults and isinstance(metadata, COGMetadata) and context.source is not None:
         _apply_nodata_defaults_to_bands(item.properties, metadata, context.defaults, context.source)
     add_raster_extension(item, metadata)
-    _add_sibling_bands(item, output, context)
 
 
-def _add_sibling_bands(item: pystac.Item, primary: Path, context: FormatContext) -> None:
-    """Record the bands of each other raster of the item, as for its primary raster."""
+def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:
+    """Describe every file of each item, once all of its files are converted.
+
+    ``prepare_item`` runs per file, and collection.json keeps the first item that has an ID.
+    """
+    groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
+    for prepared in items:
+        if prepared.item_json_path is not None and prepared.stac_item is not None:
+            groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
+    for path, group in groups.items():
+        first, item = group[0]
+        collection_dir = catalog_root / Path(*first.collection_id.split("/"))
+        if len(group) > 1 and first.source_paths:
+            _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
+        recorded = {
+            asset.href: asset.extra_fields["bands"]
+            for _prepared, other in group
+            for asset in other.assets.values()
+            if "bands" in asset.extra_fields
+        }
+        for asset in item.assets.values():
+            file = path.parent / PurePosixPath(asset.href).name
+            is_raster = file.suffix.lower() in RASTER_EXTENSIONS and "data" in (asset.roles or [])
+            if is_raster and "bands" not in asset.extra_fields:
+                bands = recorded.get(asset.href)
+                bands = bands or _read_bands(file, catalog_root, collection_dir, state)
+                if bands:
+                    asset.extra_fields["bands"] = bands
+
+
+def _rescan_assets(
+    item: pystac.Item,
+    item_dir: Path,
+    first: PreparedItem,
+    collection_dir: Path,
+    catalog_root: Path,
+    state: RunState,
+) -> None:
+    """List the files of an item again. A later file of the batch replaced its source."""
+    assets, _files, _paths = _scan_item_assets(
+        item_dir,
+        first.item_id,
+        next(iter(first.source_paths)),
+        collection_dir,
+        collection_id=first.collection_id,
+        ignored_patterns=get_ignored_files(catalog_root, state=state),
+        state=state,
+    )
+    enrich_cog_assets(assets, catalog_root, state=state)
+    for key, asset in assets.items():
+        known = item.assets.get(key)
+        if known is None or known.href != asset.href:
+            item.add_asset(key, asset)
+        else:
+            known.extra_fields.update(asset.extra_fields)
+    for key in item.assets.keys() - assets.keys():
+        if not (item_dir / PurePosixPath(item.assets[key].href).name).exists():
+            del item.assets[key]
+
+
+def _read_bands(
+    path: Path, catalog_root: Path, collection_dir: Path, state: RunState
+) -> list[dict[str, Any]]:
+    """Read the bands of a raster that this batch did not prepare."""
     from portolan_cli.metadata.update import extract_raster_bands
 
-    for asset in item.assets.values():
-        path = primary.parent / PurePosixPath(asset.href).name
-        is_raster = path.suffix.lower() in RASTER_EXTENSIONS and "data" in (asset.roles or [])
-        if path == primary or not is_raster or "bands" in asset.extra_fields:
-            continue
-        bands = extract_raster_bands(path, context.state)
-        if not bands:
-            continue
-        # The defaults name the bands of the primary, so a different band count leaves them out.
-        with contextlib.suppress(NodataMismatchError):
-            stated = tuple(band.get("nodata") for band in bands)
-            values = apply_raster_nodata_defaults(context.defaults or {}, stated, len(bands))
-            for band, value in zip(bands, values, strict=True):
-                if value is not None:
-                    band.setdefault("nodata", value)
-        asset.extra_fields["bands"] = bands
+    bands = extract_raster_bands(path, state, scope=(catalog_root, collection_dir))
+    defaults = state.metadata(collection_dir).get("defaults") or {}
+    # A default that lists another number of bands does not apply to this file.
+    with contextlib.suppress(NodataMismatchError):
+        stated = tuple(band.get("nodata") for band in bands)
+        values = apply_raster_nodata_defaults(defaults, stated, len(bands))
+        for band, value in zip(bands, values, strict=True):
+            if value is not None:
+                band.setdefault("nodata", value)
+    return bands
 
 
 def describe_vector_item(

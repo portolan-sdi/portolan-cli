@@ -1104,6 +1104,9 @@ def _finalize_collection(
 
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
+    from portolan_cli.preparation import complete_items
+
+    complete_items(items, catalog_root, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
 

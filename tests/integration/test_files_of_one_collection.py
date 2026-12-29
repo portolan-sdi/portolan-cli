@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -136,40 +137,84 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
 
 
-@pytest.mark.parametrize("default", [None, -1])
-def test_every_raster_of_an_item_records_its_bands(tmp_path: Path, default: int | None) -> None:
-    root = _catalog(tmp_path / "c")
+def _scene(root: Path, *highest: int) -> Path:
+    """Write rasters of one item. One pixel, which a sample can miss, has the highest value."""
     item = root / "scenes" / "s1"
-    item.mkdir(parents=True)
-    if default is not None:
-        (root / ".portolan" / "metadata.yaml").write_text(
-            f"license: CC-BY-4.0\ndefaults:\n  raster:\n    nodata: {default}\n", encoding="utf-8"
-        )
-    for name, highest in (("nir", 100), ("red", 9000)):
+    item.mkdir(parents=True, exist_ok=True)
+    for name, value in zip(("nir", "red", "tir"), highest, strict=False):
+        pixels = np.random.default_rng(1).integers(0, 50, (1, 1000, 1000), dtype="int16")
+        pixels[0, 777, 333] = value
         with rasterio.open(
             item / f"s1_{name}.tif",
             "w",
             driver="GTiff",
-            width=64,
-            height=64,
+            width=1000,
+            height=1000,
             count=1,
             dtype="int16",
             crs="EPSG:4326",
             transform=from_origin(5, 52, 0.001, 0.001),
         ) as raster:
-            raster.write(np.linspace(0, highest, 4096).reshape(1, 64, 64).astype("int16"))
+            raster.write(pixels)
+    return item
+
+
+def _raster_assets(item: Path) -> dict[str, dict[str, Any]]:
+    assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"].values()
+    return {Path(a["href"]).name: a for a in assets if "data" in a["roles"]}
+
+
+@pytest.mark.parametrize("default", [None, -1])
+def test_every_raster_of_an_item_records_its_own_file(tmp_path: Path, default: int | None) -> None:
+    root = _catalog(tmp_path / "c")
+    if default is not None:
+        (root / ".portolan" / "metadata.yaml").write_text(
+            f"license: CC-BY-4.0\ndefaults:\n  raster:\n    nodata: {default}\n", encoding="utf-8"
+        )
+    item = _scene(root, 100, 9000)
 
     _add(root, item)
     generate_readmes(root)
 
-    assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"]
-    bands = {key: asset["bands"][0] for key, asset in assets.items() if "bands" in asset}
-    assert {key: band["statistics"]["maximum"] for key, band in bands.items()} == {
-        "data": 100,
-        "s1_red": 9000,
+    assets = _raster_assets(item)
+    assert {n: a["bands"][0]["statistics"]["maximum"] for n, a in assets.items()} == {
+        "s1_nir.tif": 100,
+        "s1_red.tif": 9000,
     }
-    assert [band.get("nodata") for band in bands.values()] == [default, default]
+    assert {a["bands"][0].get("nodata") for a in assets.values()} == {default}
+    for name, asset in assets.items():
+        assert asset["file:size"] == (item / name).stat().st_size
+        assert asset["file:checksum"].endswith(sha256((item / name).read_bytes()).hexdigest())
     readme = (root / "scenes" / "README.md").read_text("utf-8")
-    assert "This table describes `s1/s1_nir.tif`. The collection has other data files too." in (
-        readme
-    )
+    note = "This table describes `s1/s1_nir.tif`. The collection has other data files too."
+    assert note in readme
+
+
+def test_a_raster_from_an_earlier_add_keeps_its_bands(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    _scene(root, 200)
+
+    _add(root, item)
+
+    assets = _raster_assets(item)
+    assert {n: a["bands"][0]["statistics"]["maximum"] for n, a in assets.items()} == {
+        "s1_nir.tif": 200,
+        "s1_red.tif": 9000,
+    }
+
+
+def test_the_collection_setting_turns_off_the_statistics_of_each_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    config = root / "scenes" / ".portolan" / "config.yaml"
+    config.parent.mkdir()
+    config.write_text("statistics:\n  enabled: false\n", encoding="utf-8")
+
+    # The first add has no collection.json yet. The second one reads the red file again.
+    for _ in range(2):
+        _add(root, item)
+        bands = [asset["bands"][0] for asset in _raster_assets(item).values()]
+        assert [set(band) for band in bands] == [{"name", "data_type"}] * 2
+        _scene(root, 200)
