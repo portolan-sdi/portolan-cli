@@ -27,6 +27,8 @@ class LayerResult:
     warnings: list[str]
     error: str | None
     attempts: int
+    completeness: dict[str, Any] | None = None
+    request: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -38,17 +40,16 @@ class LayerResult:
             "attempts": self.attempts,
         }
 
-        if self.features is not None:
-            result["features"] = self.features
-        if self.size_bytes is not None:
-            result["size_bytes"] = self.size_bytes
-        if self.duration_seconds is not None:
-            result["duration_seconds"] = self.duration_seconds
-        if self.output_path is not None:
-            result["output_path"] = self.output_path
-        if self.error is not None:
-            result["error"] = self.error
-
+        optional = {
+            "features": self.features,
+            "size_bytes": self.size_bytes,
+            "duration_seconds": self.duration_seconds,
+            "output_path": self.output_path,
+            "error": self.error,
+            "completeness": self.completeness,
+            "request": self.request,
+        }
+        result |= {name: value for name, value in optional.items() if value is not None}
         return result
 
     @classmethod
@@ -65,6 +66,8 @@ class LayerResult:
             warnings=data.get("warnings", []),
             error=data.get("error"),
             attempts=data.get("attempts", 1),
+            completeness=data.get("completeness"),
+            request=data.get("request"),
         )
 
 

@@ -28,6 +28,7 @@ class LayerInfo:
     metadata_urls: list[dict[str, Any]] | None = None
     bbox: tuple[float, float, float, float] | None = None
     id: int = 0
+    crs_list: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -152,6 +153,7 @@ def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
         metadata_urls=metadata_urls,
         bbox=bbox,
         id=layer_id,
+        crs_list=[str(crs) for crs in getattr(layer, "crsOptions", None) or []],
     )
 
 
@@ -187,4 +189,10 @@ def discover_layers(
         )
     except (WFSError, *_NETWORK_ERRORS) as e:
         # geoparquet-io and requests quote the service URL with its key.
-        raise WFSDiscoveryError(redact_credentials(f"Failed to discover WFS layers: {e}")) from e
+        other = "1.1.0" if version == "2.0.0" else "2.0.0"
+        raise WFSDiscoveryError(
+            redact_credentials(
+                f"Failed to discover WFS layers at {service_url} with WFS {version}: {e} "
+                f"Try --wfs-version {other}, or the endpoint of one workspace."
+            )
+        ) from e

@@ -230,7 +230,10 @@ class TestDiscoveryErrorKeepsNoCredential:
         ):
             discover_layers(self.URL)
 
-        assert str(caught.value) == f"Failed to discover WFS layers: {self.CLEAN}"
+        assert str(caught.value) == (
+            "Failed to discover WFS layers at https://h.example/geoserver/wfs with WFS 1.1.0: "
+            f"{self.CLEAN} Try --wfs-version 2.0.0, or the endpoint of one workspace."
+        )
 
     def test_list_layers(self) -> None:
         from geoparquet_io.core.wfs import WFSError

@@ -100,9 +100,9 @@ def _extract_root(
 
 
 def _fetch_layer(url: str, layer: LayerInfo, dest: Path, options: ExtractionOptions) -> int:
-    """Fetch one layer through ArcGISLayerSource.fetch and return its row count."""
+    """Write one layer with the gpio double, without the row checks, and return its row count."""
     ref = LayerRef(id=layer.id, name=layer.name, data=ArcGISLayer(layer, url))
-    return ArcGISLayerSource(options).fetch(url, ref, dest)
+    return ArcGISLayerSource(options)._write(ref, dest)
 
 
 def _install_gpio(monkeypatch: pytest.MonkeyPatch, extract_arcgis: Callable[..., object]) -> None:
@@ -1983,12 +1983,14 @@ def test_a_table_with_the_name_of_a_layer_does_not_move_the_layer() -> None:
     )
     service = "https://x.example/arcgis/rest/services/Base/MapServer"
 
-    def paths(url: str) -> list[str | None]:
-        source = ArcGISLayerSource()
+    def paths(url: str, *, include_tables: bool = False) -> list[str | None]:
+        source = ArcGISLayerSource(ExtractionOptions(include_tables=include_tables))
         found_layers = source.discover(url, LayerSourceOptions()).layers
         return [ref.path for ref in separate_layers(found_layers)]
 
     with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
         assert paths(service) == ["roads"]
         assert paths(f"{service}/0") == ["roads"]
-        assert paths(f"{service}/1") != ["roads"]
+        assert paths(f"{service}/1") == ["roads_table"]
+        assert paths(service, include_tables=True) == ["roads", "roads_table"]
+        assert paths(f"{service}/0", include_tables=True) == ["roads"]

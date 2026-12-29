@@ -13,6 +13,7 @@ FormatContext
 FormatHandler
 FormatMetadata
 InvalidOutputError
+LayerFetch
 LayerMetadata
 LayerRef
 LayerSource
@@ -22,6 +23,7 @@ PostAddContext
 PostAddItemContext
 PullResult
 RASTER_EXTENSIONS
+RowCheck
 SchemaFingerprint
 SchemaInfo
 SourceLink

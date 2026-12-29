@@ -22,6 +22,7 @@ from portolan_cli.extract.arcgis.discovery import (
 )
 from portolan_cli.extract.arcgis.metadata import extract_arcgis_metadata
 from portolan_cli.extract.arcgis.url_parser import ArcGISURLType, parse_arcgis_url
+from portolan_cli.extract.common.completeness import check_rows, has_column, repeated_rows
 from portolan_cli.extract.common.report import (
     FolderCoverage,
     MetadataExtracted,
@@ -29,6 +30,7 @@ from portolan_cli.extract.common.report import (
 )
 from portolan_cli.extract.common.source import (
     Discovery,
+    LayerFetch,
     LayerMetadata,
     LayerRef,
     LayerSourceOptions,
@@ -43,7 +45,7 @@ from portolan_core.licensing import license_url_from_text
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
     from portolan_cli.extract.arcgis.imageserver.extractor import TileProgress
@@ -340,6 +342,35 @@ class ArcGISLayer:
         return f"{self.service_url.rstrip('/')}/{self.info.id}"
 
 
+@contextlib.contextmanager
+def _named_error(layer: LayerRef) -> Iterator[None]:
+    """Name the layer in a gpio error. A DuckDB error names only a temp file."""
+    try:
+        yield
+    except Exception as err:
+        raise ArcGISLayerError(
+            f"Layer {layer.name} (id {layer.id}) at {layer.data.url}: {type(err).__name__}: {err}"
+        ) from err
+
+
+@dataclass(frozen=True)
+class _LayerCount:
+    """The server's row count of a layer, with the facts that a page check needs."""
+
+    rows: int
+    page_size: int
+    oid_field: str | None
+
+
+def _layer_count(url: str, options: ExtractionOptions) -> _LayerCount:
+    """Count the rows with the predicate that ``gpio.extract_arcgis`` uses."""
+    from geoparquet_io.core.arcgis import get_layer_info
+
+    info = get_layer_info(url, token=options.token, timeout=options.timeout)
+    oid = next((f["name"] for f in info.fields if f.get("type") == "esriFieldTypeOID"), None)
+    return _LayerCount(info.total_count, max(info.max_record_count, 1), oid)
+
+
 class ArcGISLayerSource:
     """ArcGIS FeatureServer and MapServer layers as a ``LayerSource``."""
 
@@ -373,11 +404,8 @@ class ArcGISLayerSource:
         empty_reason = None
         if parsed.layer_id is not None:
             # A layer URL names one layer of the service.
-            # The paths of a whole-service run come first, so both runs agree.
             named = separate_layers(self._service_refs(found, service_url, tables=True))
-            matches = [ref for ref in separate_layers(layers) if ref.id == parsed.layer_id]
-            matches = matches or [ref for ref in named if ref.id == parsed.layer_id]
-            layers = [replace(ref, explicit=True) for ref in matches]
+            layers = [replace(ref, explicit=True) for ref in named if ref.id == parsed.layer_id]
             if not layers:
                 listed = ", ".join(f"{ref.id} ({ref.name})" for ref in named) or "none"
                 raise ArcGISDiscoveryError(
@@ -422,13 +450,17 @@ class ArcGISLayerSource:
         if self.options.include_tables if tables is None else tables:
             extractable += [(info, "table") for info in found.tables]
         refs: list[LayerRef] = []
+        layer_slugs = {slugify(info.name) for info in found.layers}
         for info, kind in extractable:
-            path = None
+            path = slugify(info.name)
+            if kind == "table" and path in layer_slugs:
+                # The layer keeps its path when a later run adds --include-tables.
+                path = f"{path}_table"
             if service_dir is not None:
                 # A single-layer service is one collection at the service directory.
                 # A multi-layer service is a subcatalog with one collection per layer.
                 single = len(extractable) == 1
-                path = service_dir if single else f"{service_dir}/{slugify(info.name)}"
+                path = service_dir if single else f"{service_dir}/{path}"
             refs.append(
                 LayerRef(
                     id=info.id,
@@ -524,7 +556,40 @@ class ArcGISLayerSource:
             root_metadata=(title, description),
         )
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:  # noqa: ARG002 - LayerSource signature
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:  # noqa: ARG002 - LayerSource signature
+        """Write the layer, and compare the rows with the server's count."""
+        url = layer.data.url
+        with _named_error(layer):
+            before = _layer_count(url, self.options)
+        rows = self._write(layer, dest)
+        warnings: tuple[str, ...] = ()
+        if rows < before.rows:
+            # The pages held fewer rows than asked, and gpio skips by the size it asked for.
+            # Pages of the average size that came back fit under the server's own cap.
+            size = max(rows // -(-before.rows // before.page_size), 1)
+            warnings = (
+                f"The server returned {rows:,} of {before.rows:,} rows, so the layer was read "
+                f"again with {size:,} rows per page.",
+            )
+            rows = self._write(layer, dest, batch_size=size)
+        after = None
+        with contextlib.suppress(Exception):  # the first count still checks the rows
+            from geoparquet_io.core.arcgis import get_feature_count
+
+            after = get_feature_count(url, token=self.options.token, timeout=self.options.timeout)
+        # Without an object id column, equal rows prove nothing.
+        proven = has_column(dest, before.oid_field)
+        check = check_rows(
+            layer.name,
+            before=before.rows,
+            after=after,
+            returned=rows,
+            repeated=repeated_rows(dest, before.oid_field if proven else None),
+            proven=proven,
+        )
+        return LayerFetch(rows, check, warnings=(*warnings, *check.warnings))
+
+    def _write(self, layer: LayerRef, dest: Path, *, batch_size: int | None = None) -> int:
         """Write the layer with ``gpio.extract_arcgis``, then restore its CRS."""
         arcgis_layer: ArcGISLayer = layer.data
         options = self.options
@@ -536,6 +601,8 @@ class ArcGISLayerSource:
         # so older gpio versions continue to work without modification).
         sig = inspect.signature(gpio.extract_arcgis)
         kwargs: dict[str, object] = {}
+        if batch_size is not None and "batch_size" in sig.parameters:
+            kwargs["batch_size"] = batch_size
         if "max_workers" in sig.parameters:
             kwargs["max_workers"] = options.workers
         if options.token and "token" in sig.parameters:
@@ -552,15 +619,8 @@ class ArcGISLayerSource:
                 "Output uses WGS84 (EPSG:4326), not '%s'.",
                 options.output_crs,
             )
-        try:
+        with _named_error(layer):
             table = gpio.extract_arcgis(arcgis_layer.url, **kwargs)
-        except Exception as err:
-            # gpio reads the features through DuckDB, whose error names only a
-            # temp file. Keep the layer identity with it.
-            raise ArcGISLayerError(
-                f"Layer {layer.name} (id {layer.id}) at {arcgis_layer.url}: "
-                f"{type(err).__name__}: {err}"
-            ) from err
 
         # Capture the CRS before the write: the gpio writer emits crs: null for a native SR.
         # Only a PROJJSON dict restamps a valid CRS.

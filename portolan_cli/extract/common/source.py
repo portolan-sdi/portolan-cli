@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     import click
 
+    from portolan_cli.extract.common.completeness import RowCheck
     from portolan_cli.extract.common.progress import (
         LayerProgressCallback,
         MessageCallback,
@@ -182,6 +183,23 @@ class LayerSourceOptions:
     license_url: str | None = None
 
 
+@dataclass(frozen=True)
+class LayerFetch:
+    """What ``fetch`` wrote, with the facts that the extraction report records.
+
+    Attributes:
+        rows: Rows in the data file.
+        check: Comparison of the rows with the source's own count. None makes no claim.
+        request: Request settings to record, such as the CRS. The values must fit in JSON.
+        warnings: Messages about the layer for the report.
+    """
+
+    rows: int
+    check: RowCheck | None = None
+    request: dict[str, Any] | None = None
+    warnings: tuple[str, ...] = ()
+
+
 @runtime_checkable
 class LayerSource(Protocol):
     """A data source that serves named layers.
@@ -198,8 +216,8 @@ class LayerSource(Protocol):
         """Find the layers at ``source`` and the catalog-level metadata."""
         ...
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
-        """Write ``layer`` to ``dest`` as Parquet. Return the row count."""
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
+        """Write ``layer`` to ``dest`` as Parquet. Return the row count or a ``LayerFetch``."""
         ...
 
     def layer_metadata(self, source: str, layer: LayerRef) -> LayerMetadata | None:
@@ -462,6 +480,7 @@ class _Run:
 
     def _stage_layer(self, layer: LayerRef) -> _Staged:
         """Fetch one layer with retry, and write its styles, into a staging tree."""
+        from portolan_cli.extract.common.completeness import IncompleteLayerError
         from portolan_cli.extract.common.retry import (
             PERMANENT_NOTE,
             PermanentError,
@@ -475,13 +494,13 @@ class _Run:
         staged = root / relative
         source_url = self.discovery.source_url
 
-        def attempt() -> tuple[int, float]:
+        def attempt() -> tuple[LayerFetch, float]:
             if relative in self.abandoned:
                 raise TimeoutError(f"Layer {layer.name} timed out")
             staged.parent.mkdir(parents=True, exist_ok=True)
             start = time.monotonic()
             try:
-                rows = self.source.fetch(source_url, layer, staged)
+                fetched = self.source.fetch(source_url, layer, staged)
             except Exception as err:
                 status = permanent_status(err)
                 if status is None:
@@ -490,10 +509,12 @@ class _Run:
                 raise PermanentError(
                     f"{err} The server answered {status}. {PERMANENT_NOTE}"
                 ) from err
-            if rows == 0:
+            if isinstance(fetched, int):
+                fetched = LayerFetch(fetched)
+            if fetched.rows == 0:
                 # A source that writes 0 rows has no features, as one that raises.
                 raise EmptyLayerError(f"Layer {layer.name} has no features")
-            return rows, time.monotonic() - start
+            return fetched, time.monotonic() - start
 
         outcome = retry_with_backoff(
             attempt,
@@ -516,15 +537,20 @@ class _Run:
                     root.parent.rmdir()
             return _Staged(_result(layer, "failed", error="Timed out"), None)
         if outcome.success and outcome.value is not None:
-            rows, duration = outcome.value
+            fetched, duration = outcome.value
+            for warning in fetched.warnings:
+                logger.warning("Layer %s: %s", layer.name, redact_credentials(warning))
             result = _result(
                 layer,
                 "success",
-                features=rows,
+                features=fetched.rows,
                 size_bytes=staged.stat().st_size if staged.exists() else 0,
                 duration_seconds=duration,
                 output_path=relative,
+                warnings=list(fetched.warnings),
                 attempts=outcome.attempts,
+                completeness=fetched.check.to_dict() if fetched.check else None,
+                request=fetched.request,
             )
             return _Staged(result, staged)
         shutil.rmtree(root, ignore_errors=True)
@@ -547,7 +573,15 @@ class _Run:
                 ),
                 None,
             )
-        return _Staged(_result(layer, "failed", error=error, attempts=outcome.attempts), None)
+        check = outcome.error.check if isinstance(outcome.error, IncompleteLayerError) else None
+        failed = _result(
+            layer,
+            "failed",
+            error=error,
+            attempts=outcome.attempts,
+            completeness=check.to_dict() if check else None,
+        )
+        return _Staged(failed, None)
 
     def promote(self, staged: _Staged) -> LayerResult:
         """Move a successful layer's data file and styles into its collection."""

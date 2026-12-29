@@ -129,6 +129,14 @@ versioning.
     options:
       heading_level: 4
 
+::: portolan_cli.api.LayerFetch
+    options:
+      heading_level: 4
+
+::: portolan_cli.api.RowCheck
+    options:
+      heading_level: 4
+
 ::: portolan_cli.api.LayerMetadata
     options:
       heading_level: 4

@@ -38,6 +38,10 @@ paths:
   and returns a `Discovery`. Each `LayerRef` carries the collection path and
   the source's own `data`. `run_layer_extraction` runs the lifecycle, and
   `extractor_from` wraps the source as `portolan extract <name>`.
+- The driver holds the rules that every source shares. `separate_layers`
+  gives layers that slugify alike their own paths. `check_rows` in
+  `extract/common/completeness.py` compares a paged download with the count
+  of the source. A new paged source calls it and returns a `LayerFetch`.
 
 ## The public surface is a contract
 
