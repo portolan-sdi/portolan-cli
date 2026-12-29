@@ -859,7 +859,8 @@ def _output_status_human(statuses: list[CollectionStatus]) -> None:
     "catalog_path",
     type=click.Path(path_type=Path),
     default=None,
-    help="Path to catalog root (default: current directory).",
+    help="Path to catalog root (default: managed catalog root for collection targets, "
+    "current directory otherwise or if no managed root is found).",
 )
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
 @click.pass_context

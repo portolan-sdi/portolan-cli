@@ -79,9 +79,13 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
         "padded_href_fragment",
         "leading_href",
         "blank_href",
+        "query_only_href",
+        "fragment_only_href",
         "starting_null_href",
         "starting_padded_rel",
         "organizer_nul_item",
+        "organizer_query_item",
+        "organizer_fragment_item",
     ],
 )
 def test_document_generation_does_not_make_mirror_traversal_tolerant(
@@ -132,6 +136,8 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         "padded_href_fragment",
         "leading_href",
         "blank_href",
+        "query_only_href",
+        "fragment_only_href",
     }:
         data["links"][0]["href"] = {
             "nul": "broken/%00/catalog.json",
@@ -141,6 +147,8 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
             "padded_href_fragment": "broken/catalog.json #section",
             "leading_href": " broken/catalog.json",
             "blank_href": "  ",
+            "query_only_href": "?version=1",
+            "fragment_only_href": "#section",
         }[damage]
         document.write_text(json.dumps(data))
     elif damage.startswith("starting_"):
@@ -148,9 +156,13 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
             {"starting_null_href": {"href": None}, "starting_padded_rel": {"rel": " item"}}[damage]
         )
         document.write_text(json.dumps(data))
-    elif damage == "organizer_nul_item":
+    elif damage.startswith("organizer_"):
         organizer_data = json.loads(bad.read_text())
-        organizer_data["links"][0]["href"] = "../scene-004/%00.json"
+        organizer_data["links"][0]["href"] = {
+            "organizer_nul_item": "../scene-004/%00.json",
+            "organizer_query_item": "?version=1",
+            "organizer_fragment_item": "#section",
+        }[damage]
         bad.write_text(json.dumps(organizer_data))
     else:
         bad.write_text(
@@ -188,6 +200,8 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         "padded_href_fragment": r"collection\.json",
         "leading_href": r"collection\.json",
         "blank_href": r"collection\.json",
+        "query_only_href": r"collection\.json",
+        "fragment_only_href": r"collection\.json",
         "starting_null_href": r"collection\.json",
         "starting_padded_rel": r"collection\.json",
         "organizer_nul_item": r"%00",
@@ -324,8 +338,15 @@ def test_scaffold_restamps_organizer_readme_for_owning_collection(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("referrer_first", "cycle", "alias"),
-    [(True, False, False), (False, False, False), (True, True, False), (True, True, True)],
+    ("referrer_first", "cycle", "alias", "suffix"),
+    [
+        (True, False, False, ""),
+        (False, False, False, ""),
+        (True, True, False, ""),
+        (True, True, True, ""),
+        (True, False, False, "?view=1"),
+        (True, False, False, "#section"),
+    ],
 )
 def test_scaffold_restamps_cross_collection_readmes_and_stays_fresh(
     tmp_path: Path,
@@ -334,6 +355,7 @@ def test_scaffold_restamps_cross_collection_readmes_and_stays_fresh(
     referrer_first: bool,
     cycle: bool,
     alias: bool,
+    suffix: str,
 ) -> None:
     from click.testing import CliRunner
 
@@ -350,7 +372,7 @@ def test_scaffold_restamps_cross_collection_readmes_and_stays_fresh(
     config.parent.mkdir()
     config.write_text("version: 1\n")
     organizer.write_text(json.dumps({"type": "Catalog", "id": "2024", "links": []}))
-    reference = f"../{target}/README.md"
+    reference = f"../{target}/README.md{suffix}"
     if alias:
         (root / "guide.md").symlink_to(root / target / "README.md")
         reference = "../guide.md"
@@ -380,11 +402,18 @@ def test_scaffold_restamps_cross_collection_readmes_and_stays_fresh(
     for name, href in references:
         directory = root / name
         assets = json.loads((directory / "collection.json").read_text())["assets"]
-        assert file_fields(directory / href).items() <= assets["documentation"].items()
+        assert (
+            file_fields(directory / href.removesuffix(suffix)).items()
+            <= assets["documentation"].items()
+        )
         assert file_fields(directory / "README.md").items() <= assets["self"].items()
         if name == target and cycle:
             assert file_fields(root / referrer / "README.md").items() <= assets["cycle"].items()
 
+    assert (
+        f"[../{target}/README.md](../{target}/README.md)"
+        in (root / referrer / "README.md").read_text()
+    )
     monkeypatch.chdir(root)
     result = CliRunner().invoke(cli, ["readme", "--check", "--json"])
     assert result.exit_code == 0, result.output

@@ -449,6 +449,23 @@ def test_item_files_below_an_organizing_catalog_resolve_from_the_collection(
     assert file.document == "2024/s%C3%A9%201/i.json"
 
 
+def test_existing_literal_readme_suffix_is_part_of_filename(tmp_path: Path) -> None:
+    collection = tmp_path / "a"
+    target = tmp_path / "b"
+    collection.mkdir()
+    target.mkdir()
+    (target / "README.md").write_text("guide")
+    (target / "README.md#section").write_text("literal")
+    (collection / "collection.json").write_text(
+        json.dumps({"assets": {"doc": {"href": "../b/README.md#section"}}, "links": []})
+    )
+
+    [file] = asset_files(load_collection_stac(collection, catalog_root=tmp_path))
+
+    assert file.href == "../b/README.md%23section"
+    assert file.path == "../b/README.md#section"
+
+
 _SEGMENT = st.text(st.characters(categories=["L", "N"], include_characters=" -_é"), min_size=1)
 
 

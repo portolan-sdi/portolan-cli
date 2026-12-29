@@ -887,7 +887,7 @@ portolan info [OPTIONS] [TARGET]
 
 | Name | Type | Description | Default |
 | ---- | ---- | ----------- | ------- |
-| `--catalog` | path | Path to catalog root (default: current directory). | `.` |
+| `--catalog` | path | Path to catalog root (default: managed catalog root for collection targets, current directory otherwise or if no managed root is found). | None |
 | `--json` | boolean | Output as JSON. | `False` |
 | `--help` | boolean | Show this message and exit. | `False` |
 

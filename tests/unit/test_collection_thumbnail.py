@@ -90,6 +90,22 @@ class TestRegisterCollectionThumbnail:
         assert assets["thumbnail"]["roles"] == ["thumbnail"]
 
     @pytest.mark.unit
+    def test_alias_uses_physical_target_type_and_encoded_href(self, tmp_path: Path) -> None:
+        collection = tmp_path / "roads"
+        _write_collection(collection)
+        target = collection / "scene#1.thumb.jpg"
+        target.write_bytes(JPEG_BYTES)
+        alias = collection / "image"
+        alias.symlink_to(target)
+
+        assert register_collection_thumbnail(collection, alias)
+
+        asset = _read_assets(collection)["thumbnail"]
+        assert asset["href"] == "./scene%231.thumb.jpg"
+        assert asset["type"] == "image/jpeg"
+        assert asset["file:size"] == len(JPEG_BYTES)
+
+    @pytest.mark.unit
     def test_carries_file_size_and_multihash_checksum(self, tmp_path: Path) -> None:
         """PTL-AST-003 wants file:size and file:checksum; the checksum is a multihash."""
         collection_dir = tmp_path / "roads"
@@ -266,6 +282,68 @@ class TestAdoption:
         assets = _read_assets(collection_dir)
         assert assets["legend"]["roles"] == ["legend"], "The claimed image keeps its own role"
         assert assets["thumbnail"]["href"] == "./roads.thumb.jpg"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        1,
+        {"href": "./legend.png", "roles": None},
+        {"href": "./legend.png", "roles": "thumbnail"},
+        {"href": "./legend.png", "roles": ["thumbnail", None]},
+        {"href": ["./legend.png"], "roles": ["data"]},
+    ],
+)
+def test_malformed_collection_asset_does_not_prevent_thumbnail(tmp_path: Path, bad: Any) -> None:
+    from portolan_cli.collection_thumbnail import would_generate_thumbnail
+
+    collection = _vector_collection(tmp_path)
+    assets = _read_assets(collection) | {"bad": bad}
+    _write_collection(collection, assets)
+    (collection / "preview.png").write_bytes(PNG_BYTES)
+
+    assert would_generate_thumbnail(collection, tmp_path, generate=True)
+    ensure_collection_thumbnails(tmp_path, {"roads"}, generate=True)
+
+    result = _read_assets(collection)
+    assert result["thumbnail"]["href"] == "./preview.png"
+    assert result["bad"] == bad
+    assert result["roads"] == assets["roads"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "assets",
+    [
+        None,
+        [],
+        [1],
+        "invalid",
+        {"thumbnail": None},
+        {"thumbnail": {"href": "./old.jpg", "roles": [None]}},
+    ],
+)
+def test_unwritable_assets_are_left_untouched(tmp_path: Path, assets: Any) -> None:
+    from portolan_cli.collection_thumbnail import would_generate_thumbnail
+
+    collection = _vector_collection(tmp_path)
+    document = collection / "collection.json"
+    data = json.loads(document.read_text())
+    data["assets"] = assets
+    if isinstance(assets, dict):
+        assets["roads"] = {"href": "./roads.parquet", "roles": ["data"]}
+    document.write_text(json.dumps(data))
+    (collection / "preview.png").write_bytes(PNG_BYTES)
+    before = document.read_bytes()
+
+    assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+    ensure_collection_thumbnails(tmp_path, {"roads"}, generate=True)
+
+    assert not register_collection_thumbnail(collection, collection / "preview.png")
+    assert document.read_bytes() == before
+    assert not (collection / "versions.json").exists()
 
 
 def _link_encoded_thumbnail_alias(root: Path, item_dir: Path) -> None:

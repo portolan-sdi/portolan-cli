@@ -108,10 +108,32 @@ def test_local_guide_references_link_to_stac_without_embedded_file_fields(count:
     asset["file:checksum"] = "1220" + "cd" * 32
 
     assert _files(stac) == before
-    assert (
+    expected = (
         "| [other/README.md](other/README.md) | metadata | MD "
         "| [in STAC](t0/t0.json) | [in STAC](t0/t0.json) |"
-    ) in before
+        if count == 2
+        else "| `other/README.md` (1 files, asset `guide`) | metadata | MD "
+        "| in [items.parquet](items.parquet) | in [items.parquet](items.parquet) |"
+    )
+    assert expected in before
+
+
+def test_item_readme_files_stay_grouped_and_stable() -> None:
+    stac = _tiled(1000)
+    for item in stac["items"]:
+        item["assets"]["documentation"] = _asset(
+            f"{item['id']}/README.md", "documentation", type="text/markdown"
+        )
+
+    rows = _files(stac)
+    assert [row for row in rows if "README.md" in row] == [
+        "| `{item}/README.md` (1,000 files, asset `documentation`) | documentation | MD "
+        "| in [items.parquet](items.parquet) | in [items.parquet](items.parquet) |"
+    ]
+    for item in stac["items"]:
+        item["assets"]["documentation"].pop("file:size")
+        item["assets"]["documentation"].pop("file:checksum")
+    assert _files(stac) == rows
 
 
 def test_missing_sizes_and_checksums_are_labelled() -> None:

@@ -168,7 +168,7 @@ def _guide_asset_href(href: str, directory: str, base: Path, root: Path) -> str:
             return "README.md"
         if physical is not None and physical.name == "README.md" and target.name != "README.md":
             return file_href(Path(os.path.relpath(physical, base.resolve())).as_posix())
-        if target.exists():
+        if target.name == "README.md" or target.exists():
             return encode_href(file_href(Path(os.path.relpath(target, base)).as_posix()))
     return rebase_href(href, directory, base=base)
 

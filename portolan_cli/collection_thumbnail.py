@@ -15,6 +15,7 @@ from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
+    file_href,
     owned_item_hrefs,
     read_object,
     writable_document_target,
@@ -58,10 +59,44 @@ _ADOPTABLE_STEMS = ("thumbnail", "preview")
 _SPATIAL_SUFFIXES = (".pmtiles", ".fgb", ".gpkg", ".shp", ".gdb", ".tif", ".tiff", ".copc.laz")
 
 
+def _asset_roles(asset: dict[str, Any]) -> list[str] | None:
+    """Return roles, with None for a malformed role list."""
+    roles = asset.get("roles", [])
+    if isinstance(roles, list) and all(isinstance(role, str) for role in roles):
+        return roles
+    return None
+
+
 def _load_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any] | None:
     """Read a collection document only when it is directly writable."""
     target = writable_document_target(catalog_root, collection_path / "collection.json")
-    return read_object(target) if target is not None else None
+    data = read_object(target) if target is not None else None
+    if data is None:
+        return None
+    assets = data.setdefault("assets", {})
+    if not isinstance(assets, dict):
+        return None
+    if THUMBNAIL_ASSET_KEY in assets:
+        existing = assets[THUMBNAIL_ASSET_KEY]
+        if (
+            not isinstance(existing, dict)
+            or not isinstance(existing.get("href"), str)
+            or not existing["href"]
+            or _asset_roles(existing) is None
+        ):
+            return None
+    return data
+
+
+def _collection_assets(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield asset objects with usable hrefs, leaving malformed entries intact."""
+    for asset in data["assets"].values():
+        if isinstance(asset, dict) and isinstance(asset.get("href"), str) and asset["href"]:
+            yield asset
+
+
+def _is_thumbnail_asset(asset: dict[str, Any]) -> bool:
+    return ROLE_THUMBNAIL in (_asset_roles(asset) or [])
 
 
 def _media_type_for(path: Path) -> str:
@@ -85,28 +120,29 @@ def register_collection_thumbnail(
 
     # Resolve both sides so a symlinked catalog (macOS /var) passes the containment check.
     try:
-        href = PurePath(thumbnail_path.resolve().relative_to(collection_path.resolve())).as_posix()
-    except (OSError, ValueError):
+        target = thumbnail_path.resolve()
+        href = file_href(target.relative_to(collection_path.resolve()).as_posix())
+    except (OSError, RuntimeError, ValueError):
         logger.debug("%s is outside %s; not registering", thumbnail_path, collection_path)
         return False
 
     asset: dict[str, Any] = {
         "href": f"./{href}",
-        "type": _media_type_for(thumbnail_path),
+        "type": _media_type_for(target),
         "roles": [ROLE_THUMBNAIL],
     }
     if title:
         asset["title"] = title
     try:
-        asset["file:size"] = thumbnail_path.stat().st_size
-        checksum = state.checksum(thumbnail_path) if state else compute_checksum(thumbnail_path)
+        asset["file:size"] = target.stat().st_size
+        checksum = state.checksum(target) if state else compute_checksum(target)
         asset["file:checksum"] = multihash_sha256(checksum)
     except (OSError, ValueError) as exc:
         # Size and checksum are a PTL-AST-003 warning, not an error. Registering
         # the asset without them beats registering nothing.
         logger.debug("Cannot stat or checksum %s: %s", thumbnail_path, exc)
 
-    assets = data["assets"] = data.get("assets") or {}
+    assets = data["assets"]
     assets[THUMBNAIL_ASSET_KEY] = asset
     sync_file_extension(data, assets, collection_json)
     write_json_atomic(collection_json, data)
@@ -114,20 +150,16 @@ def register_collection_thumbnail(
 
 
 def _has_thumbnail_asset(data: dict[str, Any]) -> bool:
-    return any(
-        ROLE_THUMBNAIL in asset.get("roles", []) for asset in (data.get("assets") or {}).values()
-    )
+    return any(_is_thumbnail_asset(asset) for asset in _collection_assets(data))
 
 
 def _claimed_hrefs(data: dict[str, Any]) -> set[str]:
     """Every href spoken for by a non-thumbnail asset, collection-relative."""
     claimed: set[str] = set()
-    for asset in (data.get("assets") or {}).values():
-        if ROLE_THUMBNAIL in asset.get("roles", []):
+    for asset in _collection_assets(data):
+        if _is_thumbnail_asset(asset):
             continue
-        href = asset.get("href", "")
-        if href:
-            claimed.add(PurePath(href.removeprefix("./")).as_posix())
+        claimed.add(PurePath(asset["href"].removeprefix("./")).as_posix())
     return claimed
 
 
@@ -203,22 +235,18 @@ def _item_files(collection_path: Path, catalog_root: Path) -> Iterator[tuple[Pat
 def _find_item_thumbnail(collection_path: Path, catalog_root: Path) -> Path | None:
     """The sidecar `add` already writes beside a converted COG."""
     for candidate, asset in _item_files(collection_path, catalog_root):
-        roles = asset.get("roles")
-        if isinstance(roles, list) and ROLE_THUMBNAIL in roles:
+        if _is_thumbnail_asset(asset):
             return candidate
     return None
 
 
 def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list[Path]:
     paths: list[Path] = []
-    for asset in (data.get("assets") or {}).values():
-        roles = asset.get("roles", [])
-        if roles and "data" not in roles:
+    for asset in _collection_assets(data):
+        roles = _asset_roles(asset)
+        if roles is None or (roles and "data" not in roles):
             continue
-        href = asset.get("href", "")
-        if not href:
-            continue
-        candidate = contained_asset_path(collection_path, collection_path, href)
+        candidate = contained_asset_path(collection_path, collection_path, asset["href"])
         if candidate is not None and candidate.is_file():
             paths.append(candidate)
     return paths

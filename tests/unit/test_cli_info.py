@@ -330,6 +330,16 @@ class TestInfoCommandCollection:
         assert "collection_id" in data["data"]
 
     @pytest.mark.unit
+    def test_info_catalog_help_describes_collection_discovery(self, cli_runner: CliRunner) -> None:
+        from portolan_cli.cli import cli
+
+        result = cli_runner.invoke(cli, ["info", "--help"])
+
+        assert result.exit_code == 0
+        assert "managed catalog root for collection targets" in " ".join(result.output.split())
+        assert "current directory otherwise" in " ".join(result.output.split())
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(("managed", "inside"), [(True, False), (False, False), (True, True)])
     def test_info_collection_discovers_implicit_catalog_boundary(
         self,

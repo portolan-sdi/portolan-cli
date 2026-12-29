@@ -511,6 +511,8 @@ def _valid_link(link: object) -> TypeGuard[dict[str, Any]]:
     if not (isinstance(rel, str) and rel and rel == rel.strip() and isinstance(href, str) and href):
         return False
     path = _href_path(href)
+    if rel in ("child", "item") and not path:
+        return False
     return rel not in TREE_RELS or (href == href.strip() and path == path.strip())
 
 

@@ -340,6 +340,8 @@ def _group_row(kind: str, files: list[AssetFile], index: str) -> list[str]:
     checksum = f"in {index}"
     if missing:
         checksum = "not recorded" if missing == len(files) else f"{checksum}, {missing:,} missing"
+    if any(_is_guide_reference(file) for file in files):
+        size = checksum = f"in {index}"
     return [
         table_cell(f"`{_href_pattern(files)}` ({len(files):,} files, {keys})"),
         table_cell(_joined(role for file in files for role in file.roles)),
@@ -357,7 +359,7 @@ def _file_rows(files: list[AssetFile], site: Site, index: str, *, grouped: bool)
     groups: dict[tuple[str | None, str | None], list[AssetFile]] = {}
     for file in files:
         group: tuple[str | None, str | None] = (None, file.href)
-        if grouped and file.item is not None and not _is_guide_reference(file):
+        if grouped and file.item is not None:
             alone = crowded and kinds[file.kind, file.family] == 1
             group = ("", _format_name(file)) if alone else (file.kind, file.family)
         groups.setdefault(group, []).append(file)
