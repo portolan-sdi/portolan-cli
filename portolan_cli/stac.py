@@ -26,6 +26,7 @@ from portolan_core.constants import PARTITION_EXTENSION_URI, PORTOLAN_SCHEMA_URI
 from portolan_core.errors import AssetKeyCollisionError, InvalidBboxError
 from portolan_core.extension_registry import EXTENSION_REGISTRY
 from portolan_core.json_io import write_json_atomic
+from portolan_core.models.schema import nodata_to_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -1142,7 +1143,7 @@ def _build_bands_from_metadata(metadata: object) -> list[dict[str, object]] | No
     for i in range(band_count):
         band: dict[str, object] = {"name": f"band_{i + 1}", "data_type": dtype}
         if nodata is not None:
-            band["nodata"] = nodata
+            band["nodata"] = nodata_to_json(nodata)
         bands.append(band)
     return bands
 

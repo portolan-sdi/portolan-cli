@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from portolan_core.json_io import write_json_atomic
+from portolan_core.models.schema import nodata_from_json
 
 if TYPE_CHECKING:
     from portolan_core.models.schema import SchemaModel
@@ -76,6 +77,11 @@ def export_schema_parquet(schema: SchemaModel, path: Path) -> Path:
             rows.append(col.to_dict())
         else:
             rows.append(dict(col))
+
+    # An Arrow column holds one type, so a "nan" goes back to a number beside the others.
+    for row in rows:
+        if "nodata" in row:
+            row["nodata"] = nodata_from_json(row["nodata"])
 
     # Create table from rows
     table = pa.Table.from_pylist(rows)

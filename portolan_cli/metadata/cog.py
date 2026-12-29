@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import rasterio
 
-from portolan_core.models.schema import BandSchema, SchemaModel
+from portolan_core.models.schema import BandSchema, SchemaModel, nodata_to_json
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -38,13 +38,12 @@ class COGMetadata:
             "height": self.height,
             "band_count": self.band_count,
             "dtype": self.dtype,
-            "nodata": self.nodata,
+            "nodata": nodata_to_json(self.nodata),
             "resolution": list(self.resolution),
         }
         if self.nodatavals is not None:
             # Convert tuple to list, preserving None values
-            nodatavals_list: list[float | None] = list(self.nodatavals)
-            result["nodatavals"] = nodatavals_list
+            result["nodatavals"] = [nodata_to_json(value) for value in self.nodatavals]
         if self.transform is not None:
             result["transform"] = list(self.transform)
         return result
@@ -61,10 +60,10 @@ class COGMetadata:
             # Per-band nodata (preferred)
             if self.nodatavals is not None and i < len(self.nodatavals):
                 if self.nodatavals[i] is not None:
-                    band["nodata"] = self.nodatavals[i]
+                    band["nodata"] = nodata_to_json(self.nodatavals[i])
             elif self.nodata is not None:
                 # Fall back to uniform nodata
-                band["nodata"] = self.nodata
+                band["nodata"] = nodata_to_json(self.nodata)
             bands.append(band)
 
         props: dict[str, Any] = {"bands": bands}

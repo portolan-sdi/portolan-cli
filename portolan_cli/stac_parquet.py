@@ -15,6 +15,7 @@ from rashid_core.api import is_absolute_href
 from portolan_core.checksums import file_fields, file_fields_from
 from portolan_core.constants import ROLE_COLLECTION_MIRROR
 from portolan_core.json_io import write_json_atomic
+from portolan_core.models.schema import nodata_from_json
 from portolan_core.stac_links import owned_item_hrefs, resolve_href
 from portolan_core.trace import count
 
@@ -132,6 +133,20 @@ def _mirror_is_current(run: RunState, collection_path: Path, fingerprint: str) -
     return run.unchanged(output_path, record)
 
 
+def _set_numeric_nodata(item: dict[str, Any]) -> None:
+    """Make each nodata value of an item a float, because an Arrow column holds one type.
+
+    A mirror row holds the IEEE NaN or infinity where the item JSON holds the string.
+    """
+    owners = [item.get("properties"), *(item.get("assets") or {}).values()]
+    for owner in (owner for owner in owners if isinstance(owner, dict)):
+        bands = [band for name in ("bands", "raster:bands") for band in owner.get(name) or ()]
+        for holder in [owner, *(band for band in bands if isinstance(band, dict))]:
+            nodata = nodata_from_json(holder.get("nodata"))
+            if isinstance(nodata, (int, float)):
+                holder["nodata"] = float(nodata)
+
+
 def _spatially_ordered(table: pa.Table) -> pa.Table:
     """Put the item rows in Hilbert order, which PTL-DAT-006 requires."""
     from geoparquet_io.api.table import Table
@@ -157,6 +172,8 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
         items = _load_item_dicts(collection_path, owned)
+        for item in items:
+            _set_numeric_nodata(item)
         # parse_stac_items_to_arrow returns a RecordBatchReader
         table = stac_geoparquet.arrow.parse_stac_items_to_arrow(items).read_all()
         stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), output_path)
