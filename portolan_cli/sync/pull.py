@@ -1141,15 +1141,16 @@ async def _refresh_documents(
                 if (await stat_object_async(store, key)).sha256 == local:
                     return True
                 incoming = target.with_name(target.name + ".remote")
-                await _download_file_async(store, key, incoming)
-                if compute_checksum(incoming) == local:
-                    incoming.unlink()
-                    return True
-                kept = local_root / kept_dir / rel
-                kept.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, kept)
-                incoming.replace(target)
-                replaced.append(rel)
+                try:
+                    await _download_file_async(store, key, incoming)
+                    if compute_checksum(incoming) != local:
+                        kept = local_root / kept_dir / rel
+                        kept.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(target, kept)
+                        incoming.replace(target)
+                        replaced.append(rel)
+                finally:
+                    incoming.unlink(missing_ok=True)
             except FileNotFoundError:
                 return False
             except Exception as e:

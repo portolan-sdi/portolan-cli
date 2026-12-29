@@ -90,6 +90,7 @@ def mislabeled(scene: Path, fault_catalog: Path, bucket: Bucket) -> str:
         Bucket=bucket.name,
         Key=key,
         Body=published["Body"],
+        Tagging="team=survey",
         ContentType="application/octet-stream",
         CacheControl="max-age=60",
         Metadata={**published["Metadata"], "owner": "survey"},
@@ -115,6 +116,8 @@ def test_wrong_content_type_is_corrected_without_an_upload(
     assert after["ContentType"] == "image/tiff; application=geotiff; profile=cloud-optimized"
     for field in ("Body", "CacheControl", "Metadata"):
         assert after[field] == before[field]
+    tags = bucket.client.get_object_tagging(Bucket=bucket.name, Key=mislabeled)["TagSet"]
+    assert tags == [{"Key": "team", "Value": "survey"}]
     assert verify(run_cli, bucket, fault_catalog)["type_fixed"] == 0
 
 
@@ -156,7 +159,53 @@ def test_correction_keeps_the_object_of_a_concurrent_writer(
         return real(store)
 
     monkeypatch.setattr(push, "content_type_writer", writer_after_another)
-    result = run_cli("push", bucket.url, "--catalog", str(fault_catalog), "--verify", expect=None)
-    assert result.exit_code == 1
-    assert "cannot correct the Content-Type" in result.output
+    result = run_cli("push", bucket.url, "--catalog", str(fault_catalog), "--verify")
+    assert "Cannot correct the Content-Type" in result.output
     assert read(bucket, mislabeled)["Body"] == b"other"
+
+
+def test_object_with_its_own_acl_stays_and_the_missing_asset_still_uploads(
+    mislabeled: str, scene: Path, fault_catalog: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    """A copy resets the ACL, which would hide a public object from its readers."""
+    bucket.client.put_object_acl(Bucket=bucket.name, Key=mislabeled, ACL="public-read")
+    before = bucket.client.get_object_acl(Bucket=bucket.name, Key=mislabeled)["Grants"]
+    missing = bucket.key("imagery/items.parquet")
+    bucket.client.delete_object(Bucket=bucket.name, Key=missing)
+
+    counts = verify(run_cli, bucket, fault_catalog)
+
+    assert (counts["type_unfixed"], counts["type_fixed"], counts["mismatched"]) == (1, 0, 1)
+    assert bucket.head(missing)["ETag"]
+    after = bucket.client.get_object_acl(Bucket=bucket.name, Key=mislabeled)["Grants"]
+    assert after == before
+
+
+def test_object_above_the_copy_limit_stays(
+    mislabeled: str,
+    fault_catalog: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("portolan_cli.sync.upload.COPY_SOURCE_LIMIT", 10)
+    before = bucket.head(mislabeled)
+    assert verify(run_cli, bucket, fault_catalog)["type_unfixed"] == 1
+    assert bucket.head(mislabeled) == before
+
+
+def test_copy_goes_to_the_endpoint_of_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """boto3 alone takes the endpoint_url of the default profile."""
+    from obstore.store import S3Store
+
+    from portolan_cli.sync.upload import _s3_client
+
+    config = tmp_path / "config"
+    config.write_text("[default]\nendpoint_url = https://other.example\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    for name in ("AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    store = S3Store("b", region="us-west-2", access_key_id="a", secret_access_key="b")
+    assert _s3_client(store).meta.endpoint_url == "https://s3.us-west-2.amazonaws.com"

@@ -842,10 +842,12 @@ _KEPT_FIELDS = (
     "ContentDisposition",
     "ContentEncoding",
     "ContentLanguage",
+    "Expires",
     "Metadata",
     "ServerSideEncryption",
     "SSEKMSKeyId",
     "StorageClass",
+    "WebsiteRedirectLocation",
 )
 
 
@@ -858,14 +860,15 @@ def _s3_client(store: S3Store) -> Any:
     config: dict[str, Any] = dict(store.config)
     provider = store.credential_provider
     credential: Any = provider() if provider is not None else config
-    settings: dict[str, Any] = {}
+    # obstore ignores the endpoint_url of an AWS profile that the store does not use.
+    settings: dict[str, Any] = {"ignore_configured_endpoint_urls": True}
     if str(config.get("virtual_hosted_style_request", "")).lower() == "false":
         settings["s3"] = {"addressing_style": "path"}
     if str(config.get("skip_signature", "")).lower() == "true":
         settings["signature_version"] = UNSIGNED
     return boto3.client(
         "s3",
-        endpoint_url=config.get("endpoint"),
+        endpoint_url=config.get("endpoint") or os.environ.get("AWS_ENDPOINT_URL"),
         region_name=config.get("region"),
         aws_access_key_id=credential.get("access_key_id"),
         aws_secret_access_key=credential.get("secret_access_key"),
@@ -874,8 +877,8 @@ def _s3_client(store: S3Store) -> Any:
     )
 
 
-def content_type_writer(store: ObjectStore) -> Callable[[str, str, str], None] | None:
-    """Return ``write(key, content_type, etag)``, or None when no copy can change the type.
+def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], None] | None:
+    """Return ``write(key, content_type, stat)``, or None when no copy can change the type.
 
     obstore cannot change metadata in a copy. boto3 can, on S3, and the ``aws`` extra installs it.
     """
@@ -887,23 +890,40 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, str], None] |
         return None
     bucket = store.config["bucket"]
 
-    def write(key: str, content_type: str, etag: str) -> None:
-        # The ETag conditions keep the bytes and the metadata of another writer.
-        head = client.head_object(Bucket=bucket, Key=key, IfMatch=etag)
-        kept = {name: head[name] for name in _KEPT_FIELDS if head.get(name)}
-        client.copy(
-            {"Bucket": bucket, "Key": key},
-            bucket,
-            key,
-            ExtraArgs={
-                **kept,
-                "ContentType": content_type,
-                "MetadataDirective": "REPLACE",
-                "CopySourceIfMatch": etag,
-            },
+    def write(key: str, content_type: str, stat: ObjectStat) -> None:
+        if stat.size > COPY_SOURCE_LIMIT:
+            # A larger copy takes several requests, and none of them can refuse another writer.
+            raise ValueError("S3 cannot copy an object above 5 GiB in one request")
+        if stat.etag is None:
+            raise ValueError("the store returns no ETag for the object")
+        if _has_custom_acl(client, bucket, key):
+            raise ValueError("the copy would drop the ACL of the object")
+        head = client.head_object(Bucket=bucket, Key=key, IfMatch=stat.etag)
+        client.copy_object(
+            **{name: head[name] for name in _KEPT_FIELDS if head.get(name)},
+            Bucket=bucket,
+            Key=key,
+            CopySource={"Bucket": bucket, "Key": key},
+            CopySourceIfMatch=stat.etag,
+            ContentType=content_type,
+            MetadataDirective="REPLACE",
         )
 
     return write
+
+
+def _has_custom_acl(client: Any, bucket: str, key: str) -> bool:
+    """Report whether an object grants access to anyone but its owner. A copy resets the ACL."""
+    from botocore.exceptions import ClientError
+
+    try:
+        acl = client.get_object_acl(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if error.response["Error"]["Code"] in {"NotImplemented", "MethodNotAllowed", "501"}:
+            return False
+        raise
+    owner = acl.get("Owner", {}).get("ID")
+    return any(grant["Grantee"].get("ID") != owner for grant in acl.get("Grants", []))
 
 
 # Upload Functions

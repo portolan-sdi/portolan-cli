@@ -173,8 +173,11 @@ that field is missing or names no entry, push uses the last entry.
   assets that uploaded, not the flagged set.
 - `--verify` corrects a wrong Content-Type with a copy of the object onto itself
   (`upload.content_type_writer`). obstore has no copy that replaces metadata, so this uses
-  boto3 and works on S3 only. Elsewhere push names the objects and warns. It
-  never uploads data again for a header.
+  boto3 and works on S3 only. One CopyObject request under the ETag is the only
+  form that cannot overwrite another writer, so an object above 5 GiB stays as
+  it is. So does an object with its own ACL, which a copy resets. Push names
+  each object that it leaves and goes on. It never uploads data again for a
+  header.
 
 ## A missing optional derivative warns, a missing data asset raises
 

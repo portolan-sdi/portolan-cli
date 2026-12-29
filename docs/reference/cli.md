@@ -1308,8 +1308,9 @@ many objects that covers.
 
 --verify also corrects a wrong Content-Type of a skipped asset. On S3 it
 copies the object onto itself, which uploads no data. That needs the
-`portolan-cli[aws]` extra. In every other case push names the objects
-and changes nothing.
+`portolan-cli[aws]` extra. Push names the object and leaves it as it is
+on another store, above 5 GiB, when the object has its own ACL, or when
+S3 refuses the copy.
 
 On Source Cooperative, use the repository as the bucket and put the
 account in the endpoint. With the account as the bucket, push cannot

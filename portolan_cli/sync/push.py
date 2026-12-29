@@ -518,16 +518,20 @@ async def _repair_content_types_async(
         async with semaphore:
             try:
                 key = f"{prefix}/{href}".lstrip("/")
-                await asyncio.to_thread(write, key, content_type, current[href].etag or "")
+                await asyncio.to_thread(write, key, content_type, current[href])
             except Exception as e:
-                return f"{href}: cannot correct the Content-Type: {e}"
+                return f"{href} ({current[href].content_type}): {e}"
         return None
 
     outcomes = await asyncio.gather(*(correct(*item) for item in wrong.items()))
-    if errors := [error for error in outcomes if error is not None]:
-        raise PushVerifyError(errors)
-    counts.type_fixed = len(wrong)
-    tell(report, "success", f"Corrected the Content-Type of {len(wrong)} object(s): {named}")
+    # The bytes are right, so a refused copy does not stop the push.
+    refused = [message for message in outcomes if message is not None]
+    counts.type_unfixed = len(refused)
+    counts.type_fixed = len(wrong) - len(refused)
+    for message in refused:
+        tell(report, "warn", f"Cannot correct the Content-Type of {message}")
+    if counts.type_fixed:
+        tell(report, "success", f"Corrected the Content-Type of {counts.type_fixed} object(s)")
 
 
 def _drifted_assets(catalog_root: Path, collection: str, state: RunState) -> list[str]:

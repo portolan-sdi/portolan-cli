@@ -67,6 +67,7 @@ def test_pull_keeps_a_copy_of_the_document_it_replaces(
     assert (behind / "imagery" / "README.md").read_text() == "from the other writer"
     assert "imagery/README.md" in result.output
     assert kept_readmes(behind) == ["my edit"]
+    assert list(behind.rglob("*.remote")) == []
 
 
 def kept_readmes(root: Path) -> list[str]:
@@ -93,6 +94,19 @@ def test_later_pull_keeps_the_first_copy(
     bucket.second_writer(bucket.key("imagery/versions.json"), json.dumps(manifest).encode())
     run_cli(*arguments)
     assert kept_readmes(behind) == ["my edit"]
+
+
+def test_document_that_cannot_be_kept_stays_in_place(
+    behind: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    (behind / "imagery" / "README.md").write_text("my edit", encoding="utf-8")
+    (behind / ".portolan" / "replaced").write_text("a file blocks the directory", encoding="utf-8")
+    arguments = ("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+    assert run_cli(*arguments, expect=None).exit_code == 1
+    assert (behind / "imagery" / "README.md").read_text() == "my edit"
+    assert list(behind.rglob("*.remote")) == []
+    (behind / ".portolan" / "replaced").unlink()
+    run_cli(*arguments)
 
 
 def test_failed_document_download_keeps_the_old_version(
