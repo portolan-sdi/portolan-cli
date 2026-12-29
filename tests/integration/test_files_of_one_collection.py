@@ -23,6 +23,7 @@ from shapely.geometry import LineString, Point
 
 from portolan_cli import add as add_module
 from portolan_cli.add import add, add_files
+from portolan_cli.convert import write_cog
 from portolan_cli.finalization import finalize_items
 from portolan_cli.metadata.fix import fix_metadata
 from portolan_cli.metadata.scan import scan_catalog_metadata
@@ -504,6 +505,23 @@ def test_the_source_of_a_converted_raster_follows_the_file(tmp_path: Path, repla
     tracked = versions["versions"][-1]["assets"]
     source = "s1/s1_nir.tif" if replaced else "s1/s1_nir.tiff"
     assert tracked["s1/s1_nir.tif"]["source_path"] == source
+
+
+def test_an_unchanged_copy_keeps_its_deleted_source(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    path = item / "s1_nir.tif"
+    # A COG with statistics is copied, so the output has no provenance tag.
+    write_cog(path, item, target=item / "s1_nir.tiff")
+    path.unlink()
+    _add(root, item)
+    (item / "s1_nir.tiff").unlink()
+
+    _add(root, path, force=True)
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.tiff"
 
 
 def test_two_rasters_with_one_stem_share_a_worker(tmp_path: Path) -> None:

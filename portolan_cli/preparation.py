@@ -864,12 +864,17 @@ def _merged_sources(
         for file, source in member.source_paths.items():
             if file not in sources or source != versions_asset_key(file, collection_dir):
                 sources[file] = source
-    for file, _checksum, _size in members[0].asset_files.values():
+    for file, checksum, _size in members[0].asset_files.values():
         key = versions_asset_key(file, collection_dir)
         recorded = tracked[key].source_path if key in tracked else None
-        if recorded and (
-            file not in sources
-            or (sources[file] == key and _comes_from(file, collection_dir / recorded, state))
+        if not recorded or recorded == sources.get(file):
+            continue
+        if file not in sources or (
+            sources[file] == key
+            and (
+                checksum == tracked[key].sha256
+                or _comes_from(file, collection_dir / recorded, state)
+            )
         ):
             sources[file] = recorded
     for file, source in (lead.source_paths if lead else {}).items():
