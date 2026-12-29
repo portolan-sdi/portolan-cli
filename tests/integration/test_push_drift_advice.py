@@ -282,7 +282,7 @@ def test_check_fix_records_changed_rasters_of_one_item_in_one_version(
     published = json.loads(manifest.read_text(encoding="utf-8"))["versions"]
     for name in changed:
         write_scene(item / f"s1_{name}.tif", 2)
-    assert "PRTLN-SYN002" in run_cli("push", bucket.url, "--catalog", str(root), expect=1).output
+    assert "PRTLN-SYN004" in run_cli("push", bucket.url, "--catalog", str(root), expect=1).output
 
     run_cli("check", "--fix", str(root), expect=None)
 

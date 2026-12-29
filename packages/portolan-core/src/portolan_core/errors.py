@@ -771,24 +771,6 @@ class PushVerifyError(SyncError):
         )
 
 
-class PushDriftError(SyncError):
-    """Raised when a tracked asset changed on disk after the catalog recorded it.
-
-    Push stops before the first upload, so the remote stays as it was.
-    """
-
-    code = "PRTLN-SYN002"
-    hrefs: list[str]
-
-    def __init__(self, hrefs: list[str], commands: list[str]) -> None:
-        super().__init__(
-            f"{len(hrefs)} tracked asset(s) differ from the recorded size or checksum: "
-            f"{', '.join(hrefs)}. In the catalog root, run "
-            f"{', then '.join(repr(command) for command in commands)}. Then push again.",
-            hrefs=hrefs,
-        )
-
-
 class LinkOutsideCatalogError(SyncError):
     """Raised when a tracked asset to upload is a link to a file outside the catalog."""
 
@@ -813,3 +795,21 @@ class ArcGISAuthError(PortolanError):
     """
 
     code = "PRTLN-EXT002"
+
+
+class PushDriftError(SyncError):
+    """Raised when a tracked asset changed on disk after the catalog recorded it.
+
+    Push stops before the first upload, so the remote stays as it was.
+    """
+
+    code = "PRTLN-SYN004"
+    hrefs: list[str]
+
+    def __init__(self, hrefs: list[str], commands: list[str]) -> None:
+        super().__init__(
+            f"{len(hrefs)} tracked asset(s) differ from the recorded size or checksum: "
+            f"{', '.join(hrefs)}. In the catalog root, run "
+            f"{', then '.join(repr(command) for command in commands)}. Then push again.",
+            hrefs=hrefs,
+        )
