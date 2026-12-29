@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.extract.common.completeness import NextRow, has_column, holds, repeated_rows
 from portolan_cli.extract.common.urls import redact_credentials
-from portolan_cli.extract.redacted_logging import redacting_logger
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     import pyarrow as pa
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class WFSQuery:
         import pyarrow.parquet as pq
 
         if has_column(path, "gml_id"):
+            count("parquet.opens")
             if _stable(pq.read_table(path, columns=["gml_id"]).column("gml_id")):
                 return repeated_rows(path), True
             equal = repeated_rows(path, ignore="gml_id")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -14,9 +15,8 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
     parse_tile_info,
 )
 from portolan_cli.extract.common.urls import redact_credentials
-from portolan_cli.extract.redacted_logging import redacting_logger
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 # ArcGIS Server defaults for a service JSON that omits maxImageHeight and maxImageWidth,
 # as hosted tiled imagery layers on ArcGIS Online do.
@@ -65,7 +65,7 @@ class ImageServerMetadata:
             return f"EPSG:{wkid}"
 
         # Log warning when falling back to WGS84
-        logger = redacting_logger(__name__)
+        logger = logging.getLogger(__name__)
         logger.warning(
             "Could not determine CRS from ImageServer metadata for '%s'. "
             "Falling back to EPSG:4326 (WGS84). Coordinates may be incorrect "
@@ -117,19 +117,19 @@ async def _fetch_json(url: str, timeout: float) -> dict[str, Any]:
             return cast("dict[str, Any]", response.json())
     except httpx.HTTPStatusError as e:
         msg = f"Failed to fetch from {url}: HTTP {e.response.status_code}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except httpx.ConnectError as e:
         msg = f"Failed to connect to {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except httpx.TimeoutException as e:
         msg = f"Request timed out for {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except httpx.RequestError as e:
         msg = f"Failed to fetch from {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
     except ValueError as e:
         msg = f"Invalid JSON response from {url}: {e}"
-        raise ImageServerDiscoveryError(redact_credentials(msg)) from e
+        raise ImageServerDiscoveryError(redact_credentials(msg)) from None
 
 
 def _check_arcgis_error(data: dict[str, Any]) -> None:
@@ -137,7 +137,7 @@ def _check_arcgis_error(data: dict[str, Any]) -> None:
     if "error" in data:
         error_info = data["error"]
         code = error_info.get("code", "unknown")
-        message = error_info.get("message", "Unknown error")
+        message = redact_credentials(str(error_info.get("message", "Unknown error")))
         raise ImageServerDiscoveryError(f"ArcGIS error ({code}): {message}")
 
 

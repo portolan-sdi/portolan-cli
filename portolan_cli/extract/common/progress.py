@@ -7,9 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeAlias
 
-from portolan_cli.extract.redacted_logging import redacting_logger
-
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 MessageCallback: TypeAlias = Callable[[str, str], None]
 """Called as ``on_message(level, text)`` with a message for the user. See ``emit_message``."""

@@ -12,6 +12,7 @@ from pyproj import CRS, Transformer
 from portolan_cli.crs import transform_bbox_to_wgs84
 from portolan_cli.extract.common.retry import PermanentError
 from portolan_core.errors import CRSMismatchError, CRSTransformError
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -59,12 +60,14 @@ class Placement:
         import duckdb
         import pyarrow.parquet as pq
 
+        count("parquet.opens")
         schema = pq.read_schema(path)
         geo = json.loads((schema.metadata or {}).get(b"geo", b"{}"))
         column = geo.get("columns", {}).get(geo.get("primary_column", "geometry"), {})
         crs = CRS.from_user_input(column.get("crs") or _CRS84)
         if "bbox" not in schema.names:
             return cls(crs, None)
+        count("parquet.opens")
         with duckdb.connect() as con:
             row = con.execute(
                 "SELECT min(bbox.xmin), min(bbox.ymin), max(bbox.xmax), max(bbox.ymax) "
@@ -217,6 +220,7 @@ def rows_outside(path: Path, box: Box, margin: float) -> int:
     # The bbox column holds 32-bit floats.
     edge = max(abs(value) for value in box) * 1e-6 + size * margin
     beside = "bbox.xmin > ? AND bbox.xmax < ?" if crosses else "bbox.xmin > ? OR bbox.xmax < ?"
+    count("parquet.opens")
     with duckdb.connect() as con:
         row = con.execute(
             f"SELECT count(*) FROM read_parquet(?) "  # noqa: S608 - fixed text

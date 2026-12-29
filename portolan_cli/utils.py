@@ -96,11 +96,18 @@ _USERINFO = re.compile(r"(://)[^/?#\s<>]*@")
 # A URL with userinfo, with the quote before it. A scheme has at most 64
 # characters, so a long run of letters costs linear time.
 _QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
+# The same in a percent-encoded URL. Each mark has the encoding of the ":" after the scheme.
+_ENCODED_USERINFO = re.compile(
+    r"(%(?P<depth>(?:25)*)3A(?:%(?P=depth)2F){2})"
+    r"(?:(?!%(?P=depth)(?:2F|3F|23))[^\s/?#@&<>\"'`])*?%(?P=depth)40",
+    re.IGNORECASE,
+)
 
 
 def redact_credentials(text: str) -> str:
     """Return ``text`` with no credential in any URL that it quotes."""
     text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
+    text = _ENCODED_USERINFO.sub(r"\1", text)
     text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 

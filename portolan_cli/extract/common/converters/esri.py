@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Literal, overload
 
 from portolan_cli.extract.common.converters.base import (
@@ -14,9 +15,8 @@ from portolan_cli.extract.common.converters.base import (
     make_match_expression,
     make_step_expression,
 )
-from portolan_cli.extract.redacted_logging import redacting_logger
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class ESRIConverterError(Exception):

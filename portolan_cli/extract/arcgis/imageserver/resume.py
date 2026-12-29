@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
     from pathlib import Path
 from portolan_core.bbox import BBOX_2D_LEN
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 # A tile coordinate may be negative, but its magnitude is capped. A range of
 # 100 million by 100 million covers any tiling scheme the extractor meets.

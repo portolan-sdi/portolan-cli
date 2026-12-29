@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from portolan_core.errors import PortolanError
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -158,7 +159,10 @@ def has_column(path: Path, name: str | None) -> bool:
     """Check for a column in a Parquet file."""
     import pyarrow.parquet as pq
 
-    return name is not None and name in pq.read_schema(path).names
+    if name is None:
+        return False
+    count("parquet.opens")
+    return name in pq.read_schema(path).names
 
 
 def _quoted(name: str) -> str:

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-from portolan_cli.extract.redacted_logging import redacting_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -19,7 +18,7 @@ if TYPE_CHECKING:
     from portolan_core.query import ItemInfo
     from portolan_core.run_state import RunState
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 def collect_successful_parquet_files(

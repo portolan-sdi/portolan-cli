@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from dataclasses import dataclass
@@ -22,7 +23,6 @@ from portolan_cli.extract.common.urls import (
     merge_query,
     redact_credentials,
 )
-from portolan_cli.extract.redacted_logging import redacting_logger
 from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS, mask_credentials
 from portolan_core.json_io import write_json_atomic
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 # An element of a WMS or an OWS error, with or without a namespace prefix.
 _ERROR_PAGE = re.compile(r"<(?:[\w.-]+:)?(?:Service)?Exception(?:Report)?[\s/>]")
@@ -185,9 +185,11 @@ def _fetch_wms_style(url: str, timeout: float = 30.0) -> bytes:
     except httpx.HTTPStatusError as e:
         raise StyleExtractionError(
             f"WMS GetStyles request failed: HTTP {e.response.status_code}"
-        ) from e
+        ) from None
     except httpx.RequestError as e:
-        raise StyleExtractionError(redact_credentials(f"WMS GetStyles request failed: {e}")) from e
+        raise StyleExtractionError(
+            redact_credentials(f"WMS GetStyles request failed: {e}")
+        ) from None
 
 
 def _write_style_file(

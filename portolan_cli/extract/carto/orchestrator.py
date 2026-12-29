@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
@@ -27,7 +28,7 @@ from portolan_cli.extract.common.source import (
     run_layer_extraction,
     separate_layers,
 )
-from portolan_cli.extract.redacted_logging import redacting_logger
+from portolan_cli.extract.redacted_logging import redacted_logs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
     )
     from portolan_cli.extract.common.report import ExtractionReport
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 _GLOB_CHARS = ("*", "?", "[")
 
@@ -216,11 +217,12 @@ def extract_carto_catalog(
         license=options.license,
         license_url=options.license_url,
     )
-    return run_layer_extraction(
-        CartoLayerSource(options),
-        url,
-        output_dir,
-        driver,
-        on_progress=on_progress,
-        on_message=on_message,
-    )
+    with redacted_logs(url, options.api_key):
+        return run_layer_extraction(
+            CartoLayerSource(options),
+            url,
+            output_dir,
+            driver,
+            on_progress=on_progress,
+            on_message=on_message,
+        )

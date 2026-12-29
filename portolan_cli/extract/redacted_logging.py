@@ -1,50 +1,128 @@
-"""Keep credentials out of the log records of an extraction, for any handler."""
+"""Keep the credentials of a running extraction out of each log record, for any handler."""
 
 from __future__ import annotations
 
 import logging
+import re
+import threading
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl, unquote, urlsplit
 
-from portolan_cli.utils import redact_credentials
+from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
 
-# The loggers of the HTTP clients that put a URL in a record. A filter of a parent logger
-# does not see the records of its children, so each logger is listed.
-_CLIENT_LOGGERS = (
-    "geoparquet_io",
-    "httpcore.connection",
-    "httpcore.http11",
-    "httpcore.http2",
-    "httpcore.proxy",
-    "httpx",
-    "owslib.feature.wfs100",
-    "owslib.feature.wfs110",
-    "owslib.feature.wfs200",
-    "urllib3.connection",
-    "urllib3.connectionpool",
-    "urllib3.poolmanager",
-    "urllib3.util.retry",
-)
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+_lock = threading.Lock()
+# The credentials of each running extraction. The list is replaced, never changed in place.
+_active: list[frozenset[str]] = []
+# The factory to restore, and the one that is installed.
+_installed: tuple[Callable[..., logging.LogRecord], Callable[..., logging.LogRecord]] | None = None
+
+# The start of a value that a client cut with "...".
+_CUT_VALUE = re.compile(r"(?<=[=:DA])([^=:&\s]{3,})(?=\.\.\.)", re.IGNORECASE)
 
 
-def _redact(record: logging.LogRecord) -> bool:
-    """Remove each URL credential from a record. Keep the record as it is when it has none."""
-    message = record.getMessage()
-    clean = redact_credentials(message)
-    if clean != message:
+def _credentials(url: str) -> set[str]:
+    """Return each credential in ``url``, also in a URL that a parameter holds."""
+    try:
+        parsed = urlsplit(url)
+        login = parsed.password or parsed.username
+    except ValueError:
+        return set()
+    found = {unquote(login)} if login else set()
+    for name, value in parse_qsl(parsed.query):
+        if name.lower() in CREDENTIAL_QUERY_PARAMS:
+            # "+" is a space in a query, but a client can also send it as "+".
+            found |= {value, value.replace(" ", "+")}
+        else:
+            found |= _credentials(value)
+    return found
+
+
+def _pattern(credential: str) -> str:
+    """Return a pattern for ``credential``, as it is or percent-encoded one or more times."""
+    return "".join(
+        character
+        if character.isascii() and character.isalnum()
+        else f"(?:{re.escape(character)}|"
+        + "".join(f"(?i:%(?:25)*{byte:02x})" for byte in character.encode())
+        + ")"
+        for character in credential
+    )
+
+
+def _mask(text: str, credentials: frozenset[str]) -> str:
+    """Return ``text`` with ``***`` in place of each credential, and nothing else changed."""
+
+    def cut(match: re.Match[str]) -> str:
+        start = unquote(re.sub(r"%[0-9A-Fa-f]?$", "", match.group()))
+        return "***" if any(item.startswith(start) for item in credentials) else match.group()
+
+    for credential in sorted(credentials, key=len, reverse=True):
+        text = re.sub(_pattern(credential), "***", text)
+    return _CUT_VALUE.sub(cut, text)
+
+
+def _redact(record: logging.LogRecord) -> None:
+    """Mask the credentials of the running extractions in ``record``, and its traceback."""
+    credentials = frozenset().union(*_active)
+    if not credentials:
+        return
+    try:
+        message = record.getMessage()
+        trace = logging.Formatter().formatException(record.exc_info) if record.exc_info else ""
+    except Exception:  # The handler reports a bad format string, as it does with no extraction.
+        return
+    if (clean := _mask(message, credentials)) != message:
         record.msg, record.args = clean, None
-    if record.exc_info and not record.exc_text:
-        # A formatter prints this text in place of the traceback.
-        record.exc_text = redact_credentials(logging.Formatter().formatException(record.exc_info))
-    return True
+    if (clean := _mask(trace, credentials)) != trace:
+        # A formatter prints this text when the record has no exception object.
+        record.exc_info, record.exc_text = None, clean
 
 
-def redacting_logger(name: str) -> logging.Logger:
-    """Return the logger, with a filter that removes URL credentials."""
-    logger = logging.getLogger(name)
-    logger.addFilter(_redact)
-    return logger
+def _redacting(previous: Callable[..., logging.LogRecord]) -> Callable[..., logging.LogRecord]:
+    def make(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = previous(*args, **kwargs)
+        _redact(record)
+        return record
+
+    return make
 
 
-def redact_client_logs() -> None:
-    """Remove URL credentials from the records of each HTTP client that an extractor uses."""
-    for name in _CLIENT_LOGGERS:
-        redacting_logger(name)
+@contextmanager
+def _hidden(credentials: frozenset[str]) -> Iterator[None]:
+    global _active, _installed  # noqa: PLW0603 - the log record factory is process-wide too
+    with _lock:
+        if _installed is None:
+            previous = logging.getLogRecordFactory()
+            _installed = previous, _redacting(previous)
+            logging.setLogRecordFactory(_installed[1])
+        _active = [*_active, credentials]
+    try:
+        yield
+    finally:
+        with _lock:
+            remaining = list(_active)
+            remaining.remove(credentials)
+            _active = remaining
+            if not remaining:
+                # Keep a factory that the application set during the extraction.
+                if logging.getLogRecordFactory() is _installed[1]:
+                    logging.setLogRecordFactory(_installed[0])
+                _installed = None
+
+
+@contextmanager
+def redacted_logs(url: str, *credentials: str | None) -> Iterator[None]:
+    """Mask ``credentials`` and those in ``url`` in each log record while the block runs."""
+    with _hidden(frozenset(_credentials(url) | {item for item in credentials if item})):
+        yield
+
+
+@contextmanager
+def still_redacted_logs() -> Iterator[None]:
+    """Keep the masking of now for a worker thread that can outlive its extraction."""
+    with _hidden(frozenset().union(*_active)):
+        yield

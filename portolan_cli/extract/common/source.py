@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import importlib
 import itertools
+import logging
 import re
 import shutil
 import threading
@@ -25,7 +26,7 @@ from portolan_cli.extract.common.completeness import (
     RowCheck,
 )
 from portolan_cli.extract.common.urls import redact_credentials
-from portolan_cli.extract.redacted_logging import redacting_logger
+from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
 from portolan_core.errors import PortolanError
 from portolan_core.trace import count, span, submit
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from portolan_cli.metadata_extraction import ExtractedMetadata
     from portolan_core.licensing import ResolvedLicense
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 # Collection metadata fetches run in parallel, as WFS ISO record fetches did.
 _METADATA_WORKERS = 4
@@ -826,7 +827,8 @@ def _fetch_parallel(  # noqa: PLR0914 - one ordered fetch sequence
     def task(index: int, layer: LayerRef) -> _Staged:
         with lock:
             started[index] = time.monotonic()
-        return run.stage_layer(layer)
+        with still_redacted_logs():
+            return run.stage_layer(layer)
 
     def deadline(future: Future[_Staged]) -> float | None:
         index = futures[future][0]
@@ -1091,9 +1093,28 @@ def run_layer_extraction(
         MissingLicenseError: Before any download, when no license resolves outside raw mode.
         InputValidationError: Before any write, when a layer's ``path`` could leave the catalog.
     """
+    with redacted_logs(source):
+        return _run_layers(
+            layer_source,
+            source,
+            output_dir,
+            options or LayerSourceOptions(),
+            on_progress=on_progress,
+            on_message=on_message,
+        )
+
+
+def _run_layers(
+    layer_source: LayerSource,
+    source: str,
+    output_dir: Path,
+    options: LayerSourceOptions,
+    *,
+    on_progress: LayerProgressCallback | None,
+    on_message: MessageCallback | None,
+) -> ExtractionReport:
     from portolan_cli.extract.common.report import save_report
 
-    options = options or LayerSourceOptions()
     with span("extract.discover") as stage:
         discovery = layer_source.discover(source, options)
         # A plugin source sets LayerRef.path. Check every discovered layer before

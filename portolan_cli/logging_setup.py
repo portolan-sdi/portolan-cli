@@ -58,6 +58,8 @@ class _RelativeFormatter(_RedactingFormatter):
         line = f"+{record.relativeCreated / 1000:.3f}s {record.levelname} {record.name}: {record.getMessage()}"
         if record.exc_info:
             line = f"{line}\n{self.formatException(record.exc_info)}"
+        elif record.exc_text:
+            line = f"{line}\n{record.exc_text}"
         return line
 
 
@@ -85,6 +87,8 @@ class _JsonFormatter(logging.Formatter):
         }
         if record.exc_info:
             doc["exc"] = redact_credentials(self.formatException(record.exc_info))
+        elif record.exc_text:
+            doc["exc"] = redact_credentials(record.exc_text)
         return json.dumps(doc)
 
 

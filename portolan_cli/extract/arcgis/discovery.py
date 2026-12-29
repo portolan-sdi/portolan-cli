@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from urllib.parse import parse_qsl, urlparse
@@ -10,13 +11,12 @@ import httpx
 
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, is_transient_status
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
-from portolan_cli.extract.redacted_logging import redacting_logger
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 from http import HTTPStatus
 
-logger = redacting_logger(__name__)
+logger = logging.getLogger(__name__)
 
 
 class ArcGISDiscoveryError(Exception):
@@ -127,7 +127,7 @@ class ArcGISClient:
         except httpx.RequestError as e:
             raise ArcGISTransientError(
                 redact_credentials(f"Failed to fetch from {shown}: {e}")
-            ) from e
+            ) from None
         if response.status_code >= HTTPStatus.BAD_REQUEST:
             if is_transient_status(response.status_code):
                 raise ArcGISTransientError(
@@ -148,7 +148,7 @@ class ArcGISClient:
         embedded = data.get("error")
         if isinstance(embedded, dict):
             code = embedded.get("code", "unknown")
-            message = embedded.get("message", "ArcGIS error")
+            message = redact_credentials(str(embedded.get("message", "ArcGIS error")))
             if is_transient_status(code):
                 raise ArcGISTransientError(f"ArcGIS error from {shown}: {code} {message}")
             raise ArcGISDiscoveryError(

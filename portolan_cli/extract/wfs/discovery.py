@@ -74,7 +74,7 @@ def gpio_list_layers(service_url: str, version: str = "1.1.0") -> list[dict[str,
         result: list[dict[str, Any]] = list_available_layers(service_url, version=version)
         return result
     except (WFSError, *_NETWORK_ERRORS) as e:
-        raise WFSDiscoveryError(redact_credentials(f"Failed to list WFS layers: {e}")) from e
+        raise WFSDiscoveryError(redact_credentials(f"Failed to list WFS layers: {e}")) from None
 
 
 def list_layers(
@@ -215,4 +215,4 @@ def discover_layers(
                 f"Failed to discover WFS layers at {service_url} with WFS {version}: {e} "
                 f"Try --wfs-version {other}, or the endpoint of one workspace."
             )
-        ) from e
+        ) from None
