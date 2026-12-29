@@ -365,10 +365,10 @@ class TestSourceSLD:
 
     @given(
         before=st.dictionaries(st.sampled_from("abc"), st.text("xyz019", min_size=1)),
-        secret=st.text("SECRT]._-:", min_size=1).map(lambda text: f"SECRET{text}"),
+        secret=st.text("SECRT]._-:@", min_size=1).map(lambda text: f"SECRET{text}"),
         after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
-        ampersand=st.sampled_from(["&", "&amp;", "&#38;"]),
-        wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!-- {} -->", '<a href="{}"/>']),
+        ampersand=st.sampled_from(["&", "&amp;", "&#38;", "&amp;amp;"]),
+        wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!--{}-->", '<a href="{}"/>']),
     )
     def test_only_the_credential_changes_in_the_kept_sld(
         self, before: dict[str, str], secret: str, after: dict[str, str], ampersand: str, wrap: str

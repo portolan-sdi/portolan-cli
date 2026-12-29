@@ -33,10 +33,10 @@ logger = logging.getLogger(__name__)
 # A login, or the value of a credential parameter, in a URL anywhere in an XML file.
 # The ampersand is raw in CDATA and comments, and an entity in other text.
 _XML_CREDENTIAL = re.compile(
-    r"(?P<login>://)[^/?#@\s\"'<>]*@"
-    r"|(?P<name>(?:\?|&(?:amp;|#0*38;|#x0*26;)?)(?:"
+    r"(?P<login>://)[^/?#\s\"'<>]*@"
+    r"|(?P<name>(?:\?|&(?:amp;|#0*38;|#x0*26;)*)(?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS))
-    + r")=)(?:(?!\]\]>)[^&\s\"'<>])+",
+    + r")=)(?:(?!\]\]>|-->)[^&\s\"'<>])+",
     re.IGNORECASE,
 )
 
