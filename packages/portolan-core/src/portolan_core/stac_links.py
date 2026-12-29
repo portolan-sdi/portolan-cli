@@ -272,7 +272,12 @@ class ItemFile:
 
     def primary_file(self) -> Path | None:
         """The resolved local primary data file, when the item names one."""
-        href = self.assets[self.primary].get("href") if self.primary else None
+        return self.asset_file(self.primary) if self.primary is not None else None
+
+    def asset_file(self, key: str) -> Path | None:
+        """Resolve one local asset, skipping unresolvable links."""
+        asset = self.assets.get(key)
+        href = asset.get("href") if isinstance(asset, dict) else None
         if not isinstance(href, str) or not href or "://" in href:
             return None
         try:
@@ -300,15 +305,7 @@ def owned_asset_index(
         item = ItemFile.read_stac(path)
         if item is None:
             continue
-        files = set()
-        for asset in item.assets.values():
-            href = asset.get("href") if isinstance(asset, dict) else None
-            if not isinstance(href, str) or not href or "://" in href:
-                continue
-            try:
-                files.add(local_file(path.parent, href).resolve())
-            except (OSError, ValueError, RuntimeError):
-                logger.warning("Invalid asset href %r in %s", href, path)
+        files = {file for key in item.assets if (file := item.asset_file(key)) is not None}
         for file in files:
             by_file.setdefault(file, []).append(item)
         item_id = item.item.get("id")

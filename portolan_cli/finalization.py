@@ -1336,9 +1336,6 @@ def _finalize_collection(
 
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
-    from portolan_cli.preparation import complete_items
-
-    complete_items(items, catalog_root, state)
     _drop_item_documents(collection, collection_dir, collection_id, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
@@ -1440,6 +1437,12 @@ def _finalize_batch(
 
     _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
 
+    from portolan_cli.preparation import complete_items, refresh_linked_items
+
+    for items in by_collection.values():
+        complete_items(items, catalog_root, state)
+    affected = refresh_linked_items(prepared, state)
+
     results: list[ItemInfo] = []
     for collection_id, items in by_collection.items():
         results.extend(
@@ -1452,6 +1455,12 @@ def _finalize_batch(
                 companions.get(collection_id),
             )
         )
+
+    for directory in sorted(affected):
+        try:
+            refresh_collection_fields(catalog_root, directory, state=state)
+        except (ValueError, OSError) as exc:
+            logger.warning("Cannot refresh collection fields of %s: %s", directory, exc)
 
     from portolan_cli.catalog import (
         apply_catalog_human_titles,

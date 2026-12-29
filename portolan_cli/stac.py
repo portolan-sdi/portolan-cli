@@ -1240,8 +1240,12 @@ def _build_bands_from_metadata(metadata: object) -> list[dict[str, object]] | No
 def _set_bands_on_data_assets(
     item: pystac.Item,
     bands: list[dict[str, object]],
+    asset_key: str | None,
 ) -> None:
     """Attach the STAC v1.1.0 unified ``bands`` array to the item's data asset."""
+    if asset_key is not None:
+        item.assets[asset_key].extra_fields["bands"] = bands
+        return
     data_asset = item.assets.get("data")
     if data_asset is None:
         data_asset = next(
@@ -1255,12 +1259,15 @@ def _set_bands_on_data_assets(
 def add_raster_extension(
     item: pystac.Item,
     metadata: object,
+    *,
+    asset_key: str | None = None,
 ) -> None:
     """Add Raster extension fields to an item from COG metadata.
 
     Args:
         item: The STAC item to add extension fields to.
         metadata: A metadata object with resolution and band information.
+        asset_key: The data asset described by the metadata, when known.
     """
     stac_props = _get_stac_properties(metadata)
 
@@ -1284,7 +1291,7 @@ def add_raster_extension(
         else:
             bands = _build_bands_from_metadata(metadata)
     if bands:
-        _set_bands_on_data_assets(item, bands)
+        _set_bands_on_data_assets(item, bands, asset_key)
 
     # Declare raster only when a raster:-prefixed field was written; raster v2.0.0
     # rejects a declaration with no raster field.

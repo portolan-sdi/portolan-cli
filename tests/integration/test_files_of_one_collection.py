@@ -2236,7 +2236,10 @@ def test_changed_shared_companion_refreshes_every_owned_item(  # noqa: PLR0915 -
     assert {row["assets"]["metadata"]["file:checksum"] for row in rows} == {checksum}
 
 
-def test_shared_raster_and_companion_refresh_both_collection_mirrors(tmp_path: Path) -> None:
+@pytest.mark.parametrize("same_document", [False, True])
+def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: PLR0915 - linked owner and mirror assertions
+    tmp_path: Path, same_document: bool
+) -> None:
     root = _catalog(tmp_path / "c")
     directory = _scene(root, 100)
     raster = directory / "s1_nir.tif"
@@ -2256,7 +2259,9 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(tmp_path: P
     second.write_text(json.dumps(document), "utf-8")
     manifest = directory / "collection.json"
     document = json.loads(manifest.read_text("utf-8"))
-    document["links"].append({"rel": "item", "href": "child/custom.json"})
+    document["links"].append(
+        {"rel": "item", "href": first.name if same_document else "child/custom.json"}
+    )
     manifest.write_text(json.dumps(document), "utf-8")
     outer_versions = json.loads((directory.parent / "versions.json").read_text("utf-8"))
     version_path = directory / "versions.json"
@@ -2268,14 +2273,25 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(tmp_path: P
 
     assert not run_add([csv], catalog_root=root, force=True).failures
     _scene(root, 200)
+    with rasterio.open(raster, "r+") as data:
+        data.transform = from_origin(7, 53, 0.002, 0.002)
     assert not run_add([raster], catalog_root=root, force=True).failures
 
     checksum = sha256(raster.read_bytes()).hexdigest()
     for owner, key in ((directory, raster.name), (directory.parent, "s1/s1_nir.tif")):
         [row] = pq.read_table(owner / "items.parquet").to_pylist()
         assert row["assets"]["data"]["file:checksum"] == "1220" + checksum
+        document = json.loads((owner / "collection.json").read_text("utf-8"))
+        extent = document["extent"]["spatial"]["bbox"][0]
+        assert extent[2:] == pytest.approx([9, 53])
         latest = json.loads((owner / "versions.json").read_text("utf-8"))["versions"][-1]
         assert latest["assets"][key]["sha256"] == checksum
+
+    for path in (first, first if same_document else second):
+        document = json.loads(path.read_text("utf-8"))
+        assert document["bbox"] == pytest.approx([7, 51, 9, 53])
+        assert document["properties"]["proj:transform"][1] == pytest.approx(0.002)
+        assert document["geometry"]["coordinates"][0][2] == pytest.approx([9, 53])
 
     provider = second.parent / "provider.json"
     provider.write_text('{"provider": "keep"}', "utf-8")
@@ -2288,7 +2304,7 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(tmp_path: P
         assert "metadata" not in row["assets"]
         latest = json.loads((owner / "versions.json").read_text("utf-8"))["versions"][-1]
         assert key not in latest["assets"]
-    for path in (first, second):
+    for path in (first, first if same_document else second):
         assert "metadata" not in json.loads(path.read_text("utf-8"))["assets"]
 
 
@@ -2645,3 +2661,194 @@ def test_rm_can_remove_a_symlink_with_an_unresolvable_target(tmp_path: Path) -> 
     assert removed == [link]
     assert not link.is_symlink()
     assert raster.read_bytes() == before
+
+
+@pytest.mark.parametrize("primary_key", ["data", "primary"])
+def test_secondary_refresh_keeps_a_nonlocal_primary(tmp_path: Path, primary_key: str) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 9000)
+    _add(root, directory)
+    primary = directory / "s1_nir.tif"
+    shared = primary.rename(directory.parent / "shared.tif")
+    path = directory / "s1.json"
+    before = json.loads(path.read_text("utf-8"))
+    primary_asset = before["assets"].pop("data")
+    primary_asset["href"] = "../shared.tif"
+    before["assets"] = {primary_key: primary_asset, **before["assets"]}
+    before["properties"]["note"] = "Authored"
+    before["note"] = "Authored top-level field"
+    before["links"].append({"rel": "via", "href": "https://example.org", "title": "Source"})
+    before["assets"]["s1_red"]["title"] = "Red"
+    before["assets"]["s1_red"]["bands"][0]["name"] = "red"
+    path.write_text(json.dumps(before), "utf-8")
+    shared_bytes = shared.read_bytes()
+    _scene(root, None, 800)
+    red = directory / "s1_red.tif"
+    with rasterio.open(red, "r+") as data:
+        data.transform = from_origin(7, 53, 0.002, 0.002)
+
+    assert not run_add([red], catalog_root=root, force=True).failures
+
+    after = json.loads(path.read_text("utf-8"))
+    assert after["assets"][primary_key] == primary_asset
+    assert (
+        next(key for key, asset in after["assets"].items() if "data" in asset["roles"])
+        == primary_key
+    )
+    assert after["bbox"] == before["bbox"]
+    assert after["properties"]["proj:transform"] == before["properties"]["proj:transform"]
+    assert after["properties"]["note"] == "Authored"
+    assert after["note"] == before["note"]
+    assert before["links"][-1] in after["links"]
+    assert after["assets"]["s1_red"]["title"] == "Red"
+    band = after["assets"]["s1_red"]["bands"][0]
+    assert band["name"] == "red"
+    assert band["statistics"]["maximum"] == 800
+    assert shared.read_bytes() == shared_bytes
+
+
+def test_raster_statistics_follow_the_asset_when_data_key_is_reserved(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 9000)
+    _add(root, directory)
+    path = directory / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    assets = document["assets"]
+    metadata = {"href": "../provider.csv", "roles": ["metadata"], "title": "Provider"}
+    primary = assets.pop("data")
+    document["assets"] = {"nir": primary, **assets, "data": metadata}
+    path.write_text(json.dumps(document), "utf-8")
+    _scene(root, 200)
+
+    assert not run_add([directory / "s1_nir.tif"], catalog_root=root, force=True).failures
+
+    assert _highest(directory) == {"s1_nir.tif": 200, "s1_red.tif": 9000}
+    after = json.loads(path.read_text("utf-8"))["assets"]
+    assert after["data"] == metadata
+    assert after["nir"]["href"] == primary["href"]
+
+
+@pytest.mark.parametrize("shared_primary", [False, True])
+def test_batch_refresh_updates_shared_references_in_prepared_items(
+    tmp_path: Path, shared_primary: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    first = _scene(root, 100)
+    _add(root, first)
+    second = first.parent / "s2"
+    second.mkdir()
+    raster = first / "s1_nir.tif"
+    other = second / "s2_nir.tif"
+    other.write_bytes(raster.read_bytes())
+    _add(root, other)
+    path = second / "s2.json"
+    document = json.loads(path.read_text("utf-8"))
+    shared = json.loads((first / "s1.json").read_text("utf-8"))["assets"]["data"]
+    key = "data" if shared_primary else "shared"
+    if shared_primary:
+        document["assets"]["secondary"] = document["assets"].pop("data")
+    document["assets"][key] = {**shared, "href": "../s1/s1_nir.tif", "title": "Shared"}
+    document["properties"]["description"] = "Authored"
+    path.write_text(json.dumps(document), "utf-8")
+    _scene(root, 800)
+    with rasterio.open(raster, "r+") as data:
+        data.transform = from_origin(7, 53, 0.002, 0.002)
+
+    assert not run_add([raster, other], catalog_root=root, force=True).failures
+
+    checksum = "1220" + sha256(raster.read_bytes()).hexdigest()
+    after = json.loads(path.read_text("utf-8"))
+    asset = after["assets"][key]
+    assert asset["file:checksum"] == checksum
+    assert asset["file:size"] == raster.stat().st_size
+    assert asset["bands"][0]["statistics"]["maximum"] == 800
+    assert asset["title"] == "Shared"
+    assert after["properties"]["description"] == "Authored"
+    expected = [7, 51, 9, 53] if shared_primary else [5, 51, 6, 52]
+    assert after["bbox"] == pytest.approx(expected)
+    rows = pq.read_table(first.parent / "items.parquet").to_pylist()
+    assert (
+        next(row for row in rows if row["id"] == "s2")["assets"][key]["file:checksum"] == checksum
+    )
+
+
+def test_rm_leaves_external_companion_and_repairs_links(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    _add(root, directory)
+    provider = tmp_path / "provider.txt"
+    provider.write_text("authored", "utf-8")
+    path = directory / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    document["assets"]["provider"] = {"href": "../../../provider.txt", "roles": ["metadata"]}
+    path.write_text(json.dumps(document), "utf-8")
+
+    removed, _ = remove_files(paths=[directory / "s1_nir.tif"], catalog_root=root)
+
+    assert path in removed
+    assert provider.read_text("utf-8") == "authored"
+    collection = json.loads((directory.parent / "collection.json").read_text("utf-8"))
+    assert not any(link["rel"] == "item" for link in collection["links"])
+
+
+def test_rm_ignores_unresolvable_secondary_when_selecting_successor(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 9000)
+    _add(root, directory)
+    link = directory / "loop.tif"
+    link.symlink_to(link.name)
+    path = directory / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    document["assets"]["loop"] = {"href": link.name, "roles": ["data"]}
+    path.write_text(json.dumps(document), "utf-8")
+
+    removed, _ = remove_files(paths=[directory / "s1_nir.tif"], catalog_root=root)
+
+    assert directory / "s1_nir.tif" in removed
+    assert _data_file(directory) == "s1_red.tif"
+    assert link.is_symlink()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_rm_directory_reports_each_path_once(tmp_path: Path, dry_run: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    _add(root, directory)
+
+    removed, _ = remove_files(paths=[directory], catalog_root=root, dry_run=dry_run)
+
+    assert removed.count(directory / "s1.json") == 1
+    assert len(removed) == len(set(removed))
+
+
+@pytest.mark.parametrize("only_secondary", [False, True])
+def test_batch_refresh_keeps_a_colocated_shared_reference(
+    tmp_path: Path, only_secondary: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    directory = item.parent
+    primary, secondary = [file.rename(directory / file.name) for file in sorted(item.glob("*.tif"))]
+    _add(root, primary, secondary, collection_id="scenes")
+    path = secondary.with_suffix(".json")
+    document = json.loads(path.read_text("utf-8"))
+    asset = json.loads(primary.with_suffix(".json").read_text("utf-8"))["assets"]["data"]
+    key = "data" if only_secondary else "shared"
+    if only_secondary:
+        document["assets"]["secondary"] = document["assets"].pop("data")
+    document["assets"][key] = {**asset, "title": "Shared"}
+    path.write_text(json.dumps(document), "utf-8")
+    changed = _scene(root, 800)
+    (changed / primary.name).replace(primary)
+    before = primary.read_bytes()
+
+    paths = [secondary] if only_secondary else [primary, secondary]
+    assert not run_add(paths, catalog_root=root, force=True).failures
+
+    updated = json.loads(path.read_text("utf-8"))["assets"][key]
+    assert updated["title"] == "Shared"
+    if only_secondary:
+        assert primary.read_bytes() == before
+        assert updated["file:checksum"] == asset["file:checksum"]
+    else:
+        assert updated["file:checksum"] == "1220" + sha256(primary.read_bytes()).hexdigest()

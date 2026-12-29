@@ -101,14 +101,17 @@ def refresh_raster_bands(
         )
         return
 
-    existing = data_asset.get("bands")
+    data_asset["bands"] = merge_raster_bands(fresh, data_asset.get("bands"))
+
+
+def merge_raster_bands(fresh: list[dict[str, Any]], existing: object) -> list[dict[str, Any]]:
+    """Keep authored band fields alongside newly measured values."""
     if isinstance(existing, list) and len(existing) == len(fresh):
-        fresh = [
+        return [
             _merge_band(new, old) if isinstance(old, dict) else new
             for new, old in zip(fresh, existing, strict=True)
         ]
-
-    data_asset["bands"] = fresh
+    return fresh
 
 
 def extract_raster_bands(

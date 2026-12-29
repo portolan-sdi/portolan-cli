@@ -161,7 +161,7 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
     used |= {
         f for path in successors for f in _asset_files(path) if f != thumbnail_path_for(target)
     }
-    generated = [item.path for item in lost]
+    generated = [item.path for item in lost if item.path not in gone]
     companions = {file for item in lost for file in _asset_files(item.path)}
     # Other linked items may share the sidecars or companions of an item being removed.
     used.update(
@@ -191,7 +191,14 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
         | set(generated)
         | {file for path in collection_paths for file in _asset_files(path)}
     )
-    return _Removal(named, generated, sorted(companions), documents, collections, successors)
+    return _Removal(
+        named,
+        list(dict.fromkeys(generated)),
+        sorted(file for file in companions if file.is_relative_to(state.catalog_root.resolve())),
+        documents,
+        collections,
+        successors,
+    )
 
 
 def _collection_names(directory: Path, files: set[Path], state: RunState) -> bool:
@@ -315,7 +322,7 @@ def _describe_successors(plan: _Removal, state: RunState) -> None:
 
     for item_path, files in plan.successors.items():
         collection_dir = min(state.item_collections(item_path))
-        local = [file for file in files if file.exists()]
+        local = [file for file in files if file.is_relative_to(collection_dir) and file.exists()]
         if not any(describe_again(item_path, file, collection_dir, state) for file in local):
             name = item_path.relative_to(state.catalog_root.resolve()).as_posix()
             emit("warn", f"{name} still describes the removed file. Run portolan add --force")
@@ -399,19 +406,14 @@ def _loses_its_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -
 
 def _own_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -> list[Path]:
     """The data files that an item has left, without the primary files of other items."""
-    base_dir = item.path.parent
-    own = [
-        asset
-        for key, asset in _without(base_dir, item.assets, gone).items()
-        if data_asset_key({key: asset}) is not None
-        and (files := _local_files(base_dir, [asset]))
-        and not primary_files & {file.resolve() for file in files}
-    ]
-    return [
-        local_file(base_dir, href)
-        for asset in own
-        if isinstance(href := asset.get("href"), str) and href and "://" not in href
-    ]
+    candidates: list[Path] = []
+    for key, asset in _without(item.path.parent, item.assets, gone).items():
+        if data_asset_key({key: asset}) is None:
+            continue
+        file = item.asset_file(key)
+        if file is not None and file not in primary_files and file not in candidates:
+            candidates.append(file)
+    return candidates
 
 
 def _is_thumbnail(asset: object) -> bool:
@@ -538,7 +540,7 @@ def remove_files(
         if state.staged():
             commit_run(state)
 
-    return removed, skipped
+    return list(dict.fromkeys(removed)), list(dict.fromkeys(skipped))
 
 
 @dataclass(frozen=True)
