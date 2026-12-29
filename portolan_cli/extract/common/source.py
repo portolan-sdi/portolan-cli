@@ -204,8 +204,11 @@ class LayerSource(Protocol):
         """Return the metadata for the layer's collection, or None to skip it."""
         ...
 
-    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
-        """Write style or legend files next to the layer's data, or do nothing."""
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> list[str] | None:
+        """Write style or legend files next to the layer's data, or do nothing.
+
+        Return what the styles lost in conversion. The extraction report lists it.
+        """
         ...
 
     def source_link(self, source: str, layer: LayerRef) -> SourceLink | None:
@@ -471,8 +474,9 @@ class _Run:
                 "Retry %d for layer %s: %s", count, layer.name, redact_credentials(str(err))
             ),
         )
+        style_losses: list[str] = []
         if outcome.success and outcome.value is not None and relative not in self.abandoned:
-            self._styles(layer, staged.parent)
+            style_losses = self._styles(layer, staged.parent)
         if relative in self.abandoned:
             # The run gave up on the layer and can have cleaned up already.
             shutil.rmtree(root, ignore_errors=True)
@@ -490,6 +494,7 @@ class _Run:
                 size_bytes=staged.stat().st_size if staged.exists() else 0,
                 duration_seconds=duration,
                 output_path=relative,
+                warnings=style_losses,
                 attempts=outcome.attempts,
             )
             return _Staged(result, staged)
@@ -521,6 +526,13 @@ class _Run:
         if staged.path is None or result.output_path is None:
             return result
         collection = (self.output_dir / result.output_path).parent
+        # A person can have written the older style, so it stays, and the report says so.
+        result.warnings += [
+            f"styles/{sld.stem}.json is from before this run, and the new SLD is not converted"
+            for sld in sorted((staged.path.parent / "styles").glob("*.sld"))
+            if not sld.with_suffix(".json").exists()
+            and (collection / "styles" / f"{sld.stem}.json").exists()
+        ]
         for path in sorted(staged.path.parent.rglob("*")):
             if path.is_file():
                 target = collection / path.relative_to(staged.path.parent)
@@ -529,13 +541,15 @@ class _Run:
         collection.mkdir(parents=True, exist_ok=True)
         return result
 
-    def _styles(self, layer: LayerRef, collection_dir: Path) -> None:
+    def _styles(self, layer: LayerRef, collection_dir: Path) -> list[str]:
+        """Write the layer's styles, and return what they lost in conversion."""
         try:
-            self.source.styles(self.discovery.source_url, layer, collection_dir)
-        except Exception:  # a missing style must not fail the layer
+            return self.source.styles(self.discovery.source_url, layer, collection_dir) or []
+        except Exception as err:  # a missing style must not fail the layer
             logger.warning(
                 "Style extraction failed for layer '%s'; skipping style.", layer.name, exc_info=True
             )
+            return [f"Style extraction failed: {err}"]
 
     def emit(
         self, index: int, total: int, layer: LayerRef, status: str, error: str | None = None

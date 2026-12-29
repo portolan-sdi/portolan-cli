@@ -129,6 +129,8 @@ class TestRedactCredentials:
             ),
             ("host/x?a=1&TOKEN=abc&b=2", "host/x?a=1&TOKEN=***&b=2"),
             ("see 'h/x?X-Amz-Signature=f00'", "see 'h/x?X-Amz-Signature=***'"),
+            ("host/x?a=1;token=abc", "host/x?a=1;token=***"),
+            ("host/x?a=1&amp;token=abc&amp;b=2", "host/x?a=1&amp;token=***&amp;b=2"),
         ],
     )
     def test_credential_without_scheme_or_slash_loses_its_value(

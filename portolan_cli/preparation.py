@@ -90,7 +90,7 @@ from portolan_core.checksums import (
     file_fields_from,
 )
 from portolan_core.config import get_ignored_files, get_setting
-from portolan_core.constants import ROLE_VISUAL
+from portolan_core.constants import ROLE_SOURCE, ROLE_VISUAL
 from portolan_core.errors import (
     AssetKeyCollisionError,
     CRSMismatchError,
@@ -282,9 +282,6 @@ def _measure(file_path: Path, state: RunState | None = None) -> _ScannedFile | N
         _get_media_type(file_path),
         _get_asset_role(file_path),
     )
-
-
-ROLE_SOURCE = "source"
 
 
 def _stem_rank(scanned_file: _ScannedFile, *, read_footer: bool) -> int:

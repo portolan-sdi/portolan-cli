@@ -88,13 +88,12 @@ from portolan_cli.preparation import (
     IGNORED_FILES as IGNORED_FILES,
 )
 from portolan_cli.preparation import (
-    ROLE_SOURCE,
+    PreparedItem as PreparedItem,
+)
+from portolan_cli.preparation import (
     _cleanup_orphaned_output,
     ignored_by,
     is_rewrite_temp,
-)
-from portolan_cli.preparation import (
-    PreparedItem as PreparedItem,
 )
 from portolan_cli.preparation import (
     _convert_and_extract_metadata as _convert_and_extract_metadata,
@@ -146,6 +145,7 @@ from portolan_cli.viz.style import enrich_cog_assets
 from portolan_core.config import get_ignored_files, load_merged_metadata
 from portolan_core.constants import (
     GEOSPATIAL_EXTENSIONS,
+    ROLE_SOURCE,
     TABULAR_EXTENSIONS,
 )
 from portolan_core.errors import (
