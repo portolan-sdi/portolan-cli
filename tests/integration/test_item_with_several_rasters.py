@@ -17,6 +17,7 @@ from shapely.geometry import box
 
 from portolan_cli.cli import cli
 from portolan_cli.metadata.update import update_item_metadata
+from portolan_core.errors import CRSMismatchError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -266,15 +267,17 @@ def _table(path: Path, rows: int) -> None:
     pq.write_table(pa.table({"class": list(range(rows))}), path)
 
 
-def test_a_changed_table_leaves_the_bbox_alone(scene: Path) -> None:
-    _table(scene / "legend.parquet", 2)
+@pytest.mark.parametrize("name", ["legend.parquet", "a.parquet"])
+def test_a_changed_table_leaves_the_bbox_alone(scene: Path, name: str) -> None:
+    """``a.parquet`` is the first data asset, because it shares the stem of the raster."""
+    _table(scene / name, 2)
     _raster(scene / "a.tif", DEGREES)
     _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
     before = _json(scene / "scene.json")
-    assert any(a["href"].endswith("legend.parquet") for a in before["assets"].values())
-    _table(scene / "legend.parquet", 5)
+    assert any(a["href"].endswith(name) for a in before["assets"].values())
+    _table(scene / name, 5)
 
-    update_item_metadata(scene / "scene.json", scene / "legend.parquet")
+    update_item_metadata(scene / "scene.json", scene / name)
 
     after = _json(scene / "scene.json")
     assert (after["bbox"], after["geometry"]) == (before["bbox"], before["geometry"])
@@ -311,3 +314,27 @@ def test_check_fix_cuts_the_geometry_of_an_older_crossing_item(
 
     assert _json(path)["geometry"] == item["geometry"]
     assert _json(path)["bbox"] == item["bbox"]
+
+
+def test_a_second_raster_with_a_wrong_crs_is_reported(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+    before = (scene / "scene.json").read_bytes()
+    _raster(scene / "b.tif", ("EPSG:32618", DEGREES[1], DEGREES[2]))
+
+    with pytest.raises(CRSMismatchError):
+        update_item_metadata(scene / "scene.json", scene / "b.tif")
+
+    assert (scene / "scene.json").read_bytes() == before
+
+
+def test_a_vector_file_that_does_not_open_stays_in_the_bbox(scene: Path) -> None:
+    frame = geopandas.GeoDataFrame(geometry=[box(10, 50, 11, 51)], crs="EPSG:4326")
+    frame.to_parquet(scene / "v.parquet")
+    _raster(scene / "a.tif", DEGREES)
+    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+    (scene / "v.parquet").write_bytes(b"PAR1")
+    _raster(scene / "a.tif", MOVED)
+
+    update_item_metadata(scene / "scene.json", scene / "a.tif")
+
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx([-70.0, 44.6, 11.0, 51.0])

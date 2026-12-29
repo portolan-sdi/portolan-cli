@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
+from portolan_cli.formats import CLOUD_NATIVE_EXTENSIONS, RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
 from portolan_core.versions import (
@@ -38,11 +38,7 @@ def update_item_metadata(
 ) -> ItemModel:
     """Re-extract metadata from file and update existing STAC item."""
     # ``item`` imports the ``metadata`` package, which imports this module.
-    from portolan_cli.item import (
-        _bbox_to_polygon,
-        _extract_geometry_from_file,
-        _get_media_type,
-    )
+    from portolan_cli.item import _extract_geometry_from_file, _get_media_type
 
     # Validate both files exist
     if not file_path.exists():
@@ -84,12 +80,10 @@ def update_item_metadata(
             _refresh_grid(item_data, raster)
         if is_data:
             _refresh_other_rasters(item_data, data_key, item_path.parent)
-    if key == data_key:
+    # A table has no extent, so it changes a bbox only when the item has none.
+    if is_data and (_has_extent(file_path) or not item_data.get("bbox")):
         bbox, geometry = _extract_geometry_from_file(file_path)
         _refresh_extent(item_data, bbox, geometry, _footprints(assets, key, item_path.parent))
-    elif is_data and (own := _footprint(file_path)) is not None:
-        siblings = _footprints(assets, key, item_path.parent)
-        _refresh_extent(item_data, own, _bbox_to_polygon(own), siblings)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -137,18 +131,27 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
         extensions.remove(url)
 
 
-def _footprint(path: Path) -> list[float] | None:
-    """The WGS84 bbox of a data file. None for a table and for a file that does not open."""
-    from portolan_cli.catalog import find_catalog_root
-    from portolan_cli.finalization import _read_wgs84_bbox
+def _has_extent(path: Path) -> bool:
+    """Whether a file states where it is. True for a file that does not open."""
+    from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
 
-    return _read_wgs84_bbox(path, find_catalog_root(path.parent))
+    if path.suffix.lower() not in {".parquet", ".geoparquet"}:
+        return path.suffix.lower() in RASTER_EXTENSIONS | CLOUD_NATIVE_EXTENSIONS
+    try:
+        return bool(extract_geoparquet_metadata(path).bbox)
+    except Exception:  # the reader that needs the file reports the error
+        logger.debug("Cannot read the extent of %s", path, exc_info=True)
+        return True
 
 
 def _footprints(assets: dict[str, Any], changed: str, item_dir: Path) -> list[list[float] | None]:
     """The bbox of each data file but the changed one. None for a file that was not read."""
     from rashid_core.api import is_absolute_href
 
+    from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.finalization import _read_wgs84_bbox
+
+    root = find_catalog_root(item_dir)
     boxes: list[list[float] | None] = []
     for key, asset in assets.items():
         if key == changed or not _is_data_asset(asset):
@@ -157,8 +160,8 @@ def _footprints(assets: dict[str, Any], changed: str, item_dir: Path) -> list[li
         path = item_dir / href
         if is_absolute_href(href) or not path.exists():
             boxes.append(None)
-        elif (box := _footprint(path)) is not None or path.suffix.lower() in RASTER_EXTENSIONS:
-            boxes.append(box)
+        elif _has_extent(path):
+            boxes.append(_read_wgs84_bbox(path, root))
     return boxes
 
 
