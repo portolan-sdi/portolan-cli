@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import antimeridian
@@ -260,13 +261,12 @@ class _ProjectionDomain:
     @classmethod
     def of(cls, crs: CRS, extent: float) -> _ProjectionDomain | None:
         """The domain of a projected CRS, for a bbox ``extent`` wide. None for any other CRS."""
-        projected = crs.source_crs if crs.is_bound and crs.source_crs is not None else crs
-        geodetic = projected.geodetic_crs
-        if not projected.is_projected or geodetic is None:
-            return None
-        # The projection's own datum, because PROJ can pick another datum shift for the way back.
-        transformer = Transformer.from_crs(projected, geodetic, always_xy=True)
-        return cls(transformer, _ROUND_TRIP_SHARE * extent, _repeats_the_globe(transformer))
+        projection = _projection_of(crs)
+        return (
+            None
+            if projection is None
+            else cls(projection[0], _ROUND_TRIP_SHARE * extent, projection[1])
+        )
 
     def contains(self, xs: Any, ys: Any) -> Any:
         """Flag each point that is in the domain."""
@@ -279,6 +279,18 @@ class _ProjectionDomain:
         with np.errstate(invalid="ignore"):
             same_y = finite & (np.abs(back_y - ys) <= self.tolerance)
             return same_y & (self.repeats | (np.abs(back_x - xs) <= self.tolerance))
+
+
+@lru_cache(maxsize=32)
+def _projection_of(crs: CRS) -> tuple[Transformer, bool] | None:
+    """The transformer to a projected CRS's own datum, and whether the CRS repeats the globe."""
+    projected = crs.source_crs if crs.is_bound and crs.source_crs is not None else crs
+    geodetic = projected.geodetic_crs
+    if not projected.is_projected or geodetic is None:
+        return None
+    # Not WGS84, because PROJ can pick another datum shift for the way back.
+    transformer = Transformer.from_crs(projected, geodetic, always_xy=True)
+    return transformer, _repeats_the_globe(transformer)
 
 
 def _repeats_the_globe(transformer: Transformer) -> bool:
