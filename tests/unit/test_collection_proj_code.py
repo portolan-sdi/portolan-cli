@@ -166,6 +166,8 @@ def test_the_geometry_type_key_follows_the_file() -> None:
         ("IAU_2015:39900", "IAU_2015:39900"),
         ("OGC:CRS84", "OGC:CRS84"),
         (CRS("ESRI:102003").to_wkt(), "ESRI:102003"),
+        # GDAL 3.10 returns the WKT of a GeoTIFF without the id of its CRS.
+        (CRS("ESRI:102003").to_wkt().replace(',ID["ESRI",102003]', ""), "ESRI:102003"),
         ("urn:ogc:def:crs:OGC:1.3:CRS84", "OGC:CRS84"),
         (CRS("+proj=laea +lat_0=41 +lon_0=-99").to_wkt(), None),
         (None, None),

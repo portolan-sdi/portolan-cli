@@ -1106,10 +1106,12 @@ def _projjson_code(crs: dict[str, Any]) -> str | None:
         except CRSError:
             pass
     try:
-        epsg = CRS.from_user_input(crs).to_epsg()
+        known = CRS.from_user_input(crs)
     except CRSError:
-        epsg = None
-    return f"EPSG:{epsg}" if epsg is not None else None
+        return None
+    epsg = known.to_epsg()
+    authority = ("EPSG", str(epsg)) if epsg is not None else known.to_authority()
+    return ":".join(authority) if authority is not None else None
 
 
 def geometry_type_list(value: object) -> list[str]:
