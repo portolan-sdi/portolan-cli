@@ -39,6 +39,8 @@ from portolan_cli.stac import (
     create_collection,
     declare_file_extension,
     derive_collection_fields,
+    holds_other_vectors,
+    merge_table_columns,
     summarize_tables,
     update_catalog_provenance,
 )
@@ -1014,7 +1016,13 @@ def _describe_collection(
             handler.describe_collection(collection, metadata, context)
 
 
-_TABLE_FACTS = ("table:row_count", "table:primary_geometry", "table:columns")
+#: The facts with one value. ``table:columns`` has an entry per column.
+_PARQUET_FACTS = (
+    "table:row_count",
+    "table:primary_geometry",
+    "geoparquet:feature_count",
+    "geoparquet:geometry_type",
+)
 
 
 def aggregate_table_extension(
@@ -1043,33 +1051,39 @@ def aggregate_table_extension(
         add_geoparquet_facts(collection, all_parquet_metadata)
 
 
-def refresh_table_facts(collection_dir: Path) -> bool:
-    """Read the ``table:*`` and ``geoparquet:*`` fields again, after a file left the collection."""
+@dataclass(frozen=True)
+class ParquetFacts:
+    """The collection fields that Portolan writes for the Parquet files of a collection."""
+
+    files: frozenset[str]
+    fields: dict[str, Any]
+    #: False when a file is absent or unreadable, so ``fields`` does not cover it.
+    complete: bool
+
+
+def read_parquet_facts(collection_dir: Path) -> ParquetFacts | None:
+    """Derive the facts from the files, or None when Portolan does not derive them here."""
     path = collection_dir / "collection.json"
     if not path.is_file():
-        return False
-    data = json.loads(path.read_text(encoding="utf-8"))
-    stated = {k for k in data if k.startswith("geoparquet:") or k in _TABLE_FACTS}
-    assets = [a for a in (data.get("assets") or {}).values() if isinstance(a, dict)]
-    # A partition field or pattern stands for files that this function does not read.
-    partitioned = any(key.startswith("partition:") for key in data)
-    if not stated or partitioned or any("*" in str(asset.get("href")) for asset in assets):
-        return False
+        return None
     try:
         collection = pystac.Collection.from_file(str(path))
     except (pystac.STACError, pystac.STACTypeError) as exc:
         raise ValueError(f"{path} is not a STAC collection: {exc}") from exc
-    metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
-    counted = {
+    # A partition field or pattern stands for files that this function does not read.
+    if any(key.startswith("partition:") for key in collection.extra_fields) or any(
+        "*" in asset.href for asset in collection.assets.values()
+    ):
+        return None
+    files = frozenset(
         asset.href.removeprefix("./")
         for asset in collection.assets.values()
         if asset.href.lower().endswith(".parquet")
         and not {"collection-mirror", "stac-items"} & set(asset.roles or [])
         and ("://" not in asset.href or "data" in (asset.roles or []))
-    }
-    if len(metadata) < len(counted):
-        logger.warning("%s keeps its counts, because some files are not here", path)
-        return False
+    )
+    metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    complete = len(metadata) >= len(files)
     if not any(m.has_geo for m in metadata):
         # Beside spatial files, a plain table holds its columns on its own asset.
         for key in [k for k, a in collection.assets.items() if "table:columns" in a.extra_fields]:
@@ -1077,14 +1091,62 @@ def refresh_table_facts(collection_dir: Path) -> bool:
         metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
     fresh = pystac.Collection("fresh", "", collection.extent)
     if metadata:
-        fresh.extra_fields["table:columns"] = data.get("table:columns", [])
         add_table_extension(fresh, summarize_tables(metadata))
         add_geoparquet_facts(fresh, metadata)
-    updated = {k: v for k, v in data.items() if k not in stated} | fresh.extra_fields
+    return ParquetFacts(files, fresh.extra_fields, complete)
+
+
+def refresh_table_facts(collection_dir: Path, before: ParquetFacts) -> bool:
+    """Update the facts of a collection that lost a Parquet file. Other fields stay."""
+    after = read_parquet_facts(collection_dir)
+    if after is None or after.files == before.files:
+        return False
+    path = collection_dir / "collection.json"
+    if not after.complete:
+        logger.warning("%s keeps its counts, because some files are not here", path)
+        return False
+    data = json.loads(path.read_text(encoding="utf-8"))
+    updated = dict(data)
+    for key in _PARQUET_FACTS:
+        if key in after.fields:
+            updated[key] = after.fields[key]
+        elif not before.complete or data.get(key) == before.fields.get(key):
+            updated.pop(key, None)
+    columns = _remaining_columns(data, before, after)
+    if columns:
+        updated["table:columns"] = columns
+    elif columns is not None:
+        updated.pop("table:columns", None)
     if updated == data:
         return False
     write_json_atomic(path, updated)
     return True
+
+
+def _remaining_columns(
+    data: dict[str, Any], before: ParquetFacts, after: ParquetFacts
+) -> list[Any] | None:
+    """The columns of the remaining files, then those that no removed file explains."""
+    existing = data.get("table:columns", [])
+    if not isinstance(existing, list):
+        return None
+    removed = {column["name"] for column in before.fields.get("table:columns", [])}
+    schema = {column["name"]: column["type"] for column in after.fields.get("table:columns", [])}
+    mixed = holds_other_vectors(data.get("assets"))
+
+    def stays(column: Any) -> bool:
+        if not isinstance(column, dict) or "name" not in column:
+            return True
+        if column["name"] in schema or (before.complete and column["name"] not in removed):
+            return column["name"] not in schema
+        # Portolan writes only these keys, so another key shows that a person wrote the entry.
+        by_hand = bool(column.keys() - {"name", "type", "statistics"})
+        return by_hand and (mixed or not before.complete)
+
+    return [
+        *merge_table_columns(existing, schema, MergeStrategy.SMART),
+        *(column for column in existing if stays(column)),
+    ]
 
 
 def _emit_partition_warnings(

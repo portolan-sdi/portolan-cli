@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
+    from portolan_cli.finalization import ParquetFacts
+
 logger = logging.getLogger(__name__)
 
 
@@ -148,6 +150,23 @@ def _drop_collection_assets(collection_dir: Path, files: list[Path]) -> None:
         write_json_atomic(path, data)
 
 
+def _parquet_facts_before(paths: list[Path]) -> dict[Path, ParquetFacts]:
+    """The facts of each directory that can lose a Parquet file, read while the files exist."""
+    from portolan_cli.finalization import read_parquet_facts
+
+    files = [file for path in paths for file in _gather_removable_files(path)]
+    found = {}
+    for directory in sorted({f.parent for f in files if f.suffix.lower() == ".parquet"}):
+        try:
+            facts = read_parquet_facts(directory)
+        except (ValueError, OSError) as exc:
+            logger.warning("Cannot read the Parquet files of %s: %s", directory, exc)
+            continue
+        if facts is not None:
+            found[directory] = facts
+    return found
+
+
 def remove_files(
     *,
     paths: list[Path],
@@ -159,6 +178,7 @@ def remove_files(
     removed: list[Path] = []
     skipped: list[Path] = []
 
+    facts = {} if dry_run else _parquet_facts_before(paths)
     for path in paths:
         for file_path in _gather_removable_files(path):
             was_removed = _remove_one_file(
@@ -170,9 +190,9 @@ def remove_files(
         from portolan_cli.finalization import refresh_table_facts
         from portolan_cli.validation.fixers import repair_written_items
 
-        for directory in sorted({file.parent for file in removed}):
+        for directory, before in facts.items():
             try:
-                refresh_table_facts(directory)
+                refresh_table_facts(directory, before)
             except (ValueError, OSError) as exc:
                 logger.warning("Cannot count the features of %s again: %s", directory, exc)
 

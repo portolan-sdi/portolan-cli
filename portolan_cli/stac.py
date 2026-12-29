@@ -25,6 +25,7 @@ from portolan_core.bbox import (
 from portolan_core.constants import PARTITION_EXTENSION_URI, PORTOLAN_SCHEMA_URI, ROLE_VISUAL
 from portolan_core.errors import AssetKeyCollisionError, InvalidBboxError
 from portolan_core.extension_registry import EXTENSION_REGISTRY
+from portolan_core.format_families import VECTOR_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
@@ -772,16 +773,20 @@ def build_stac_extensions(properties: dict[str, object]) -> list[str]:
     return extensions
 
 
-def _merge_table_columns(
-    existing_columns: list[dict[str, object]],
+def merge_table_columns(
+    existing_columns: list[Any],
     new_schema: dict[str, str],
     strategy: MergeStrategy,
+    *,
+    keep_others: bool = False,
 ) -> list[dict[str, object]]:
     """Build table:columns from the schema, keeping the human fields of each column."""
     if strategy == MergeStrategy.OVERWRITE:
         return [{"name": name, "type": dtype} for name, dtype in new_schema.items()]
 
-    existing_by_name = {col["name"]: col for col in existing_columns if "name" in col}
+    existing_by_name = {
+        col["name"]: col for col in existing_columns if isinstance(col, dict) and "name" in col
+    }
 
     merged_columns = []
     for name, dtype in new_schema.items():
@@ -800,7 +805,27 @@ def _merge_table_columns(
             # New column: just name and type
             merged_columns.append({"name": name, "type": dtype})
 
+    if keep_others:
+        merged_columns += [
+            col
+            for col in existing_columns
+            if not isinstance(col, dict) or col.get("name") not in new_schema
+        ]
     return merged_columns
+
+
+def holds_other_vectors(assets: object) -> bool:
+    """Whether a collection has a vector file that Portolan reads no columns from.
+
+    A person writes the columns of such a file, so ``add`` must not drop them.
+    """
+    found = assets.values() if isinstance(assets, dict) else ()
+    return any(
+        isinstance(asset, dict)
+        and "data" in (asset.get("roles") or [])
+        and PurePosixPath(str(asset.get("href"))).suffix.lower() in VECTOR_EXTENSIONS - {".parquet"}
+        for asset in found
+    )
 
 
 def add_table_extension(
@@ -827,10 +852,13 @@ def add_table_extension(
     # Set columns from schema with merge logic
     if hasattr(metadata, "schema") and metadata.schema:
         existing_columns = collection.extra_fields.get("table:columns", [])
-        collection.extra_fields["table:columns"] = _merge_table_columns(
+        collection.extra_fields["table:columns"] = merge_table_columns(
             existing_columns if isinstance(existing_columns, list) else [],
             metadata.schema,
             merge_strategy,
+            keep_others=holds_other_vectors(
+                {key: asset.to_dict() for key, asset in collection.assets.items()}
+            ),
         )
 
     # Update stac_extensions if not already present
@@ -870,10 +898,11 @@ def document_tabular_table(
     target: dict[str, Any] = assets[asset_key] if others_hold_the_collection else collection_data
 
     existing = target.get("table:columns")
-    target["table:columns"] = _merge_table_columns(
+    target["table:columns"] = merge_table_columns(
         existing if isinstance(existing, list) else [],
         metadata.schema,
         merge_strategy,
+        keep_others=target is collection_data and holds_other_vectors(assets),
     )
     target["table:row_count"] = metadata.row_count
 
