@@ -376,6 +376,7 @@ class _ScanContext:
     shapefile_sidecars: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     shapefile_primaries: set[str] = field(default_factory=set)
     failed_handlers: set[Path] = field(default_factory=set)
+    handler_plans: dict[Path, tuple[str | None, Path | None]] = field(default_factory=dict)
     # Track special formats (FileGDB, etc.)
     special_formats: list[SpecialFormat] = field(default_factory=list)
     # Progress callback (called for each directory scanned)
@@ -729,6 +730,7 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
                 state=state,
                 on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
                 excluded_paths=ctx.failed_handlers,
+                plans=ctx.handler_plans,
             )
             targets.update(_collection_targets(files, root, state))
         except (
@@ -1293,7 +1295,9 @@ def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError)
     )
 
 
-def _handler_check(root: Path, pins: dict[str, str]) -> Callable[[Path], None] | None:
+def _handler_check(
+    root: Path, pins: dict[str, str], plans: dict[Path, tuple[str | None, Path | None]]
+) -> Callable[[Path], None] | None:
     """Use add's selection and output planning for extensions with custom handlers or pins."""
     plugins = plugin_extensions()
     extensions = (plugins | pins.keys()) & (GEOSPATIAL_EXTENSIONS | plugins)
@@ -1314,7 +1318,7 @@ def _handler_check(root: Path, pins: dict[str, str]) -> Callable[[Path], None] |
             return
         if extension == ".json" and _json_skip(candidate, candidate.name, root) is not None:
             return
-        _checked_add_plan(candidate, root, patterns, state)
+        _checked_add_plan(candidate, root, patterns, state, plans=plans)
 
     return check
 
@@ -1348,7 +1352,7 @@ def scan_directory(
 
     root = ctx.catalog_root or ctx.root
     pins = get_handler_pins(root)
-    check_handler = _handler_check(root, pins)
+    check_handler = _handler_check(root, pins, ctx.handler_plans)
 
     # Discover and process files
     for file_path, file_size in _discover_files(ctx):

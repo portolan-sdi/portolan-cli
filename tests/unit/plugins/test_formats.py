@@ -477,8 +477,9 @@ def test_scan_fallback_reports_hidden_linked_sidecar_handler_error(
 
 
 @pytest.mark.parametrize("with_pmtiles", [False, True])
-def test_scan_fallback_reuses_hidden_sidecar_output_plan(
-    register_plugin: Callable[..., None], tmp_path: Path, with_pmtiles: bool
+@pytest.mark.parametrize("hidden", [False, True])
+def test_scan_fallback_reuses_sidecar_output_plan(
+    register_plugin: Callable[..., None], tmp_path: Path, with_pmtiles: bool, hidden: bool
 ) -> None:
     from portolan_cli.scan.core import IssueType, scan_directory
 
@@ -494,6 +495,11 @@ def test_scan_fallback_reuses_hidden_sidecar_output_plan(
             return output_dir / f"{source.stem}.parquet"
 
     roads, dbf = _hidden_linked_sidecar_catalog(tmp_path)
+    if not hidden:
+        visible = roads / dbf.name
+        visible.unlink()
+        dbf.rename(visible)
+        dbf = visible
     if with_pmtiles:
         _touch(roads, "roads.pmtiles")
     handler = SinglePlan()
@@ -503,3 +509,52 @@ def test_scan_fallback_reuses_hidden_sidecar_output_plan(
     assert handler.calls == [dbf]
     assert not any(issue.issue_type == IssueType.FORMAT_HANDLER for issue in result.issues)
     assert any(issue.issue_type == IssueType.NESTED_COLLECTION for issue in result.issues)
+
+
+@pytest.mark.parametrize("different_parent", [False, True])
+def test_pmtiles_pair_with_planned_geoparquet_output(
+    register_plugin: Callable[..., None], tmp_path: Path, different_parent: bool
+) -> None:
+    from portolan_cli.add import _collect_files_for_add
+
+    class RenamedOutput(StubHandler):
+        def output_path(self, source: Path, output_dir: Path) -> Path:
+            return (output_dir / "outputs" if different_parent else output_dir) / "network.parquet"
+
+    roads = tmp_path / "roads"
+    roads.mkdir()
+    source = _touch(roads, "roads.xyz")
+    wrong = _touch(roads, "roads.pmtiles")
+    output_dir = roads / "outputs" if different_parent else roads
+    output_dir.mkdir(exist_ok=True)
+    right = _touch(output_dir, "network.pmtiles")
+    register_plugin(_Plugin(RenamedOutput("renamed", frozenset({".xyz"}))), "renamed-plugin")
+
+    skipped: list[Path] = []
+    collected = _collect_files_for_add([source, wrong, right], tmp_path, None, skipped, force=True)
+    assert {path for path, _ in collected} == {source, right}
+    assert skipped == [wrong]
+
+
+def test_pmtiles_plan_checks_existing_parquet_content(
+    register_plugin: Callable[..., None], tmp_path: Path, fixtures_dir: Path
+) -> None:
+    import shutil
+
+    from portolan_cli.add import _collect_files_for_add
+
+    collection = tmp_path / "roads"
+    collection.mkdir()
+    fixtures = fixtures_dir / "scan/geoparquet_with_companions"
+    spatial = collection / "data.parquet"
+    plain = collection / "lookup.parquet"
+    shutil.copyfile(fixtures / spatial.name, spatial)
+    shutil.copyfile(fixtures / plain.name, plain)
+    spatial_tiles = _touch(collection, "data.pmtiles")
+    plain_tiles = _touch(collection, "lookup.pmtiles")
+    register_plugin(_Plugin(StubHandler("parquet", frozenset({".parquet"}))), "parquet-plugin")
+
+    skipped: list[Path] = []
+    collected = _collect_files_for_add([collection], tmp_path, None, skipped, force=True)
+    assert {path for path, _ in collected} == {spatial, plain, spatial_tiles}
+    assert skipped == [plain_tiles]

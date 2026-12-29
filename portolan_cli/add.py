@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -498,15 +499,27 @@ def _plan_add_input(
 
 
 def _checked_add_plan(
-    file_path: Path, catalog_root: Path, patterns: list[str], state: RunState | None = None
+    file_path: Path,
+    catalog_root: Path,
+    patterns: list[str],
+    state: RunState | None = None,
+    *,
+    plans: dict[Path, tuple[str | None, Path | None]] | None = None,
 ) -> tuple[str | None, Path | None]:
-    """Translate a handler's output-planning exception for per-file scan diagnostics."""
+    """Cache successful plans and translate handler failures for scan diagnostics."""
+    if plans is not None:
+        file_path = file_path.resolve()
+        if file_path in plans:
+            return plans[file_path]
     try:
-        return _plan_add_input(file_path, catalog_root, patterns, state)
+        plan = _plan_add_input(file_path, catalog_root, patterns, state)
     except ConversionError:
         raise
     except Exception as error:
         raise ConversionError(f"Cannot plan output for {file_path}: {error}") from error
+    if plans is not None:
+        plans[file_path] = plan
+    return plan
 
 
 def _unchanged_for_add(
@@ -538,6 +551,7 @@ def _collect_files_for_add(
     state: RunState | None = None,
     on_handler_error: Callable[[Path, ConversionError], None] | None = None,
     excluded_paths: AbstractSet[Path] = frozenset(),
+    plans: dict[Path, tuple[str | None, Path | None]] | None = None,
 ) -> list[tuple[Path, str]]:
     """Collect and filter files for add (Phase 1), with optional per-file handler diagnostics."""
     processed_paths: set[Path] = set()
@@ -551,7 +565,9 @@ def _collect_files_for_add(
 
     geo_extensions = GEOSPATIAL_EXTENSIONS | plugin_extensions()
     ignored_patterns = get_ignored_files(catalog_root, state=state)
-    plan_input = _plan_add_input if on_handler_error is None else _checked_add_plan
+    plan_input = (
+        _plan_add_input if on_handler_error is None else partial(_checked_add_plan, plans=plans)
+    )
 
     for path in paths:
         files = iter_files_with_sidecars(path) if path.is_dir() else [path, *get_sidecars(path)]
@@ -621,19 +637,20 @@ def _without_lone_pmtiles(
 ) -> list[tuple[Path, str]]:
     """Skip each PMTiles that renders no GeoParquet."""
 
-    def gives_geoparquet(path: Path) -> bool:
-        if path.suffix.lower() == ".parquet":
-            return is_geoparquet(path)
-        output = outputs.get(path)
-        return output is not None and output.suffix.lower() == ".parquet"
-
     def is_tiles(path: Path) -> bool:
         return path.suffix.lower() == PMTILES_SUFFIX
 
     if not any(is_tiles(path) for path, _ in files):
         return files
 
-    rendered = {(p.parent, p.stem) for p, _ in files if not is_tiles(p) and gives_geoparquet(p)}
+    rendered = {
+        (output.parent, output.stem)
+        for path, _ in files
+        if not is_tiles(path)
+        and (output := outputs.get(path)) is not None
+        and output.suffix.lower() == ".parquet"
+        and (path.suffix.lower() != ".parquet" or is_geoparquet(path))
+    }
     kept: list[tuple[Path, str]] = []
     for file_path, coll_id in files:
         if is_tiles(file_path) and (file_path.parent, file_path.stem) not in rendered:

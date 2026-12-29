@@ -135,8 +135,11 @@ def _validate_linked_documents(
     pending = [(path, False) for path in sorted(starting_docs)]
     active: set[Path] = set()
     visited: set[Path] = set()
-    while pending:
-        relative, leaving = pending.pop()
+    backlinks: set[Path] = set()
+    while pending or backlinks:
+        # Backlinks are read after the child walk, without following child edges.
+        walk_children = bool(pending)
+        relative, leaving = pending.pop() if walk_children else (backlinks.pop(), False)
         if leaving:
             active.remove(relative)
             visited.add(relative)
@@ -145,8 +148,11 @@ def _validate_linked_documents(
             raise InputValidationError(f"STAC child cycle through '{relative}'")
         if relative in visited:
             continue
-        active.add(relative)
-        pending.append((relative, True))
+        if walk_children:
+            active.add(relative)
+            pending.append((relative, True))
+        else:
+            visited.add(relative)
         if relative not in validated:
             validate_extraction_destinations(output_dir, [relative], known=known, stac=True)
             validated.add(relative)
@@ -167,12 +173,10 @@ def _validate_linked_documents(
             if path is None:
                 continue
             target = path.relative_to(root)
-            if link["rel"] in ("item", "child"):
+            if link["rel"] not in ("item", "child"):
+                backlinks.add(target)
+            elif walk_children:
                 pending.append((target, False))
-            elif target not in validated:
-                # Backlinks name documents PySTAC reads without walking their children.
-                validate_extraction_destinations(output_dir, [target], known=known, stac=True)
-                validated.add(target)
 
 
 def validate_extraction_thumbnail(output_dir: Path, path: Path) -> None:

@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import pystac
 from pystac.stac_io import DefaultStacIO
@@ -47,10 +49,13 @@ class LocalStacIO(DefaultStacIO):
 
     def local_path(self, href: str) -> Path | None:
         """Return the filesystem path PySTAC opens, validating it in extraction."""
-        parsed = safe_urlparse(href)
+        uri = urlparse(href)
+        parsed = uri if uri.scheme == "file" else safe_urlparse(href)
         if parsed.scheme not in ("", "file"):
             return None
-        path = Path(parsed.path)
+        if parsed.scheme == "file" and parsed.netloc.lower() not in ("", "localhost"):
+            raise InputValidationError("Unsupported file URI authority")
+        path = Path(url2pathname(parsed.path) if parsed.scheme == "file" else parsed.path)
         if self._root is not None:
             if parsed.scheme == "":
                 validate_stac_path(Path(href))
@@ -82,9 +87,14 @@ class LocalStacIO(DefaultStacIO):
             resolved_href = local_stac_href(base, href, path)
             if self._root is not None:
                 # Check the literal href before PySTAC normalizes its path.
-                if safe_urlparse(resolved_href).scheme == "":
-                    validate_stac_path(Path(resolved_href))
-                target = self.local_path(make_absolute_href(resolved_href, os.fspath(source)))
+                if urlparse(resolved_href).scheme == "file":
+                    target = self.local_path(resolved_href)
+                else:
+                    if safe_urlparse(resolved_href).scheme == "":
+                        validate_stac_path(Path(resolved_href))
+                    target = self.local_path(
+                        make_absolute_href(resolved_href, str(base), start_is_dir=True)
+                    )
                 if target is not None:
                     resolved_href = str(target)
                 elif link["rel"] in ("item", "child"):

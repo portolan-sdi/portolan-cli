@@ -2602,8 +2602,9 @@ def test_catalog_link_title_handles_unrelated_target(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("decoded_exists", [True, False])
+@pytest.mark.parametrize("child_name", ["child.json", "old child.json"])
 def test_file_uri_child_uses_same_encoded_item_as_preflight(
-    tmp_path: Path, valid_rgb_cog: Path, decoded_exists: bool
+    tmp_path: Path, valid_rgb_cog: Path, decoded_exists: bool, child_name: str
 ) -> None:
     import json
 
@@ -2623,8 +2624,10 @@ def test_file_uri_child_uses_same_encoded_item_as_preflight(
         decoded.write_text(original)
     child = create_collection(collection_id="old", description="Old").to_dict()
     child["links"].append({"rel": "item", "href": "old%20item.json"})
-    child_path = child_dir / "child.json"
+    child_path = child_dir / child_name
     child_path.write_text(json.dumps(child))
+    if " " in child_name:
+        (child_dir / child_name.replace(" ", "%20")).hardlink_to(operator)
     collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
     collection["links"].append({"rel": "child", "href": child_path.as_uri()})
     (out / "tiles/collection.json").write_text(json.dumps(collection))
@@ -2640,8 +2643,57 @@ def test_file_uri_child_uses_same_encoded_item_as_preflight(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("authority", ["localhost", "elsewhere.example"])
+def test_extraction_file_uri_authority(tmp_path: Path, authority: str) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac_io import LocalStacIO
+
+    document = tmp_path / "old child.json"
+    document.write_text("{}")
+    href = document.as_uri().replace("file://", f"file://{authority}")
+    io = LocalStacIO(tmp_path)
+    if authority == "localhost":
+        assert io.read_json(href) == {}
+    else:
+        with pytest.raises(InputValidationError, match="authority"):
+            io.read_json(href)
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["remote", "self", "two-node"])
+async def test_extraction_checks_remote_children_of_scaffolded_backlink_before_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    small_extent_metadata: ImageServerMetadata,
+) -> None:
+    import json
+
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection
+
+    init_catalog(tmp_path, license_id="CC0-1.0")
+    root = tmp_path / "catalog.json"
+    catalog = json.loads(root.read_text())
+    catalog["links"].append({"rel": "child", "href": "https://example.com/child.json"})
+    root.write_text(json.dumps(catalog))
+    assert all((tmp_path / name).is_file() for name in ("README.md", "AGENTS.md"))
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["links"].extend(
+        {"rel": rel, "href": "../catalog.json"} for rel in ("root", "parent")
+    )
+    (tiles / "collection.json").write_text(json.dumps(collection))
+    fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
+    with pytest.raises(InputValidationError, match="remote"):
+        await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
+    fetch.assert_not_awaited()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["remote", "self", "two-node", "file-authority"])
 async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2660,15 +2712,18 @@ async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
         "remote": "https://example.com/child.json",
         "self": "collection.json",
         "two-node": "child.json",
+        "file-authority": (tiles / "child.json")
+        .as_uri()
+        .replace("file://", "file://remote.example"),
     }[kind]
     collection["links"].append({"rel": "child", "href": href})
     (tiles / "collection.json").write_text(json.dumps(collection))
-    if kind == "two-node":
+    if kind in ("two-node", "file-authority"):
         child = create_collection(collection_id="child", description="Child").to_dict()
         child["links"].append({"rel": "child", "href": "collection.json"})
         (tiles / "child.json").write_text(json.dumps(child))
     fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
-    with pytest.raises(InputValidationError, match=r"remote|cycle"):
+    with pytest.raises(InputValidationError, match=r"remote|cycle|authority"):
         await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
     fetch.assert_not_awaited()
 
