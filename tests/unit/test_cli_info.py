@@ -330,14 +330,15 @@ class TestInfoCommandCollection:
         assert "collection_id" in data["data"]
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("managed", [True, False])
-    def test_info_absolute_collection_from_outside_catalog(
+    @pytest.mark.parametrize(("managed", "inside"), [(True, False), (False, False), (True, True)])
+    def test_info_collection_discovers_implicit_catalog_boundary(
         self,
         cli_runner: CliRunner,
         catalog_with_tracked_file: Path,
         monkeypatch: pytest.MonkeyPatch,
         *,
         managed: bool,
+        inside: bool,
     ) -> None:
         from portolan_cli.cli import cli
 
@@ -359,12 +360,39 @@ class TestInfoCommandCollection:
             document.write_text(json.dumps(data))
         elsewhere = root.parent / "elsewhere"
         elsewhere.mkdir()
-        monkeypatch.chdir(elsewhere)
+        monkeypatch.chdir(collection if inside else elsewhere)
+        target = "." if inside else str(collection)
 
-        result = cli_runner.invoke(cli, ["info", str(collection), "--json"])
+        result = cli_runner.invoke(cli, ["info", target, "--json"])
 
         assert result.exit_code == 0, result.output
         assert json.loads(result.output)["data"]["item_count"] == 1
+        if inside:
+            explicit = cli_runner.invoke(cli, ["info", ".", "--catalog", ".", "--json"])
+            assert explicit.exit_code == 1
+            assert json.loads(explicit.output)["errors"][0]["type"] == "InvalidStacObjectError"
+
+    @pytest.mark.unit
+    def test_info_unreadable_organizer_json_error(
+        self, cli_runner: CliRunner, catalog_with_tracked_file: Path
+    ) -> None:
+        from portolan_cli.cli import cli
+
+        root = catalog_with_tracked_file
+        collection = root / "demographics"
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["links"].append({"rel": "child", "href": "2024/catalog.json"})
+        document.write_text(json.dumps(data))
+        (collection / "2024/catalog.json").mkdir(parents=True)
+
+        result = cli_runner.invoke(cli, ["info", str(collection), "--catalog", str(root), "--json"])
+
+        assert result.exit_code == 1
+        envelope = json.loads(result.output)
+        assert not envelope["success"]
+        assert envelope["errors"][0]["type"] in {"IsADirectoryError", "PermissionError"}
+        assert "catalog.json" in envelope["errors"][0]["message"]
 
     @pytest.mark.unit
     @pytest.mark.parametrize("links", [None, [{"rel": "item", "href": None}]])

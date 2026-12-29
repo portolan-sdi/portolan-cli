@@ -858,7 +858,7 @@ def _output_status_human(statuses: list[CollectionStatus]) -> None:
     "--catalog",
     "catalog_path",
     type=click.Path(path_type=Path),
-    default=".",
+    default=None,
     help="Path to catalog root (default: current directory).",
 )
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
@@ -866,7 +866,7 @@ def _output_status_human(statuses: list[CollectionStatus]) -> None:
 def info_cmd(
     ctx: click.Context,
     target: Path | None,
-    catalog_path: Path,
+    catalog_path: Path | None,
     json_output: bool,
 ) -> None:
     r"""Show information about a file, collection, or catalog.
@@ -900,8 +900,8 @@ def info_cmd(
     except InvalidStacObjectError as err:
         emit_error("info", type(err).__name__, str(err), use_json=use_json, code=err.code)
         raise SystemExit(1) from err
-    except FileNotFoundError as err:
-        emit_error("info", "FileNotFoundError", str(err), use_json=use_json)
+    except OSError as err:
+        emit_error("info", type(err).__name__, str(err), use_json=use_json)
         raise SystemExit(1) from err
     except ValueError as err:
         emit_error("info", "ValueError", str(err), use_json=use_json)

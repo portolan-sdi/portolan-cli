@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 from portolan_cli.stac_parquet import count_items
 from portolan_core.stac_links import catalog_collections, contained_path
 from portolan_core.versions import read_versions
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _MIN_PATH_PARTS = 2
 
@@ -377,13 +375,13 @@ def inspect_catalog(catalog_root: Path) -> CatalogInfo:
 
 
 def inspect_target(
-    target: Path | None, *, catalog_root: Path
+    target: Path | None, *, catalog_root: Path | None = None
 ) -> FileInfo | CollectionInfo | CatalogInfo:
     """Inspect the file, collection, or catalog that ``target`` names."""
     if target is None:
-        return inspect_catalog(catalog_root)
+        return inspect_catalog(catalog_root or Path())
     if target.is_file():
-        return inspect_file(target, catalog_root=catalog_root)
+        return inspect_file(target, catalog_root=catalog_root or Path())
     if not target.is_dir():
         raise FileNotFoundError(f"Path not found: {target}")
     # A directory can hold both files. catalog.json wins, because it gives the
@@ -391,5 +389,8 @@ def inspect_target(
     if (target / "catalog.json").exists():
         return inspect_catalog(target)
     if (target / "collection.json").exists():
-        return inspect_collection(target, catalog_root=catalog_root)
+        from portolan_cli.catalog import find_catalog_root
+
+        root = catalog_root if catalog_root is not None else find_catalog_root(target) or Path()
+        return inspect_collection(target, catalog_root=root)
     raise ValueError(f"Directory is not a catalog or collection: {target}")

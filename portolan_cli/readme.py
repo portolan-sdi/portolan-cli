@@ -285,11 +285,23 @@ def _joined(values: Iterable[str]) -> str:
     return ", ".join(dict.fromkeys(values)) or ABSENT
 
 
+def _is_guide_reference(file: AssetFile) -> bool:
+    return not is_url(file.href) and PurePosixPath(file.path).name == README_FILENAME
+
+
 def _file_row(file: AssetFile, site: Site) -> list[str]:
     """One row for one file."""
     checksum = str(file.asset.get("file:checksum") or "")
     prefix = f"{checksum[:_CHECKSUM_PREFIX_LEN]}..." if checksum else "not recorded"
-    if checksum and file.document is not None:
+    size = ABSENT if file.size is None else format_size(file.size)
+    if _is_guide_reference(file):
+        # Guide bytes can depend on one another, so refer to their recorded fields.
+        size = prefix = (
+            markdown_link("in STAC", site.data_href(file.document))
+            if file.document is not None
+            else "in STAC"
+        )
+    elif checksum and file.document is not None:
         prefix = markdown_link(prefix, site.data_href(file.document))
     # No file has the name of a pattern, so a pattern gets no link.
     shown = (
@@ -301,7 +313,7 @@ def _file_row(file: AssetFile, site: Site) -> list[str]:
         table_cell(shown),
         table_cell(_joined(file.roles)),
         table_cell(_format_name(file)),
-        ABSENT if file.size is None else format_size(file.size),
+        size,
         prefix,
     ]
 
@@ -345,7 +357,7 @@ def _file_rows(files: list[AssetFile], site: Site, index: str, *, grouped: bool)
     groups: dict[tuple[str | None, str | None], list[AssetFile]] = {}
     for file in files:
         group: tuple[str | None, str | None] = (None, file.href)
-        if grouped and file.item is not None:
+        if grouped and file.item is not None and not _is_guide_reference(file):
             alone = crowded and kinds[file.kind, file.family] == 1
             group = ("", _format_name(file)) if alone else (file.kind, file.family)
         groups.setdefault(group, []).append(file)
@@ -726,7 +738,9 @@ def _child_links(
             continue
         # A contained external alias needs its published location for navigation.
         navigation = target
-        if not target.absolute().is_relative_to(catalog_root.absolute()):
+        logical = Path(posixpath.normpath(target.absolute().as_posix()))
+        logical_root = Path(posixpath.normpath(catalog_root.absolute().as_posix()))
+        if not logical.is_relative_to(logical_root):
             physical = contained_path(catalog_root, target)
             if physical is not None:
                 navigation = catalog_root / physical.relative_to(catalog_root.resolve())
@@ -1049,22 +1063,8 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
 
     if created:
         selection = {path.resolve() for path in created}
-        regenerated: set[Path] = set()
         for directory in collections:
-            if not _restamp_collection_assets(directory, only=selection, guide_root=catalog_root):
-                continue
-            readme_path = directory / README_FILENAME
-            if readme_path in created:
-                content = generate_readme_for_collection(
-                    directory, catalog_root, state=state, contain_links=True
-                )
-                if readme_path.read_text(encoding="utf-8") != content:
-                    write_readme(readme_path, content, catalog_root=catalog_root)
-                    regenerated.add(readme_path.resolve())
-        if regenerated:
-            # Stamp references to the final guide bytes in one pass, including cycles.
-            for directory in collections:
-                _restamp_collection_assets(directory, only=regenerated, guide_root=catalog_root)
+            _restamp_collection_assets(directory, only=selection, guide_root=catalog_root)
     return changed_any
 
 

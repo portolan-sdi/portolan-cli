@@ -97,6 +97,23 @@ def test_the_readme_does_not_list_itself() -> None:
     assert "README.md" not in "\n".join(_files(_tiled(2)))
 
 
+@pytest.mark.parametrize("count", [2, 30])
+def test_local_guide_references_link_to_stac_without_embedded_file_fields(count: int) -> None:
+    stac = _tiled(count)
+    item = stac["items"][0]
+    asset = _asset("other/README.md", "metadata", type="text/markdown")
+    item["assets"]["guide"] = asset
+    before = _files(stac)
+    asset["file:size"] = 100_000
+    asset["file:checksum"] = "1220" + "cd" * 32
+
+    assert _files(stac) == before
+    assert (
+        "| [other/README.md](other/README.md) | metadata | MD "
+        "| [in STAC](t0/t0.json) | [in STAC](t0/t0.json) |"
+    ) in before
+
+
 def test_missing_sizes_and_checksums_are_labelled() -> None:
     stac = _tiled(30)
     for item in stac["items"]:

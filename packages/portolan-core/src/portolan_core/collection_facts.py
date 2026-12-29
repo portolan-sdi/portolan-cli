@@ -159,12 +159,15 @@ def load_collection_stac(
 
 
 def _guide_asset_href(href: str, directory: str, base: Path, root: Path) -> str:
-    """Use the logical local file target for self-references and existing literal names."""
+    """Keep local asset names, canonicalizing references to generated README files."""
     target = contained_asset_path(root, base / directory, href, logical=True)
     if target is not None:
+        physical = contained_path(root, target)
         readme = contained_path(root, base / "README.md")
-        if readme is not None and contained_path(root, target) == readme:
+        if physical is not None and physical == readme:
             return "README.md"
+        if physical is not None and physical.name == "README.md" and target.name != "README.md":
+            return file_href(Path(os.path.relpath(physical, base.resolve())).as_posix())
         if target.exists():
             return encode_href(file_href(Path(os.path.relpath(target, base)).as_posix()))
     return rebase_href(href, directory, base=base)

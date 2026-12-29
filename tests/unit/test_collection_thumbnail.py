@@ -268,11 +268,48 @@ class TestAdoption:
         assert assets["thumbnail"]["href"] == "./roads.thumb.jpg"
 
 
+def _link_encoded_thumbnail_alias(root: Path, item_dir: Path) -> None:
+    (root / "shared thumb.jpg").symlink_to(item_dir / "scene1.thumb.jpg")
+    item = item_dir / "scene1.json"
+    data = json.loads(item.read_text())
+    data["assets"]["thumbnail"]["href"] = "../../shared%20thumb.jpg"
+    item.write_text(json.dumps(data))
+
+
+def _link_damaged_item(root: Path, item_dir: Path, kind: str) -> None:
+    broken = root / "broken.json"
+    broken.write_bytes(
+        {
+            "array_item": b"[]",
+            "utf8_item": b"\xff",
+            "array_assets": b'{"assets":[1]}',
+            "nonobject_asset": b'{"assets":{"bad":1}}',
+            "invalid_roles": b'{"assets":{"bad":{"href":"./scene1.thumb.jpg","roles":null}}}',
+        }[kind]
+    )
+    (item_dir / "damaged.json").symlink_to(broken)
+
+
 class TestRasterCollections:
     """Rasters reference the item sidecar that add already generates."""
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("organizer_kind", ["none", "damaged", "alias", "alias_outside_asset"])
+    @pytest.mark.parametrize(
+        "organizer_kind",
+        [
+            "none",
+            "damaged",
+            "alias",
+            "alias_outside_asset",
+            "item_alias",
+            "encoded_asset_alias",
+            "array_item",
+            "utf8_item",
+            "array_assets",
+            "nonobject_asset",
+            "invalid_roles",
+        ],
+    )
     def test_references_an_item_thumbnail_without_rendering(
         self, tmp_path: Path, organizer_kind: str
     ) -> None:
@@ -325,6 +362,20 @@ class TestRasterCollections:
                 target = tmp_path / "outside.jpg"
                 thumbnail.rename(target)
                 thumbnail.symlink_to(target)
+        elif organizer_kind == "item_alias":
+            item = item_dir / "scene1.json"
+            provider = tmp_path / "shared.json"
+            item.rename(provider)
+            item.symlink_to(provider)
+        elif organizer_kind == "encoded_asset_alias":
+            _link_encoded_thumbnail_alias(tmp_path, item_dir)
+        elif organizer_kind.endswith("_item") or organizer_kind in {
+            "array_assets",
+            "nonobject_asset",
+            "invalid_roles",
+        }:
+            _link_damaged_item(tmp_path, item_dir, organizer_kind)
+            data["links"].insert(0, {"rel": "item", "href": "./scene1/damaged.json"})
         (collection_dir / "collection.json").write_text(json.dumps(data), encoding="utf-8")
 
         expected = organizer_kind != "alias_outside_asset"
@@ -336,6 +387,8 @@ class TestRasterCollections:
         assets = _read_assets(collection_dir)
         if expected:
             assert assets["thumbnail"]["href"] == "./scene1/scene1.thumb.jpg"
+            versions = json.loads((collection_dir / "versions.json").read_text())
+            assert "scene1/scene1.thumb.jpg" in versions["versions"][-1]["assets"]
         else:
             assert "thumbnail" not in assets
 
@@ -801,3 +854,50 @@ def test_preview_accepts_a_relative_colon_asset(tmp_path: Path) -> None:
     _write_collection(collection, assets)
 
     assert would_generate_thumbnail(collection, tmp_path, generate=True)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_state", [False, True])
+def test_thumbnail_registration_requires_an_owned_collection_document(
+    tmp_path: Path, *, with_state: bool
+) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+    from portolan_core.run_state import RunState
+
+    collection = tmp_path / "imagery"
+    document = _write_collection(collection)
+    item = collection / "scene/item.json"
+    item.parent.mkdir()
+    thumbnail = item.parent / "scene.thumb.jpg"
+    thumbnail.write_bytes(JPEG_BYTES)
+    item.write_text(
+        json.dumps(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [0, 0]},
+                "assets": {"thumbnail": {"href": "./scene.thumb.jpg", "roles": ["thumbnail"]}},
+            }
+        )
+    )
+    data = json.loads(document.read_text())
+    data["links"] = [{"rel": "item", "href": "./scene/item.json"}]
+    provider = tmp_path / "provider.json"
+    provider.write_text(json.dumps(data))
+    document.unlink()
+    document.symlink_to(provider)
+    before = provider.read_bytes()
+    state = RunState.open(tmp_path) if with_state else None
+
+    preview = would_generate_thumbnail(collection, tmp_path, generate=True, state=state)
+    actual = ensure_collection_thumbnail(collection, tmp_path, generate=True, state=state)
+
+    assert document.is_symlink()
+    assert provider.read_bytes() == before
+    assert actual is None
+    assert not preview
+    assert not register_collection_thumbnail(collection, thumbnail, state=state)
+    assert document.is_symlink()
+    assert provider.read_bytes() == before

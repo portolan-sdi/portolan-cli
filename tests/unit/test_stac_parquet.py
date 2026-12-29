@@ -74,6 +74,11 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
         "loop",
         "nul",
         "nul_tail",
+        "padded_href",
+        "padded_href_query",
+        "padded_href_fragment",
+        "leading_href",
+        "blank_href",
         "starting_null_href",
         "starting_padded_rel",
         "organizer_nul_item",
@@ -119,10 +124,24 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
     elif damage in {"loop", "collection_alias"}:
         bad.unlink()
         bad.symlink_to(bad if damage == "loop" else document)
-    elif damage in {"nul", "nul_tail"}:
-        data["links"][0]["href"] = (
-            "broken/%00/catalog.json" if damage == "nul" else "broken/catalog.json%00"
-        )
+    elif damage in {
+        "nul",
+        "nul_tail",
+        "padded_href",
+        "padded_href_query",
+        "padded_href_fragment",
+        "leading_href",
+        "blank_href",
+    }:
+        data["links"][0]["href"] = {
+            "nul": "broken/%00/catalog.json",
+            "nul_tail": "broken/catalog.json%00",
+            "padded_href": "broken/catalog.json ",
+            "padded_href_query": "broken/catalog.json ?version=1",
+            "padded_href_fragment": "broken/catalog.json #section",
+            "leading_href": " broken/catalog.json",
+            "blank_href": "  ",
+        }[damage]
         document.write_text(json.dumps(data))
     elif damage.startswith("starting_"):
         data["links"][-1].update(
@@ -164,6 +183,11 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
 
     match = {
         "malformed": "Expecting property name",
+        "padded_href": r"collection\.json",
+        "padded_href_query": r"collection\.json",
+        "padded_href_fragment": r"collection\.json",
+        "leading_href": r"collection\.json",
+        "blank_href": r"collection\.json",
         "starting_null_href": r"collection\.json",
         "starting_padded_rel": r"collection\.json",
         "organizer_nul_item": r"%00",
@@ -258,6 +282,26 @@ def test_mirror_follows_native_absolute_organizer(
 
 
 @pytest.mark.unit
+@pytest.mark.skipif(os.name == "nt", reason="Windows disallows trailing spaces in filenames")
+def test_mirror_follows_a_percent_encoded_literal_item_name(
+    collection_with_organizing_catalogs: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    collection = collection_with_organizing_catalogs
+    organizer = collection / "2024/catalog.json"
+    item = organizer.parent / "scene-2024/scene-2024.json"
+    item.rename(item.with_name("scene-2024.json "))
+    data = json.loads(organizer.read_text())
+    data["links"][-1]["href"] += "%20"
+    organizer.write_text(json.dumps(data))
+
+    assert pq.read_table(generate_items_parquet(collection)).num_rows == 2
+
+
+@pytest.mark.unit
 def test_scaffold_restamps_organizer_readme_for_owning_collection(
     collection_with_organizing_catalogs: Path,
 ) -> None:
@@ -279,10 +323,21 @@ def test_scaffold_restamps_organizer_readme_for_owning_collection(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("referrer_first", "cycle"), [(True, False), (False, False), (True, True)])
-def test_scaffold_restamps_cross_collection_readmes_after_regeneration(
-    tmp_path: Path, *, referrer_first: bool, cycle: bool
+@pytest.mark.parametrize(
+    ("referrer_first", "cycle", "alias"),
+    [(True, False, False), (False, False, False), (True, True, False), (True, True, True)],
+)
+def test_scaffold_restamps_cross_collection_readmes_and_stays_fresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    referrer_first: bool,
+    cycle: bool,
+    alias: bool,
 ) -> None:
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
     from portolan_cli.readme import ensure_readmes
     from portolan_core.checksums import file_fields
 
@@ -290,8 +345,17 @@ def test_scaffold_restamps_cross_collection_readmes_after_regeneration(
     root = tmp_path / "catalog"
     organizer = root / target / "2024/catalog.json"
     organizer.parent.mkdir(parents=True)
+    (root / "catalog.json").write_text(json.dumps({"type": "Catalog", "id": "root", "links": []}))
+    config = root / ".portolan/config.yaml"
+    config.parent.mkdir()
+    config.write_text("version: 1\n")
     organizer.write_text(json.dumps({"type": "Catalog", "id": "2024", "links": []}))
-    for name, href in ((referrer, f"../{target}/README.md"), (target, "2024/README.md")):
+    reference = f"../{target}/README.md"
+    if alias:
+        (root / "guide.md").symlink_to(root / target / "README.md")
+        reference = "../guide.md"
+    references = ((referrer, reference), (target, "2024/README.md"))
+    for name, href in references:
         document = root / name / "collection.json"
         document.parent.mkdir(parents=True, exist_ok=True)
         assets = {
@@ -313,13 +377,18 @@ def test_scaffold_restamps_cross_collection_readmes_after_regeneration(
 
     assert ensure_readmes(root)
 
-    for name, href in ((referrer, f"../{target}/README.md"), (target, "2024/README.md")):
+    for name, href in references:
         directory = root / name
         assets = json.loads((directory / "collection.json").read_text())["assets"]
         assert file_fields(directory / href).items() <= assets["documentation"].items()
         assert file_fields(directory / "README.md").items() <= assets["self"].items()
         if name == target and cycle:
             assert file_fields(root / referrer / "README.md").items() <= assets["cycle"].items()
+
+    monkeypatch.chdir(root)
+    result = CliRunner().invoke(cli, ["readme", "--check", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["data"]["fresh"] is True
 
 
 @pytest.mark.unit

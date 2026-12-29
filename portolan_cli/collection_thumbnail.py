@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
@@ -13,7 +12,13 @@ from portolan_core import extension_registry as _reg
 from portolan_core.checksums import compute_checksum, multihash_sha256
 from portolan_core.constants import ROLE_THUMBNAIL
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import contained_asset_path, contained_path, owned_item_hrefs
+from portolan_core.stac_links import (
+    contained_asset_path,
+    contained_path,
+    owned_item_hrefs,
+    read_object,
+    writable_document_target,
+)
 from portolan_core.trace import span
 from portolan_core.versions import track_generated_assets
 
@@ -53,22 +58,10 @@ _ADOPTABLE_STEMS = ("thumbnail", "preview")
 _SPATIAL_SUFFIXES = (".pmtiles", ".fgb", ".gpkg", ".shp", ".gdb", ".tif", ".tiff", ".copc.laz")
 
 
-def _load_collection(
-    collection_path: Path, catalog_root: Path | None = None
-) -> dict[str, Any] | None:
-    """Read collection.json, or None when it is absent or unreadable."""
-    collection_json = collection_path / "collection.json"
-    if (
-        contained_path(catalog_root or collection_path, collection_json) is None
-        or not collection_json.exists()
-    ):
-        return None
-    try:
-        data: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.debug("Cannot read %s: %s", collection_json, exc)
-        return None
-    return data
+def _load_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any] | None:
+    """Read a collection document only when it is directly writable."""
+    target = writable_document_target(catalog_root, collection_path / "collection.json")
+    return read_object(target) if target is not None else None
 
 
 def _media_type_for(path: Path) -> str:
@@ -80,11 +73,13 @@ def register_collection_thumbnail(
     thumbnail_path: Path,
     *,
     title: str | None = None,
+    catalog_root: Path | None = None,
     state: RunState | None = None,
 ) -> bool:
     """Register ``thumbnail_path`` as the collection's thumbnail asset."""
     collection_json = collection_path / "collection.json"
-    data = _load_collection(collection_path, state.catalog_root if state is not None else None)
+    root = catalog_root or (state.catalog_root if state is not None else collection_path)
+    data = _load_collection(collection_path, root)
     if data is None:
         return False
 
@@ -175,6 +170,7 @@ def _item_paths(collection_path: Path, catalog_root: Path) -> list[Path]:
             for _href, path in owned_item_hrefs(
                 collection_path / "collection.json",
                 catalog_root=catalog_root,
+                logical=True,
                 tolerate_invalid=True,
             )
             if path.is_file()
@@ -186,22 +182,29 @@ def _item_paths(collection_path: Path, catalog_root: Path) -> list[Path]:
 def _item_files(collection_path: Path, catalog_root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Each asset file on disk of the collection's items, with its asset."""
     for item_json in _item_paths(collection_path, catalog_root):
-        try:
-            item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        item = read_object(item_json, boundary=catalog_root)
+        assets = item.get("assets") if item is not None else None
+        if not isinstance(assets, dict):
             continue
-        for asset in (item.get("assets") or {}).values():
+        for asset in assets.values():
+            if not isinstance(asset, dict) or not isinstance(asset.get("href"), str):
+                continue
             candidate = contained_asset_path(
-                collection_path, item_json.parent, str(asset.get("href", ""))
+                catalog_root, item_json.parent, asset["href"], logical=True
             )
-            if candidate is not None and candidate.is_file():
+            if (
+                candidate is not None
+                and contained_path(collection_path, candidate) is not None
+                and candidate.is_file()
+            ):
                 yield candidate, asset
 
 
 def _find_item_thumbnail(collection_path: Path, catalog_root: Path) -> Path | None:
     """The sidecar `add` already writes beside a converted COG."""
     for candidate, asset in _item_files(collection_path, catalog_root):
-        if ROLE_THUMBNAIL in asset.get("roles", []):
+        roles = asset.get("roles")
+        if isinstance(roles, list) and ROLE_THUMBNAIL in roles:
             return candidate
     return None
 
@@ -244,11 +247,8 @@ def _is_geospatial(collection_path: Path, catalog_root: Path, data: dict[str, An
         elif suffix in _SPATIAL_SUFFIXES:
             return True
     for item_json in _item_paths(collection_path, catalog_root):
-        try:
-            item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if item.get("geometry") is not None:
+        item = read_object(item_json, boundary=catalog_root)
+        if item is not None and item.get("geometry") is not None:
             return True
     return False
 
@@ -372,7 +372,9 @@ def ensure_collection_thumbnail(
         return None
 
     thumbnail, was_rendered = resolved
-    if not register_collection_thumbnail(collection_path, thumbnail, state=state):
+    if not register_collection_thumbnail(
+        collection_path, thumbnail, catalog_root=catalog_root, state=state
+    ):
         return None
 
     try:
