@@ -274,10 +274,7 @@ def _every_stac_object(catalog_root: Path) -> Iterator[Path]:
             yield path
         if path.name != "collection.json":
             continue
-        try:
-            owned = owned_item_hrefs(path, catalog_root=catalog_root)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
+        owned = owned_item_hrefs(path, catalog_root=catalog_root, tolerate_invalid=True)
         for _href, item_path in owned:
             if item_path not in seen:
                 seen.add(item_path)

@@ -1434,11 +1434,13 @@ class TestRequiredFilesFixer:
 
     @pytest.mark.parametrize("recursive", [False, True])
     @pytest.mark.parametrize("malformed", [b"{", b"[]", b"\xff", None])
+    @pytest.mark.parametrize("suffix", ["", "#overview", "?view=1"])
     def test_readme_command_restamps_with_tolerant_logical_organizers(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         malformed: bytes | None,
+        suffix: str,
         *,
         recursive: bool,
     ) -> None:
@@ -1488,7 +1490,7 @@ class TestRequiredFilesFixer:
                         "type": "application/vnd.apache.parquet",
                         "roles": ["data"],
                     },
-                    "docs": {"href": "../roads/README.md", "roles": ["documentation"]},
+                    "docs": {"href": f"../roads/README.md{suffix}", "roles": ["documentation"]},
                 },
             },
         )
@@ -1498,12 +1500,18 @@ class TestRequiredFilesFixer:
             {"rel": "child", "href": "bad/catalog.json"},
             {"rel": "child", "href": "organizer/catalog.json"},
         ]
-        data["assets"] = {"docs": {"href": "../roads/README.md", "roles": ["documentation"]}}
+        data["assets"] = {
+            "docs": {"href": f"../roads/README.md{suffix}", "roles": ["documentation"]}
+        }
         _write_json(document, data)
         FIXERS["required_files"](root, False)
         assert organizer.is_symlink()
         readme = collection / "README.md"
         expected = readme.read_bytes()
+        fields = file_fields(readme)
+        for path in (document, item):
+            asset = _read_json(path)["assets"]["docs"]
+            assert {key: asset[key] for key in fields} == fields
         assert b"read_parquet('../sibling/sample.parquet')" in expected
         monkeypatch.chdir(root)
         args = ["readme", "roads"] + ([] if recursive else ["--no-recursive"])

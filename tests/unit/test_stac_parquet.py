@@ -52,9 +52,27 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "malformed",
+        "missing",
+        "dangling",
+        "outside",
+        "collection_alias",
+        "array",
+        "wrong_type",
+        "no_links",
+        "bad_links",
+        "invalid_rel",
+        "empty_rel",
+        "invalid_href",
+        "loop",
+        "nul",
+    ],
+)
 def test_document_generation_does_not_make_mirror_traversal_tolerant(
-    collection_with_items: Path, *, missing: bool
+    collection_with_items: Path, tmp_path: Path, damage: str
 ) -> None:
     import pyarrow.parquet as pq
 
@@ -84,10 +102,32 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
     mirror = generate_items_parquet(collection)
     assert pq.read_table(mirror).num_rows == 5
     before = mirror.read_bytes()
-    if missing:
+    if damage == "missing":
         bad.unlink()
+    elif damage in {"dangling", "outside"}:
+        bad.unlink()
+        target = (bad.parent if damage == "dangling" else tmp_path) / "missing.json"
+        bad.symlink_to(target)
+    elif damage in {"loop", "collection_alias"}:
+        bad.unlink()
+        bad.symlink_to(bad if damage == "loop" else document)
+    elif damage == "nul":
+        data["links"][0]["href"] = "broken/%00/catalog.json"
+        document.write_text(json.dumps(data))
     else:
-        bad.write_text("{", encoding="utf-8")
+        bad.write_text(
+            {
+                "malformed": "{",
+                "array": "[]",
+                "wrong_type": '{"type": "Collection", "links": []}',
+                "no_links": '{"type": "Catalog"}',
+                "bad_links": '{"type": "Catalog", "links": null}',
+                "invalid_rel": '{"type": "Catalog", "links": [{"rel": [], "href": "item.json"}]}',
+                "empty_rel": '{"type": "Catalog", "links": [{"rel": "", "href": "item.json"}]}',
+                "invalid_href": '{"type": "Catalog", "links": [{"rel": "item", "href": null}]}',
+            }[damage],
+            encoding="utf-8",
+        )
 
     readme = generate_readme_for_collection(collection, collection.parent)
 
@@ -95,10 +135,30 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         asset = f"scene-{index:03d}/scene-{index:03d}.tif"
         assert f"[{asset}]({asset})" in readme
     assert "scene-004/scene-004.tif" not in readme
-    match = r"broken[/\\]catalog\.json" if missing else "Expecting property name"
-    with pytest.raises((ValueError, FileNotFoundError), match=match):
+    from portolan_core.errors import InvalidStacObjectError
+
+    match = "Expecting property name" if damage == "malformed" else r"broken[/\\].*catalog\.json"
+    with pytest.raises((ValueError, FileNotFoundError, InvalidStacObjectError), match=match):
         generate_items_parquet(collection)
     assert mirror.read_bytes() == before
+
+
+@pytest.mark.unit
+def test_mirror_follows_a_readable_organizer_with_a_different_target_name(
+    collection_with_organizing_catalogs: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    collection = collection_with_organizing_catalogs
+    organizer = collection / "2024/catalog.json"
+    provider = collection.parent / "other.json"
+    organizer.rename(provider)
+    organizer.symlink_to(provider)
+
+    mirror = generate_items_parquet(collection)
+    assert set(pq.read_table(mirror)["id"].to_pylist()) == {"scene-2023", "scene-2024"}
 
 
 @pytest.mark.unit
@@ -1796,6 +1856,30 @@ class TestGenerateParquetMirrors:
         assert report.generated == []
         assert str(report.failed["landsat"]) == "boom"
 
+    @pytest.mark.unit
+    def test_auto_count_failure_is_reported_and_other_collection_is_generated(
+        self, collection_with_items: Path
+    ) -> None:
+        from portolan_cli.stac_parquet import generate_parquet_mirrors, generate_stac_geoparquet
+
+        root = collection_with_items.parent
+        broken = root / "broken"
+        broken.mkdir()
+        (broken / "collection.json").write_text(
+            json.dumps(
+                {"type": "Collection", "links": [{"rel": "child", "href": "missing/catalog.json"}]}
+            )
+        )
+        report = generate_parquet_mirrors(root, {"broken", "landsat"}, generate_parquet=False)
+        assert report.generated == ["landsat"]
+        assert isinstance(report.failed["broken"], FileNotFoundError)
+        assert (collection_with_items / "items.parquet").is_file()
+        with pytest.raises(FileNotFoundError, match=r"catalog\.json"):
+            generate_parquet_mirrors(root, {"broken"}, generate_parquet=True)
+        explicit = generate_stac_geoparquet(root)
+        assert [outcome.collection for outcome in explicit.results] == ["landsat"]
+        assert [outcome.collection for outcome in explicit.outcomes if outcome.error] == ["broken"]
+
 
 _FILE_URI = "https://stac-extensions.github.io/file/v2.1.0/schema.json"
 _TABLE_URI = "https://stac-extensions.github.io/table/v1.2.0/schema.json"
@@ -1887,6 +1971,129 @@ class TestRestampCollectionAssets:
             <= json.loads(item_json.read_text())["assets"]["data"].items()
         )
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("ownership", ["owned", "unowned", "read_only"])
+    def test_item_file_alias_preserves_link_and_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ownership: str
+    ) -> None:
+        from portolan_cli.readme import write_readme
+        from portolan_core.checksums import file_fields
+
+        collection = _stale_collection(tmp_path)
+        item = collection / "scene/scene.json"
+        target = tmp_path / "shared/target.json"
+        target.parent.mkdir()
+        data = json.loads(item.read_text())
+        data["assets"] = {"docs": {"href": "../README.md"}}
+        target.write_text(json.dumps(data))
+        item.unlink()
+        item.symlink_to(target)
+        document = collection / "collection.json"
+        stac = json.loads(document.read_text())
+        if ownership != "unowned":
+            stac["links"].append({"rel": "item", "href": "../shared/target.json"})
+        document.write_text(json.dumps(stac))
+        if ownership == "read_only":
+            target.chmod(0o444)
+            real_access = os.access
+            monkeypatch.setattr(
+                os, "access", lambda path, mode: path == target or real_access(path, mode)
+            )
+        before = target.read_bytes()
+
+        readme = collection / "README.md"
+        write_readme(readme, "# regenerated\n", catalog_root=tmp_path)
+
+        assert item.is_symlink()
+        assert item.resolve() == target
+        if ownership == "owned":
+            assert (
+                file_fields(readme).items()
+                <= json.loads(target.read_text())["assets"]["docs"].items()
+            )
+        else:
+            assert target.read_bytes() == before
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("owned", [True, False])
+    def test_logical_item_directory_alias_and_item_only_readme(
+        self, tmp_path: Path, *, owned: bool
+    ) -> None:
+        from portolan_cli.readme import write_readme
+        from portolan_core.checksums import file_fields
+
+        collection = _stale_collection(tmp_path)
+        shared = tmp_path / "shared"
+        (collection / "scene").rename(shared)
+        (collection / "scene").symlink_to(shared, target_is_directory=True)
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data.pop("assets")
+        if owned:
+            data["links"].append({"rel": "item", "href": "../shared/scene.json"})
+        document.write_text(json.dumps(data))
+        item = shared / "scene.json"
+        data = json.loads(item.read_text())
+        data["assets"] = {"docs": {"href": "../README.md"}}
+        item.write_text(json.dumps(data))
+        (tmp_path / "README.md").write_text("different root documentation")
+        before = item.read_bytes()
+
+        readme = collection / "README.md"
+        write_readme(readme, "# regenerated\n", catalog_root=tmp_path)
+
+        assert (collection / "scene").is_symlink()
+        if owned:
+            data = json.loads(item.read_text())
+            assert file_fields(readme).items() <= data["assets"]["docs"].items()
+            assert _FILE_URI in data["stac_extensions"]
+            assert json.loads(document.read_text())["stac_extensions"] == [_FILE_URI]
+        else:
+            assert item.read_bytes() == before
+            assert json.loads(document.read_text())["stac_extensions"] == []
+
+    @pytest.mark.unit
+    def test_collection_keeps_file_extension_for_document_fields(self, tmp_path: Path) -> None:
+        from portolan_cli.stac_parquet import restamp_collection_assets
+
+        collection = _stale_collection(tmp_path)
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["links"] = []
+        data["file:size"] = 100
+        data["stac_extensions"] = [_FILE_URI]
+        document.write_text(json.dumps(data))
+        (collection / "README.md").unlink()
+
+        assert restamp_collection_assets(collection)
+
+        data = json.loads(document.read_text())
+        assert "file:size" not in data["assets"]["documentation"]
+        assert data["stac_extensions"] == [_FILE_URI]
+
+    @pytest.mark.unit
+    def test_item_only_readme_declares_collection_file_extension(self, tmp_path: Path) -> None:
+        from portolan_cli.readme import write_readme
+        from portolan_core.checksums import file_fields
+
+        collection = _stale_collection(tmp_path)
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["assets"] = {}
+        document.write_text(json.dumps(data))
+        item = collection / "scene/scene.json"
+        data = json.loads(item.read_text())
+        data["assets"] = {"docs": {"href": "../README.md"}}
+        item.write_text(json.dumps(data))
+
+        readme = collection / "README.md"
+        write_readme(readme, "# regenerated\n", catalog_root=tmp_path)
+
+        data = json.loads(item.read_text())
+        assert file_fields(readme).items() <= data["assets"]["docs"].items()
+        assert _FILE_URI in data["stac_extensions"]
+        assert json.loads(document.read_text())["stac_extensions"] == [_FILE_URI]
+
 
 class TestWriteReadme:
     """``readme`` left the documentation asset stale."""
@@ -1906,6 +2113,48 @@ class TestWriteReadme:
         ]
         assert asset["file:size"] == readme.stat().st_size
         assert asset["file:checksum"] == file_fields(readme)["file:checksum"]
+
+    @pytest.mark.unit
+    def test_collection_document_under_a_catalog_root_alias_is_stamped(
+        self, tmp_path: Path
+    ) -> None:
+        from portolan_cli.readme import write_readme
+        from portolan_core.checksums import file_fields
+
+        root = tmp_path / "catalog"
+        collection = _stale_collection(root)
+        alias = tmp_path / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        readme = alias / "roads/README.md"
+
+        write_readme(readme, "# regenerated\n", catalog_root=root)
+
+        asset = json.loads((collection / "collection.json").read_text())["assets"]["documentation"]
+        assert file_fields(readme).items() <= asset.items()
+        assert alias.is_symlink()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("suffix", ["#overview", "?view=1", "%2Emd"])
+    def test_literal_readme_filename_takes_precedence(self, tmp_path: Path, suffix: str) -> None:
+        from portolan_cli.readme import generate_readme_for_collection, write_readme
+        from portolan_core.checksums import file_fields
+
+        collection = _stale_collection(tmp_path)
+        literal = collection / (f"README{suffix}" if suffix == "%2Emd" else f"README.md{suffix}")
+        literal.write_text("separate documentation")
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        asset = {"href": literal.name, **file_fields(literal)}
+        data["assets"] = {"docs": asset}
+        document.write_text(json.dumps(data))
+        readme = collection / "README.md"
+        expected = generate_readme_for_collection(collection, tmp_path)
+        assert literal.name in expected
+
+        write_readme(readme, expected, catalog_root=tmp_path)
+
+        assert json.loads(document.read_text())["assets"]["docs"] == asset
+        assert generate_readme_for_collection(collection, tmp_path) == expected
 
     @pytest.mark.unit
     def test_writing_the_readme_rejects_an_invalid_collection(self, tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ import itertools
 import json
 import posixpath
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import quote, unquote
 
 from portolan_core.errors import InvalidStacObjectError
@@ -287,21 +287,40 @@ def local_file(base_dir: Path, href: str) -> Path:
     return path.parent.resolve() / path.name
 
 
-def contained_asset_path(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
+def is_relative_asset_href(href: object) -> TypeGuard[str]:
+    """Whether an asset href is relative before and after decoding."""
+    from rashid_core.api import is_absolute_href
+
+    return (
+        isinstance(href, str)
+        and bool(href)
+        and not is_absolute_href(href)
+        and not unquote(href).startswith(("/", "\\"))
+        and not PureWindowsPath(unquote(href)).drive
+    )
+
+
+def contained_asset_path(
+    catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
+) -> Path | None:
     """Resolve a local asset safely, keeping its file name as written when it exists."""
     from rashid_core.api import is_absolute_href
 
-    if is_absolute_href(href):
+    if is_absolute_href(href) or (logical and not is_relative_asset_href(href)):
         return None
+    if logical:
+        base_dir = Path(posixpath.normpath(base_dir.as_posix()))
     literal = base_dir / href
+    if logical:
+        literal = Path(posixpath.normpath(literal.as_posix()))
     if contained_path(catalog_root, literal) is not None and literal.exists():
-        return literal.parent.resolve() / literal.name
+        return literal if logical else literal.parent.resolve() / literal.name
     if "\x00" in unquote(href):
         return None
-    path = _local_link_path(catalog_root, base_dir, href)
+    path = _local_link_path(catalog_root, base_dir, href, logical=logical)
     if path is None or contained_path(catalog_root, path) is None:
         return None
-    return path.parent.resolve() / path.name
+    return path if logical else path.parent.resolve() / path.name
 
 
 def _file_names(base_dir: Path, href: object) -> set[str]:
@@ -446,21 +465,38 @@ def item_of(
 
 # The link walkers read only the documents that the links name. They do not
 # use rashid's CatalogGraph.load, because it parses every JSON file in the tree.
+def _valid_link(link: object) -> TypeGuard[dict[str, Any]]:
+    """Whether a link has a relation and a nonempty href."""
+    return (
+        isinstance(link, dict)
+        and isinstance(link.get("rel"), str)
+        and bool(link["rel"])
+        and isinstance(link.get("href"), str)
+        and bool(link["href"])
+    )
+
+
+def _iter_link_hrefs(
+    data: dict[str, Any], rels: Iterable[str]
+) -> Iterator[tuple[dict[str, Any], str]]:
+    """Yield the well-formed hrefs of the requested link relations."""
+    wanted = frozenset(rels)
+    links = data.get("links")
+    if not isinstance(links, list):
+        return
+    for link in links:
+        if _valid_link(link) and link["rel"] in wanted:
+            yield link, link["href"]
+
+
 def iter_links(
     data: dict[str, Any],
     base_dir: Path,
     rels: Iterable[str],
 ) -> Iterator[tuple[dict[str, Any], str, Path]]:
     """Yield ``(link, href, path)`` for each link of ``data`` with a rel in ``rels``."""
-    wanted = frozenset(rels)
-    links = data.get("links")
-    if not isinstance(links, list):
-        return
-    for link in links:
-        if not isinstance(link, dict) or link.get("rel") not in wanted:
-            continue
-        href = link.get("href")
-        if not isinstance(href, str) or not href or "\x00" in unquote(_href_path(href)):
+    for link, href in _iter_link_hrefs(data, rels):
+        if "\x00" in unquote(_href_path(href)):
             continue
         try:
             path = resolve_href(base_dir, _href_path(href))
@@ -502,6 +538,42 @@ def guide_item_hrefs(node_json_path: Path, catalog_root: Path) -> list[tuple[str
     )
 
 
+def _local_organizer(href: str) -> bool:
+    """Whether a child link names a local organizing catalog before resolving aliases."""
+    from rashid_core.api import is_absolute_href
+
+    raw = _href_path(href)
+    name = unquote(raw)
+    return (
+        not name.startswith("//")
+        and (not is_absolute_href(raw) or Path(raw).is_absolute())
+        and PurePosixPath(name).name == "catalog.json"
+    )
+
+
+def _read_owner(
+    path: Path, catalog_root: Path, *, organizer: bool, tolerate_invalid: bool
+) -> dict[str, Any] | None:
+    """Read an owner, requiring linked organizers to be readable objects in strict walks."""
+    if tolerate_invalid:
+        data = read_object(path, boundary=catalog_root)
+    elif not organizer and not path.exists():
+        return None
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise InvalidStacObjectError(str(path), "expected a JSON object")
+    if organizer and data is not None:
+        links = data.get("links")
+        if data.get("type", "Catalog") != "Catalog" or not isinstance(links, list):
+            if not tolerate_invalid:
+                raise InvalidStacObjectError(str(path), "expected an organizing Catalog with links")
+            return None
+        if not tolerate_invalid and not all(_valid_link(link) for link in links):
+            raise InvalidStacObjectError(str(path), "invalid organizing Catalog link")
+    return data
+
+
 def _owned_item_hrefs(
     node_json_path: Path,
     active: set[Path],
@@ -511,27 +583,33 @@ def _owned_item_hrefs(
 ) -> list[tuple[str, Path]]:
     """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
     key = contained_path(catalog_root, node_json_path)
-    if key is None or key in active:
+    if key is None:
         return []
 
-    if tolerate_invalid:
-        data = read_object(node_json_path, boundary=catalog_root)
-        if data is None:
-            return []
-    elif not active and not node_json_path.exists():
+    data = _read_owner(
+        node_json_path, catalog_root, organizer=bool(active), tolerate_invalid=tolerate_invalid
+    )
+    if data is None or key in active:
         return []
-    else:
-        data = json.loads(node_json_path.read_text(encoding="utf-8"))
     owned: list[tuple[str, Path]] = []
     active.add(key)
 
-    for link, href, _ in iter_links(data, node_json_path.parent, ("item", "child")):
-        path = contained_link_target(catalog_root, node_json_path.parent, href, logical=logical)
+    for link, href in _iter_link_hrefs(data, ("item", "child")):
+        organizer = link["rel"] == "child" and _local_organizer(href)
+        path = (
+            None
+            if "\x00" in unquote(_href_path(href))
+            else contained_link_target(catalog_root, node_json_path.parent, href, logical=True)
+        )
         if path is None:
+            if organizer and not tolerate_invalid:
+                raise InvalidStacObjectError(
+                    href, "invalid or uncontained local organizing catalog"
+                )
             continue
         if link["rel"] == "item":
-            owned.append((href, path))
-        elif path.name == "catalog.json":
+            owned.append((href, path if logical else path.resolve()))
+        elif organizer:
             owned.extend(_owned_item_hrefs(path, active, catalog_root, logical, tolerate_invalid))
 
     active.discard(key)

@@ -189,6 +189,40 @@ class TestDetectRemovedFields:
         )
         assert detect_removed_fields(tmp_path) == _REMOVED_FIELDS_MESSAGE
 
+    @pytest.mark.parametrize(
+        "damage", [None, b"{", b"[]", b"\xff", b'{"links": [{"rel": [], "href": "x"}]}']
+    )
+    @pytest.mark.parametrize("sibling", [False, True])
+    def test_removed_item_marker_survives_damaged_organizer(
+        self, tmp_path: Path, damage: bytes | None, *, sibling: bool
+    ) -> None:
+        from portolan_cli.metadata.fix import strip_removed_fields
+
+        _write(tmp_path / "catalog.json", _catalog(stac_extensions=[PORTOLAN_SCHEMA_URI]))
+        collection = tmp_path / "roads"
+        _write(
+            collection / "collection.json",
+            _collection(
+                links=[
+                    {"rel": "child", "href": "broken/catalog.json"},
+                    {"rel": "item", "href": "../tile/tile.json" if sibling else "tile/tile.json"},
+                ]
+            ),
+        )
+        bad = collection / "broken/catalog.json"
+        bad.parent.mkdir()
+        if damage is not None:
+            bad.write_bytes(damage)
+        item = (tmp_path if sibling else collection) / "tile/tile.json"
+        _write(item, _item(properties={"portolan:datetime_provisional": True}))
+
+        assert detect_removed_fields(tmp_path) == _REMOVED_FIELDS_MESSAGE
+        strip_removed_fields(tmp_path)
+        assert json.loads(item.read_text())["properties"] == {}
+        assert detect_removed_fields(tmp_path) is None
+        if damage is not None:
+            assert bad.read_bytes() == damage
+
     def test_asset_field_is_flagged(self, tmp_path: Path) -> None:
         """portolan:glob and portolan:managed sit inside an asset, not at the top."""
         _write(tmp_path / "catalog.json", _catalog(stac_extensions=[PORTOLAN_SCHEMA_URI]))

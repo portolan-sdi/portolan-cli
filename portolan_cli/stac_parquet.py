@@ -7,26 +7,25 @@ import json
 import os
 import stat
 from dataclasses import dataclass, field, replace
-from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, TypeGuard
-from urllib.parse import unquote
-
-from rashid_core.api import is_absolute_href
+from typing import TYPE_CHECKING, Any
 
 from portolan_core.checksums import file_fields, file_fields_from
 from portolan_core.constants import ROLE_COLLECTION_MIRROR
+from portolan_core.errors import InvalidStacObjectError
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.schema import nodata_from_json
 from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
     guide_item_hrefs,
+    is_relative_asset_href,
     owned_item_hrefs,
 )
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
+    from pathlib import Path
 
     import pyarrow as pa
 
@@ -39,13 +38,13 @@ PARQUET_FILENAME = "items.parquet"
 PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 
 
-def count_items(collection_path: Path) -> int:
+def count_items(collection_path: Path, *, catalog_root: Path | None = None) -> int:
     """Count items in a collection from collection.json links."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
         raise FileNotFoundError(f"collection.json not found in {collection_path}")
 
-    return len(owned_item_hrefs(collection_json_path))
+    return len(owned_item_hrefs(collection_json_path, catalog_root=catalog_root))
 
 
 def has_mirror_asset(collection_path: Path) -> bool:
@@ -239,18 +238,6 @@ def _strip_file_fields(asset: dict[str, Any]) -> bool:
     return bool(present)
 
 
-def _is_relative_href(href: object) -> TypeGuard[str]:
-    """Whether an href is a relative path before and after it decodes."""
-    return (
-        isinstance(href, str)
-        and bool(href)
-        and not is_absolute_href(href)
-        # A decoded colon is a file name character, not a URI scheme.
-        and not unquote(href).startswith(("/", "\\"))
-        and not PureWindowsPath(unquote(href)).drive
-    )
-
-
 def stamp_file_fields(
     asset: dict[str, Any],
     base_dir: Path,
@@ -260,12 +247,17 @@ def stamp_file_fields(
 ) -> bool:
     """Refresh ``file:size``/``file:checksum`` from the bytes the asset points at."""
     href = asset.get("href")
-    if not _is_relative_href(href):
+    if not is_relative_asset_href(href):
         return False
 
     path = contained_asset_path(
         state.catalog_root if state is not None else catalog_root or base_dir, base_dir, href
     )
+    return _stamp_path(asset, path, state=state)
+
+
+def _stamp_path(asset: dict[str, Any], path: Path | None, *, state: RunState | None = None) -> bool:
+    """Stamp the exact asset target already selected by the caller."""
     if path is None:
         return False
     if not path.exists():
@@ -297,7 +289,11 @@ def _items_declare_file_fields(
     collection_json_path: Path, owned: list[tuple[str, Path]] | None = None
 ) -> bool:
     """Whether any item the collection owns carries a ``file:`` field on an asset."""
-    for _href, item_path in owned if owned is not None else owned_item_hrefs(collection_json_path):
+    for _href, item_path in (
+        owned
+        if owned is not None
+        else owned_item_hrefs(collection_json_path, tolerate_invalid=True)
+    ):
         try:
             item = json.loads(item_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -369,17 +365,66 @@ def declare_extensions_in_use(document: dict[str, Any]) -> bool:
     return bool(missing)
 
 
-def _is_selected(
-    asset: dict[str, Any], base_dir: Path, only: AbstractSet[Path] | None, catalog_root: Path
-) -> bool:
-    """Whether ``asset`` points at one of the resolved ``only``. All are when it is None."""
-    if only is None:
-        return True
-    href = asset.get("href")
-    if not _is_relative_href(href):
-        return False
-    path = contained_asset_path(catalog_root, base_dir, href)
-    return path is not None and path.resolve() in only
+def _direct_document_target(root: Path, path: Path) -> Path | None:
+    """Identify a directly named local document, allowing an alias of the catalog root."""
+    absolute = path.absolute()
+    physical_root = root.resolve()
+    logical_root = root.absolute()
+    if not absolute.is_relative_to(logical_root):
+        alias = next(
+            (
+                parent
+                for parent in absolute.parents
+                if contained_path(root, parent) == physical_root
+            ),
+            None,
+        )
+        if alias is None:
+            return None
+        logical_root = alias
+    target = contained_path(root, path)
+    expected = physical_root / absolute.relative_to(logical_root)
+    return target if target == expected else None
+
+
+def _restamp_document(
+    path: Path, root: Path, only: AbstractSet[Path] | None, writable: AbstractSet[Path]
+) -> tuple[Path, dict[str, Any], bool, bool] | None:
+    """Read an owned writable document and stamp its selected logical asset targets."""
+    target = contained_path(root, path)
+    # A linked alias alone does not grant ownership of its provider's JSON.
+    if (
+        target is None
+        or target not in writable
+        or not os.access(target, os.W_OK)
+        or not os.access(target.parent, os.W_OK | os.X_OK)
+    ):
+        return None
+    try:
+        if not target.stat().st_mode & 0o222 or not target.parent.stat().st_mode & 0o222:
+            return None
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    assets = data.get("assets")
+    selected = changed = False
+    if isinstance(assets, dict):
+        for asset in assets.values():
+            if not isinstance(asset, dict):
+                continue
+            href = asset.get("href")
+            asset_path = (
+                contained_asset_path(root, path.parent, href, logical=True)
+                if is_relative_asset_href(href)
+                else None
+            )
+            if only is not None and (asset_path is None or asset_path.resolve() not in only):
+                continue
+            selected = True
+            changed = _stamp_path(asset, asset_path) or changed
+    return target, data, selected, changed
 
 
 def restamp_collection_assets(
@@ -394,38 +439,48 @@ def restamp_collection_assets(
     if contained_path(root, collection_json) is None or not collection_json.is_file():
         return False
     owned = (
-        owned_item_hrefs(collection_json)
+        owned_item_hrefs(collection_json, logical=True)
         if guide_root is None
         else guide_item_hrefs(collection_json, guide_root)
     )
-    documents = [collection_json, *(path for _href, path in owned)]
     if only is not None:
         only = {path.resolve() for path in only}
-    changed_any = False
-    for path in documents:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    writable = {
+        target
+        for _href, path in owned
+        if (target := _direct_document_target(root, path)) is not None
+    }
+    changed_any = selected_item = False
+    for _href, path in owned:
+        result = _restamp_document(path, root, only, writable)
+        if result is None:
             continue
-        assets = data.get("assets") if isinstance(data, dict) else None
-        if not isinstance(assets, dict):
-            continue
-        selected = [
-            asset
-            for asset in assets.values()
-            if isinstance(asset, dict) and _is_selected(asset, path.parent, only, root)
-        ]
-        if not selected:
-            # A document that names no selected file is not this writer's.
-            continue
-        # A list, not a generator: any() would stop at the first stamp.
-        stamped = [stamp_file_fields(asset, path.parent, catalog_root=root) for asset in selected]
-        changed = any(stamped)
-        if path == collection_json:
-            changed = sync_file_extension(data, assets, collection_json, owned=owned) or changed
-        changed = declare_extensions_in_use(data) or changed
+        target, data, selected, changed = result
+        selected_item |= selected
+        if selected:
+            changed = declare_extensions_in_use(data) or changed
         if changed:
-            write_json_atomic(path, data)
+            write_json_atomic(target, data)
+            changed_any = True
+    collection_target = _direct_document_target(root, collection_json)
+    result = (
+        _restamp_document(collection_json, root, only, {collection_target})
+        if collection_target is not None
+        else None
+    )
+    if result is not None:
+        target, data, selected, changed = result
+        if selected or selected_item:
+            assets = data.get("assets")
+            changed = (
+                sync_file_extension(
+                    data, assets if isinstance(assets, dict) else {}, collection_json, owned=owned
+                )
+                or changed
+            )
+            changed = declare_extensions_in_use(data) or changed
+        if changed:
+            write_json_atomic(target, data)
             changed_any = True
     return changed_any
 
@@ -618,10 +673,9 @@ def generate_parquet_mirrors(
             enabled = run.setting("parquet.enabled", collection_dir=coll_path)
             if not (generate_parquet or coerce_bool(enabled, default=True)):
                 continue
-            if count_items(coll_path) == 0:
-                continue
-
             try:
+                if count_items(coll_path, catalog_root=catalog_root) == 0:
+                    continue
                 generate_items_parquet(coll_path, state=run)
                 register_mirror_asset(coll_path, state=run)
                 track_parquet_in_versions(
@@ -641,17 +695,18 @@ def generate_parquet_mirrors(
     return report
 
 
-def collections_with_items(catalog_root: Path) -> list[str]:
-    """Find all collections that own STAC items."""
+def collections_with_items(catalog_root: Path, *, include_invalid: bool = False) -> list[str]:
+    """Find collections with items, optionally including failures for explicit mirror runs."""
     from portolan_core.stac_links import catalog_collections
 
     collections: list[str] = []
     for collection_id in catalog_collections(catalog_root):
         try:
-            if count_items(catalog_root / collection_id) > 0:
+            if count_items(catalog_root / collection_id, catalog_root=catalog_root) > 0:
                 collections.append(collection_id)
-        except (json.JSONDecodeError, OSError):
-            continue
+        except (ValueError, OSError, InvalidStacObjectError):
+            if include_invalid:
+                collections.append(collection_id)
 
     return collections
 
@@ -724,7 +779,7 @@ def _mirror_collection(
 
     # Each collection failure is data, so a bulk run continues with the next one.
     try:
-        item_count = count_items(collection_path)
+        item_count = count_items(collection_path, catalog_root=catalog_root)
     except Exception as e:
         return failed(
             type(e).__name__, f"{coll_id}: {e}", f"Failed to count items in '{coll_id}': {e}"
@@ -760,7 +815,7 @@ def generate_stac_geoparquet(
     if collection is not None:
         targets = [collection]
     else:
-        targets = collections_with_items(catalog_root)
+        targets = collections_with_items(catalog_root, include_invalid=True)
         if not targets:
             return StacGeoparquetResult(
                 error=("NoCollectionsError", "No collections with items found in catalog")

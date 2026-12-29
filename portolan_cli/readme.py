@@ -1004,7 +1004,10 @@ def write_readme(readme_path: Path, content: str, *, catalog_root: Path | None =
 
 def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> bool:
     """Scaffold README.md and its ``describedby`` link across a catalog tree."""
+    from portolan_cli.stac_parquet import restamp_collection_assets
+
     changed_any = False
+    created: list[Path] = []
     for stac_file, data in iter_stac_objects(catalog_root):
         directory = stac_file.parent
         readme_path = directory / README_FILENAME
@@ -1025,14 +1028,16 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
                     directory, catalog_root=catalog_root, state=state, contain_links=True
                 )
             )
-            # A README that did not exist backs no asset, so nothing to re-stamp.
             readme_path.write_text(content, encoding="utf-8", newline="\n")
+            created.append(readme_path)
             changed_any = True
 
         if _ensure_readme_link(directory, data):
             write_json_atomic(stac_file, data)
             changed_any = True
 
+    for readme_path in created:
+        restamp_collection_assets(readme_path.parent, only={readme_path}, guide_root=catalog_root)
     return changed_any
 
 

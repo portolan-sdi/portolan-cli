@@ -17,7 +17,13 @@ from rashid_core.api import is_pmtiles_asset
 from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, to_2d_bbox
 from portolan_core.config import load_publish_url
 from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
-from portolan_core.stac_links import guide_item_hrefs, guide_walk_root
+from portolan_core.stac_links import (
+    contained_asset_path,
+    contained_path,
+    file_href,
+    guide_item_hrefs,
+    guide_walk_root,
+)
 from portolan_core.stac_links import read_object as read_object
 
 if TYPE_CHECKING:
@@ -132,21 +138,35 @@ def load_collection_stac(
     stac = read_object(collection_json, boundary=boundary, strict=True)
     if stac is None:
         return {}
-    stac = _rebase_assets(stac, ".", collection_path)
     walk_root = guide_walk_root(collection_json, catalog_root, boundary=boundary)
+    stac = _rebase_assets(stac, ".", collection_path, walk_root)
     items = []
     for _href, item_path in guide_item_hrefs(collection_json, walk_root):
         item = read_object(item_path, boundary=walk_root)
         if item is not None:
             directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
             document = rebase_href(quote(item_path.name), directory)
-            items.append({**_rebase_assets(item, directory, collection_path), "href": document})
+            items.append(
+                {**_rebase_assets(item, directory, collection_path, walk_root), "href": document}
+            )
     if items:
         stac["items"] = items
     return stac
 
 
-def _rebase_assets(owner: dict[str, Any], directory: str, base: Path) -> dict[str, Any]:
+def _guide_asset_href(href: str, directory: str, base: Path, root: Path) -> str:
+    """Use the logical local file target for self-references and existing literal names."""
+    target = contained_asset_path(root, base / directory, href, logical=True)
+    if target is not None:
+        readme = contained_path(root, base / "README.md")
+        if readme is not None and contained_path(root, target) == readme:
+            return "README.md"
+        if target.exists():
+            return encode_href(file_href(Path(os.path.relpath(target, base)).as_posix()))
+    return rebase_href(href, directory, base=base)
+
+
+def _rebase_assets(owner: dict[str, Any], directory: str, base: Path, root: Path) -> dict[str, Any]:
     """Copy the STAC object with its asset hrefs relative to the collection."""
     assets = owner.get("assets")
     if not isinstance(assets, dict):
@@ -154,7 +174,7 @@ def _rebase_assets(owner: dict[str, Any], directory: str, base: Path) -> dict[st
     return {
         **owner,
         "assets": {
-            key: {**asset, "href": rebase_href(asset["href"], directory, base=base)}
+            key: {**asset, "href": _guide_asset_href(asset["href"], directory, base, root)}
             if isinstance(asset, dict) and isinstance(asset.get("href"), str)
             else asset
             for key, asset in assets.items()
