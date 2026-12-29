@@ -1198,7 +1198,8 @@ def run_add(  # noqa: PLR0913 - each add option is a keyword argument
             with trace.span("add.mirrors"):
                 mirrors = generate_parquet_mirrors(
                     catalog_root,
-                    affected,
+                    # An add can change an item that belongs to another collection.
+                    affected | state.staged().keys(),
                     generate_parquet=generate_parquet,
                     versioned_collections=versioned,
                     state=state,

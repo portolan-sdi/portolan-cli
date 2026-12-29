@@ -9,7 +9,7 @@ import functools
 import json
 import logging
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -201,27 +201,32 @@ def is_item_document(path: Path, collection_dir: Path, state: RunState) -> bool:
     """Whether a JSON file is an item of this catalog, and not one that a data provider shipped."""
     if path.suffix.lower() != ".json" or not path.is_file():
         return False
+    # No collection links to an item yet while the batch that writes it runs.
+    if state.memo(_WRITTEN_ITEM, path, lambda _path: False):
+        return True
+    if _is_linked(path, collection_dir / "collection.json", state):
+        return True
     with path.open("rb") as file:
         # A large data file must not be parsed.
         if b'"stac_version"' not in file.read(4096):
             return False
-    item = state.memo("stac.item", path, ItemFile.read)
-    if item is None or "stac_version" not in item.item:
-        return False
-    directory = path.resolve().parent
-    if directory != collection_dir.resolve() and path.stem == directory.name:
-        return True
-    # No collection links to an item yet while the batch that writes it runs.
-    if state.memo(_WRITTEN_ITEM, path, lambda _path: False):
-        return True
     # The item can belong to a collection above this one.
-    named = [target for _link, _href, target in iter_links(item.item, path.parent, ("collection",))]
-    entry = (path.name, path.resolve())
-    return any(
-        entry in state.memo("stac.item_links", document, _linked_items)
-        for document in (collection_dir / "collection.json", *named)
-        if document.is_file()
-    )
+    item = state.memo("stac.item", path, ItemFile.read)
+    owner = _collection_of(item) if item is not None else None
+    return owner is not None and _is_linked(path, owner, state)
+
+
+def _collection_of(item: ItemFile) -> Path | None:
+    """The collection document that an item links to."""
+    links = iter_links(item.item, item.path.parent, ("collection",))
+    return next((target for _link, _href, target in links), None)
+
+
+def _is_linked(path: Path, collection: Path, state: RunState) -> bool:
+    """Whether a collection, or a catalog below it, links to an item."""
+    if not collection.is_file():
+        return False
+    return (path.name, path.resolve()) in state.memo("stac.item_links", collection, _linked_items)
 
 
 #: The memo kind that marks an item that this run wrote.
@@ -1011,7 +1016,7 @@ def _drop_written_items(prepared: PreparedItem, catalog_root: Path, state: RunSt
 def _record_again(
     item: ItemFile, measured: dict[str, tuple[Path, str, int]], state: RunState
 ) -> None:
-    """Update the assets of an item outside the batch that name a file of the batch."""
+    """Update an item outside the batch, and its collection, for the files that they track."""
     from portolan_cli.metadata.update import refresh_raster_bands
 
     document = copy.deepcopy(item.item)
@@ -1027,6 +1032,21 @@ def _record_again(
                 refresh_raster_bands(asset, file, state)
     if document != item.item:
         write_json_atomic(item.path, document)
+    owner = _collection_of(item)
+    if owner is None or state.catalog_root.resolve() not in owner.resolve().parents:
+        return
+    # The item can belong to a collection above the one of the batch.
+    owner_dir = owner.resolve().parent
+    tracked = state.tracked_assets(owner_dir)
+    changed = {
+        key: replace(tracked[key], sha256=checksum, size_bytes=size, mtime=file.stat().st_mtime)
+        for file, checksum, size in measured.values()
+        if (key := versions_asset_key(file.resolve(), owner_dir)) in tracked
+        and tracked[key].sha256 != checksum
+    }
+    if changed:
+        root = state.catalog_root.resolve()
+        state.stage(owner_dir.relative_to(root).as_posix(), assets=changed)
 
 
 def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root: Path) -> bool:

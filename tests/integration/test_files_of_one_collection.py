@@ -24,7 +24,7 @@ from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
 from portolan_cli import add as add_module
-from portolan_cli.add import add, add_files
+from portolan_cli.add import add, add_files, run_add
 from portolan_cli.convert import write_cog
 from portolan_cli.finalization import finalize_items
 from portolan_cli.metadata.fix import fix_metadata
@@ -972,14 +972,19 @@ def test_a_later_vector_file_updates_the_item_beside_it(tmp_path: Path) -> None:
     zones = item / "zones.parquet"
     geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(zones)
     size = zones.stat().st_size
-    _add(root, item / "s1_nir.tif")
+    run_add([item / "s1_nir.tif"], catalog_root=root)
+    assert (root / "scenes" / "items.parquet").is_file()
+    assert zones.stat().st_size == size
 
     # This add writes the bbox column.
-    _add(root, zones, force=True)
+    run_add([zones], catalog_root=root, force=True)
 
     assert zones.stat().st_size != size
     recorded = json.loads((item / "s1.json").read_text("utf-8"))["assets"]["zones"]
     assert recorded["file:size"] == zones.stat().st_size
+    _assert_records_match_the_disk(root)
+    [row] = pq.read_table(root / "scenes" / "items.parquet").to_pylist()
+    assert row["assets"]["zones"]["file:size"] == zones.stat().st_size
 
 
 def test_a_refresh_keeps_the_band_names_of_another_item(tmp_path: Path) -> None:
@@ -1044,3 +1049,33 @@ def test_an_item_of_a_catalog_below_the_collection_is_used_again(tmp_path: Path)
     _add(root, path, force=True)
 
     assert [p.name for p in county.glob("*.json")] == ["001.json"]
+
+
+def test_a_provider_item_with_the_name_of_the_directory_stays(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    provider = item / "s1.json"
+    document = {**_ITEM, "id": "s1", "assets": {"data": {"href": "./s1_nir.tif"}}}
+    provider.write_text(json.dumps(document), encoding="utf-8")
+    _add(root, item / "s1_nir.tif", item_id="nir")
+    assert provider.read_text("utf-8") == json.dumps(document)
+
+    gone, _skipped = remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    assert item / "nir.json" in gone
+    assert json.loads(provider.read_text("utf-8"))["assets"] == document["assets"]
+
+
+def test_a_linked_item_with_a_late_stac_version_goes_with_its_data(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    _add(root, item)
+    path = item / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    version = document.pop("stac_version")
+    document["properties"]["note"] = "x" * 5000
+    path.write_text(json.dumps({**document, "stac_version": version}), encoding="utf-8")
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    assert not path.exists()
