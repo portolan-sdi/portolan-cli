@@ -55,7 +55,7 @@ from portolan_cli.metadata.geoparquet import (
     open_footer,
 )
 from portolan_cli.metadata.pmtiles import PMTilesMetadata
-from portolan_cli.metadata.statistics import embedded_statistics
+from portolan_cli.metadata.statistics import embedded_statistics, is_lossy
 from portolan_cli.metadata_yaml import (
     NodataMismatchError,
     apply_raster_nodata_defaults,
@@ -1381,12 +1381,19 @@ def convert_raster(
         # Read before the rewrite. It computes statistics that src then holds.
         read = read_cog(src)
         needs_pyramid = _is_large_striped(src)
+        lossy = needs_pyramid and is_lossy(src)
         if embedded == "missing" and not needs_pyramid:
             scratch = _embed_statistics(src, source, output_path)
-    if needs_pyramid:
+    if needs_pyramid and not lossy:
         return write_cog(source, dest_dir, get_cog_settings(catalog_root), target=output_path)
     if scratch is not None and _warn_on_failure(source, lambda: place_cog(scratch, output_path)):
         return output_path
+    if lossy:
+        emit(
+            "warn",
+            f"{source.name} has no overviews (PTL-DAT-011). Portolan keeps it as it is, "
+            "because its strips use lossy compression and a rewrite would re-encode them.",
+        )
     if embedded == "lossy":
         emit(
             "warn",

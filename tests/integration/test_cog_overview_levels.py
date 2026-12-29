@@ -106,6 +106,25 @@ def test_add_keeps_a_lossy_cog_one_tile_wide(tmp_path: Path) -> None:
     assert cog.read_bytes() == before
 
 
+def test_add_keeps_a_lossy_striped_raster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rasterio.shutil import copy
+
+    from portolan_cli import preparation
+
+    warnings: list[str] = []
+    monkeypatch.setattr(preparation, "emit", lambda _level, message: warnings.append(message))
+    source = _raster(tmp_path / "src" / "a.tif", 720, 360)
+    striped = tmp_path / "grid" / "a.tif"
+    striped.parent.mkdir()
+    copy(str(source), str(striped), driver="GTiff", compress="JPEG")
+    before = striped.read_bytes()
+
+    preparation.convert_raster(striped, striped.parent, tmp_path)
+
+    assert striped.read_bytes() == before
+    assert any("PTL-DAT-011" in warning for warning in warnings)
+
+
 @given(
     width=st.integers(1, 200_000),
     height=st.integers(1, 200_000),
