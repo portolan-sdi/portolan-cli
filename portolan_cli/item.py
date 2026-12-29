@@ -74,9 +74,12 @@ def _extract_geometry_from_file(
     bbox: list[float]
 
     if suffix in (".parquet", ".geoparquet"):
+        # ``preparation`` imports the ``metadata`` package, which imports this module.
+        from portolan_cli.preparation import wgs84_bbox
+
         gp_metadata = extract_geoparquet_metadata(path)
         # Default to global extent
-        bbox = list(gp_metadata.bbox) if gp_metadata.bbox else [-180.0, -90.0, 180.0, 90.0]
+        bbox = wgs84_bbox(gp_metadata, path) if gp_metadata.bbox else [-180.0, -90.0, 180.0, 90.0]
     elif suffix in (".tif", ".tiff"):
         from portolan_cli.metadata.cog import extract_cog_metadata
 

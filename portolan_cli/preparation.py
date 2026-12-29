@@ -848,30 +848,29 @@ def describe_item_rasters(
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
-        item = group[0][1]
-        files = [
-            (asset, path.parent / PurePosixPath(asset.href).name)
-            for asset in item.assets.values()
-            if "data" in (asset.roles or [])
-        ]
-        if len(files) <= 1 and len(group) == 1:
-            continue
-        # pystac saves any one of the items that share an ID, so they are all the same item.
-        for prepared, _item in group:
-            prepared.stac_item = item
         boxes: list[list[float] | None] = [prepared.bbox for prepared, _item in group]
-        for asset, file in files:
-            if not asset.href.lower().endswith(RASTER_SUFFIXES):
-                boxes.append(_read_wgs84_bbox(file, catalog_root, state))
-            elif (header := _raster_header(file, state)) is not None:
-                set_asset_grid(asset.extra_fields, item.properties, header)
-                boxes.append(raster_footprint(header))
-        declare_grid_extensions(
-            item.stac_extensions, [asset.extra_fields for asset, _file in files]
-        )
-        bbox = covering_bbox(boxes)
-        if bbox is not None:
-            item.bbox, item.geometry = bbox, _bbox_to_polygon(bbox)
+        # pystac saves any one of the items that share an ID, so each of them must be right.
+        for _prepared, item in group:
+            files = [
+                (asset, path.parent / PurePosixPath(asset.href).name)
+                for asset in item.assets.values()
+                if "data" in (asset.roles or [])
+            ]
+            if len(files) <= 1 and len(group) == 1:
+                continue
+            for asset, file in files:
+                if not asset.href.lower().endswith(RASTER_SUFFIXES):
+                    boxes.append(_read_wgs84_bbox(file, catalog_root, state))
+                elif (header := _raster_header(file, state)) is not None:
+                    set_asset_grid(asset.extra_fields, item.properties, header)
+                    boxes.append(raster_footprint(header))
+            declare_grid_extensions(
+                item.stac_extensions, [asset.extra_fields for asset, _file in files]
+            )
+        bbox = covering_bbox(boxes) if len(boxes) > 1 else None
+        for _prepared, item in group:
+            if bbox is not None:
+                item.bbox, item.geometry = bbox, _bbox_to_polygon(bbox)
 
 
 def describe_vector_item(

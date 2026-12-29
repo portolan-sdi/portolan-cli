@@ -38,7 +38,11 @@ def update_item_metadata(
 ) -> ItemModel:
     """Re-extract metadata from file and update existing STAC item."""
     # ``item`` imports the ``metadata`` package, which imports this module.
-    from portolan_cli.item import _extract_geometry_from_file, _get_media_type
+    from portolan_cli.item import (
+        _bbox_to_polygon,
+        _extract_geometry_from_file,
+        _get_media_type,
+    )
 
     # Validate both files exist
     if not file_path.exists():
@@ -72,22 +76,20 @@ def update_item_metadata(
 
     # A preview or another file that is not data says nothing about the item.
     is_data = key == data_key or _is_data_asset(data_asset)
-    others = {name for name in assets if name != key and _is_data_asset(assets[name])}
-    footprints: list[list[float] | None] = []
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
         raster = _raster_metadata(file_path)
         _refresh_raster_bands(data_asset, file_path, raster, state)
         # The item properties describe the first raster, which the others inherit from.
         if raster is not None and key == data_key:
             _refresh_grid(item_data, raster)
-        if is_data and others:
-            footprints = _refresh_other_rasters(item_data, key, data_key, item_path.parent)
-    if is_data:
+        if is_data:
+            _refresh_other_rasters(item_data, data_key, item_path.parent)
+    if key == data_key:
         bbox, geometry = _extract_geometry_from_file(file_path)
-        if len(footprints) < len(others) or None in footprints:
-            # The stored bbox is the only record of a file that was not read.
-            footprints.append(item_data.get("bbox"))
-        _refresh_extent(item_data, bbox, geometry, footprints)
+        _refresh_extent(item_data, bbox, geometry, _footprints(assets, key, item_path.parent))
+    elif is_data and (own := _footprint(file_path)) is not None:
+        siblings = _footprints(assets, key, item_path.parent)
+        _refresh_extent(item_data, own, _bbox_to_polygon(own), siblings)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -135,6 +137,31 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
         extensions.remove(url)
 
 
+def _footprint(path: Path) -> list[float] | None:
+    """The WGS84 bbox of a data file. None for a table and for a file that does not open."""
+    from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.finalization import _read_wgs84_bbox
+
+    return _read_wgs84_bbox(path, find_catalog_root(path.parent))
+
+
+def _footprints(assets: dict[str, Any], changed: str, item_dir: Path) -> list[list[float] | None]:
+    """The bbox of each data file but the changed one. None for a file that was not read."""
+    from rashid_core.api import is_absolute_href
+
+    boxes: list[list[float] | None] = []
+    for key, asset in assets.items():
+        if key == changed or not _is_data_asset(asset):
+            continue
+        href = str(asset.get("href"))
+        path = item_dir / href
+        if is_absolute_href(href) or not path.exists():
+            boxes.append(None)
+        elif (box := _footprint(path)) is not None or path.suffix.lower() in RASTER_EXTENSIONS:
+            boxes.append(box)
+    return boxes
+
+
 def _refresh_extent(
     item_data: dict[str, Any],
     bbox: list[float],
@@ -145,6 +172,9 @@ def _refresh_extent(
     from portolan_cli.item import _bbox_to_polygon
     from portolan_cli.raster_assets import covering_bbox
 
+    if None in others:
+        # The stored bbox is the only record of a file that was not read.
+        others = [*others, item_data.get("bbox")]
     whole = covering_bbox([bbox, *others]) if others else bbox
     if whole is None or whole == bbox:
         item_data["bbox"], item_data["geometry"] = bbox, geometry
@@ -152,14 +182,11 @@ def _refresh_extent(
         item_data["bbox"], item_data["geometry"] = whole, _bbox_to_polygon(whole)
 
 
-def _refresh_other_rasters(
-    item_data: dict[str, Any], changed: str, data_key: str, item_dir: Path
-) -> list[list[float] | None]:
-    """State the grid of each raster but the first. Return the footprints of the unchanged ones."""
+def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: Path) -> None:
+    """State the grid of each raster but the first."""
     from portolan_cli.raster_assets import (
         GRID_FIELDS,
         declare_grid_extensions,
-        raster_footprint,
         set_asset_grid,
     )
 
@@ -169,6 +196,8 @@ def _refresh_other_rasters(
         for key, asset in assets.items()
         if _is_data_asset(asset) and _is_local_raster(asset.get("href"))
     }
+    if not paths.keys() - {data_key}:
+        return
     headers = {
         key: header
         for key, path in paths.items()
@@ -179,8 +208,6 @@ def _refresh_other_rasters(
     for key in headers.keys() - {data_key}:
         set_asset_grid(assets[key], item_data["properties"], headers[key])
     declare_grid_extensions(item_data.setdefault("stac_extensions", []), assets.values())
-
-    return [raster_footprint(header) for key, header in headers.items() if key != changed]
 
 
 def _is_local_raster(href: Any) -> bool:

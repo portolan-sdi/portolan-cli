@@ -16,6 +16,7 @@ from rasterio.transform import from_origin
 from rasterio.warp import Resampling, reproject
 
 from portolan_cli.cli import cli
+from portolan_cli.metadata.update import update_item_metadata
 from tests.unit.test_crs_raster_footprint import _ROTATED_POLE
 
 if TYPE_CHECKING:
@@ -108,6 +109,22 @@ def test_a_geoparquet_file_past_180_gets_a_wrapped_bbox(root: Path, run_cli: Run
 
     collection = _json(path.parent / "collection.json")
     assert collection["extent"]["spatial"]["bbox"] == [[-160.0, 10.0, -60.0, 20.0]]
+
+
+def test_a_refresh_of_a_geoparquet_item_keeps_the_wrap(tmp_path: Path) -> None:
+    path = tmp_path / "zones.parquet"
+    frame = geopandas.GeoDataFrame(geometry=[shapely.box(200, 10, 300, 20)], crs="EPSG:4326")
+    frame.to_parquet(path)
+    item: dict[str, Any] = {
+        "type": "Feature", "stac_version": "1.1.0", "id": "zones", "geometry": None, "bbox": None,
+        "properties": {}, "links": [], "collection": "zones",
+        "assets": {"data": {"href": "./zones.parquet", "roles": ["data"]}},
+    }  # fmt: skip
+    (tmp_path / "zones.json").write_text(json.dumps(item), encoding="utf-8")
+
+    update_item_metadata(tmp_path / "zones.json", path)
+
+    assert _json(tmp_path / "zones.json")["bbox"] == [-160.0, 10.0, -60.0, 20.0]
 
 
 def test_a_flatgeobuf_file_on_a_rotated_pole_holds_the_pole(root: Path) -> None:

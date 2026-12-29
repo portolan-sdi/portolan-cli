@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import geopandas
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import rasterio
 from click.testing import CliRunner
@@ -258,3 +260,54 @@ def test_rasters_over_the_antimeridian_keep_a_narrow_bbox(scene: Path) -> None:
     _portolan("check", str(scene.parents[1]), "--fix", passes=False)
     after = _json(scene / "scene.json")
     assert (after["bbox"], after["geometry"]) == (item["bbox"], item["geometry"])
+
+
+def _table(path: Path, rows: int) -> None:
+    pq.write_table(pa.table({"class": list(range(rows))}), path)
+
+
+def test_a_changed_table_leaves_the_bbox_alone(scene: Path) -> None:
+    _table(scene / "legend.parquet", 2)
+    _raster(scene / "a.tif", DEGREES)
+    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+    before = _json(scene / "scene.json")
+    assert any(a["href"].endswith("legend.parquet") for a in before["assets"].values())
+    _table(scene / "legend.parquet", 5)
+
+    update_item_metadata(scene / "scene.json", scene / "legend.parquet")
+
+    after = _json(scene / "scene.json")
+    assert (after["bbox"], after["geometry"]) == (before["bbox"], before["geometry"])
+
+
+def test_a_moved_raster_beside_a_table_leaves_its_old_place(scene: Path) -> None:
+    (scene / "classes.csv").write_text("class,name\n1,water\n", encoding="utf-8")
+    _table(scene / "legend.parquet", 2)
+    _raster(scene / "a.tif", DEGREES)
+    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+    _raster(scene / "a.tif", MOVED)
+
+    update_item_metadata(scene / "scene.json", scene / "a.tif")
+
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx([-60.0, 44.6, -59.84, 45.0])
+
+
+@pytest.mark.parametrize("clockwise", [False, True])
+def test_check_fix_cuts_the_geometry_of_an_older_crossing_item(
+    scene: Path, clockwise: bool
+) -> None:
+    _add(scene, FIJI, FIJI)
+    path = scene / "scene.json"
+    item = _json(path)
+    west, south, east, north = item["bbox"]
+    ring = [[west, south], [east, south], [east, north], [west, north], [west, south]]
+    ring = ring[::-1] if clockwise else ring
+    path.write_text(
+        json.dumps(item | {"geometry": {"type": "Polygon", "coordinates": [ring]}}),
+        encoding="utf-8",
+    )
+
+    _portolan("check", str(scene.parents[1]), "--fix", passes=False)
+
+    assert _json(path)["geometry"] == item["geometry"]
+    assert _json(path)["bbox"] == item["bbox"]
