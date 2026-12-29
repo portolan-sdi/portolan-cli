@@ -907,10 +907,12 @@ def repair_written_items(
     return results
 
 
-def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
+def record_replaced_files(
+    state: RunState, *, dry_run: bool, scope: Path | None = None
+) -> list[FixResult]:
     """Record the new bytes of each tracked file that ``add`` does not process, such as a thumbnail.
 
-    A changed source keeps its old record, because only ``add`` converts it again.
+    A changed source waits for ``add``. ``scope`` limits the work to one file or directory.
     """
     from portolan_cli.derived_assets import source_for_add
     from portolan_cli.finalization import stage_rewritten
@@ -918,6 +920,7 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
     from portolan_core.stac_links import catalog_collections
 
     root = state.catalog_root
+    within = (scope or root).resolve()
     results: list[FixResult] = []
     for collection in catalog_collections(root):
         directory = state.collection_dir(collection)
@@ -927,6 +930,7 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
                 path
                 for asset in assets.values()
                 if (path := root / asset.href).is_file()
+                and path.resolve().is_relative_to(within)
                 and not stat_matches(path.stat(), asset.mtime, asset.size_bytes)
                 and source_for_add(root, asset.href) is None
                 and state.checksum(path) != asset.sha256

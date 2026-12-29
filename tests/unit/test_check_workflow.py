@@ -233,6 +233,28 @@ class TestReplacedFiles:
         assert drifted == ["roads/a.geojson", *(["roads/thumb.png"] if dry_run else [])]
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("scope", "recorded"),
+        [("", ["other", "roads"]), ("roads", ["roads"]), ("roads/thumb.png", ["roads"])],
+    )
+    def test_only_files_in_the_checked_path_are_recorded(
+        self, catalog: Path, scope: str, recorded: list[str]
+    ) -> None:
+        import shutil
+
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        manifest = (catalog / "roads" / "versions.json").read_text()
+        shutil.copytree(catalog / "roads", catalog / "other")
+        (catalog / "other" / "versions.json").write_text(manifest.replace("roads/", "other/"))
+        for name in ("roads", "other"):
+            (catalog / name / "thumb.png").write_text("new")
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=False, scope=catalog / scope)
+        assert sorted(result.file_path.parent.name for result in results) == recorded
+
+    @pytest.mark.unit
     def test_unchanged_files_make_no_version(self, catalog: Path) -> None:
         from portolan_cli.validation.fixers import record_replaced_files
         from portolan_cli.version_ops import owned_run
@@ -264,6 +286,7 @@ class TestReplacedFiles:
         plugin_formats = "portolan_cli.plugins.formats.plugin_extensions"
         with (
             patch(plugin_formats, return_value=frozenset({".myfmt"})),
+            patch("portolan_cli.derived_assets.plugin_extensions", return_value={".myfmt"}),
             owned_run(catalog) as state,
         ):
             results = record_replaced_files(state, dry_run=False)

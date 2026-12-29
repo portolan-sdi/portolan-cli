@@ -253,7 +253,7 @@ def _run_fix_and_repairs(
         from portolan_cli.validation.fixers import record_replaced_files
 
         with span("check.fix.replaced"):
-            replaced = record_replaced_files(state, dry_run=dry_run)
+            replaced = record_replaced_files(state, dry_run=dry_run, scope=path)
         if replaced:
             fixer_report = FixReport(results=[*fixer_report.results, *replaced])
 
