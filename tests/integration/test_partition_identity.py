@@ -192,21 +192,32 @@ def test_a_new_version_of_an_item_keeps_its_datetime(
     assert _load(target / "state_fips=01.json")["properties"]["datetime"] == expected
 
 
-def test_a_new_version_of_an_item_keeps_its_time_range(plain: Path, run_cli: RunCli) -> None:
-    times = {
-        "datetime": None,
-        "start_datetime": "2020-01-01T00:00:00Z",
-        "end_datetime": "2020-12-31T00:00:00Z",
-    }
+SENTINEL_RANGE = ("1900-01-01T00:00:00Z", "9999-12-31T23:59:59Z")
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (("2020-01-01T00:00:00Z", "2020-12-31T00:00:00Z"),) * 2,
+        (("2020-13-01", "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
+        ((None, "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
+    ],
+    ids=["valid", "not a date", "null"],
+)
+def test_a_new_version_of_an_item_keeps_a_valid_time_range(
+    plain: Path, run_cli: RunCli, stored: tuple[str | None, str], expected: tuple[str, str]
+) -> None:
     path = plain / "state_fips=01" / "state_fips=01.json"
     item = _load(path)
-    item["properties"].update(times)
+    start, end = stored
+    item["properties"].update(datetime=None, start_datetime=start, end_datetime=end)
     _dump(path, item)
 
     run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(path.parent))
 
     properties = _load(path)["properties"]
-    assert {key: properties[key] for key in times} == times
+    assert properties["datetime"] is None
+    assert (properties["start_datetime"], properties["end_datetime"]) == expected
 
 
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
