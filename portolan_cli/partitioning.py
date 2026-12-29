@@ -315,6 +315,13 @@ def is_partitioned(document: dict[str, Any]) -> bool:
     return any(key.startswith("partition:") for key in document)
 
 
+def authored_glob(document: dict[str, Any]) -> str | None:
+    """A ``partition:glob`` that names files outside the collection directory, such as a URL."""
+    glob = document.get("partition:glob")
+    outside = isinstance(glob, str) and glob and _pattern_below(glob, None) is None
+    return str(glob) if outside else None
+
+
 def has_listable_glob(document: dict[str, Any]) -> bool:
     """Whether ``partition:glob`` is an absolute URL that a client can list."""
     glob = document.get("partition:glob")
@@ -331,7 +338,10 @@ class PartitionReference:
     """The key and href of each glob asset that it removed."""
 
     kept_glob: str | None = None
-    """A ``partition:glob`` that names files outside the remote."""
+    """A ``partition:glob`` that does not start with ``base``."""
+
+    base: str | None = None
+    """The URL of the collection below the remote."""
 
     def messages(self, *, dry_run: bool = False) -> list[str]:
         """One line for the user per removed asset, and one for a glob that stays."""
@@ -343,8 +353,8 @@ class PartitionReference:
         ]
         if self.kept_glob is not None:
             lines.append(
-                f"Kept partition:glob of '{self.collection}': {self.kept_glob} is not below the "
-                "remote. To point it at the remote, delete the field and run this again"
+                f"Kept partition:glob of '{self.collection}': {self.kept_glob} is not below "
+                f"{self.base}. To point it there, delete the field and run this again"
             )
         return lines
 
@@ -406,8 +416,9 @@ def reference_partitions(
     pattern = _layout_pattern(document)
     kept_glob = None
     changed = False
-    if base is not None and isinstance(declared, str) and _pattern_below(declared, None) is None:
-        kept_glob = None if declared.startswith(base) else declared
+    authored = authored_glob(document)
+    if base is not None and authored is not None:
+        kept_glob = None if authored.startswith(base) else authored
     elif base is not None and (own := _pattern_below(declared, None) or pattern):
         document["partition:glob"] = base + own
         changed = True
@@ -441,7 +452,9 @@ def reference_partitions(
         if _is_data_glob(asset) and repeats(asset["href"]):
             del assets[key]
             removed.append((key, asset["href"]))
-    return PartitionReference(collection_path, changed or bool(removed), tuple(removed), kept_glob)
+    return PartitionReference(
+        collection_path, changed or bool(removed), tuple(removed), kept_glob, base
+    )
 
 
 def _pattern_below(glob: object, base: str | None) -> str | None:
@@ -472,15 +485,14 @@ def reference_published_partitions(
     return content, reference
 
 
-def partitions_on_disk(
+def tree_pattern(
     document: dict[str, Any], collection_dir: Path, collection_path: str
-) -> bool:
-    """Whether the catalog holds files that its bucket ``partition:glob`` names."""
-    glob = document.get("partition:glob")
-    if not isinstance(glob, str) or not has_listable_glob(document):
-        return False
-    pattern = _pattern_in(collection_path, glob)
-    return pattern is not None and _matches(collection_dir, pattern)
+) -> str | None:
+    """The local pattern of a bucket ``partition:glob``, or None when no file on disk matches it."""
+    if not has_listable_glob(document):
+        return None
+    pattern = _pattern_in(collection_path, document["partition:glob"])
+    return pattern if pattern and _matches(collection_dir, pattern) else None
 
 
 def unmatched_patterns(

@@ -171,7 +171,7 @@ def _scan_collection_child(
     if item_paths:
         checked: set[Path] = set()
         for path in item_paths:
-            _scan_item(path, items, collection_dir, checked, report, state)
+            _scan_item(path, items, collection_dir, registered, checked, report, state)
         registered |= checked
         _emit_orphans(child, registered, report)
         return
@@ -207,6 +207,7 @@ def _scan_item(
     item_json_path: Path,
     items: ItemIndex,
     collection_dir: Path,
+    registered: set[Path],
     checked: set[Path],
     report: MetadataReport,
     state: RunState,
@@ -230,6 +231,9 @@ def _scan_item(
             continue
         checked.add(asset_path.resolve())
         if not asset_path.exists():
+            if asset_path.resolve() in registered:
+                # The manifest that registered the file reported the gap.
+                continue
             report.results.append(
                 MetadataCheckResult(
                     file_path=asset_path,

@@ -79,7 +79,10 @@ against the filesystem (`run_fix_workflow`).
 only AUTO rows name a `fixer` key in `validation.fixers.FIXERS`. One finding
 departs from its row: `remediation_of` marks a missing or relative
 `partition:glob` as INSTRUCT, because the bucket URL is not on disk. It still
-selects the `partition` fixer, which writes the URL when a remote is set. A fixer takes
+selects the `partition` fixer, which writes the URL when a remote is set.
+`validation.runner` points the data pass at the partition files on disk, so a
+`check` lists the bucket only when no local file matches the glob, or with
+`--live`. A fixer takes
 `(catalog_root, dry_run)` and sweeps the whole catalog, so findings decide
 *whether* it runs, never *where* it looks. `annotate_survivors` then marks any
 AUTO finding that outlived the re-check, which is what stops an agent from

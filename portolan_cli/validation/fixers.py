@@ -669,7 +669,7 @@ def _populate_partition_fields(node: Node) -> bool:
 def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Populate the partition: fields, and drop a glob asset that repeats them."""
     from portolan_cli.catalog import find_catalog_root
-    from portolan_cli.partitioning import has_listable_glob, reference_partitions
+    from portolan_cli.partitioning import authored_glob, has_listable_glob, reference_partitions
     from portolan_cli.report import emit
     from portolan_core.config import get_setting
 
@@ -704,10 +704,14 @@ def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) ->
                 )
             )
         if not has_listable_glob(node.data):
+            authored = authored_glob(node.data)
             results.append(
                 _skipped(
                     node.abs_path,
-                    "partition:glob needs a bucket URL: set PORTOLAN_REMOTE and run this again, "
+                    f"Clients cannot list partition:glob {authored}: replace it with a bucket URL, "
+                    "or delete the field and run this again"
+                    if authored
+                    else "partition:glob needs a bucket URL: set PORTOLAN_REMOTE and run this again, "
                     "or run `portolan push`, which writes it to the published copy (add --force "
                     "when the collection has no new version)",
                 )

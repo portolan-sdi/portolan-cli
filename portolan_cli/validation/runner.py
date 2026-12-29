@@ -17,7 +17,7 @@ from portolan_core.trace import span
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from rashid_core.api import Node, Report
+    from rashid_core.api import CatalogGraph, Report
 
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
@@ -58,32 +58,25 @@ class CheckOutcome:
     workflow_notice: WorkflowNotice | None = None
 
 
-class _TreePartitionReader(LocalOnlyReader):
-    """The default rashid reader, which lists no bucket for partitions that the tree holds.
+def _tree_partition_reader(graph: CatalogGraph) -> Any:
+    """The default rashid reader, with each partition pattern pointed at files on disk.
 
-    rashid asks for a URL on a reserved host before it lists a ``partition:glob``.
+    The metadata rules ran on the bucket URL before rashid asks for a reader.
     """
+    from portolan_cli.partitioning import tree_pattern
 
-    def locate(self, node: Node, href: str) -> Any:
-        """Where the bytes of an asset are, or None for a bucket not to list."""
-        if (urlparse(href).hostname or "").endswith(".invalid"):
-            from portolan_cli.partitioning import partitions_on_disk
-
-            collection_path = node.path.parent.as_posix()
-            if partitions_on_disk(node.data, node.abs_path.parent, collection_path):
-                return None
-        return self._inner.locate(node, href)
-
-    def stream(self, node: Node, href: str) -> Any:
-        """The bytes of an asset in chunks, or None when it cannot be read."""
-        return self._inner.stream(node, href)
+    for node in graph.iter("collection"):
+        pattern = tree_pattern(node.data, node.abs_path.parent, node.path.parent.as_posix())
+        if pattern is not None:
+            node.data["partition:glob"] = f"./{pattern}"
+    return LocalOnlyReader(graph)._inner
 
 
 def _reader(data_scope: str, *, live: bool) -> Any:
     """The rashid reader of the data pass. None is rashid's own default."""
     if data_scope == "local":
         return LocalOnlyReader
-    return None if live else _TreePartitionReader
+    return None if live else _tree_partition_reader
 
 
 def _resolve_root(path: Path) -> Path:

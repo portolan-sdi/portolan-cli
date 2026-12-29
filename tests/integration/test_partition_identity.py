@@ -196,6 +196,17 @@ def test_a_new_version_of_an_item_keeps_its_datetime(
 SENTINEL_RANGE = ("1900-01-01T00:00:00Z", "9999-12-31T23:59:59Z")
 
 
+def test_a_null_time_range_does_not_drop_the_datetime(plain: Path, run_cli: RunCli) -> None:
+    path = plain / "state_fips=01" / "state_fips=01.json"
+    item = _load(path)
+    item["properties"].update(start_datetime=None, end_datetime=None)
+    _dump(path, item)
+
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(path.parent))
+
+    assert _load(path)["properties"]["datetime"] == "2020-04-01T00:00:00Z"
+
+
 @pytest.mark.parametrize(
     ("moment", "stored", "expected"),
     [
@@ -260,6 +271,24 @@ def test_check_lists_no_bucket_for_partitions_on_disk(
         run_cli("check", str(plain.parent), *option, expect=None)
 
     assert ("s3.amazonaws.com" in hosts) is listed
+
+
+def test_check_compares_the_partition_schemas_on_disk(plain: Path, run_cli: RunCli) -> None:
+    """The bucket URL does not stop the comparison, which reads the local files."""
+    collection = _load(plain / "collection.json")
+    collection["partition:glob"] = f"{REMOTE}/blocks/state_fips=*/*.parquet"
+    _dump(plain / "collection.json", collection)
+    path = plain / "state_fips=01" / "01.parquet"
+    before = path.read_bytes()
+    frame = geopandas.read_parquet(path)
+    frame.assign(value=frame["value"].astype(str)).to_parquet(path)
+
+    result = run_cli("check", str(plain.parent), "--json", expect=None)
+
+    path.write_bytes(before)
+    rules = {finding["rule_id"] for finding in json.loads(result.stdout)["data"]["findings"]}
+    assert "PTL-DAT-014" in rules
+    assert "PTL-PRT-002" not in rules
 
 
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
@@ -381,6 +410,19 @@ def test_an_encoded_asset_href_names_its_file(tmp_path: Path, run_cli: RunCli) -
     run_cli("check", str(root), "--fix", "--no-data", expect=None)
     assert set(_items(blocks)) == {"n=1/n=1.json"}
     assert _workflow(blocks, run_cli) == {}
+
+
+def test_a_missing_file_with_two_manifests_counts_once(plain: Path, run_cli: RunCli) -> None:
+    collection = _load(plain / "collection.json")
+    collection["assets"]["one_state"] = {
+        "href": "./state_fips=01/01.parquet",
+        "type": "application/vnd.apache.parquet",
+        "roles": ["data"],
+    }
+    _dump(plain / "collection.json", collection)
+    with _without(plain / "state_fips=01" / "01.parquet"):
+        missing = _workflow(plain, run_cli)["missing"]
+    assert missing == ["blocks/state_fips=01/01.parquet"]
 
 
 def test_a_changed_file_updates_the_item_that_check_matched(tmp_path: Path) -> None:

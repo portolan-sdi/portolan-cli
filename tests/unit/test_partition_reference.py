@@ -113,6 +113,7 @@ def test_the_glob_of_an_author_stays(tmp_path: Path, glob: str) -> None:
     done = reference_partitions(document, tmp_path, "blocks", "s3://bucket")
     assert document == before
     assert done.kept_glob == glob
+    assert f"{glob} is not below s3://bucket/blocks/" in done.messages()[0]
 
 
 def test_a_relative_glob_keeps_its_pattern(tmp_path: Path) -> None:
