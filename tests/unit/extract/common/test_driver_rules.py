@@ -375,6 +375,26 @@ class TestRunState:
         assert again.fetched == ["Places"]
         assert report.layers[-1].status == "success"
 
+    @pytest.mark.parametrize("shared_name", [True, False])
+    def test_an_empty_layer_of_an_older_report_is_matched_by_a_unique_name(
+        self, tmp_path: Path, shared_name: bool
+    ) -> None:
+        name = "Places" if shared_name else "Roads"
+        layers = [LayerRef(0, "Places", path="a/places"), LayerRef(0, name, path="b/places")]
+        run_layer_extraction(
+            _FakeSource(layers, empty={"Places", name}), "https://h.example", tmp_path, _options()
+        )
+        path = tmp_path / ".portolan" / "extraction-report.json"
+        report = json.loads(path.read_text())
+        for layer in report["layers"]:
+            del layer["output_path"]
+        path.write_text(json.dumps(report))
+        again = _FakeSource(layers)
+
+        run_layer_extraction(again, "https://h.example", tmp_path, _options(resume=True))
+
+        assert again.fetched == (["Places", "Places"] if shared_name else [])
+
 
 class TestExitCode:
     def _run(self, source: _FakeSource, tmp_path: Path, *args: str) -> Any:

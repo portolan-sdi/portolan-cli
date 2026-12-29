@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 Row = dict[str, Any]
 Answer = tuple[int, str, str]
 
+_NOT_FIELDS = {"x", "y", "id", "geometry"}
 WFS_URN = "urn:ogc:def:crs:EPSG::4326"
 
 
@@ -162,8 +163,8 @@ class FakeWFS(_LoopbackServer):
             xy = [row["y"], row["x"]] if self.lat_lon_body else [row["x"], row["y"]]
             feature: Row = {
                 "type": "Feature",
-                "properties": {k: v for k, v in row.items() if k not in {"x", "y", "id"}},
-                "geometry": {"type": "Point", "coordinates": xy},
+                "properties": {k: v for k, v in row.items() if k not in _NOT_FIELDS},
+                "geometry": row.get("geometry", {"type": "Point", "coordinates": xy}),
             }
             if self.feature_ids:
                 feature["id"] = f"t.{row.get('id', row['fid'])}"

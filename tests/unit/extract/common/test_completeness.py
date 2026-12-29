@@ -99,6 +99,7 @@ def test_a_row_after_the_last_one_fails_the_layer(count: int | None) -> None:
         (40, 43, False, "changed", "now counts 43 rows, and the download has 40."),
         (40, 40, True, "short", "counts 40 rows and has more, and the download has 40."),
         (None, None, True, "short", "an unknown number of rows and has more, and the"),
+        (50, 50, True, "short", "counts 50 rows, and the download has 40."),
     ],
 )
 def test_allow_incomplete_keeps_a_count_mismatch_with_both_numbers(

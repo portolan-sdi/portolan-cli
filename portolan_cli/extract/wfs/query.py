@@ -119,29 +119,34 @@ class WFSQuery:
         if rows % 10 or rows == self.limit or self.version == "1.0.0":
             return False
         output = self.requested_format()
-        url = _build_wfs_url(
-            self.source,
-            self.typename,
-            self.version,
-            max_features=1,
-            start_index=rows,
-            bbox=self.bbox,
-            crs=self.crs,
-            axis_order=self.axis_order,
-            sort_by=self.sort_by,
-            output_format=output,
-        )
-        try:
+
+        def shape_at(start: int) -> bytes | None:
+            url = _build_wfs_url(
+                self.source,
+                self.typename,
+                self.version,
+                max_features=1,
+                start_index=start,
+                bbox=self.bbox,
+                crs=self.crs,
+                axis_order=self.axis_order,
+                sort_by=self.sort_by,
+                output_format=output,
+            )
             page = _fetch_wfs_page(url, max_retries=1, output_format=output)
-            shape = page.column("geometry")[0].as_py() if page.num_rows else None
+            return page.column("geometry")[0].as_py() if page.num_rows else None
+
+        try:
+            shape = shape_at(rows)
+            # A server that ignores startIndex sends its first row again.
+            if shape is None or shape == shape_at(0):
+                return False
         except Exception as err:  # a server with no paging gives no answer
             logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
             return False
-        if shape is None:
-            return False
         with duckdb.connect() as con:
             con.execute("SET enable_geoparquet_conversion = false")
-            # A server that ignores startIndex sends a row that the download has.
+            # Without a page offset or a stable order, the row can be one that the download has.
             known = con.execute(
                 "SELECT count(*) FROM read_parquet(?) WHERE geometry = ?", [str(path), shape]
             ).fetchone()

@@ -96,7 +96,7 @@ def _count_mismatch(
             f"the download has {returned:,}. Run it again when nobody edits the source.",
             True,
         )
-    if more:
+    if more and (matched is None or returned >= matched):
         counts = "gives no count" if matched is None else f"counts {matched:,} rows"
         return (
             "short",

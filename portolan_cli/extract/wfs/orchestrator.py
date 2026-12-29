@@ -224,7 +224,7 @@ class WFSLayerSource:
             repeated=repeated,
             proven=proven,
             limit=query.limit,
-            more=rows > 0 and query.has_more(dest, rows),
+            more=rows >= (before or 1) and query.has_more(dest, rows),
             retry_short=self._first_short(layer.name, rows, before),
             options=_ROW_OPTIONS,
             allow_incomplete=self.options.allow_incomplete,

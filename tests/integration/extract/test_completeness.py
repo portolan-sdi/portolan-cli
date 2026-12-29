@@ -365,6 +365,34 @@ def test_a_clean_second_read_does_not_clear_a_repeated_page(tmp_path: Path) -> N
     assert layer.completeness["outcome"] == "repeated"
 
 
+def test_a_repaired_geometry_does_not_look_like_a_row_after_the_last(tmp_path: Path) -> None:
+    """The file holds the repaired shape, so the row that comes back is not in the file."""
+    rows = moldova_rows(40)
+    ring = [[28.0, 47.0], [28.01, 47.01], [28.01, 47.0], [28.0, 47.01], [28.0, 47.0]]
+    rows[0]["geometry"] = {"type": "Polygon", "coordinates": [ring]}
+
+    layer = _wfs(_places(rows, ignore_start_index=True), tmp_path)
+
+    assert (layer.status, layer.features, layer.error) == ("success", 40, None)
+
+
+def test_a_page_that_is_lost_once_is_read_again(tmp_path: Path) -> None:
+    """The rows that are left are a round number, as after a limit of the server."""
+    server = _places(moldova_rows(40), cap=10)
+    seen: list[str] = []
+
+    def lose_once(query: dict[str, str]) -> tuple[int, str, str] | None:
+        if query.get("startindex") != "30" or seen:
+            return None
+        seen.append("page")
+        return server.respond("", {**query, "startindex": "40"})
+
+    server.fail = lose_once
+    layer = _wfs(server, tmp_path, retries=3)
+
+    assert (layer.status, layer.features, layer.attempts) == ("success", 40, 2)
+
+
 def _row_requests(requests: list[dict[str, str]]) -> int:
     return sum(
         "resultoffset" in query
@@ -560,10 +588,10 @@ def test_resume_keeps_an_incomplete_layer_only_with_the_option(
 @pytest.mark.usefixtures("no_extract_side_requests")
 def test_a_failed_check_on_resume_leaves_the_catalog_in_place(tmp_path: Path) -> None:
     server = _places(moldova_rows(25), counts=["26"])
-    _wfs(server, tmp_path, raw=False, allow_incomplete=True)
+    _wfs(server, tmp_path, raw=False, license="CC0-1.0", allow_incomplete=True)
     links = _child_links(tmp_path)
 
-    layer = _wfs(server, tmp_path, raw=False, resume=True)
+    layer = _wfs(server, tmp_path, raw=False, license="CC0-1.0", resume=True)
 
     assert layer.status == "failed"
     assert len(links) == 1
