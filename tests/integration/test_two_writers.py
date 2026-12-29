@@ -635,6 +635,10 @@ def test_pull_keeps_the_local_copy_of_a_style_that_two_items_name(
         ("catalog.json", b"[]"),
         ("catalog.json", b'{"links": [null]}'),
         ("imagery/collection.json", b"[]"),
+        ("imagery/collection.json", b"{}"),
+        ("imagery/collection.json", b'{"type": "Catalog", "links": []}'),
+        ("catalog.json", b'{"type": "Collection", "links": []}'),
+        ("imagery/scene-a/scene-a.json", b'{"type": "Collection", "links": []}'),
         ("imagery/collection.json", b'{"assets": [1]}'),
         ("imagery/collection.json", b'{"links": [{"rel": []}]}'),
         ("imagery/scene-a/scene-a.json", b'{"assets": {"data": null}}'),
@@ -694,6 +698,56 @@ def test_pull_keeps_an_untracked_local_asset(
         assert copies[0].parent.parent.parent.relative_to(second).as_posix() in output
     pull(second, "-c", "imagery")
     assert list((second / ".portolan" / "replaced").glob(f"*/{rel.as_posix()}")) == copies
+
+
+@pytest.mark.parametrize(
+    "rel", ["imagery/collection.json", "imagery/scene-a/scene-a.json", "catalog.json"]
+)
+def test_pull_cannot_overwrite_a_document_through_the_manifest(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    push: Callable[..., str],
+    pull: Callable[..., str],
+    rel: str,
+) -> None:
+    import hashlib
+
+    add_scene(first, "scene-new", run_cli)
+    push(first)
+    manifest_rel = "imagery/versions.json"
+    manifest = json.loads(text(bucket, manifest_rel))
+    good_manifest = json.dumps(manifest).encode()
+    manifest["versions"][-1]["assets"]["fake"] = {
+        "href": rel,
+        "size_bytes": 2,
+        "sha256": hashlib.sha256(b"[]").hexdigest(),
+    }
+    before = (second / rel).read_bytes()
+    good = text(bucket, rel)
+    bucket.second_writer(bucket.key(manifest_rel), json.dumps(manifest).encode())
+    bucket.second_writer(bucket.key(rel), b"[]")
+
+    assert rel in pull(second, "-c", "imagery", expect=1)
+    assert (second / rel).read_bytes() == before
+    bucket.second_writer(bucket.key(manifest_rel), good_manifest)
+    bucket.second_writer(bucket.key(rel), good.encode())
+    pull(second, "-c", "imagery")
+    assert json.loads((second / rel).read_bytes())["type"] == json.loads(good)["type"]
+
+
+def test_clone_with_only_a_refused_collection_leaves_no_target(
+    first: Path, bucket: Bucket, tmp_path: Path
+) -> None:
+    from portolan_cli.sync.transport import clone
+
+    target = tmp_path / "retry-clone"
+    result = clone(bucket.url, target, collection=".portolan")
+    assert not result.success
+    assert result.errors
+    assert not target.exists()
+    assert clone(bucket.url, target, collection="imagery").success
 
 
 @pytest.mark.parametrize(

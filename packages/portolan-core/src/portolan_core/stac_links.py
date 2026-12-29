@@ -76,10 +76,12 @@ SIDE_FILES = ("README.md", "AGENTS.md")
 GDAL_PAM_SUFFIX = ".aux.xml"
 
 
-def validate_stac_document(document: object) -> dict[str, Any]:
+def validate_stac_document(document: object, expected_type: str) -> dict[str, Any]:
     """Check the JSON shape needed to walk a STAC object and compare its links."""
     if not isinstance(document, dict):
         raise ValueError("STAC document must be a JSON object")
+    if document.get("type") != expected_type:
+        raise ValueError(f"STAC document must have type {expected_type}")
     links = document.get("links", [])
     if not isinstance(links, list) or any(
         not isinstance(link, dict)
@@ -120,10 +122,15 @@ def _published_path(base: str, href: object) -> str | None:
 def published_files(
     document: dict[str, Any], document_rel: str, *, in_collection: bool = False
 ) -> tuple[set[str], set[str]]:
-    """Return the files that one STAC object publishes, and the documents below it.
+    """Return the files that one STAC object publishes, and the documents below it."""
+    files, below = published_files_with_types(document, document_rel, in_collection=in_collection)
+    return files, set(below)
 
-    A child catalog counts only ``in_collection``, where it groups the items.
-    """
+
+def published_files_with_types(
+    document: dict[str, Any], document_rel: str, *, in_collection: bool = False
+) -> tuple[set[str], dict[str, str]]:
+    """Return published files and each document's type from the link that leads to it."""
     base = posixpath.dirname(document_rel)
     links = [link for link in document.get("links") or [] if isinstance(link, dict)]
     assets = (document.get("assets") or {}).values()
@@ -139,8 +146,11 @@ def published_files(
     files = resolve(named) | {posixpath.join(base, name) for name in SIDE_FILES}
     files |= {f + GDAL_PAM_SUFFIX for f in files if f.lower().endswith((".tif", ".tiff"))}
     # The name of a child counts after the decoding, as in catalog%2ejson.
-    grouping = {c for c in resolve(children) if posixpath.basename(c) == "catalog.json"}
-    return files, resolve(below) | (grouping if in_collection else set())
+    grouping = {c: "Catalog" for c in resolve(children) if posixpath.basename(c) == "catalog.json"}
+    return files, {
+        **(grouping if in_collection else {}),
+        **dict.fromkeys(resolve(below), "Feature"),
+    }
 
 
 def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:

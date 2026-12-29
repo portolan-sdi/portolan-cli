@@ -131,24 +131,28 @@ class World:
         data = str(next(self.numbers)).encode()
         (self.roots[writer] / "roads/north/north.parquet").write_bytes(data)
         (self.roots[writer] / UNTRACKED).write_bytes(data)
-        versions = json.loads((self.roots[writer] / "roads/versions.json").read_text())["versions"]
-        snapshots = [{"roads/north/north.parquet": b"old"}] * len(versions)
-        write_versions(
-            self.roots[writer], *snapshots, {"roads/north/north.parquet": data, UNTRACKED: data}
-        )
+        self.record_version(writer, {"roads/north/north.parquet": data, UNTRACKED: data})
+
+    def record_version(self, writer: str, assets: dict[str, bytes]) -> None:
         path = self.roots[writer] / "roads/versions.json"
+        versions = json.loads(path.read_text())["versions"]
+        write_versions(self.roots[writer], *([{}] * len(versions)), assets)
         made = json.loads(path.read_text())
         made["versions"][:-1] = versions
         path.write_text(json.dumps(made))
 
+    def remove(self, writer: str) -> None:
+        root = self.roots[writer]
+        if self.untracked_path(writer) is None:
+            self.record_version(
+                writer,
+                {"roads/north/north.parquet": (root / "roads/north/north.parquet").read_bytes()},
+            )
+
     def untracked_path(self, writer: str) -> Path | None:
         root = self.roots[writer]
         versions = json.loads((root / "roads/versions.json").read_text())["versions"]
-        if any(
-            asset["href"] == UNTRACKED
-            for version in versions
-            for asset in version["assets"].values()
-        ):
+        if any(asset["href"] == UNTRACKED for asset in versions[-1]["assets"].values()):
             return None
         return root / UNTRACKED
 
@@ -352,7 +356,18 @@ def requests() -> Iterator[list[World]]:
 
 
 WRITERS = st.sampled_from("ab")
-PLAIN = ["push", "push all", "pull", "pull all", "sync", "add", "merge", "forget", "untracked"]
+PLAIN = [
+    "push",
+    "push all",
+    "pull",
+    "pull all",
+    "sync",
+    "add",
+    "remove",
+    "merge",
+    "forget",
+    "untracked",
+]
 STEPS = st.lists(
     st.one_of(
         st.tuples(st.just("edit"), WRITERS, st.sampled_from(DOCUMENTS)),
@@ -384,6 +399,20 @@ CONFLICT = [EDIT, OTHER_EDIT, OTHER_PUSH, PULL]
 @example(steps=[*CONFLICT, *CONFLICT])
 @example(steps=[EDIT, ("add", "b", None), OTHER_PUSH, FORGET, PULL])
 @example(steps=[("untracked", "a", None), ("add", "b", None), OTHER_PUSH, PULL])
+@example(
+    steps=[
+        ADD,
+        PUSH,
+        ("pull", "b", None),
+        ("remove", "a", None),
+        PUSH,
+        ("pull", "b", None),
+        ("untracked", "a", None),
+        ("add", "b", None),
+        OTHER_PUSH,
+        PULL,
+    ]
+)
 @example(steps=[("edit", "a", "roads/README.md"), ("push all", "a", None)])
 @example(steps=[OTHER_EDIT, OTHER_PUSH, ("no digests", None, None), FORGET, PUSH])
 @example(steps=[ADD, OTHER_EDIT, ("push during a push", "a", 1), PULL, PUSH])
@@ -642,3 +671,89 @@ def test_pull_takes_a_deliberately_published_hidden_style(
     output = world.run("b", lambda report: pull_async(URL, tmp_path / "b", "roads", report=report))
     assert not output.startswith("failed"), output
     assert (tmp_path / "b" / rel).read_bytes() == (root / rel).read_bytes()
+
+
+@pytest.fixture
+def refused_manifest(requests: list[World], tmp_path: Path) -> World:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    manifest["versions"][-1]["assets"]["refused"] = {
+        "href": ".env",
+        "sha256": hashlib.sha256(b"remote").hexdigest(),
+        "size_bytes": 6,
+    }
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    REAL["put"](world.server, "catalog/.env", b"remote")
+    assert not world.pull("a").startswith("failed")
+    return world
+
+
+def test_restore_does_not_count_refused_paths(refused_manifest: World, tmp_path: Path) -> None:
+    lines: list[str] = []
+    result = asyncio.run(
+        pull_async(
+            URL, tmp_path / "a", "roads", restore=True, report=lambda _, line: lines.append(line)
+        )
+    )
+    assert result.success
+    assert result.files_restored == 0
+    assert any("Refused unpublished remote paths: .env" in line for line in lines)
+    assert not (tmp_path / "a/.env").exists()
+
+
+@pytest.mark.parametrize("local_file", [False, True])
+def test_push_ignores_refused_manifest_assets(
+    refused_manifest: World, tmp_path: Path, local_file: bool
+) -> None:
+    world = refused_manifest
+    root = tmp_path / "a"
+    if local_file:
+        (root / ".env").write_bytes(b"local credentials")
+    REAL["put"](world.server, "catalog/.env", b"changed remotely")
+    assert not world.run(
+        "a", lambda report: push_async(root, "roads", URL, verify=True, report=report)
+    ).startswith("failed")
+    assert bytes(REAL["get"](world.server, "catalog/.env").bytes()) == b"changed remotely"
+    world.server = world.servers["production"]
+    assert not world.run(
+        "a", lambda report: push_async(root, "roads", URL, force=True, report=report)
+    ).startswith("failed")
+    with pytest.raises(FileNotFoundError):
+        REAL["get"](world.server, "catalog/.env")
+    manifest = json.loads(bytes(REAL["get"](world.server, "catalog/roads/versions.json").bytes()))
+    assert manifest["versions"][-1]["assets"]["refused"]["href"] == ".env"
+
+
+def test_manifest_cannot_replace_an_item_with_a_noncanonical_name(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    root = tmp_path / "a"
+    rel = "roads/north/other.json"
+    good = (root / "roads/north/north.json").read_bytes()
+    (root / rel).write_bytes(good)
+    document = json.loads((root / COLLECTION).read_text())
+    document["links"] = [{"rel": "item", "href": "./north/other.json"}]
+    write_json(root / COLLECTION, document)
+    key = f"catalog/{COLLECTION}"
+    remote = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    remote["links"] = document["links"]
+    REAL["put"](world.server, key, json.dumps(remote).encode())
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    manifest["versions"][-1]["assets"]["bad-item"] = {
+        "href": rel,
+        "sha256": hashlib.sha256(b"[]").hexdigest(),
+        "size_bytes": 2,
+    }
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    REAL["put"](world.server, f"catalog/{rel}", b"[]")
+    output = world.run("a", lambda report: pull_async(URL, root, "roads", report=report))
+    assert output.startswith("failed")
+    assert rel in output
+    assert (root / rel).read_bytes() == good

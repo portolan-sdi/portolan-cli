@@ -375,6 +375,18 @@ def _snapshot_hashes(snapshot: dict[str, Any] | None) -> dict[str, str | None]:
     return {href: entry.get("sha256") for href, entry in _snapshot_entries(snapshot).items()}
 
 
+def _publishable_entries(
+    snapshot: dict[str, Any] | None, catalog_root: Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """The snapshot entries whose files may be published, without changing its history."""
+    root = catalog_root.resolve() if catalog_root is not None else None
+    return {
+        href: entry
+        for href, entry in _snapshot_entries(snapshot).items()
+        if not _security_excluded(Path(href), root)
+    }
+
+
 def _matches_remote(local_sha256: str | None, remote_sha256: str | None) -> bool:
     """Return True when the remote current snapshot records the local bytes."""
     return bool(local_sha256) and remote_sha256 == local_sha256
@@ -383,12 +395,15 @@ def _matches_remote(local_sha256: str | None, remote_sha256: str | None) -> bool
 def _skipped_entries(
     versions_data: dict[str, Any],
     remote_versions_data: dict[str, Any] | None,
+    catalog_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the local current entries that the snapshot diff skips."""
     remote_assets = _snapshot_hashes(_current_snapshot(remote_versions_data))
     return {
         href: entry
-        for href, entry in _snapshot_entries(_current_snapshot(versions_data)).items()
+        for href, entry in _publishable_entries(
+            _current_snapshot(versions_data), catalog_root
+        ).items()
         if _matches_remote(entry.get("sha256"), remote_assets.get(href))
     }
 
@@ -400,10 +415,11 @@ async def _verify_skipped_assets_async(
     remote_versions_data: dict[str, Any] | None,
     *,
     concurrency: int,
+    catalog_root: Path | None = None,
     report: Report | None = None,
 ) -> tuple[dict[str, str | None], VerifyReport, dict[str, ObjectStat]]:
     """Return the ETags of the skipped assets that differ in the store, the counts, and the rest."""
-    entries = _skipped_entries(versions_data, remote_versions_data)
+    entries = _skipped_entries(versions_data, remote_versions_data, catalog_root)
     if not entries:
         return {}, VerifyReport(), {}
 
@@ -524,7 +540,9 @@ def _drifted_assets(catalog_root: Path, collection: str, state: RunState) -> lis
 
     def check(_versions_path: Path) -> list[str]:
         snapshot = _current_snapshot(_read_local_versions(catalog_root, collection))
-        return drifted_assets(catalog_root, collection, _snapshot_entries(snapshot), state)
+        return drifted_assets(
+            catalog_root, collection, _publishable_entries(snapshot, catalog_root), state
+        )
 
     return state.memo("push.drift", catalog_root / collection / "versions.json", check)
 
@@ -565,7 +583,7 @@ def _get_assets_to_upload(
     assets_to_upload: list[Path] = []
     skipped_count = 0
 
-    for href in _snapshot_entries(local_current):
+    for href in _publishable_entries(local_current, catalog_root):
         if href in skipped and href not in reupload:
             skipped_count += 1
             continue
@@ -596,7 +614,7 @@ def _get_reupload_assets(
     local_current = _current_snapshot(versions_data)
     version_str = local_current.get("version") if local_current else None
     paths: list[Path] = []
-    for href, entry in _snapshot_entries(local_current).items():
+    for href, entry in _publishable_entries(local_current, catalog_root).items():
         if href in reupload:
             asset_path = _resolve_local_asset(catalog_root, href, version_str, report=report)
             if asset_path is not None:
@@ -944,13 +962,20 @@ _SECURITY_EXCLUDE_PATTERNS: frozenset[str] = frozenset(
 )
 
 
-def _security_excluded(path: Path) -> bool:
+def _security_excluded(path: Path, resolved_root: Path | None = None) -> bool:
     """Report whether a path names local control files, on a disk that ignores case too."""
-    return any(
+    if any(
         fnmatch.fnmatchcase(part.casefold(), pattern.rstrip("/").casefold())
         for part in path.parts
         for pattern in _SECURITY_EXCLUDE_PATTERNS
-    )
+    ):
+        return True
+    if resolved_root is not None:
+        target = (resolved_root / path).resolve()
+        return target.is_relative_to(resolved_root) and _security_excluded(
+            target.relative_to(resolved_root)
+        )
+    return False
 
 
 def _get_effective_exclude_patterns(
@@ -1026,6 +1051,8 @@ def _belongs_to_item_group(path: Path, base_dir: Path, ctx: _ExcludeContext) -> 
 
 def _should_exclude_from_push(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
     """Report whether the catalog-file discovery must skip this file."""
+    if _security_excluded(path.relative_to(base_dir)):
+        return True
     if path.name in _HANDLED_SEPARATELY and not _belongs_to_item_group(path, base_dir, ctx):
         return True
     if path.relative_to(base_dir).as_posix() in ctx.versioned_asset_paths:
@@ -2470,7 +2497,9 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         _refuse_other_versions(local_data, remote_data)
     diff = diff_version_lists(local_versions, _version_numbers(remote_data))
 
-    require_partitions(catalog_root, collection, _snapshot_entries(_current_snapshot(remote_data)))
+    require_partitions(
+        catalog_root, collection, _publishable_entries(_current_snapshot(remote_data))
+    )
 
     # With --verify, check each skipped asset against the store.
     # Without the flag, push sends no request for a skipped asset.
@@ -2479,7 +2508,13 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
     current: dict[str, ObjectStat] = {}
     if verify:
         verified_etags, verify_report, current = await _verify_skipped_assets_async(
-            store, prefix, local_data, remote_data, concurrency=concurrency, report=report
+            store,
+            prefix,
+            local_data,
+            remote_data,
+            concurrency=concurrency,
+            catalog_root=catalog_root,
+            report=report,
         )
 
     async def finish(result: PushResult) -> PushResult:

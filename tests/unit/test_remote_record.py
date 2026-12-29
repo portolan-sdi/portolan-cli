@@ -150,38 +150,34 @@ def test_record_counts_what_a_stopped_push_sent_until_the_next_save(tmp_path: Pa
 
 
 @pytest.mark.parametrize(
-    "server", ["https://reader:password@example.org:9000", "https://reader@example.org:9000"]
+    ("server", "clean"),
+    [
+        ("https://reader:password@example.org:9000", "https://example.org:9000"),
+        ("https://reader@example.org:9000", "https://example.org:9000"),
+        ("https://reader:password<x@example.org:9000", "https://example.org:9000"),
+        ("https://reader:password@example.org:9000?token=x'private", "https://example.org:9000"),
+        ("https://reader:password`x@example.org:9000", "https://example.org:9000"),
+        ("https://reader:password'x@example.org:9000?token=private", "https://example.org:9000"),
+        ("reader:password@example.org:9000?token=private", "example.org:9000"),
+        (
+            "reader:password@example.org:9000?token=private&next=https://example.test",
+            "example.org:9000",
+        ),
+        ("http://reader:password@[example.org:9000?token=x'private", "http://[example.org:9000"),
+    ],
 )
-def test_record_omits_endpoint_credentials(tmp_path: Path, server: str) -> None:
+def test_record_omits_endpoint_credentials(tmp_path: Path, server: str, clean: str) -> None:
     record = RemoteRecord(tmp_path, "s3://bucket/cat", server)
     record.save({"README.md": "old"})
     (path,) = (tmp_path / ".portolan" / "remotes").glob("*.json")
-    assert json.loads(path.read_text())["remote"] == "s3://bucket/cat https://example.org:9000"
-    assert (
-        RemoteRecord(tmp_path, "s3://bucket/cat", "https://example.org:9000").get("README.md")
-        == "old"
-    )
+    assert json.loads(path.read_text())["remote"] == f"s3://bucket/cat {clean}"
+    assert RemoteRecord(tmp_path, "s3://bucket/cat", clean).get("README.md") == "old"
 
 
-def test_legacy_record_matches_and_is_cleaned_even_if_unchanged(tmp_path: Path) -> None:
-    import hashlib
-
-    remote = "s3://bucket/cat https://reader:password@example.org:9000"
-    directory = tmp_path / ".portolan" / "remotes"
-    directory.mkdir(parents=True)
-    path = directory / (hashlib.sha256(remote.encode()).hexdigest()[:16] + ".json")
-    path.write_text(
-        json.dumps(
-            {"remote": remote, "documents": {"README.md": "old"}, "sent": {"README.md": ["new"]}}
-        )
-    )
-    record = RemoteRecord(tmp_path, "s3://bucket/cat", "https://other:changed@example.org:9000")
-    assert record.get("README.md") == "old"
-    assert record.get("README.md", "new") == "new"
-    record.save({})
-    (saved,) = directory.glob("*.json")
-    assert json.loads(saved.read_text())["remote"] == "s3://bucket/cat https://example.org:9000"
-    assert (
-        RemoteRecord(tmp_path, "s3://bucket/cat", "https://example.org:9000").get("README.md")
-        == "old"
-    )
+def test_record_distinguishes_literal_prefixes(tmp_path: Path) -> None:
+    urls = ["s3://bucket/catalog&key=one", "s3://bucket/catalog&key=two"]
+    for url, digest in zip(urls, ("one", "two"), strict=True):
+        RemoteRecord(tmp_path, url, "https://example.org").save({"README.md": digest})
+    assert [
+        RemoteRecord(tmp_path, url, "https://example.org").get("README.md") for url in urls
+    ] == ["one", "two"]

@@ -786,6 +786,7 @@ class TestCloneFunction:
             dry_run=False,
             profile="my-profile",
             stac_tree=True,
+            refused=set(),
             report=silent,
             show_progress=False,
         )

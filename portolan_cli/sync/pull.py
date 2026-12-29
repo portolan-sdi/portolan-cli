@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import posixpath
 import shutil
 import tempfile
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial, wraps
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import obstore as obs
@@ -57,9 +54,15 @@ from portolan_cli.sync.upload import (
 from portolan_core.checksums import compute_checksum
 from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import stat_matches
-from portolan_core.stac_links import SIDE_FILES, published_files, validate_stac_document
+from portolan_core.stac_links import (
+    SIDE_FILES,
+    owned_item_hrefs,
+    published_files_with_types,
+    validate_stac_document,
+)
 from portolan_core.trace import count, span
 from portolan_core.versions import (
+    Asset,
     Version,
     VersionsFile,
     _parse_versions_file,
@@ -70,7 +73,7 @@ from portolan_core.versions import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable
     from collections.abc import Set as AbstractSet
 
     from obstore.store import (
@@ -203,6 +206,17 @@ class PullAllResult:
 # Change Detection
 
 
+def _current_assets(versions: VersionsFile) -> dict[str, Asset]:
+    """The current snapshot's assets, with the last version as its fallback."""
+    if not versions.versions:
+        return {}
+    current = next(
+        (v for v in versions.versions if v.version == versions.current_version),
+        versions.versions[-1],
+    )
+    return current.assets
+
+
 def detect_uncommitted_changes(
     catalog_root: Path,
     collection: str,
@@ -217,14 +231,9 @@ def detect_uncommitted_changes(
         # No versions.json means no tracked files, no uncommitted changes
         return []
 
-    if not versions_file.versions:
-        return []
-
-    # Get the current version's expected asset checksums
-    current_version = versions_file.versions[-1]
     uncommitted = []
 
-    for asset_name, asset in current_version.assets.items():
+    for asset_name, asset in _current_assets(versions_file).items():
         try:
             local_path = _validate_safe_path(catalog_root, asset.href)
         except UnpublishedPathError:
@@ -261,14 +270,9 @@ def find_missing_files(
         # No versions.json means no tracked files, nothing to restore
         return []
 
-    if not versions_file.versions:
-        return []
-
-    # Get the current version's assets
-    current_version = versions_file.versions[-1]
     missing = []
 
-    for asset_name, asset in current_version.assets.items():
+    for asset_name, asset in _current_assets(versions_file).items():
         # Determine local file path (href is relative to catalog root)
         local_path = catalog_root / asset.href
 
@@ -314,23 +318,11 @@ def diff_versions(
     is_diverged = bool(other_data) or (bool(local_only) and bool(remote_only))
     is_behind = bool(remote_only) and not local_only
 
-    # Get remote's current assets (always populate for restore support)
-    remote_assets: dict[str, dict[str, str | int]] = {}
-    if remote_versions.versions:
-        current_remote = remote_versions.versions[-1]
-        for name, asset in current_remote.assets.items():
-            remote_assets[name] = {
-                "sha256": asset.sha256,
-                "size_bytes": asset.size_bytes,
-                "href": asset.href,
-            }
-
-    # Get local's current assets (if any)
-    local_assets: dict[str, str] = {}  # name -> sha256
-    if local_versions.versions:
-        current_local = local_versions.versions[-1]
-        for name, asset in current_local.assets.items():
-            local_assets[name] = asset.sha256
+    remote_assets: dict[str, dict[str, str | int]] = {
+        name: {"sha256": asset.sha256, "size_bytes": asset.size_bytes, "href": asset.href}
+        for name, asset in _current_assets(remote_versions).items()
+    }
+    local_assets = {name: asset.sha256 for name, asset in _current_assets(local_versions).items()}
 
     # Download new files and files whose checksum differs.
     files_to_download = []
@@ -406,52 +398,68 @@ def _validate_safe_path(local_root: Path, href: str) -> Path:
     return resolved
 
 
-def _warn_refused(paths: set[str], report: Report) -> None:
+def _warn_refused(paths: set[str] | None, report: Report) -> None:
     if paths:
         report("warn", f"Refused unpublished remote paths: {', '.join(sorted(paths))}")
 
 
-_refusals: ContextVar[set[str] | None] = ContextVar("pull_refusals", default=None)
-P = ParamSpec("P")
-R = TypeVar("R")
+def _structural_path(path: Path) -> bool:
+    return path.name.casefold() in {"catalog.json", "collection.json", "versions.json"} or (
+        path.suffix.casefold() == ".json" and path.stem.casefold() == path.parent.name.casefold()
+    )
 
 
-def _record_refusal(rel: str) -> None:
-    if (paths := _refusals.get()) is not None:
-        paths.add(rel)
-
-
-@contextmanager
-def _refusal_scope(report: Report) -> Iterator[None]:
-    if _refusals.get() is not None:
-        yield
-        return
-    paths: set[str] = set()
-    token = _refusals.set(paths)
+def _local_item_paths(local_root: Path, collection: str) -> set[Path]:
+    """The linked item paths, including items whose names differ from their directories."""
     try:
-        yield
-    finally:
-        _refusals.reset(token)
-        _warn_refused(paths, report)
+        document = _validate_safe_path(local_root, f"{collection}/collection.json")
+        return {path.resolve() for _, path in owned_item_hrefs(document)}
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        return set()
 
 
-def _report_refusals(operation: Callable[P, R]) -> Callable[P, R]:
-    """Report all refused paths once, including those of nested and concurrent pulls."""
-    if inspect.iscoroutinefunction(operation):
+def _asset_destination(
+    local_root: Path, href: str, structural_paths: AbstractSet[Path] = frozenset()
+) -> Path:
+    """A manifest asset cannot replace a structural document of the catalog."""
+    target = _validate_safe_path(local_root, href)
+    if (
+        target in structural_paths
+        or _structural_path(Path(href))
+        or _structural_path(target.relative_to(local_root.resolve()))
+    ):
+        raise ValueError(f"Manifest asset names a structural document: {href}")
+    return target
 
-        @wraps(operation)
-        async def run_async(*args: P.args, **kwargs: P.kwargs) -> Any:
-            with _refusal_scope(cast("Report", kwargs.get("report", silent))):
-                return await operation(*args, **kwargs)
 
-        return cast("Callable[P, R]", run_async)
+def _downloadable_files(
+    root: Path, files: list[str], assets: dict[str, dict[str, str | int]], refused: set[str]
+) -> list[str]:
+    """Leave refused control paths out of download and restoration counts."""
+    allowed = []
+    for name in files:
+        href = str(assets.get(name, {}).get("href", ""))
+        try:
+            _validate_safe_path(root, href)
+        except UnpublishedPathError:
+            refused.add(href)
+            continue
+        except ValueError:
+            pass  # The downloader reports other invalid paths as errors.
+        allowed.append(name)
+    return allowed
 
-    @wraps(operation)
-    def run(*args: P.args, **kwargs: P.kwargs) -> R:
-        with _refusal_scope(cast("Report", kwargs.get("report", silent))):
-            return operation(*args, **kwargs)
 
-    return run
+def _plan_downloads(
+    root: Path, collection: str, diff: VersionDiff, restore: bool, refused: set[str]
+) -> list[str]:
+    diff.files_to_download = _downloadable_files(
+        root, diff.files_to_download, diff.remote_assets, refused
+    )
+    if not restore:
+        return []
+    missing = [f for f in find_missing_files(root, collection) if f not in diff.files_to_download]
+    return _downloadable_files(root, missing, diff.remote_assets, refused)
 
 
 def _download_assets(
@@ -478,7 +486,7 @@ def _download_assets(
         href = str(asset["href"])
 
         try:
-            local_path = _validate_safe_path(local_root, href)
+            local_path = _asset_destination(local_root, href)
         except UnpublishedPathError:
             refused.add(href)
             continue
@@ -634,7 +642,7 @@ async def _download_file_async(
     remote_key: str,
     local_path: Path,
     *,
-    stac: bool = False,
+    stac_type: str | None = None,
     keep: Callable[[], None] | None = None,
 ) -> tuple[bool, int]:
     """Download a single file asynchronously."""
@@ -651,8 +659,8 @@ async def _download_file_async(
 
         # Write to temp file first
         temp_path.write_bytes(content)
-        if stac:
-            validate_stac_document(json.loads(temp_path.read_bytes()))
+        if stac_type is not None:
+            validate_stac_document(json.loads(temp_path.read_bytes()), stac_type)
 
         if (
             keep is not None
@@ -708,7 +716,6 @@ async def _fetch_remote_versions_async(
         raise PullError(f"Failed to fetch remote versions.json: {e}") from e
 
 
-@_report_refusals
 async def _download_assets_async(  # noqa: PLR0915 - one ordered transport sequence
     store: ObjectStore,
     prefix: str,
@@ -718,6 +725,8 @@ async def _download_assets_async(  # noqa: PLR0915 - one ordered transport seque
     concurrency: int = DEFAULT_CONCURRENCY,
     *,
     tracked: AbstractSet[str] = frozenset(),
+    structural_paths: AbstractSet[Path] = frozenset(),
+    refused: set[str],
     report: Report = silent,
     # The library draws the bar only when the caller asks. Moving the renderer
     # to the CLI is a follow-up.
@@ -759,9 +768,9 @@ async def _download_assets_async(  # noqa: PLR0915 - one ordered transport seque
             file_size = int(asset.get("size_bytes", 0))
 
             try:
-                local_path = _validate_safe_path(local_root, href)
+                local_path = _asset_destination(local_root, href, structural_paths)
             except UnpublishedPathError:
-                _record_refusal(href)
+                refused.add(href)
                 progress.advance(0)
                 return None
             except ValueError as e:
@@ -959,8 +968,7 @@ async def _process_stac_file_sizes(
 # Async Pull Function
 
 
-@_report_refusals
-async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
+async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport sequence
     remote_url: str,
     local_root: Path,
     collection: str,
@@ -972,6 +980,7 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     concurrency: int = DEFAULT_CONCURRENCY,
     store: ObjectStore | None = None,
     documents: list[str] | None = None,
+    refused: set[str] | None = None,
     report: Report = silent,
     show_progress: bool = False,
 ) -> PullResult:
@@ -1035,13 +1044,13 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
 
     # Diff versions
     diff = diff_versions(local_versions, remote_versions)
+    refused_paths = set() if refused is None else refused
 
-    # Handle restore mode: check for missing files even if versions match
-    files_to_restore: list[str] = []
-    if restore:
-        missing_files = find_missing_files(local_root, collection)
-        # Only restore files that aren't already in the diff's download list
-        files_to_restore = [f for f in missing_files if f not in diff.files_to_download]
+    def finish(result: PullResult) -> PullResult:
+        _warn_refused(refused_paths if refused is None else None, report)
+        return result
+
+    files_to_restore = _plan_downloads(local_root, collection, diff, restore, refused_paths)
 
     # Check if up to date (considering restore mode)
     versions_match = not diff.is_behind and not diff.is_local_ahead and not diff.is_diverged
@@ -1058,13 +1067,14 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
         profile=profile,
         concurrency=concurrency,
         report=report,
+        refused=refused_paths,
     )
     # An unpushed version is no reason to refuse the documents. --force discards it.
     unpushed = diff.is_local_ahead and not diff.is_diverged and not force
     if (versions_match or unpushed) and not files_to_restore:
         ok, changed = await refresh()
         conflicts = _report_conflicts(local_root, collection, documents, report)
-        return _document_result(ok, changed, diff, conflicts, report)
+        return finish(_document_result(ok, changed, diff, conflicts, report))
 
     # Merge restore files into download list
     all_files_to_download = diff.files_to_download + files_to_restore
@@ -1072,11 +1082,11 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     # Data loss prevention checks
     sync_conflict = _check_sync_state_conflicts(diff, force, report)
     if sync_conflict is not None:
-        return sync_conflict
+        return finish(sync_conflict)
 
     uncommitted_conflict = _check_uncommitted_conflicts(local_root, collection, diff, force, report)
     if uncommitted_conflict is not None:
-        return uncommitted_conflict
+        return finish(uncommitted_conflict)
 
     # Report what will be downloaded
     restore_count = len(files_to_restore)
@@ -1093,11 +1103,11 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
             files_to_download=all_files_to_download,
             remote_assets=diff.remote_assets,
             concurrency=concurrency,
-            tracked={
-                asset.href
-                for version in local_versions.versions
-                for asset in version.assets.values()
-            },
+            tracked={asset.href for asset in _current_assets(local_versions).values()},
+            structural_paths=_local_item_paths(local_root, collection)
+            if all_files_to_download
+            else set(),
+            refused=refused_paths,
             report=report,
             show_progress=show_progress,
         )
@@ -1106,13 +1116,15 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     # Handle failures
     if failed > 0:
         report("error", f"Failed to download {failed} file(s)")
-        return PullResult(
-            success=False,
-            files_downloaded=downloaded,
-            files_skipped=0,
-            local_version=diff.local_version,
-            remote_version=diff.remote_version,
-            files_restored=min(downloaded, restore_count),
+        return finish(
+            PullResult(
+                success=False,
+                files_downloaded=downloaded,
+                files_skipped=0,
+                local_version=diff.local_version,
+                remote_version=diff.remote_version,
+                files_restored=min(downloaded, restore_count),
+            )
         )
 
     changed = 0
@@ -1121,12 +1133,14 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
         current, changed = await refresh()
         if not current:
             # The versions.json stays old, so the next pull does this work again.
-            return PullResult(
-                success=False,
-                files_downloaded=downloaded + changed,
-                files_skipped=0,
-                local_version=diff.local_version,
-                remote_version=diff.remote_version,
+            return finish(
+                PullResult(
+                    success=False,
+                    files_downloaded=downloaded + changed,
+                    files_skipped=0,
+                    local_version=diff.local_version,
+                    remote_version=diff.remote_version,
+                )
             )
 
     # Populate missing file:size values via HTTP HEAD
@@ -1148,21 +1162,22 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     elif restore_count > 0:
         report("success", f"Restored {restore_count} missing file(s)")
 
-    return PullResult(
-        success=True,
-        files_downloaded=downloaded + changed,
-        files_skipped=len(all_files_to_download) - downloaded,
-        local_version=diff.local_version,
-        remote_version=diff.remote_version,
-        files_restored=restore_count,
-        conflicts=_report_conflicts(local_root, collection, documents, report),
+    return finish(
+        PullResult(
+            success=True,
+            files_downloaded=downloaded + changed,
+            files_skipped=len(all_files_to_download) - downloaded,
+            local_version=diff.local_version,
+            remote_version=diff.remote_version,
+            files_restored=restore_count,
+            conflicts=_report_conflicts(local_root, collection, documents, report),
+        )
     )
 
 
 # Main Pull Function (Sync Wrapper)
 
 
-@_report_refusals
 def pull(
     remote_url: str,
     local_root: Path,
@@ -1174,6 +1189,7 @@ def pull(
     profile: str | None = None,
     concurrency: int = DEFAULT_CONCURRENCY,
     stac_tree: bool = False,
+    refused: set[str] | None = None,
     report: Report = silent,
     show_progress: bool = False,
 ) -> PullResult:
@@ -1181,6 +1197,8 @@ def pull(
     # A push can land between the asset and tree downloads. A changed remote
     # version restarts the clone of the collection.
     attempt = 1
+    written = failed = 0
+    refused_paths = set() if refused is None else refused
     while True:
         result = asyncio.run(
             pull_async(
@@ -1194,12 +1212,13 @@ def pull(
                 concurrency=concurrency,
                 # The tree download below takes each document of a clone.
                 documents=[] if stac_tree else None,
+                refused=refused_paths,
                 report=report,
                 show_progress=show_progress,
             )
         )
         if not stac_tree or not result.success:
-            return result
+            break
         written, failed, changed = asyncio.run(
             _download_stac_tree(
                 remote_url,
@@ -1208,6 +1227,7 @@ def pull(
                 profile,
                 concurrency,
                 expected_version=result.remote_version,
+                refused=refused_paths,
                 report=report,
             )
         )
@@ -1224,12 +1244,14 @@ def pull(
                 "error",
                 f"The remote of '{collection}' changed during each of {_CLONE_ATTEMPTS} attempts",
             )
-            return result
+            break
         attempt += 1
-    result.files_downloaded += written
-    if failed:
-        result.success = False
-        report("error", f"Failed to download {failed} file(s) of '{collection}'")
+    if stac_tree and result.success:
+        result.files_downloaded += written
+        if failed:
+            result.success = False
+            report("error", f"Failed to download {failed} file(s) of '{collection}'")
+    _warn_refused(refused_paths if refused is None else None, report)
     return result
 
 
@@ -1278,7 +1300,7 @@ class _DocumentRefresh:
     unknown: list[str] = field(default_factory=list)
     changed: int = 0
 
-    async def fetch(self, rel: str, stac: bool) -> None:
+    async def fetch(self, rel: str, stac_type: str | None) -> None:
         """Take one document from the remote when the remote copy is the one to keep."""
         target = _validate_safe_path(self.local_root, rel)
         _, prefix = parse_object_store_url(self.remote_url)
@@ -1287,8 +1309,8 @@ class _DocumentRefresh:
             return
         incoming = target.with_name(f".{target.name}.{uuid4().hex}.remote")
         try:
-            await _download_file_async(self.store, key, incoming, stac=stac)
-            if not stac and target.suffix.lower() == ".json":
+            await _download_file_async(self.store, key, incoming, stac_type=stac_type)
+            if stac_type is None and target.suffix.lower() == ".json":
                 json.loads(incoming.read_bytes())
             self._take(rel, target, incoming)
         finally:
@@ -1384,6 +1406,7 @@ async def _refresh_documents(
     force: bool,
     concurrency: int,
     report: Report,
+    refused: set[str],
     unpushed: bool = False,
 ) -> tuple[bool, int]:
     """Bring ``documents`` and the files that they name to the remote state.
@@ -1402,13 +1425,13 @@ async def _refresh_documents(
     )
     failed = False
 
-    async def fetch(rel: str, stac: bool) -> bool:
+    async def fetch(rel: str, stac_type: str | None) -> bool:
         nonlocal failed
         async with semaphore:
             try:
-                await refresh.fetch(rel, stac)
+                await refresh.fetch(rel, stac_type)
             except UnpublishedPathError:
-                _record_refusal(rel)
+                refused.add(rel)
                 return False
             except FileNotFoundError:
                 # The remote has no such object. A local file still names the files below it.
@@ -1420,7 +1443,7 @@ async def _refresh_documents(
         return True
 
     ok = await _walk_documents(
-        local_root, documents, fetch, lambda files: files - assets, report=report
+        local_root, documents, fetch, lambda files: files - assets, refused=refused, report=report
     )
     refresh.finish(report)
     return ok and not failed, refresh.changed
@@ -1439,6 +1462,7 @@ async def _refresh_collection(
     profile: str | None,
     concurrency: int,
     report: Report,
+    refused: set[str],
 ) -> tuple[bool, int]:
     """Refresh the documents of one pull. They change without a new version too."""
     if documents is None:
@@ -1457,6 +1481,7 @@ async def _refresh_collection(
             force=force,
             concurrency=concurrency,
             report=report,
+            refused=refused,
         )
         if ok and changed:
             ok = await _still_current(remote_url, collection, profile, diff.remote_version, report)
@@ -1516,9 +1541,10 @@ async def _still_current(
 async def _walk_documents(
     local_root: Path,
     documents: list[str],
-    fetch: Callable[[str, bool], Awaitable[bool]],
+    fetch: Callable[[str, str | None], Awaitable[bool]],
     wanted: Callable[[set[str]], set[str]],
     *,
+    refused: set[str],
     report: Report = silent,
 ) -> bool:
     """Fetch each STAC document, the files it names that are ``wanted``, and its items."""
@@ -1526,37 +1552,52 @@ async def _walk_documents(
     named: set[str] = set()
     failed = False
 
-    async def walk(document_rel: str, in_collection: bool) -> None:
+    async def walk(document_rel: str, stac_type: str, in_collection: bool) -> None:
         nonlocal failed
         if document_rel in walked:
             return
         walked.add(document_rel)
-        if not await fetch(document_rel, True):
+        if not await fetch(document_rel, stac_type):
             return
         try:
-            document = validate_stac_document(json.loads((local_root / document_rel).read_bytes()))
+            document = validate_stac_document(
+                json.loads((local_root / document_rel).read_bytes()), stac_type
+            )
         except (OSError, ValueError, RecursionError) as e:
             report("error", f"Failed to read {document_rel}: {e}")
             failed = True
             return
-        files, below = published_files(document, document_rel, in_collection=in_collection)
+        files, below = published_files_with_types(
+            document, document_rel, in_collection=in_collection
+        )
         # A glob names no object, and Windows accepts no such file name.
         named.update(rel for rel in files if "*" not in rel)
-        await asyncio.gather(*(walk(rel, in_collection) for rel in sorted(below)))
+        await asyncio.gather(*(walk(rel, below[rel], in_collection) for rel in sorted(below)))
 
-    await asyncio.gather(*(walk(rel, rel.endswith("collection.json")) for rel in documents))
+    await asyncio.gather(
+        *(
+            walk(
+                rel,
+                "Collection" if rel.endswith("/collection.json") else "Catalog",
+                rel.endswith("/collection.json"),
+            )
+            for rel in documents
+        )
+    )
     files = named - walked
     for rel in sorted(files):
         try:
-            _validate_safe_path(local_root, rel)
+            target = _validate_safe_path(local_root, rel)
+            if target.name.casefold() in {"catalog.json", "collection.json", "versions.json"}:
+                files.remove(rel)
         except UnpublishedPathError:
-            _record_refusal(rel)
+            refused.add(rel)
             files.remove(rel)
         except ValueError as e:
             report("error", f"Failed to download {rel}: {e}")
             files.remove(rel)
             failed = True
-    await asyncio.gather(*(fetch(rel, False) for rel in sorted(wanted(files))))
+    await asyncio.gather(*(fetch(rel, None) for rel in sorted(wanted(files))))
     return not failed
 
 
@@ -1574,6 +1615,7 @@ async def _download_stac_tree(
     concurrency: int,
     *,
     expected_version: str | None = None,
+    refused: set[str],
     report: Report = silent,
 ) -> tuple[int, int, bool]:
     """Download the STAC tree of ``collection`` and the objects it names."""
@@ -1587,15 +1629,17 @@ async def _download_stac_tree(
     counts = {"written": 0, "failed": 0}
     seen: dict[str, str] = {}
 
-    async def fetch(rel: str, stac: bool = False) -> bool:
+    async def fetch(rel: str, stac_type: str | None = None) -> bool:
         """Download one object. A missing object is skipped."""
         async with semaphore:
             try:
                 target = _validate_safe_path(local_root, rel)
-                await _download_file_async(store, f"{prefix}/{rel}".lstrip("/"), target, stac=stac)
+                await _download_file_async(
+                    store, f"{prefix}/{rel}".lstrip("/"), target, stac_type=stac_type
+                )
                 seen[rel] = document_digest(rel, target.read_bytes())
             except UnpublishedPathError:
-                _record_refusal(rel)
+                refused.add(rel)
                 return False
             except FileNotFoundError:
                 return False
@@ -1624,6 +1668,7 @@ async def _download_stac_tree(
             [*documents, f"{collection}/collection.json"],
             fetch,
             wanted,
+            refused=refused,
             report=report,
         ),
     )
@@ -1682,8 +1727,7 @@ def _report_one_pull_result(
     return None
 
 
-@_report_refusals
-async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport sequence
+async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     remote_url: str,
     local_root: Path,
     *,
@@ -1744,6 +1788,7 @@ async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport s
     failed = 0
     total_files = 0
     collection_errors: dict[str, list[str]] = {}
+    refused: set[str] = set()
 
     # Determine concurrency
     max_concurrent = concurrency if concurrency is not None else min(total, DEFAULT_CONCURRENCY)
@@ -1784,6 +1829,7 @@ async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport s
                     "show_progress": show_progress,
                     # One refresh after all collections takes the shared documents.
                     "documents": [f"{collection}/collection.json"],
+                    "refused": refused,
                 }
                 if file_concurrency is not None:
                     pull_kwargs["concurrency"] = file_concurrency
@@ -1816,11 +1862,13 @@ async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport s
             force=force,
             concurrency=file_concurrency or DEFAULT_CONCURRENCY,
             report=report,
+            refused=refused,
         )
         total_files += changed
         if not ok:
             collection_errors["root_files"] = ["Failed to download the catalog documents"]
 
+    _warn_refused(refused, report)
     # Summary report
     report("info", f"\n{'=' * 60}")
     if not collection_errors:

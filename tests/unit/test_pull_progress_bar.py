@@ -38,6 +38,7 @@ async def _download_on_a_terminal(
             local_root=tmp_path,
             files_to_download=list(ASSETS),
             remote_assets=ASSETS,
+            refused=set(),
             **kwargs,
         )
 

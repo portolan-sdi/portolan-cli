@@ -16,9 +16,8 @@ from portolan_cli.sync.pull import (
     PullError,
     PullResult,
     UnpublishedPathError,
-    _record_refusal,
-    _report_refusals,
     _validate_safe_path,
+    _warn_refused,
     pull,
 )
 from portolan_cli.sync.report import Report, silent
@@ -95,7 +94,7 @@ def _fetch_remote_catalog_json(
 
         # Parse the downloaded file
         with Path(tmp_path).open(encoding="utf-8") as f:
-            return validate_stac_document(json.load(f))
+            return validate_stac_document(json.load(f), "Catalog")
 
     except (ValueError, RecursionError) as e:
         raise CloneError(f"Failed to parse {catalog_url}: {e}") from e
@@ -113,12 +112,14 @@ def list_remote_collections(
     max_depth: int = 10,
     report: Report = silent,
     local_root: Path | None = None,
+    refused: set[str] | None = None,
 ) -> list[str]:
     """List all collections available in a remote catalog."""
     # Track visited URLs to detect circular references
     visited_urls: set[str] = set()
 
-    return _list_remote_collections_recursive(
+    refused_paths = set() if refused is None else refused
+    collections = _list_remote_collections_recursive(
         remote_url=remote_url,
         profile=profile,
         max_depth=max_depth,
@@ -127,7 +128,11 @@ def list_remote_collections(
         path_prefix="",  # Start with empty prefix at root
         report=report,
         local_root=local_root,
+        refused=refused_paths,
     )
+    if refused is None:
+        _warn_refused(refused_paths, report)
+    return collections
 
 
 def _resolve_href(base_url: str, href: str) -> str:
@@ -176,6 +181,7 @@ def _list_remote_collections_recursive(
     path_prefix: str = "",
     report: Report = silent,
     local_root: Path | None = None,
+    refused: set[str],
 ) -> list[str]:
     """Recursively list collections from a catalog and its subcatalogs."""
     # Normalize URL for visited check
@@ -212,7 +218,7 @@ def _list_remote_collections_recursive(
             try:
                 _validate_safe_path(local_root, rel)
             except UnpublishedPathError:
-                _record_refusal(rel)
+                refused.add(rel)
                 continue
             except ValueError as e:
                 raise CloneError(f"Invalid child link {href}: {e}") from e
@@ -236,6 +242,7 @@ def _list_remote_collections_recursive(
                 path_prefix=new_prefix,
                 report=report,
                 local_root=local_root,
+                refused=refused,
             )
             collections.extend(nested_collections)
 
@@ -359,14 +366,16 @@ def _drop_missing_child_links(local_path: Path, collections: list[str]) -> None:
             write_json_atomic(path, document)
 
 
-def _safe_collections(local_path: Path, collections: list[str], errors: list[str]) -> list[str]:
+def _safe_collections(
+    local_path: Path, collections: list[str], errors: list[str], refused: set[str]
+) -> list[str]:
     """Keep the collections whose manifests can be written below the clone root."""
     allowed = []
     for collection in collections:
         try:
             _validate_safe_path(local_path, f"{collection}/versions.json")
         except UnpublishedPathError as e:
-            _record_refusal(str(e))
+            refused.add(str(e))
         except ValueError as e:
             errors.append(str(e))
         else:
@@ -374,7 +383,6 @@ def _safe_collections(local_path: Path, collections: list[str], errors: list[str
     return allowed
 
 
-@_report_refusals
 def clone(  # noqa: PLR0915 - one ordered clone sequence
     remote_url: str,
     local_path: Path,
@@ -388,6 +396,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
     errors: list[str] = []
     collections_cloned: list[str] = []
     total_files: int = 0
+    refused: set[str] = set()
 
     # Check if target already exists
     if local_path.exists():
@@ -408,9 +417,10 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
         report("info", "Discovering remote collections...")
         try:
             collections_to_clone = list_remote_collections(
-                remote_url, profile=profile, report=report, local_root=local_path
+                remote_url, profile=profile, report=report, local_root=local_path, refused=refused
             )
         except CloneError as e:
+            _warn_refused(refused, report)
             error_msg = str(e)
             report("error", error_msg)
             return CloneResult(
@@ -421,6 +431,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             )
 
         if not collections_to_clone:
+            _warn_refused(refused, report)
             error_msg = f"Remote catalog has no collections to clone: {remote_url}"
             report("error", error_msg)
             return CloneResult(
@@ -437,7 +448,12 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
     else:
         collections_to_clone = [collection]
 
-    collections_to_clone = _safe_collections(local_path, collections_to_clone, errors)
+    collections_to_clone = _safe_collections(local_path, collections_to_clone, errors, refused)
+    if not collections_to_clone:
+        _warn_refused(refused, report)
+        error_msg = "No allowed collections to clone"
+        report("error", error_msg)
+        return CloneResult(False, None, local_path, [*errors, error_msg])
 
     # Create target directory
     report("info", f"Cloning to {local_path}...")
@@ -455,6 +471,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             license_id=None,
         )
     except Exception as e:
+        _warn_refused(refused, report)
         error_msg = f"Failed to initialize catalog: {e}"
         errors.append(error_msg)
         report("error", error_msg)
@@ -479,6 +496,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
                 dry_run=False,
                 profile=profile,
                 stac_tree=True,
+                refused=refused,
                 report=report,
                 show_progress=show_progress,
             )
@@ -506,6 +524,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             # Continue with other collections
             continue
 
+    _warn_refused(refused, report)
     _drop_missing_child_links(local_path, collections_to_clone)
 
     # Determine overall success
