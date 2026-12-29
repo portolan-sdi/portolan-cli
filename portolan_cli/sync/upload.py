@@ -900,7 +900,9 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
         if _has_custom_acl(client, bucket, key):
             raise ValueError("the copy would drop the ACL of the object")
         head = client.head_object(Bucket=bucket, Key=key, IfMatch=stat.etag)
-        if head.get("ObjectLockMode") or head.get("ObjectLockLegalHoldStatus") == "ON":
+        shown = head.get("ObjectLockMode") or head.get("ObjectLockLegalHoldStatus") == "ON"
+        # The HEAD omits a lock that the caller may not read. Object Lock needs versioning.
+        if shown or (head.get("VersionId") and _is_locked(client, bucket, key)):
             raise ValueError("the copy would drop the Object Lock of the object")
         client.copy_object(
             **{name: head[name] for name in _KEPT_FIELDS if head.get(name)},
@@ -913,6 +915,33 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
         )
 
     return write
+
+
+#: The error codes of an object, a bucket, or a store without Object Lock.
+_NO_LOCK = {
+    "InvalidRequest",
+    "MethodNotAllowed",
+    "NoSuchObjectLockConfiguration",
+    "NotImplemented",
+    "ObjectLockConfigurationNotFoundError",
+    "501",
+}
+
+
+def _is_locked(client: Any, bucket: str, key: str) -> bool:
+    """Report whether an object has a retention period or a legal hold."""
+    from botocore.exceptions import ClientError
+
+    for read in (client.get_object_retention, client.get_object_legal_hold):
+        try:
+            answer = read(Bucket=bucket, Key=key)
+        except ClientError as error:
+            if error.response["Error"]["Code"] in _NO_LOCK:
+                continue
+            raise
+        if answer.get("Retention") or answer.get("LegalHold", {}).get("Status") == "ON":
+            return True
+    return False
 
 
 def _has_custom_acl(client: Any, bucket: str, key: str) -> bool:

@@ -161,6 +161,28 @@ def test_correction_leaves_a_locked_object(bucket: Bucket, lock: dict[str, Any])
     assert bucket.client.head_object(Bucket=name, Key="a.tif")["ContentType"] == "wrong/type"
 
 
+@pytest.mark.parametrize(
+    ("code", "locked"),
+    [("NoSuchObjectLockConfiguration", False), ("InvalidRequest", False), ("AccessDenied", None)],
+)
+def test_lock_that_cannot_be_read_stops_the_correction(code: str, locked: bool | None) -> None:
+    from unittest.mock import Mock
+
+    from botocore.exceptions import ClientError
+
+    from portolan_cli.sync.upload import _is_locked
+
+    error = ClientError({"Error": {"Code": code}}, "GetObjectRetention")
+    client = Mock(
+        get_object_retention=Mock(side_effect=error), get_object_legal_hold=Mock(side_effect=error)
+    )
+    if locked is None:
+        with pytest.raises(ClientError, match="AccessDenied"):
+            _is_locked(client, "b", "k")
+    else:
+        assert _is_locked(client, "b", "k") is locked
+
+
 def test_client_that_cannot_start_is_a_warning(
     mislabeled: str,
     fault_catalog: Path,
