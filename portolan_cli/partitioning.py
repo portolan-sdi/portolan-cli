@@ -458,13 +458,14 @@ def reference_partitions(
             return False
         files = _files_of(collection_dir, local)
         whole = published or str(pattern)
-        if local != whole and (not files or files != _files_of(collection_dir, whole)):
-            return False
-        if published:
-            return True
         if item_files is None:
             item_files = _item_files(document, collection_dir)
-        return bool(item_files) and files <= item_files
+        # In a partial checkout, only the items tell of the partitions that are not on disk.
+        if local != whole and (
+            not files or files != _files_of(collection_dir, whole) or item_files - files
+        ):
+            return False
+        return bool(published) or (bool(item_files) and files <= item_files)
 
     found = document.get("assets")
     assets: dict[str, Any] = found if isinstance(found, dict) else {}
@@ -490,9 +491,17 @@ def _pattern_below(glob: object, base: str | None) -> str | None:
 
 
 def reference_published_partitions(
-    content: bytes, collection_dir: Path, collection_path: str, destination: str
+    content: bytes,
+    collection_dir: Path,
+    collection_path: str,
+    destination: str,
+    *,
+    remote: object = None,
 ) -> tuple[bytes, PartitionReference]:
-    """The bytes of a ``collection.json`` with its partition reference below ``destination``."""
+    """The bytes of a ``collection.json`` with its partition reference below ``destination``.
+
+    The URL that ``add`` built from the configured ``remote`` moves with the copy.
+    """
     unchanged = PartitionReference(collection_path)
     try:
         document = json.loads(content)
@@ -500,6 +509,13 @@ def reference_published_partitions(
         return content, unchanged
     if not isinstance(document, dict):
         return content, unchanged
+    own = f"{str(remote).rstrip('/')}/{collection_path}/{_layout_pattern(document)}"
+    if (
+        remote
+        and document.get("partition:glob") == own
+        and not own.startswith(f"{destination.rstrip('/')}/")
+    ):
+        document["partition:glob"] = None
     reference = reference_partitions(document, collection_dir, collection_path, destination)
     if reference.changed:
         content = json.dumps(document, indent=2).encode("utf-8")
@@ -507,10 +523,15 @@ def reference_published_partitions(
 
 
 def tree_pattern(
-    document: dict[str, Any], collection_dir: Path, collection_path: str
+    document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object = None
 ) -> str | None:
-    """The local pattern of a bucket ``partition:glob``, or None when no file on disk matches it."""
+    """The local pattern of a bucket ``partition:glob``, or None when no file on disk matches it.
+
+    A glob outside a configured ``remote`` names other files, whatever the tree holds.
+    """
     if not has_listable_glob(document):
+        return None
+    if remote and not document["partition:glob"].startswith(f"{str(remote).rstrip('/')}/"):
         return None
     pattern = _pattern_in(collection_path, document["partition:glob"])
     return pattern if pattern and _matches(collection_dir, pattern) else None

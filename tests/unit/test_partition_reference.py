@@ -96,6 +96,59 @@ def test_a_remote_that_cannot_list_writes_no_glob(tmp_path: Path, remote: str | 
 
 
 @pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ("s3://staging/cat/blocks/s=*/*.parquet", "s3://prod/cat/blocks/s=*/*.parquet"),
+        ("s3://staging/cat/blocks/s=0*/*.parquet", "s3://staging/cat/blocks/s=0*/*.parquet"),
+        ("s3://mirror/cat/blocks/s=*/*.parquet", "s3://mirror/cat/blocks/s=*/*.parquet"),
+    ],
+    ids=["built from the remote", "another pattern", "another bucket"],
+)
+def test_a_push_moves_only_the_glob_that_add_built(
+    tmp_path: Path, stored: str, expected: str
+) -> None:
+    document = {
+        "type": "Collection",
+        "partition:keys": [{"name": "s", "type": "string"}],
+        "partition:scheme": "hive",
+        "partition:glob": stored,
+    }
+
+    content, _reference = reference_published_partitions(
+        json.dumps(document).encode(),
+        tmp_path,
+        "blocks",
+        "s3://prod/cat",
+        remote="s3://staging/cat",
+    )
+
+    assert json.loads(content)["partition:glob"] == expected
+
+
+def test_a_partial_checkout_keeps_a_narrow_glob(tmp_path: Path) -> None:
+    """The items name a partition that is not on disk, so the glob selects only a part."""
+    links = []
+    for state in ("01", "02"):
+        directory = tmp_path / f"s={state}"
+        directory.mkdir()
+        assets = {"data": {"href": f"./{state}.parquet", "roles": ["data"]}}
+        (directory / "i.json").write_text(json.dumps({"type": "Feature", "assets": assets}))
+        links.append({"rel": "item", "href": f"./s={state}/i.json"})
+    (tmp_path / "s=01" / "01.parquet").write_bytes(b"x")
+    document = {
+        "type": "Collection",
+        "links": links,
+        "partition:keys": [{"name": "s", "type": "string"}],
+        "partition:scheme": "hive",
+        "assets": {"narrow": {"href": "./s=01/*.parquet", "roles": ["data"]}},
+    }
+
+    reference_partitions(document, tmp_path, "blocks", "s3://bucket")
+
+    assert "narrow" in document["assets"]
+
+
+@pytest.mark.parametrize(
     "glob",
     [
         "s3://public-mirror/census/blocks/year=*/*.parquet",

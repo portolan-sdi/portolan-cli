@@ -41,6 +41,7 @@ from portolan_cli.sync.upload import (
     setup_store,
 )
 from portolan_core.checksums import compute_checksum
+from portolan_core.config import get_setting
 from portolan_core.errors import PushVerifyError
 from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
@@ -1379,7 +1380,13 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
 
                 if file_path.name == "collection.json":
                     content, reference = reference_published_partitions(
-                        content, file_path.parent, rel_path.parent.as_posix(), destination
+                        content,
+                        file_path.parent,
+                        rel_path.parent.as_posix(),
+                        destination,
+                        remote=get_setting(
+                            "remote", catalog_path=catalog_root, collection_path=file_path.parent
+                        ),
                     )
                     for line in reference.messages():
                         tell(report, "info", line)

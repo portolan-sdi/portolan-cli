@@ -12,6 +12,7 @@ from rashid_core.api import LocalOnlyReader, ValidationOptions, validate
 
 from portolan_cli.validation.config import load_public_url, load_rules_config
 from portolan_cli.validation.legacy import detect_legacy_notes
+from portolan_core.config import get_setting
 from portolan_core.errors import InvalidLiveUrlError
 from portolan_core.trace import span
 
@@ -59,25 +60,29 @@ class CheckOutcome:
     workflow_notice: WorkflowNotice | None = None
 
 
-def _tree_partition_reader(graph: CatalogGraph, *, local: bool) -> Any:
+def _tree_partition_reader(graph: CatalogGraph, *, root: Path, local: bool) -> Any:
     """A rashid reader, after each partition pattern is pointed at the files on disk.
 
     The metadata rules ran on the bucket URL before rashid asks for a reader.
     """
+    from portolan_cli.catalog import find_catalog_root
     from portolan_cli.partitioning import tree_pattern
 
+    managed_root = find_catalog_root(root) or root
     for node in graph.iter("collection"):
-        pattern = tree_pattern(node.data, node.abs_path.parent, node.path.parent.as_posix())
+        directory = node.abs_path.parent
+        remote = get_setting("remote", catalog_path=managed_root, collection_path=directory)
+        pattern = tree_pattern(node.data, directory, node.path.parent.as_posix(), remote)
         if pattern is not None:
             node.data["partition:glob"] = f"./{pattern}"
     reader = LocalOnlyReader(graph)
     return reader if local else reader._inner
 
 
-def _reader(data_scope: str, *, live: bool) -> Any:
+def _reader(data_scope: str, root: Path, *, live: bool) -> Any:
     """The rashid reader of the data pass. None is rashid's own default."""
     local = data_scope == "local"
-    return None if live and not local else partial(_tree_partition_reader, local=local)
+    return None if live and not local else partial(_tree_partition_reader, root=root, local=local)
 
 
 def _resolve_root(path: Path) -> Path:
@@ -240,7 +245,7 @@ def run_check(
                     schema=schema,
                     schema_validator=schema_validator,
                     data=data,
-                    data_reader_factory=_reader(data_scope, live=live),
+                    data_reader_factory=_reader(data_scope, root, live=live),
                     live=live,
                     live_prober=live_prober,
                     live_base_url=public_url or load_public_url(root, state=state),
