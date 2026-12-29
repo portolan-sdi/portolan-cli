@@ -91,4 +91,4 @@ def test_wfs_1_0_0_has_no_sort_order(version: str, sort_by: str | None) -> None:
     info = LayerInfo(name="places", typename="a:places", bbox=None)
     source = WFSLayerSource(ExtractionOptions(sort_by="name"))
 
-    assert source._query("https://x.test/wfs", WFSLayer(info, version)).sort_by == sort_by
+    assert source._query("https://x.test/wfs", WFSLayer(info, version), None).sort_by == sort_by

@@ -67,7 +67,7 @@ class TestExtractSingleLayer:
         layer = make_layer_info(name, 0)
         ref = LayerRef(id=0, name=name, data=WFSLayer(layer, "2.0.0"))
         source = WFSLayerSource(options)
-        source._convert(source._query("https://example.com/wfs", ref.data), dest)
+        source._convert(source._query("https://example.com/wfs", ref.data, None), dest)
 
     def test_passes_page_size_and_auto_tile_to_gpio(self, tmp_path: Path) -> None:
         """page_size and auto_tile from options are forwarded to gpio."""

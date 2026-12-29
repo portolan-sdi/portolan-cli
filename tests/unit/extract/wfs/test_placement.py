@@ -43,9 +43,8 @@ def _check(
     requested: CRS | None,
     found: Placement,
     declared: str | None = None,
-    target: CRS | None = None,
 ) -> str:
-    return check_placement(layer, requested, found, lambda: declared, target)
+    return check_placement(layer, requested, found, lambda: declared)
 
 
 def _turned(box: Box) -> Box:
@@ -126,9 +125,6 @@ def test_a_declared_crs_without_an_advertised_extent_is_not_a_failure() -> None:
     assert _check(_layer(None), WGS84, found, "urn:ogc:def:crs:EPSG::2056") == "unverified"
     with pytest.raises(MisplacedLayerError, match="declares no CRS and no extent"):
         _check(_layer(None), WGS84, found)
-    with pytest.raises(MisplacedLayerError, match="declares no CRS and no extent"):
-        _check(_layer(None), WGS84, found, None, swiss)
-    assert _check(_layer(None), WGS84, found, "EPSG:21781", swiss) == "unverified"
 
 
 def test_rows_outside_a_box_that_crosses_the_antimeridian(tmp_path: Path) -> None:

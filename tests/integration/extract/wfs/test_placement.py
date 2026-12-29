@@ -63,7 +63,7 @@ def test_output_crs_is_the_published_crs(tmp_path: Path, offered: tuple[str, ...
     assert layer.request is not None
     assert layer.output_path is not None
     assert layer.request["published_crs"] == "EPSG:3857"
-    assert layer.request["returned_crs"] == "EPSG:4326"
+    assert layer.request["returned_crs"] == "OGC:CRS84"
     bounds = Placement.read(tmp_path / layer.output_path).bounds
     assert bounds == pytest.approx((3116945.7, 5942074.1, 3121287.2, 5948441.9), abs=1)
 
@@ -175,6 +175,35 @@ def test_a_declared_crs_is_trusted_without_ids_and_without_an_extent(tmp_path: P
     assert layer.request is not None
     assert layer.request["published_crs"] == "EPSG:3857"
     assert layer.request["placement"] == "unverified"
+
+
+@pytest.mark.parametrize("offered", [(WFS_URN,), (WFS_URN, MERCATOR)])
+@pytest.mark.parametrize("output_crs", [None, "EPSG:4326", "EPSG:3857"])
+@pytest.mark.parametrize("bounds", [(0, 0, 0, 0), (8.0, 46.0, 9.0, 47.0)])
+def test_a_guessed_crs_never_reaches_the_catalog(
+    tmp_path: Path,
+    offered: tuple[str, ...],
+    output_crs: str | None,
+    bounds: tuple[float, float, float, float],
+) -> None:
+    """The server answers in Swiss meters (EPSG:2056) and declares nothing."""
+    rows = [
+        {"fid": i, "name": f"p{i}", "x": 2600000.0 + 900 * i, "y": 1200000.0 + 900 * i}
+        for i in range(5)
+    ]
+    kind = WFSType("a:places", rows, crs=offered, bounds=bounds)
+    server = FakeWFS([kind], declared_crs=None)
+
+    layer = _extract(server, tmp_path, output_crs=output_crs)
+
+    if offered[-1] == MERCATOR and output_crs == "EPSG:3857":
+        # Meters look the same in each projected CRS, so only the extent tells.
+        assert layer.request is not None
+        known = any(bounds)
+        assert layer.request["placement"] == ("outside_extent" if known else "unverified")
+        assert any("outside the extent" in text for text in layer.warnings) == known
+    else:
+        assert (layer.status, layer.attempts) == ("failed", 1)
 
 
 def test_no_match_keeps_the_previous_file(tmp_path: Path) -> None:

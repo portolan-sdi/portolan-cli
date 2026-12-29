@@ -32,6 +32,7 @@ class WFSQuery:
     axis_order: str = "auto"
     advertised_formats: tuple[str, ...] = ()
     sort_by: str | None = None
+    output_crs: str | None = None  # set when the layer offers it, so ``crs`` is the same
 
     def requested_format(self) -> str | None:
         """Return the outputFormat that geoparquet-io picks. None takes the server's default."""

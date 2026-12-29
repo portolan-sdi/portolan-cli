@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import re
 from dataclasses import dataclass, replace
@@ -28,6 +27,7 @@ from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, di
 from portolan_cli.extract.wfs.metadata import public_keywords
 from portolan_cli.extract.wfs.placement import (
     Box,
+    IgnoredCrsError,
     MisreadBboxError,
     Placement,
     check_placement,
@@ -158,7 +158,17 @@ class WFSLayerSource:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
         """Write the layer, and check its rows, its CRS, and its location."""
-        query = self._query(source, layer.data)
+        try:
+            return self._fetch(
+                self._query(source, layer.data, self.options.output_crs), layer, dest
+            )
+        except IgnoredCrsError as err:
+            # In the default CRS the file keeps its true label, which the checks need.
+            logger.warning("Layer %s: %s", layer.name, redact_credentials(str(err)))
+            return self._fetch(self._query(source, layer.data, None), layer, dest)
+
+    def _fetch(self, query: WFSQuery, layer: LayerRef, dest: Path) -> LayerFetch:
+        """Download one query, and try the other forms of its bbox when no row fits."""
         try:
             return self._download(query, layer, dest)
         except (EmptyLayerError, MisreadBboxError):
@@ -209,7 +219,13 @@ class WFSLayerSource:
             limit=query.limit,
         )
         request = {"wfs_version": wfs_layer.version, **self._place(query, wfs_layer.info, dest)}
-        return LayerFetch(rows, check, request, check.warnings)
+        warnings = list(check.warnings)
+        if request["placement"] == "outside_extent":
+            warnings.append(
+                f"Layer {layer.name} lies outside the extent that the server advertises. "
+                "The server can have a wrong extent, or data in another CRS."
+            )
+        return LayerFetch(rows, check, request, tuple(warnings))
 
     def _place(self, query: WFSQuery, info: LayerInfo, dest: Path) -> dict[str, str | None]:
         """Check the CRS and the location of a download, and return them for the report."""
@@ -217,18 +233,13 @@ class WFSLayerSource:
         target = parse_crs(output_crs) if output_crs else None
         requested = parse_crs(query.crs)
         found = Placement.read(dest)
-        reprojected = target is not None and same_crs(target, found.crs)
-        outcome = check_placement(info, requested, found, query.declared_crs, target)
+        outcome = check_placement(info, requested, found, query.declared_crs)
         if query.bbox and requested and found.bounds:
             self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
         returned = found.label
-        if target is not None:
-            # gpio reprojects a response in another CRS, so ask the server what it declares.
-            with contextlib.suppress(Exception):  # here it is only a fact for the report
-                returned = query.declared_crs() or returned
-        if target is not None and not reprojected:
+        if target is not None and not same_crs(target, found.crs):
             logger.warning(
-                "Layer %s does not offer %s. Reprojecting it from %s.",
+                "The server does not send layer %s in %s. Reprojecting it from %s.",
                 info.name,
                 output_crs,
                 found.label,
@@ -262,11 +273,11 @@ class WFSLayerSource:
                 f"The server ignored or misread {query.bbox_parameter()}."
             )
 
-    def _query(self, source: str, layer: WFSLayer) -> WFSQuery:
+    def _query(self, source: str, layer: WFSLayer, output_crs: str | None) -> WFSQuery:
         """Build the query with the request CRS that geoparquet-io picks for the layer."""
         options = self.options
         typename = layer.info.typename
-        crs = negotiate_crs(layer.info.crs_list, options.output_crs)
+        crs = negotiate_crs(layer.info.crs_list, output_crs)
         bbox, requested = options.bbox, parse_crs(crs)
         target = parse_crs(options.output_crs) if options.output_crs else None
         if bbox and requested and target:
@@ -281,6 +292,7 @@ class WFSLayerSource:
             limit=options.limit,
             page_size=self._page_sizes.get(typename, options.page_size),
             advertised_formats=tuple(layer.info.output_formats),
+            output_crs=output_crs if requested and target and same_crs(requested, target) else None,
             sort_by=options.sort_by if layer.version != "1.0.0" else None,
         )
 
@@ -308,7 +320,8 @@ class WFSLayerSource:
                 version=query.version,
                 bbox=query.bbox,
                 axis_order=query.axis_order,
-                output_crs=options.output_crs,
+                output_crs=query.output_crs,
+                strict_crs=query.output_crs is not None,
                 limit=query.limit,
                 page_size=query.page_size,
                 auto_tile=options.auto_tile,
@@ -318,6 +331,8 @@ class WFSLayerSource:
         except Exception as err:
             if _is_empty_layer_error(str(err)):
                 raise EmptyLayerError(str(err)) from err
+            if "ignored srsName" in str(err) or str(err).startswith("Coordinate mismatch"):
+                raise IgnoredCrsError(str(err)) from err
             if "srsname" in str(err).lower():
                 raise PermanentError(
                     f"{err} geoparquet-io sends srsName as a URN, and some servers accept only "

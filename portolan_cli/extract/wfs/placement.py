@@ -37,6 +37,10 @@ class MisreadBboxError(MisplacedLayerError):
     """The server did not apply the bbox of the request."""
 
 
+class IgnoredCrsError(MisplacedLayerError):
+    """The server offers the requested CRS, but its response is in another one."""
+
+
 @dataclass(frozen=True)
 class Placement:
     """The CRS and the extent that a data file publishes."""
@@ -146,7 +150,6 @@ def check_placement(
     requested: CRS | None,
     found: Placement,
     declared: Callable[[], str | None],
-    target: CRS | None = None,
 ) -> str:
     """Compare the published CRS and extent with the server's own. Raise when they disagree.
 
@@ -183,13 +186,13 @@ def check_placement(
         )
     if relabelled:
         stated = parse_crs(declared() or "")
-        reprojected = target is not None and same_crs(target, found.crs)
-        if stated is None or not (reprojected or same_crs(stated, found.crs)):
+        if stated is None or not same_crs(stated, found.crs):
             raise MisplacedLayerError(
                 f"Layer {info.name} was requested in {asked}, and its coordinates look like "
                 f"{found.label}. The server declares no CRS and no extent to confirm it."
             )
-    return "unverified"
+    # An advertised extent can be stale, so on its own it does not stop a layer.
+    return "outside_extent" if witnesses else "unverified"
 
 
 def rows_outside(path: Path, box: Box, margin: float) -> int:
