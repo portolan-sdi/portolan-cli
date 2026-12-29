@@ -11,9 +11,8 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.collection_id import resolve_collection_id
 from portolan_cli.discovery import get_sidecars
 from portolan_cli.partitioning import item_file_count, lower_file_count
-from portolan_core.constants import GEOSPATIAL_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import item_of, local_file
+from portolan_core.stac_links import data_asset_key, item_of, local_file
 from portolan_core.versions import (
     Version,
     read_versions,
@@ -86,36 +85,22 @@ def _remove_one_file(
     collection_dir = _resolve_collection_dir(file_path, catalog_root) or catalog_root / coll_id
     versions_path = collection_dir / "versions.json"
 
+    if file_missing:
+        return _forget_missing_file(file_path, collection_dir, versions_path, dry_run=dry_run)
     if dry_run:
-        if file_missing:
-            return _file_is_tracked(file_path, versions_path)
         return True
 
     item_dir = file_path.parent
-    drops_item_dir = (
-        not keep
-        and item_dir.is_dir()
-        and not (item_dir / "collection.json").exists()
-        and (not file_missing or _was_last_data_file(file_path, versions_path))
-    )
+    drops_item_dir = not keep and item_dir.is_dir() and not (item_dir / "collection.json").exists()
     # Deleting the item dir deletes every file in it, so the version that
     # untracks the file untracks them too.
     siblings = [f for f in item_dir.rglob("*") if f.is_file()] if drops_item_dir else []
-    untracked = _remove_from_versions(file_path, versions_path, siblings=siblings)
-
-    # A file gone from disk leaves the collection assets with the files.
-    if file_missing or not keep:
-        gone = [file_path, *get_sidecars(file_path), *siblings]
-        _drop_assets(collection_dir / "collection.json", gone)
-        found = None if drops_item_dir else item_of(file_path)
-        if found is not None:
-            _drop_assets(found[0], gone)
-
-    if file_missing and not drops_item_dir:
-        return untracked
+    _remove_from_versions(file_path, versions_path, siblings=siblings)
 
     # Remove STAC item and files (unless --keep)
     if not keep:
+        gone = [file_path, *get_sidecars(file_path), *siblings]
+        _drop_assets(collection_dir / "collection.json", gone)
         if drops_item_dir:
             # Item-level asset: drop the whole item/partition dir, which owns
             # item.json and every sibling asset.
@@ -130,25 +115,54 @@ def _remove_one_file(
     return True
 
 
-def _was_last_data_file(file_path: Path, versions_path: Path) -> bool:
-    """Whether a tracked file that is gone was the primary data of an item with no other data."""
-    return (
-        item_of(file_path, primary_only=True) is not None
-        and _file_is_tracked(file_path, versions_path)
-        and not any(
-            other.suffix.lower() in GEOSPATIAL_EXTENSIONS for other in file_path.parent.rglob("*")
+def _forget_missing_file(
+    file_path: Path, collection_dir: Path, versions_path: Path, *, dry_run: bool
+) -> bool:
+    """Drop a file that is gone from the metadata. No data file on disk is deleted."""
+    gone = [file_path, *get_sidecars(file_path)]
+    found = item_of(file_path)
+    if dry_run:
+        return (
+            _file_is_tracked(file_path, versions_path)
+            or _drop_assets(collection_dir / "collection.json", gone, dry_run=True)
+            or (found is not None and _drop_assets(found[0], gone, dry_run=True))
         )
-    )
+
+    thumbnails: list[Path] = []
+    dropped = False
+    if found is not None and _drop_assets(found[0], gone):
+        dropped = True
+        thumbnails = _remove_item_without_data(found[0])
+    dropped |= _drop_assets(collection_dir / "collection.json", [*gone, *thumbnails])
+    return _remove_from_versions(file_path, versions_path, siblings=thumbnails) or dropped
 
 
-def _drop_assets(path: Path, files: list[Path]) -> None:
-    """Drop each asset of the STAC document at ``path`` whose href names one of ``files``."""
+def _remove_item_without_data(item_path: Path) -> list[Path]:
+    """Delete an item that has no data asset left, and return the thumbnails that went with it."""
+    assets = json.loads(item_path.read_text(encoding="utf-8"))["assets"]
+    if data_asset_key(assets) is not None:
+        return []
+    thumbnails = [
+        local_file(item_path.parent, asset["href"])
+        for asset in assets.values()
+        if "thumbnail" in (asset.get("roles") or ()) and "://" not in asset.get("href", "://")
+    ]
+    thumbnails = [path for path in thumbnails if path.parent == item_path.parent.resolve()]
+    for path in (*thumbnails, item_path):
+        path.unlink(missing_ok=True)
+    if not any(item_path.parent.iterdir()):
+        item_path.parent.rmdir()
+    return thumbnails
+
+
+def _drop_assets(path: Path, files: list[Path], *, dry_run: bool = False) -> bool:
+    """Drop each asset of the document at ``path`` that names one of ``files``. Whether any did."""
     if not path.is_file():
-        return
+        return False
     data = json.loads(path.read_text(encoding="utf-8"))
     assets = data.get("assets")
     if not isinstance(assets, dict):
-        return
+        return False
     gone = {file.resolve() for file in files}
     base_dir = path.parent
     kept = {
@@ -162,9 +176,10 @@ def _drop_assets(path: Path, files: list[Path]) -> None:
             & {(base_dir / asset["href"]).resolve(), local_file(base_dir, asset["href"]).resolve()}
         )
     }
-    if kept != assets:
+    if kept != assets and not dry_run:
         data["assets"] = kept
         write_json_atomic(path, data)
+    return kept != assets
 
 
 def remove_files(

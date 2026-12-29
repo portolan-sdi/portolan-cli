@@ -296,6 +296,10 @@ def test_check_compares_the_partition_schemas_on_disk(
 
 @pytest.mark.parametrize("on_disk", [True, False], ids=["on disk", "already deleted"])
 def test_rm_lowers_the_file_count(plain: Path, run_cli: RunCli, on_disk: bool) -> None:
+    print(
+        sorted(p.name for p in (plain / "state_fips=01").iterdir()),
+        _load(plain / "state_fips=01" / "state_fips=01.json")["assets"],
+    )
     """The item goes with its last data file, and so does the thumbnail link that it held."""
     before = _load(plain / "collection.json")["partition:file_count"]
     path = plain / "state_fips=01" / "01.parquet"
@@ -306,7 +310,46 @@ def test_rm_lowers_the_file_count(plain: Path, run_cli: RunCli, on_disk: bool) -
 
     assert before == len(STATES)
     assert _load(plain / "collection.json")["partition:file_count"] == len(STATES) - 1
-    assert not path.parent.exists()
+    assert not (path.parent / "state_fips=01.json").exists()
+    assert _item_links(plain) == sorted(_items(plain))
+
+
+@pytest.mark.parametrize("option", ["--force", "--keep"])
+def test_rm_of_a_missing_file_deletes_no_data(plain: Path, run_cli: RunCli, option: str) -> None:
+    """Files that no item names stay, whatever their format is."""
+    gone = plain / "state_fips=01" / "01.parquet"
+    others = [gone.parent / name for name in ("cube.zarr/a", "points.copc.laz", "notes.xlsx")]
+    others[0].parent.mkdir()
+    for other in others:
+        other.write_bytes(b"data")
+    gone.unlink()
+
+    run_cli("rm", "--portolan-dir", str(plain.parent), option, str(gone))
+
+    kept = [other.is_file() for other in others]
+    for other in others:
+        other.unlink()
+    others[0].parent.rmdir()
+    assert kept == [True, True, True]
+    assert len(_items(plain)) == len(STATES) - 1
+
+
+def test_rm_repairs_an_item_whose_file_is_no_longer_tracked(plain: Path, run_cli: RunCli) -> None:
+    gone = plain / "state_fips=01" / "01.parquet"
+    versions = _load(plain / "versions.json")
+    versions["versions"][-1]["assets"] = {
+        key: asset
+        for key, asset in versions["versions"][-1]["assets"].items()
+        if "state_fips=01" not in asset["href"]
+    }
+    _dump(plain / "versions.json", versions)
+    gone.unlink()
+
+    preview = run_cli("rm", "--portolan-dir", str(plain.parent), "--dry-run", str(gone))
+    run_cli("rm", "--portolan-dir", str(plain.parent), "--force", str(gone))
+
+    assert "01.parquet" in preview.output
+    assert _load(plain / "collection.json")["partition:file_count"] == len(STATES) - 1
 
 
 def test_rm_of_a_missing_file_keeps_the_other_data(plain: Path, run_cli: RunCli) -> None:
