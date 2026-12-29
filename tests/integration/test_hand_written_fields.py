@@ -217,7 +217,11 @@ def test_a_first_parquet_file_keeps_the_fields_of_a_flatgeobuf_file(
     root = _catalog(tmp_path / "c")
     _add(root, _write(root, "b", "fgb"))
     column = {"name": "id", "type": "int64"}
-    _edit(root, {"table:columns": [column], "table:primary_geometry": "geom"})
+    # The mirror of the items is not a data file.
+    mirror = {"href": "./items.parquet", "roles": ["collection-mirror"]}
+    assets = {**_read(root)["assets"], "geoparquet-items": mirror}
+    fields = {"table:columns": [column], "table:primary_geometry": "geom", "assets": assets}
+    _edit(root, fields)
     if spatial:
         path = _write(root, "a")
     else:

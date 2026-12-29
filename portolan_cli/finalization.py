@@ -1050,11 +1050,17 @@ _PARQUET_FACTS = (
 )
 
 
+#: The roles of ``items.parquet``, which holds items and no data.
+_MIRROR_ROLES = {"collection-mirror", "stac-items"}
+
+
 def _holds_parquet(collection_dir: Path) -> bool:
     """Whether the saved collection has a Parquet asset, before this run changes it."""
     assets = (read_object(collection_dir / "collection.json") or {}).get("assets")
     return isinstance(assets, dict) and any(
-        isinstance(asset, dict) and str(asset.get("href")).lower().endswith(".parquet")
+        isinstance(asset, dict)
+        and str(asset.get("href")).lower().endswith(".parquet")
+        and not _MIRROR_ROLES & set(asset.get("roles") or [])
         for asset in assets.values()
     )
 
@@ -1118,7 +1124,7 @@ def read_parquet_facts(collection_dir: Path) -> ParquetFacts | None:
         asset.href.removeprefix("./")
         for asset in collection.assets.values()
         if asset.href.lower().endswith(".parquet")
-        and not {"collection-mirror", "stac-items"} & set(asset.roles or [])
+        and not _MIRROR_ROLES & set(asset.roles or [])
         and ("://" not in asset.href or "data" in (asset.roles or []))
     )
     metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
