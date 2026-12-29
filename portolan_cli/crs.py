@@ -434,24 +434,32 @@ def _longitude_range(start: Any, end: Any) -> tuple[float, float]:
     else:
         turn = np.mod(end - start + _HALF_TURN, 2 * _HALF_TURN) - _HALF_TURN
         lows = np.mod(np.where(turn < 0, end, start), 2 * _HALF_TURN)
-        order = np.argsort(lows)
-        lows, highs = lows[order], (lows + np.abs(turn))[order]
-        # The last segment can pass 360 and cover the first ones again.
-        reach = np.maximum.accumulate(np.maximum(highs, highs.max() - 2 * _HALF_TURN))
-        gaps = np.append(lows[1:], lows[0] + 2 * _HALF_TURN) - reach
-        widest = int(gaps.argmax())
-        if gaps[widest] <= WGS84_EDGE_TOLERANCE:
-            return (LON_MIN, LON_MAX)
-        west, east = float(lows[(widest + 1) % lows.size]), float(reach[widest])
-        if west >= LON_MAX - WGS84_EDGE_TOLERANCE:
-            west -= 2 * _HALF_TURN
-        if east > LON_MAX + WGS84_EDGE_TOLERANCE:
-            east -= 2 * _HALF_TURN
+        west, east = shortest_range(lows, np.abs(turn))
     # The transform and the bisection stop a rounding error away from the antimeridian.
     if abs(west - LON_MIN) <= WGS84_EDGE_TOLERANCE:
         west = LON_MIN
     if abs(east - LON_MAX) <= WGS84_EDGE_TOLERANCE:
         east = LON_MAX
+    return (west, east)
+
+
+def shortest_range(lows: Any, widths: Any) -> tuple[float, float]:
+    """The shortest west-to-east range over spans that start at ``lows``, from 0 to 360."""
+    import numpy as np
+
+    order = np.argsort(lows)
+    lows, highs = lows[order], (lows + widths)[order]
+    # The last span can pass 360 and cover the first ones again.
+    reach = np.maximum.accumulate(np.maximum(highs, highs.max() - 2 * _HALF_TURN))
+    gaps = np.append(lows[1:], lows[0] + 2 * _HALF_TURN) - reach
+    widest = int(gaps.argmax())
+    if gaps[widest] <= WGS84_EDGE_TOLERANCE:
+        return (LON_MIN, LON_MAX)
+    west, east = float(lows[(widest + 1) % lows.size]), float(reach[widest])
+    if west >= LON_MAX - WGS84_EDGE_TOLERANCE:
+        west -= 2 * _HALF_TURN
+    if east > LON_MAX + WGS84_EDGE_TOLERANCE:
+        east -= 2 * _HALF_TURN
     return (west, east)
 
 

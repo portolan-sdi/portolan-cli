@@ -1112,7 +1112,7 @@ def _finalize_collection(
 
     from portolan_cli.preparation import describe_item_rasters
 
-    describe_item_rasters(items, state)
+    describe_item_rasters(items, state, catalog_root)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
 

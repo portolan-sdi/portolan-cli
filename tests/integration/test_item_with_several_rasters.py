@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+import geopandas
 import numpy as np
 import pytest
 import rasterio
 from click.testing import CliRunner
 from rasterio.transform import Affine
+from shapely.geometry import box
 
 from portolan_cli.cli import cli
 from portolan_cli.metadata.update import update_item_metadata
@@ -216,3 +218,43 @@ def test_a_changed_preview_leaves_the_data_alone(scene: Path) -> None:
         else:
             assert after["assets"][key]["roles"] == ["visual"]
             assert after["assets"][key]["href"] == asset["href"]
+
+
+FIJI = ("EPSG:3460", Affine(2_000, 0, 2_000_000, 0, -2_000, 3_900_000), (60, 200))
+
+
+def test_a_second_add_keeps_the_grid_of_each_raster(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+
+    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]), "--force")
+
+    _assert_describes_both(scene)
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx(
+        [-75.0, 39.746664, -69.92, 45.0], abs=1e-4
+    )
+
+
+def test_a_vector_file_of_the_item_stays_in_the_bbox(scene: Path) -> None:
+    frame = geopandas.GeoDataFrame(geometry=[box(10, 50, 11, 51)], crs="EPSG:4326")
+    frame.to_parquet(scene / "v.parquet")
+    _raster(scene / "a.tif", DEGREES)
+    root = str(scene.parents[1])
+    _portolan("add", str(scene), "--portolan-dir", root)
+    _raster(scene / "a.tif", MOVED)
+
+    _portolan("add", str(scene / "a.tif"), "--portolan-dir", root)
+
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx([-60.0, 44.6, 11.0, 51.0])
+
+
+def test_rasters_over_the_antimeridian_keep_a_narrow_bbox(scene: Path) -> None:
+    _add(scene, FIJI, FIJI)
+
+    item = _json(scene / "scene.json")
+    west, _south, east, _north = item["bbox"]
+    assert 170 < west < 180
+    assert -180 < east < -170
+    assert item["geometry"]["type"] == "MultiPolygon"
+    _portolan("check", str(scene.parents[1]), "--fix", passes=False)
+    after = _json(scene / "scene.json")
+    assert (after["bbox"], after["geometry"]) == (item["bbox"], item["geometry"])

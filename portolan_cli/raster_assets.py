@@ -6,8 +6,13 @@ import logging
 import math
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.crs import transform_bbox_to_wgs84
-from portolan_core.bbox import compute_bbox_union
+from portolan_cli.crs import shortest_range, transform_bbox_to_wgs84
+from portolan_core.bbox import (
+    compute_bbox_union,
+    filter_valid_bboxes,
+    is_antimeridian_crossing,
+    to_2d_bbox,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -74,8 +79,16 @@ def raster_footprint(header: COGMetadata) -> list[float] | None:
 
 
 def covering_bbox(boxes: Iterable[Sequence[float] | None]) -> list[float] | None:
-    """The bbox that holds each of ``boxes``. An item has one, so it can span every longitude."""
-    return compute_bbox_union([list(box) for box in boxes if box], wgs84_only=True).bbox
+    """The bbox that holds each of ``boxes``. West > east when one of them crosses ±180."""
+    import numpy as np
+
+    valid = [to_2d_bbox(box) for box in filter_valid_bboxes([list(b) for b in boxes if b]).valid]
+    if not any(is_antimeridian_crossing(box) for box in valid):
+        return compute_bbox_union(valid).bbox
+    wests, souths, easts, norths = np.array(valid).T
+    widths = np.where(easts < wests, easts - wests + 360.0, easts - wests)
+    west, east = shortest_range(np.mod(wests, 360.0), widths)
+    return [west, float(souths.min()), east, float(norths.max())]
 
 
 def is_about(box: object, other: Sequence[float]) -> bool:

@@ -90,3 +90,16 @@ def test_the_covering_bbox_holds_each_footprint(headers: list[COGMetadata]) -> N
 )
 def test_two_releases_agree_within_a_hundredth(box: object, expected: bool) -> None:
     assert is_about(box, [0.0, 0.0, 10.0, 10.0]) is expected
+
+
+@pytest.mark.parametrize(
+    ("boxes", "expected"),
+    [
+        ([[177.0, -20.0, -175.0, -15.0]] * 2, [177.0, -20.0, -175.0, -15.0]),
+        ([[177.0, -20.0, -175.0, -15.0], [170.0, -5.0, 178.0, 0.0]], [170.0, -20.0, -175.0, 0.0]),
+        ([[177.0, 0.0, -175.0, 1.0], [-176.0, 0.0, -160.0, 1.0]], [177.0, 0.0, -160.0, 1.0]),
+        ([[177.0, 0.0, -175.0, 1.0], [-180.0, -5.0, 180.0, 5.0]], [-180.0, -5.0, 180.0, 5.0]),
+    ],
+)
+def test_the_covering_bbox_keeps_a_crossing(boxes: list[list[float]], expected: object) -> None:
+    assert covering_bbox(boxes) == pytest.approx(expected)

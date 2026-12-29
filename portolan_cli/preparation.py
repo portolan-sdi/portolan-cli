@@ -808,39 +808,51 @@ def describe_raster_item(
     add_raster_extension(item, metadata)
 
 
-def describe_item_rasters(items: list[PreparedItem], state: RunState) -> None:
+def _raster_header(path: Path, state: RunState) -> COGMetadata | None:
+    from portolan_cli.metadata.cog import extract_cog_metadata
+
+    try:
+        return state.memo("cog.metadata", path, extract_cog_metadata)
+    except Exception:
+        # A damaged sibling must not stop this add. Its own add reports it.
+        logger.debug("No raster header for %s", path, exc_info=True)
+        return None
+
+
+def describe_item_rasters(
+    items: list[PreparedItem], state: RunState, catalog_root: Path | None = None
+) -> None:
     """Make each item describe all of its files, once they are all converted.
 
     The item properties describe one raster. Each other raster states the grid fields that differ.
     """
-    from portolan_cli.metadata.cog import extract_cog_metadata
+    from portolan_cli.finalization import _read_wgs84_bbox
 
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
-        # collection.json keeps the first prepared item that has an ID.
         item = group[0][1]
-        rasters = [
+        files = [
             (asset, path.parent / PurePosixPath(asset.href).name)
             for asset in item.assets.values()
-            if "data" in (asset.roles or []) and asset.href.lower().endswith(RASTER_SUFFIXES)
+            if "data" in (asset.roles or [])
         ]
-        if len(rasters) <= 1 and len(group) == 1:
+        if len(files) <= 1 and len(group) == 1:
             continue
+        # pystac saves any one of the items that share an ID, so they are all the same item.
+        for prepared, _item in group:
+            prepared.stac_item = item
         boxes: list[list[float] | None] = [prepared.bbox for prepared, _item in group]
-        for asset, file in rasters:
-            try:
-                header = state.memo("cog.metadata", file, extract_cog_metadata)
-            except Exception:
-                # A damaged sibling must not stop this add. Its own add reports it.
-                logger.debug("No grid for %s", file, exc_info=True)
-                continue
-            set_asset_grid(asset.extra_fields, item.properties, header)
-            boxes.append(raster_footprint(header))
+        for asset, file in files:
+            if not asset.href.lower().endswith(RASTER_SUFFIXES):
+                boxes.append(_read_wgs84_bbox(file, catalog_root, state))
+            elif (header := _raster_header(file, state)) is not None:
+                set_asset_grid(asset.extra_fields, item.properties, header)
+                boxes.append(raster_footprint(header))
         declare_grid_extensions(
-            item.stac_extensions, [asset.extra_fields for asset, _file in rasters]
+            item.stac_extensions, [asset.extra_fields for asset, _file in files]
         )
         bbox = covering_bbox(boxes)
         if bbox is not None:
