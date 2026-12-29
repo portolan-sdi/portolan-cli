@@ -710,29 +710,18 @@ def _check_nested_collections(ctx: _ScanContext, pins: dict[str, str]) -> None:
 
 def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) -> set[str]:
     """Resolve each source directory independently so one bad host cannot hide another."""
-    from portolan_cli.add import _collect_files_for_add, _collection_targets
+    from portolan_cli.add import (
+        _collect_files_for_add,
+        _collection_targets,
+        _pmtiles_rendered,
+        _without_lone_pmtiles,
+    )
     from portolan_core.run_state import RunState
 
-    state = RunState.open(root)
-    groups: dict[Path, list[Path]] = defaultdict(list)
-    for path in tables + [file.path for file in ctx.ready]:
-        resolved = path.resolve()
-        groups[resolved.parent].append(resolved)
-    targets: set[str] = set()
-    for directory, paths in groups.items():
+    @contextlib.contextmanager
+    def report_errors(directory: Path) -> Iterator[None]:
         try:
-            files = _collect_files_for_add(
-                paths,
-                root,
-                None,
-                [],
-                force=True,
-                state=state,
-                on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
-                excluded_paths=ctx.failed_handlers,
-                plans=ctx.handler_plans,
-            )
-            targets.update(_collection_targets(files, root, state))
+            yield
         except (
             ConfigError,
             ConversionError,
@@ -751,6 +740,34 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
                     f"Cannot check collection nesting: {error}",
                 )
             )
+
+    state = RunState.open(root)
+    groups: dict[Path, list[Path]] = defaultdict(list)
+    for path in tables + [file.path for file in ctx.ready]:
+        resolved = path.resolve()
+        groups[resolved.parent].append(resolved)
+    collected: dict[Path, list[tuple[Path, str]]] = {}
+    outputs: dict[Path, Path | None] = {}
+    for directory, paths in groups.items():
+        with report_errors(directory):
+            collected[directory] = _collect_files_for_add(
+                paths,
+                root,
+                None,
+                [],
+                force=True,
+                state=state,
+                on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
+                excluded_paths=ctx.failed_handlers,
+                plans=ctx.handler_plans,
+                deferred_outputs=outputs,
+            )
+    rendered = _pmtiles_rendered(outputs)
+    targets: set[str] = set()
+    for directory, files in collected.items():
+        with report_errors(directory):
+            eligible = _without_lone_pmtiles(files, rendered, lambda _path, _reason: None)
+            targets.update(_collection_targets(eligible, root, state))
     return targets
 
 

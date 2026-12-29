@@ -558,3 +558,42 @@ def test_pmtiles_plan_checks_existing_parquet_content(
     collected = _collect_files_for_add([collection], tmp_path, None, skipped, force=True)
     assert {path for path, _ in collected} == {spatial, plain, spatial_tiles}
     assert skipped == [plain_tiles]
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_scan_cross_directory_pmtiles_match_add(
+    register_plugin: Callable[..., None], tmp_path: Path, ignored: bool
+) -> None:
+    from portolan_cli.add import add_files
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+    from portolan_core.errors import NestedCollectionError
+
+    planned: list[Path] = []
+
+    class RenamedOutput(StubHandler):
+        def output_path(self, source: Path, output_dir: Path) -> Path:
+            planned.append(source)
+            return output_dir / "outputs/network.parquet"
+
+    init_catalog(tmp_path, license_id="CC0-1.0")
+    roads = tmp_path / "roads"
+    (roads / "outputs").mkdir(parents=True)
+    source = _touch(roads, "roads.xyz")
+    tiles = _touch(roads / "outputs", "network.pmtiles")
+    register_plugin(_Plugin(RenamedOutput("renamed", frozenset({".xyz"}))), "renamed-plugin")
+    if ignored:
+        set_setting(tmp_path, "ignored_files", ["network.parquet"])
+
+    result = scan_directory(tmp_path)
+    assert planned == [source]
+    assert not any(issue.issue_type == IssueType.FORMAT_HANDLER for issue in result.issues)
+    issues = [issue for issue in result.issues if issue.issue_type == IssueType.NESTED_COLLECTION]
+    if ignored:
+        assert issues == []
+        assert add_files(paths=[source, tiles], catalog_root=tmp_path) == ([], [source, tiles], [])
+    else:
+        with pytest.raises(NestedCollectionError) as error:
+            add_files(paths=[source, tiles], catalog_root=tmp_path)
+        assert [issue.message for issue in issues] == [error.value.message]

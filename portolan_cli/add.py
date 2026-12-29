@@ -552,6 +552,7 @@ def _collect_files_for_add(
     on_handler_error: Callable[[Path, ConversionError], None] | None = None,
     excluded_paths: AbstractSet[Path] = frozenset(),
     plans: dict[Path, tuple[str | None, Path | None]] | None = None,
+    deferred_outputs: dict[Path, Path | None] | None = None,
 ) -> list[tuple[Path, str]]:
     """Collect and filter files for add (Phase 1), with optional per-file handler diagnostics."""
     processed_paths: set[Path] = set()
@@ -604,13 +605,15 @@ def _collect_files_for_add(
                     continue
 
                 # Determine collection ID (use full nested path)
-                coll_id = collection_id
-                if coll_id is None:
-                    try:
-                        coll_id = infer_nested_collection_id(file_path, catalog_root, state=state)
-                    except ValueError as err:
-                        skip(file_path, str(err))
-                        continue
+                try:
+                    coll_id = (
+                        collection_id
+                        if collection_id is not None
+                        else infer_nested_collection_id(file_path, catalog_root, state=state)
+                    )
+                except ValueError as err:
+                    skip(file_path, str(err))
+                    continue
 
                 # Skip unchanged files unless force=True.
                 if not force:
@@ -627,33 +630,42 @@ def _collect_files_for_add(
                     raise
                 on_handler_error(file_path, error)
 
-    return _without_lone_pmtiles(files_to_process, outputs, skip)
+    # Scan collects eligible outputs from all directories before matching tiles.
+    if deferred_outputs is not None:
+        deferred_outputs.update(outputs)
+        return files_to_process
+    return _without_lone_pmtiles(files_to_process, _pmtiles_rendered(outputs), skip)
+
+
+def _pmtiles_rendered(outputs: dict[Path, Path | None]) -> set[tuple[Path, str]]:
+    """Find eligible planned GeoParquet outputs when PMTiles are present."""
+    if not any(path.suffix.lower() == PMTILES_SUFFIX for path in outputs):
+        return set()
+    return {
+        (output.parent, output.stem)
+        for path, output in outputs.items()
+        if path.suffix.lower() != PMTILES_SUFFIX
+        and output is not None
+        and output.suffix.lower() == ".parquet"
+        and (path.suffix.lower() != ".parquet" or is_geoparquet(path))
+    }
 
 
 def _without_lone_pmtiles(
     files: list[tuple[Path, str]],
-    outputs: dict[Path, Path | None],
+    rendered: set[tuple[Path, str]],
     skip: Callable[[Path, str], None],
 ) -> list[tuple[Path, str]]:
     """Skip each PMTiles that renders no GeoParquet."""
-
-    def is_tiles(path: Path) -> bool:
-        return path.suffix.lower() == PMTILES_SUFFIX
-
-    if not any(is_tiles(path) for path, _ in files):
+    if not any(path.suffix.lower() == PMTILES_SUFFIX for path, _ in files):
         return files
 
-    rendered = {
-        (output.parent, output.stem)
-        for path, _ in files
-        if not is_tiles(path)
-        and (output := outputs.get(path)) is not None
-        and output.suffix.lower() == ".parquet"
-        and (path.suffix.lower() != ".parquet" or is_geoparquet(path))
-    }
     kept: list[tuple[Path, str]] = []
     for file_path, coll_id in files:
-        if is_tiles(file_path) and (file_path.parent, file_path.stem) not in rendered:
+        if (
+            file_path.suffix.lower() == PMTILES_SUFFIX
+            and (file_path.parent, file_path.stem) not in rendered
+        ):
             parquet = file_path.with_suffix(".parquet")
             if not (parquet.is_file() and is_geoparquet(parquet)):
                 skip(file_path, SKIP_LONE_PMTILES)

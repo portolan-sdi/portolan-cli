@@ -2643,20 +2643,27 @@ def test_file_uri_child_uses_same_encoded_item_as_preflight(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("authority", ["localhost", "elsewhere.example"])
-def test_extraction_file_uri_authority(tmp_path: Path, authority: str) -> None:
+@pytest.mark.parametrize("authority", ["localhost", "elsewhere.example", "[invalid"])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_extraction_file_uri_authority(tmp_path: Path, authority: str, bounded: bool) -> None:
     from portolan_cli.input_hardening import InputValidationError
     from portolan_cli.stac_io import LocalStacIO
 
     document = tmp_path / "old child.json"
     document.write_text("{}")
     href = document.as_uri().replace("file://", f"file://{authority}")
-    io = LocalStacIO(tmp_path)
+    io = LocalStacIO(tmp_path if bounded else None)
     if authority == "localhost":
         assert io.read_json(href) == {}
+        io.write_text_to_href(href, '{"updated": true}')
+        assert document.read_text() == '{"updated": true}'
+        assert not (tmp_path / "old%20child.json").exists()
     else:
-        with pytest.raises(InputValidationError, match="authority"):
+        with pytest.raises(InputValidationError, match=r"authority|URI"):
             io.read_json(href)
+        with pytest.raises(InputValidationError, match=r"authority|URI"):
+            io.write_text_to_href(href, "wrong")
+        assert document.read_text() == "{}"
 
 
 @pytest.mark.unit
@@ -2693,7 +2700,9 @@ async def test_extraction_checks_remote_children_of_scaffolded_backlink_before_f
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["remote", "self", "two-node", "file-authority"])
+@pytest.mark.parametrize(
+    "kind", ["remote", "self", "two-node", "file-authority", "malformed", "encoded-nul"]
+)
 async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2710,6 +2719,8 @@ async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
     collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
     href = {
         "remote": "https://example.com/child.json",
+        "malformed": "file://[invalid/child.json",
+        "encoded-nul": (tiles / "child.json").as_uri().replace("child.json", "%00child.json"),
         "self": "collection.json",
         "two-node": "child.json",
         "file-authority": (tiles / "child.json")
@@ -2723,7 +2734,7 @@ async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
         child["links"].append({"rel": "child", "href": "collection.json"})
         (tiles / "child.json").write_text(json.dumps(child))
     fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
-    with pytest.raises(InputValidationError, match=r"remote|cycle|authority"):
+    with pytest.raises(InputValidationError, match=r"remote|cycle|authority|URI"):
         await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
     fetch.assert_not_awaited()
 

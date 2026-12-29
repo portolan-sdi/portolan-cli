@@ -208,3 +208,43 @@ def test_phase_two_pool_continues_after_one_failed_file(
     versions = read_versions(collection / "versions.json")
     assert len(versions.versions) == 1
     assert set(versions.versions[-1].assets) == {"a.parquet", "c.parquet"}
+
+
+@pytest.mark.parametrize("uri_prefix", ["file://", "file://localhost", "file:"])
+def test_add_reads_and_saves_decoded_file_uri_child(
+    conformant_catalog: Path, valid_rgb_cog: Path, uri_prefix: str
+) -> None:
+    from portolan_cli.stac import create_collection, create_item
+
+    root = conformant_catalog
+    raster = root / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    raster.write_bytes(valid_rgb_cog.read_bytes())
+    child_dir = root / "old"
+    child_dir.mkdir()
+    item = child_dir / "old item.json"
+    item.write_text(json.dumps(create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()))
+    child = create_collection(collection_id="old", description="Old").to_dict()
+    child["links"].append({"rel": "item", "href": "old%20item.json"})
+    decoded = child_dir / "old child.json"
+    decoded.write_text(json.dumps(child))
+    decoy = child_dir / "old%20child.json"
+    decoy.write_text(
+        json.dumps(create_collection(collection_id="decoy", description="Decoy").to_dict())
+    )
+    original = decoy.read_bytes()
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["links"].append(
+        {"rel": "child", "href": decoded.as_uri().replace("file://", uri_prefix)}
+    )
+    (root / "tiles/collection.json").write_text(json.dumps(collection))
+
+    added, _, failures = add_files(paths=[raster], catalog_root=root)
+
+    assert failures == []
+    assert [info.collection_id for info in added] == ["tiles"]
+    assert decoy.read_bytes() == original
+    assert any(link["rel"] == "parent" for link in json.loads(item.read_text())["links"])
+    saved = json.loads(decoded.read_text())
+    assert saved["id"] == "old"
+    assert any(link["rel"] == "parent" for link in saved["links"])

@@ -25,6 +25,7 @@ from portolan_core.stac_links import iter_links
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from urllib.parse import ParseResult
 
 
 _extraction_root: ContextVar[Path | None] = ContextVar("extraction_root", default=None)
@@ -40,6 +41,14 @@ def extraction_stac_io(root: Path) -> Iterator[None]:
         _extraction_root.reset(token)
 
 
+def _parse_href(href: str) -> ParseResult:
+    try:
+        uri = urlparse(href)
+        return uri if uri.scheme == "file" else safe_urlparse(href)
+    except ValueError as error:
+        raise InputValidationError("Malformed STAC URI") from error
+
+
 class LocalStacIO(DefaultStacIO):
     """Resolve local STAC links and guard actual extraction reads and writes."""
 
@@ -49,13 +58,21 @@ class LocalStacIO(DefaultStacIO):
 
     def local_path(self, href: str) -> Path | None:
         """Return the filesystem path PySTAC opens, validating it in extraction."""
-        uri = urlparse(href)
-        parsed = uri if uri.scheme == "file" else safe_urlparse(href)
+        parsed = _parse_href(href)
         if parsed.scheme not in ("", "file"):
             return None
-        if parsed.scheme == "file" and parsed.netloc.lower() not in ("", "localhost"):
-            raise InputValidationError("Unsupported file URI authority")
-        path = Path(url2pathname(parsed.path) if parsed.scheme == "file" else parsed.path)
+        if parsed.scheme == "file":
+            if parsed.netloc.lower() not in ("", "localhost"):
+                raise InputValidationError("Unsupported file URI authority")
+            try:
+                decoded = url2pathname(parsed.path)
+            except (OSError, ValueError, IndexError) as error:
+                raise InputValidationError("Malformed STAC file URI") from error
+            if "\x00" in decoded:
+                raise InputValidationError("Malformed STAC file URI")
+            path = Path(decoded)
+        else:
+            path = Path(parsed.path)
         if self._root is not None:
             if parsed.scheme == "":
                 validate_stac_path(Path(href))
@@ -68,14 +85,22 @@ class LocalStacIO(DefaultStacIO):
         return path
 
     def read_text_from_href(self, href: str) -> str:
-        path = self.local_path(href) if self._root is not None else None
-        return super().read_text_from_href(str(path) if path is not None else href)
+        path = self.local_path(href)
+        return (
+            path.read_text(encoding="utf-8")
+            if path is not None
+            else super().read_text_from_href(href)
+        )
 
     def write_text_to_href(self, href: str, txt: str) -> None:
-        path = self.local_path(href) if self._root is not None else None
-        if self._root is not None and path is None:
+        path = self.local_path(href)
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(txt, encoding="utf-8")
+        elif self._root is not None:
             raise InputValidationError("Cannot save remote STAC document during extraction")
-        super().write_text_to_href(str(path) if path is not None else href, txt)
+        else:
+            super().write_text_to_href(href, txt)
 
     def read_json(self, source: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
         document = super().read_json(source, *args, **kwargs)
@@ -84,17 +109,22 @@ class LocalStacIO(DefaultStacIO):
             return document
         base = path.parent
         for link, href, path in iter_links(document, base, LOCAL_STAC_LINK_RELS):
+            parsed = _parse_href(href)
+            if parsed.scheme == "file":
+                target = self.local_path(href)
+                if target is not None:
+                    link["href"] = (
+                        str(target) if self._root is not None else target.absolute().as_uri()
+                    )
+                continue
             resolved_href = local_stac_href(base, href, path)
             if self._root is not None:
                 # Check the literal href before PySTAC normalizes its path.
-                if urlparse(resolved_href).scheme == "file":
-                    target = self.local_path(resolved_href)
-                else:
-                    if safe_urlparse(resolved_href).scheme == "":
-                        validate_stac_path(Path(resolved_href))
-                    target = self.local_path(
-                        make_absolute_href(resolved_href, str(base), start_is_dir=True)
-                    )
+                if _parse_href(resolved_href).scheme == "":
+                    validate_stac_path(Path(resolved_href))
+                target = self.local_path(
+                    make_absolute_href(resolved_href, str(base), start_is_dir=True)
+                )
                 if target is not None:
                     resolved_href = str(target)
                 elif link["rel"] in ("item", "child"):
