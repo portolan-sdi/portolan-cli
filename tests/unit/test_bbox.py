@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import ClassVar
 
 import pytest
-from hypothesis import example, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 from shapely.geometry import shape
 
-from portolan_cli import item, stac
-from portolan_cli.extract.arcgis.imageserver import metadata as imageserver_metadata
+from portolan_cli.stac import create_item
 from portolan_core.bbox import (
     BboxValidationResult,
+    bbox_geometry,
     compute_bbox_union,
     filter_valid_bboxes,
     is_antimeridian_crossing,
@@ -20,9 +20,6 @@ from portolan_core.bbox import (
     normalize_antimeridian_bbox,
     to_2d_bbox,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 pytestmark = pytest.mark.unit
 
@@ -499,10 +496,6 @@ class TestWgs84EdgeTolerance:
         assert snap_to_wgs84_range([-180.0, -90.0, 181.0, 83.6]) == [-180.0, -90.0, 181.0, 83.6]
 
 
-@pytest.mark.parametrize(
-    "to_geometry",
-    [stac._bbox_to_polygon, item._bbox_to_polygon, imageserver_metadata._bbox_to_polygon],
-)
 @given(
     west=st.floats(0.1, 179.9),
     east=st.floats(-180.0, -0.1),
@@ -512,16 +505,31 @@ class TestWgs84EdgeTolerance:
 @example(west=177.0, east=-175.0, south=-20.0, north=1.0)
 @example(west=177.0, east=-180.0, south=-20.0, north=1.0)
 def test_a_crossing_geometry_covers_the_bbox_and_no_more(
-    to_geometry: Callable[[Any], dict[str, Any]],
-    west: float,
-    east: float,
-    south: float,
-    north: float,
+    west: float, east: float, south: float, north: float
 ) -> None:
-    geometry = shape(to_geometry([west, south, east, north]))
+    geometry = shape(bbox_geometry([west, south, east, north]))
 
     assert geometry.is_valid
     assert geometry.bounds[0] >= -180.0
     assert geometry.bounds[2] <= 180.0
     width = east - west + 360.0
     assert geometry.area == pytest.approx(width * (north - south), abs=1e-6)
+
+
+@given(
+    west=st.floats(-180.0, 180.0),
+    east=st.floats(-180.0, 180.0),
+    south=st.floats(-90.0, 0.0),
+    north=st.floats(1.0, 90.0),
+)
+@example(west=10.0, east=20.0, south=0.0, north=10.0)
+def test_each_ring_of_an_item_is_counterclockwise(
+    west: float, east: float, south: float, north: float
+) -> None:
+    assume(abs(west - east) > 1e-3)
+
+    item = create_item(item_id="a", bbox=[west, south, east, north])
+    geometry = shape(item.geometry or {})
+
+    parts = getattr(geometry, "geoms", [geometry])
+    assert all(part.exterior.is_ccw for part in parts if part.area > 1e-6)

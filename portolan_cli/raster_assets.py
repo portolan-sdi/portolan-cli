@@ -11,8 +11,8 @@ from portolan_cli.crs import has_longitudes_past_180, shortest_range, transform_
 from portolan_core.bbox import (
     LON_MAX,
     LON_MIN,
+    bbox_geometry,
     compute_bbox_union,
-    crossing_bbox_geometry,
     filter_valid_bboxes,
     is_antimeridian_crossing,
     to_2d_bbox,
@@ -143,10 +143,10 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
 
 
 def is_box_of(geometry: object, bbox: Sequence[float]) -> bool:
-    """Whether a geometry is the box of ``bbox``, cut at the antimeridian or not."""
+    """Whether a geometry is the box of ``bbox``. Older releases drew it clockwise and did not cut it."""
     if not isinstance(geometry, dict):
         return False
-    if is_antimeridian_crossing(list(bbox)) and geometry == crossing_bbox_geometry(bbox):
+    if geometry == bbox_geometry(bbox):
         return True
     rings = geometry.get("coordinates")
     west, south, east, north = bbox

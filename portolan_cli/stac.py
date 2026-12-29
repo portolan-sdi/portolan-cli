@@ -17,10 +17,9 @@ from portolan_cli.providers import derive_provenance, resolve_providers
 from portolan_cli.report import emit
 from portolan_cli.viz.pmtiles_links import PMTILES_MEDIA_TYPE, pmtiles_asset_key
 from portolan_core.bbox import (
+    bbox_geometry,
     compute_bbox_union,
-    crossing_bbox_geometry,
     get_bbox_validation_reason,
-    is_antimeridian_crossing,
     snap_to_wgs84_range,
     to_2d_bbox,
 )
@@ -179,7 +178,7 @@ def create_item(
     bbox = _require_wgs84(bbox)
 
     # Generate polygon geometry from bbox
-    geometry = _bbox_to_polygon(bbox)
+    geometry = bbox_geometry(bbox)
 
     # Merge any custom properties
     item_properties = dict(properties) if properties else {}
@@ -215,25 +214,6 @@ def _require_wgs84(bbox: list[float]) -> list[float]:
     if reason is not None:
         raise InvalidBboxError(reason)
     return snap_to_wgs84_range(bbox)
-
-
-def _bbox_to_polygon(bbox: list[float]) -> dict[str, object]:
-    """Convert a bounding box to a GeoJSON geometry."""
-    if is_antimeridian_crossing(bbox):
-        return crossing_bbox_geometry(bbox)
-    min_x, min_y, max_x, max_y = bbox
-    return {
-        "type": "Polygon",
-        "coordinates": [
-            [
-                [min_x, min_y],
-                [min_x, max_y],
-                [max_x, max_y],
-                [max_x, min_y],
-                [min_x, min_y],  # Close the ring
-            ]
-        ],
-    }
 
 
 def load_catalog(catalog_path: Path) -> pystac.Catalog:

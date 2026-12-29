@@ -237,8 +237,8 @@ def normalize_antimeridian_bbox(bbox: list[float]) -> list[list[float]]:
     return [western_part, eastern_part]
 
 
-def crossing_bbox_geometry(bbox: Sequence[float]) -> dict[str, object]:
-    """The GeoJSON geometry of a bbox that crosses the antimeridian, cut there as RFC 7946 asks."""
+def bbox_geometry(bbox: Sequence[float]) -> dict[str, object]:
+    """The GeoJSON geometry of a bbox, counterclockwise and cut at the antimeridian (RFC 7946)."""
     parts = normalize_antimeridian_bbox(list(bbox))
     # A bbox that ends on the antimeridian has one part of no width.
     kept = [part for part in parts if part[0] < part[2]] or parts

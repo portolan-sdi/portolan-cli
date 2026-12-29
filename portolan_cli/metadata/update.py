@@ -170,8 +170,8 @@ def _refresh_extent(
     others: list[list[float] | None],
 ) -> None:
     """Make the item bbox hold the changed file and the footprints of the other files."""
-    from portolan_cli.item import _bbox_to_polygon
     from portolan_cli.raster_assets import covering_bbox
+    from portolan_core.bbox import bbox_geometry
 
     if None in others:
         # The stored bbox is the only record of a file that was not read.
@@ -180,7 +180,7 @@ def _refresh_extent(
     if whole is None or whole == bbox:
         item_data["bbox"], item_data["geometry"] = bbox, geometry
     elif whole != item_data.get("bbox"):
-        item_data["bbox"], item_data["geometry"] = whole, _bbox_to_polygon(whole)
+        item_data["bbox"], item_data["geometry"] = whole, bbox_geometry(whole)
 
 
 def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: Path) -> None:

@@ -10,6 +10,7 @@ from typing import Any
 from portolan_cli.crs import transform_bbox_to_wgs84
 from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
 from portolan_core import extension_registry as _reg
+from portolan_core.bbox import bbox_geometry
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import AssetModel, ItemModel
 
@@ -94,31 +95,9 @@ def _extract_geometry_from_file(
         bbox = [-180.0, -90.0, 180.0, 90.0]
 
     # Create GeoJSON polygon from bbox
-    geometry = _bbox_to_polygon(bbox)
+    geometry = bbox_geometry(bbox)
 
     return bbox, geometry
-
-
-def _bbox_to_polygon(bbox: list[float]) -> dict[str, Any]:
-    """Convert bbox to GeoJSON polygon."""
-    from portolan_core.bbox import crossing_bbox_geometry, is_antimeridian_crossing, to_2d_bbox
-
-    if is_antimeridian_crossing(bbox):
-        return crossing_bbox_geometry(bbox)
-    west, south, east, north = to_2d_bbox(bbox)
-
-    return {
-        "type": "Polygon",
-        "coordinates": [
-            [
-                [west, south],
-                [east, south],
-                [east, north],
-                [west, north],
-                [west, south],
-            ]
-        ],
-    }
 
 
 def _get_media_type(path: Path) -> str:

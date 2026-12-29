@@ -78,7 +78,6 @@ from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
 from portolan_cli.stac import (
     STEM_RANK_SOURCE,
-    _bbox_to_polygon,
     _require_wgs84,
     add_projection_extension,
     add_raster_extension,
@@ -93,6 +92,7 @@ from portolan_cli.stac_parquet import (
 from portolan_cli.viz.pmtiles_links import PMTILES_MEDIA_TYPE, pmtiles_asset_key
 from portolan_cli.viz.style import enrich_cog_assets
 from portolan_core import extension_registry as _reg
+from portolan_core.bbox import bbox_geometry
 from portolan_core.checksums import (
     compute_checksum,
     compute_dir_checksum,
@@ -867,7 +867,7 @@ def describe_item_rasters(
         bbox = covering_bbox(boxes) if len(boxes) > 1 else None
         for _prepared, item in group:
             if bbox is not None:
-                item.bbox, item.geometry = bbox, _bbox_to_polygon(bbox)
+                item.bbox, item.geometry = bbox, bbox_geometry(bbox)
 
 
 def describe_vector_item(

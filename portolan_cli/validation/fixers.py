@@ -261,8 +261,7 @@ _BBOX_SKIP_MESSAGE = (
 
 def _fix_item_bbox(node: Node, *, dry_run: bool) -> FixResult | None:
     """Recompute one item's bbox (and, if absent, its geometry) from its assets."""
-    from portolan_cli.item import _bbox_to_polygon
-    from portolan_core.bbox import compute_bbox_union
+    from portolan_core.bbox import bbox_geometry, compute_bbox_union
 
     declared = "bbox" in node.data
     if declared and _looks_valid(node.data["bbox"]):
@@ -274,7 +273,7 @@ def _fix_item_bbox(node: Node, *, dry_run: bool) -> FixResult | None:
         return _skipped(node.abs_path, _BBOX_SKIP_MESSAGE) if declared else None
     node.data["bbox"] = union
     if not isinstance(node.data.get("geometry"), dict):
-        node.data["geometry"] = _bbox_to_polygon(union)
+        node.data["geometry"] = bbox_geometry(union)
     _write_node(node, dry_run=dry_run)
     return _updated(node, "Recomputed the bbox from the item's own assets")
 
@@ -464,7 +463,7 @@ def _cover_every_raster(
 ) -> str | None:
     """Widen a bbox that holds only the raster that the item properties describe."""
     from portolan_cli.raster_assets import covering_bbox, is_about, is_box_of, raster_footprint
-    from portolan_cli.stac import _bbox_to_polygon
+    from portolan_core.bbox import bbox_geometry
 
     stored, footprint = node.data.get("bbox"), raster_footprint(first)
     if footprint is None or not isinstance(stored, list) or not is_about(stored, footprint):
@@ -475,7 +474,7 @@ def _cover_every_raster(
     # A geometry that is not the box of the bbox is from a person.
     if not is_box_of(node.data.get("geometry"), stored):
         return None
-    node.data["bbox"], node.data["geometry"] = bbox, _bbox_to_polygon(bbox)
+    node.data["bbox"], node.data["geometry"] = bbox, bbox_geometry(bbox)
     return "the bbox holds every raster"
 
 
@@ -484,7 +483,7 @@ def _cut_geometry(node: Node) -> list[str]:
     from portolan_cli.raster_assets import is_box_of
     from portolan_core.bbox import (
         BBOX_2D_LEN,
-        crossing_bbox_geometry,
+        bbox_geometry,
         get_bbox_validation_reason,
         is_antimeridian_crossing,
     )
@@ -498,7 +497,7 @@ def _cut_geometry(node: Node) -> list[str]:
         or not is_antimeridian_crossing(bbox)
     ):
         return []
-    cut = crossing_bbox_geometry(bbox)
+    cut = bbox_geometry(bbox)
     if node.data.get("geometry") == cut or not is_box_of(node.data.get("geometry"), bbox):
         return []
     node.data["geometry"] = cut
