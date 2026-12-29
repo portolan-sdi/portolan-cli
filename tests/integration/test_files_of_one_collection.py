@@ -20,8 +20,11 @@ from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
 from portolan_cli.add import add_files
+from portolan_cli.finalization import finalize_items
+from portolan_cli.preparation import prepare_item
 from portolan_cli.readme import generate_readmes
 from portolan_core.collection_facts import spatial_lines
+from portolan_core.run_state import RunState
 
 pytestmark = pytest.mark.integration
 
@@ -189,6 +192,45 @@ def test_every_raster_of_an_item_records_its_own_file(tmp_path: Path, default: i
     readme = (root / "scenes" / "README.md").read_text("utf-8")
     note = "This table describes `s1/s1_nir.tif`. The collection has other data files too."
     assert note in readme
+
+
+def test_a_converted_source_is_no_data_file(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    with rasterio.open(item / "s1_red.tif") as raster:
+        profile = {**raster.profile, "driver": "JP2OpenJPEG", "tiled": True}
+        pixels = raster.read()
+    for key in ("blockxsize", "blockysize", "compress", "interleave"):
+        profile.pop(key, None)
+    with rasterio.open(item / "s1_red.jp2", "w", QUALITY="100", REVERSIBLE="YES", **profile) as out:
+        out.write(pixels)
+    (item / "s1_red.tif").unlink()
+    (item / "s1_red.j2w").write_text("0.001\n0\n0\n-0.001\n5\n52\n", encoding="utf-8")
+
+    _add(root, item)
+
+    assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+    files = {Path(asset["href"]).name: asset for asset in assets.values()}
+    assert files["s1_red.jp2"]["roles"] == ["source"]
+    assert "bands" not in files["s1_red.jp2"]
+    assert files["s1_red.tif"]["bands"][0]["statistics"]["maximum"] == 9000
+
+
+def test_versions_json_records_the_published_bytes_in_any_worker_order(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    state = RunState.open(root)
+    # With several workers, the item that hashed the raw red file can finish last.
+    prepared = [
+        prepare_item(path=path, catalog_root=root, collection_id="scenes", state=state)
+        for path in sorted(item.glob("*.tif"))
+    ]
+
+    finalize_items(root, prepared[::-1])
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))["versions"]
+    red = versions[-1]["assets"]["s1/s1_red.tif"]
+    assert red["sha256"] == sha256((item / "s1_red.tif").read_bytes()).hexdigest()
 
 
 def test_a_raster_from_an_earlier_add_keeps_its_bands(tmp_path: Path) -> None:

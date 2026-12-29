@@ -811,7 +811,11 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         first, item = group[0]
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
         if len(group) > 1 and first.source_paths:
-            _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
+            files = _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
+            for prepared, _item in group:
+                prepared.asset_files.update(
+                    {name: files[name] for name in prepared.asset_files.keys() & files.keys()}
+                )
         recorded = {
             asset.href: asset.extra_fields["bands"]
             for _prepared, other in group
@@ -835,9 +839,9 @@ def _rescan_assets(
     collection_dir: Path,
     catalog_root: Path,
     state: RunState,
-) -> None:
-    """List the files of an item again. A later file of the batch replaced its source."""
-    assets, _files, _paths = _scan_item_assets(
+) -> dict[str, tuple[Path, str, int]]:
+    """List and measure the files of an item again. A later file of the batch changed them."""
+    assets, files, _paths = _scan_item_assets(
         item_dir,
         first.item_id,
         next(iter(first.source_paths)),
@@ -852,10 +856,12 @@ def _rescan_assets(
         if known is None or known.href != asset.href:
             item.add_asset(key, asset)
         else:
+            known.roles, known.media_type = asset.roles, asset.media_type
             known.extra_fields.update(asset.extra_fields)
     for key in item.assets.keys() - assets.keys():
         if not (item_dir / PurePosixPath(item.assets[key].href).name).exists():
             del item.assets[key]
+    return files
 
 
 def _read_bands(
