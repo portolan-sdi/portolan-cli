@@ -273,7 +273,7 @@ def build_multi_file(root: Path, run: RunCli) -> None:
     _add(root, run, housing, districts)
 
 
-def build_partitioned(root: Path, run: RunCli) -> None:
+def build_partitioned(root: Path, run: RunCli, remote: str | None = None) -> None:
     """Partition ``open-buildings.parquet`` with a threshold it exceeds."""
     buildings = _copy(REALDATA / "open-buildings.parquet", root / "buildings" / "buildings.parquet")
     _init(root, run)
@@ -284,6 +284,9 @@ def build_partitioned(root: Path, run: RunCli) -> None:
         ("partitioning.target_rows", "200"),
     ):
         run("config", "set", key, value, cwd=root)
+    if remote is not None:
+        with (root / ".env").open("a", encoding="utf-8") as env:
+            env.write(f"PORTOLAN_REMOTE={remote}\n")
     _add(root, run, buildings)
 
 
@@ -530,16 +533,10 @@ SCENARIOS: dict[str, Scenario] = {
             "PTL-EXT-001": "#914",
             "PTL-PRT-001": "#914",
             "PTL-SCH-001": "#914",
-            # `add` writes the partition glob as a `data` asset href, and
-            # PORTO-FMT-065 says a data asset href MUST NOT contain `*`.
-            "PTL-AST-012": "#1143",
         },
         expected_advisories={
             **ONE_MIRROR,
             **_undescribed(11, too_few_rows=1),
-            # The partition asset names its files with a glob, and a glob has no
-            # single size or checksum.
-            "PTL-AST-003": 2,
             # One per partition item: rashid asks each item for table:columns.
             "PTL-DAT-017": 4,
         },
@@ -779,14 +776,15 @@ class TestPushedPartitionGlob:
             body = client.get_object(Bucket="gate", Key="catalog/buildings/collection.json")["Body"]
             collection = json.loads(body.read())
 
-        # push.py writes the glob onto each asset whose href is a glob.
-        globs = [
-            asset.get("partition:glob")
-            for asset in collection["assets"].values()
-            if "*" in asset["href"]
-        ]
+        assert collection["partition:glob"] == "s3://gate/catalog/buildings/kdtree_cell=*/*.parquet"
+        assert not [a["href"] for a in collection["assets"].values() if "*" in a["href"]]
 
-        assert globs == ["s3://gate/catalog/buildings/kdtree_cell=*/*.parquet"]
+    def test_a_remote_makes_the_local_catalog_conform(
+        self, tmp_path: Path, run_cli: RunCli
+    ) -> None:
+        """With PORTOLAN_REMOTE set, ``add`` writes a reference that every partition rule accepts."""
+        build_partitioned(tmp_path / "catalog", run_cli, "s3://gate/catalog")
+        assert not _rule_counts(tmp_path / "catalog", Severity.ERROR)
 
 
 @pytest.mark.realdata

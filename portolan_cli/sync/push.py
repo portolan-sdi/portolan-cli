@@ -27,6 +27,12 @@ from portolan_cli.async_utils import (
 from portolan_cli.catalog import intermediate_catalog_ids
 from portolan_cli.derived_assets import is_optional_derivative
 from portolan_cli.logo import LOGO_ASSETS_DIRNAME
+from portolan_cli.partitioning import (
+    configured_remote,
+    missing_partitions,
+    reference_published_partitions,
+    require_partitions,
+)
 from portolan_cli.sync.report import Report, tell
 from portolan_cli.sync.upload import (
     ObjectStore,
@@ -36,7 +42,6 @@ from portolan_cli.sync.upload import (
     setup_store,
 )
 from portolan_core.checksums import compute_checksum
-from portolan_core.constants import LEGACY_GLOB_FIELD
 from portolan_core.errors import PushVerifyError
 from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
@@ -233,46 +238,6 @@ def format_speed(bytes_per_second: float) -> str:
     if bytes_per_second < 1024 * 1024 * 1024:
         return f"{bytes_per_second / (1024 * 1024):.1f} MiB/s"
     return f"{bytes_per_second / (1024 * 1024 * 1024):.1f} GiB/s"
-
-
-# Glob Asset Transformation
-
-
-def _transform_collection_glob_assets(
-    content: bytes,
-    destination: str,
-    collection_path: str,
-) -> bytes:
-    """Transform collection.json to populate the glob field for partitioned assets."""
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError:
-        return content  # Return unchanged if not valid JSON
-
-    assets = data.get("assets", {})
-    modified = False
-
-    for asset_data in assets.values():
-        href = asset_data.get("href", "")
-        # Check if this is a glob pattern (contains *)
-        if "*" in href:
-            # href is relative to collection.json, such as "./kdtree_cell=*/*.parquet".
-            glob_pattern = href.lstrip("./")
-            # Build URL preserving protocol separator
-            base = destination.rstrip("/")
-            remote_glob = f"{base}/{collection_path}/{glob_pattern}"
-
-            # Always overwrite to keep the field in sync with the current remote
-            if asset_data.get("partition:glob") != remote_glob:
-                asset_data["partition:glob"] = remote_glob
-                modified = True
-            if LEGACY_GLOB_FIELD in asset_data:
-                del asset_data[LEGACY_GLOB_FIELD]
-                modified = True
-
-    if modified:
-        return json.dumps(data, indent=2).encode("utf-8")
-    return content
 
 
 # Version Diffing
@@ -1095,6 +1060,15 @@ def _handle_push_dry_run(
     for rel_path in asset_paths:
         tell(report, "detail", f" {rel_path}")
 
+    absent = missing_partitions(catalog_root, collection, ())
+    if absent:
+        tell(
+            report,
+            "warn",
+            f"[DRY RUN] No file on disk for {len(absent)} declared partition(s): "
+            f"{', '.join(absent)}. The push refuses them unless the remote holds them.",
+        )
+
     # Show metadata files that would be synced
     metadata_files = _discover_catalog_files(
         catalog_root,
@@ -1404,13 +1378,16 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
 
                 content = file_path.read_bytes()
 
-                # Transform collection.json to populate partition:glob
                 if file_path.name == "collection.json":
-                    # Extract collection path (e.g., "buildings" from "buildings/collection.json")
-                    collection_path = rel_path.parent.as_posix()
-                    content = _transform_collection_glob_assets(
-                        content, destination, collection_path
+                    content, reference = reference_published_partitions(
+                        content,
+                        file_path.parent,
+                        rel_path.parent.as_posix(),
+                        destination,
+                        remote=configured_remote(catalog_root, file_path.parent),
                     )
+                    for line in reference.messages():
+                        tell(report, "info", line)
 
                 put = await _put_file(store, target_key, content, root_etags, report=report)
                 if put is not None:
@@ -2015,6 +1992,8 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
             f"Remote has changes not present locally: {diff.remote_only}. "
             "Pull changes first or use --force to overwrite."
         )
+
+    require_partitions(catalog_root, collection, _snapshot_entries(_current_snapshot(remote_data)))
 
     # With --verify, check each skipped asset against the store.
     # Without the flag, push sends no request for a skipped asset.

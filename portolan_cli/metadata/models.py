@@ -128,6 +128,8 @@ class MetadataCheckResult:
     message: str
     changes: list[str] = field(default_factory=list)
     fix_hint: str | None = None
+    # The item that a STALE or BREAKING file belongs to, for the repair.
+    item_path: Path | None = None
 
     @property
     def is_ok(self) -> bool:
@@ -152,6 +154,9 @@ class MetadataReport:
     """Aggregate report of metadata check results."""
 
     results: list[MetadataCheckResult] = field(default_factory=list)
+    # The partition patterns, as absolute paths, that match no file.
+    unmatched_patterns: list[Path] = field(default_factory=list)
+    shared_files: dict[Path, list[Path]] = field(default_factory=dict)
 
     @property
     def total_count(self) -> int:

@@ -104,44 +104,9 @@ class TestMultiLevelHivePartitions:
 
         assert result == "./gms_feature_id=*/*.parquet"
 
-    @pytest.mark.unit
-    def test_build_remote_glob_multilevel(self) -> None:
-        """build_remote_glob works with multi-level partition columns."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob(
-            remote_base="s3://bucket/catalog",
-            collection_id="timeseries",
-            partition_columns=["year", "month"],
-        )
-
-        assert result == "s3://bucket/catalog/timeseries/year=*/month=*/*.parquet"
-
-    @pytest.mark.unit
-    def test_build_remote_glob_arbitrary_column(self) -> None:
-        """build_remote_glob works with arbitrary partition column name."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob(
-            remote_base="s3://bucket/catalog",
-            collection_id="sites",
-            partition_columns=["gms_feature_id"],
-        )
-
-        assert result == "s3://bucket/catalog/sites/gms_feature_id=*/*.parquet"
-
 
 class TestBackwardsCompatibility:
     """Tests ensuring backwards compatibility with strategy-based API."""
-
-    @pytest.mark.unit
-    def test_build_remote_glob_strategy_still_works(self) -> None:
-        """build_remote_glob still works with strategy parameter for backwards compat."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob("s3://bucket/catalog", "buildings", strategy="kdtree")
-
-        assert result == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
 
     @pytest.mark.unit
     def test_partition_columns_takes_precedence_over_strategy(self) -> None:
@@ -338,62 +303,3 @@ class TestPartitionMetadataDescription:
         keys_by_name = {k["name"]: k for k in _keys(result)}
         assert keys_by_name["year"]["description"] == "Calendar year of observation"
         assert keys_by_name["region"]["description"] == "Geographic region code"
-
-
-class TestGlobTransformArbitraryColumns:
-    """Tests for glob transformation with arbitrary column names."""
-
-    @pytest.mark.unit
-    def test_transform_glob_assets_arbitrary_column(self) -> None:
-        """_transform_collection_glob_assets handles arbitrary column names in href."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "sites",
-            "assets": {
-                "contours": {
-                    "href": "./gms_feature_id=*/contours.parquet",
-                    "type": "application/vnd.apache.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "sites")
-        result_json = json.loads(result)
-
-        asset = result_json["assets"]["contours"]
-        expected_glob = "s3://bucket/catalog/sites/gms_feature_id=*/contours.parquet"
-
-        assert asset["partition:glob"] == expected_glob
-        assert "portolan:glob" not in asset
-
-    @pytest.mark.unit
-    def test_transform_glob_assets_multilevel(self) -> None:
-        """_transform_collection_glob_assets handles multi-level partition paths."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "timeseries",
-            "assets": {
-                "data": {
-                    "href": "./year=*/month=*/data.parquet",
-                    "type": "application/vnd.apache.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "gs://bucket/catalog", "timeseries")
-        result_json = json.loads(result)
-
-        asset = result_json["assets"]["data"]
-        expected_glob = "gs://bucket/catalog/timeseries/year=*/month=*/data.parquet"
-
-        assert asset["partition:glob"] == expected_glob

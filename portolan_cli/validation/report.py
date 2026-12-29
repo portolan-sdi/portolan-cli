@@ -65,6 +65,9 @@ def build_check_payload(
         payload["workflow"] = {
             "unregistered": outcome.workflow_notice.unregistered,
             "missing": outcome.workflow_notice.missing,
+            "no_metadata": outcome.workflow_notice.no_metadata,
+            "unmatched_patterns": outcome.workflow_notice.unmatched_patterns,
+            "duplicate_items": outcome.workflow_notice.duplicate_items,
             "message": outcome.workflow_notice.message,
         }
     if outcome.live_hint is not None:
