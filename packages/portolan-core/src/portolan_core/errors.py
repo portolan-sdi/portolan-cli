@@ -249,6 +249,23 @@ class ItemAlreadyExistsError(ItemError):
         )
 
 
+class ItemFileTakenError(ItemError):
+    """Raised when the file name of a new item belongs to a GeoJSON file.
+
+    Error code: PRTLN-ITM003
+    """
+
+    code = "PRTLN-ITM003"
+    path: str
+
+    def __init__(self, path: str) -> None:
+        super().__init__(
+            f"'{path}' holds GeoJSON data, and the new item needs that file name. "
+            "Rename the file, or set another name with --item-id.",
+            path=path,
+        )
+
+
 # Version Errors (PRTLN-VER*)
 class VersionError(PortolanError):
     """Base class for version-related errors."""
@@ -768,6 +785,25 @@ class PushVerifyError(SyncError):
         super().__init__(
             f"Could not verify {len(failures)} remote object(s): {shown}{more}",
             failures=failures,
+        )
+
+
+class PartitionFilesMissingError(SyncError):
+    """Raised when a push would publish partitions whose files do not exist.
+
+    A file counts when it is on disk or in the current remote version.
+    """
+
+    code = "PRTLN-SYN002"
+    missing: list[str]
+
+    def __init__(self, collection: str, missing: list[str]) -> None:
+        super().__init__(
+            f"Collection '{collection}' declares {len(missing)} partition(s) with no file on disk "
+            f"or in the remote: {', '.join(missing)}. Restore the files, or run "
+            "`portolan rm` on each partition.",
+            collection=collection,
+            missing=missing,
         )
 
 

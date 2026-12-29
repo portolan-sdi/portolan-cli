@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -9,6 +11,14 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from portolan_core.config import get_setting
+from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import (
+    is_glob_href,
+    iter_links,
+    owned_item_hrefs,
+    resolve_href,
+)
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -43,6 +53,9 @@ DEFAULT_STRATEGY = "kdtree"
 # The directory walk stops at this depth. The cap prevents unbounded recursion
 # through a symlink loop or a deeply nested tree.
 MAX_PARTITION_DEPTH = 20
+
+# A Hive-style directory name: column=value
+_HIVE_DIR = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)=.+$")
 
 # Partition column names by strategy
 PARTITION_COLUMNS = {
@@ -94,7 +107,6 @@ def find_large_partition_candidates(
     state: ConfigSource | None = None,
 ) -> PartitionPromptDecision:
     """Read partition config and scan paths for files that would be partitioned."""
-    from portolan_core.config import get_setting
 
     def _setting(key: str) -> Any:
         if state is not None:
@@ -253,24 +265,381 @@ def build_glob_pattern(
     return f"./{partition_col}=*/*.parquet"
 
 
-def build_remote_glob(
-    remote_base: str,
-    collection_id: str,
-    strategy: str = DEFAULT_STRATEGY,
-    partition_columns: list[str] | None = None,
-) -> str:
-    """Build absolute remote glob URL for portolan:glob field."""
-    # Normalize: ensure no trailing slash on base
-    base = remote_base.rstrip("/")
+# The URL schemes whose objects a client can list (PORTO-FMT-064).
+_LISTABLE_SCHEMES = ("s3://", "gs://", "az://")
 
-    if partition_columns:
-        # Build multi-level glob pattern from explicit columns
-        pattern_parts = [f"{col}=*" for col in partition_columns]
-        return f"{base}/{collection_id}/" + "/".join(pattern_parts) + "/*.parquet"
 
-    # Backwards compatibility: use strategy to determine column name
-    partition_col = PARTITION_COLUMNS.get(strategy, f"{strategy}_cell")
-    return f"{base}/{collection_id}/{partition_col}=*/*.parquet"
+def _pattern_in(collection_path: str, glob: str) -> str | None:
+    """The part of ``glob`` below the collection directory, or None when it points elsewhere."""
+    if "://" in glob:
+        marker = f"/{collection_path}/"
+        start = glob.rfind(marker)
+        pattern = glob[start + len(marker) :] if start >= 0 else ""
+    else:
+        pattern = glob.removeprefix("./")
+    return None if pattern.startswith(("/", "../")) else pattern or None
+
+
+def _layout_pattern(document: dict[str, Any]) -> str | None:
+    """The local pattern of every partition file, from the partition keys."""
+    keys = document.get("partition:keys")
+    names = (
+        [key.get("name") for key in keys if isinstance(key, dict)] if isinstance(keys, list) else []
+    )
+    columns = [name for name in names if isinstance(name, str) and name]
+    if not columns:
+        return None
+    return build_glob_pattern(partition_columns=columns).removeprefix("./")
+
+
+def _glob_hrefs(document: dict[str, Any]) -> list[str]:
+    """The asset hrefs of a collection that are file patterns."""
+    assets = document.get("assets")
+    hrefs = [
+        asset.get("href")
+        for asset in (assets.values() if isinstance(assets, dict) else ())
+        if isinstance(asset, dict)
+    ]
+    return [href for href in hrefs if isinstance(href, str) and is_glob_href(href)]
+
+
+def _matches(collection_dir: Path, pattern: str) -> bool:
+    """Whether at least one local file matches ``pattern``."""
+    try:
+        return any(path.is_file() for path in collection_dir.glob(pattern))
+    except (NotImplementedError, ValueError):  # not a relative pattern pathlib accepts
+        return False
+
+
+def is_partitioned(document: dict[str, Any]) -> bool:
+    """Whether a collection declares any ``partition:`` field."""
+    return any(key.startswith("partition:") for key in document)
+
+
+def authored_glob(document: dict[str, Any]) -> str | None:
+    """A ``partition:glob`` that names files outside the collection directory, such as a URL."""
+    glob = document.get("partition:glob")
+    outside = isinstance(glob, str) and glob and _pattern_below(glob, None) is None
+    return str(glob) if outside else None
+
+
+def has_listable_glob(document: dict[str, Any]) -> bool:
+    """Whether ``partition:glob`` is an absolute URL that a client can list."""
+    glob = document.get("partition:glob")
+    return isinstance(glob, str) and glob.startswith(_LISTABLE_SCHEMES)
+
+
+@dataclass(frozen=True)
+class PartitionReference:
+    """What ``reference_partitions`` did to one collection."""
+
+    collection: str
+    changed: bool = False
+    removed: tuple[tuple[str, str], ...] = ()
+    """The key and href of each glob asset that it removed."""
+
+    kept_glob: str | None = None
+    """A ``partition:glob`` that does not start with ``base``."""
+
+    base: str | None = None
+    """The URL of the collection below the remote."""
+
+    def messages(self, *, dry_run: bool = False) -> list[str]:
+        """One line for the user per removed asset, and one for a glob that stays."""
+        verb = "Would remove" if dry_run else "Removed"
+        lines = [
+            f"{verb} asset '{key}' ({href}) of '{self.collection}': the partition reference "
+            "names the same files. No data file changes"
+            for key, href in self.removed
+        ]
+        if self.kept_glob is not None:
+            lines.append(
+                f"Kept partition:glob of '{self.collection}': {self.kept_glob} is not below "
+                f"{self.base}. To point it there, delete the field and run this again"
+            )
+        return lines
+
+
+def _files_of(collection_dir: Path, pattern: str) -> set[Path]:
+    """The local files that ``pattern`` matches, with symlinks resolved."""
+    try:
+        return {path.resolve() for path in collection_dir.glob(pattern) if path.is_file()}
+    except (NotImplementedError, ValueError):  # not a relative pattern pathlib accepts
+        return set()
+
+
+def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
+    """The partition files that the items of a collection name."""
+    root = collection_dir.resolve()
+    item_paths: list[Path] = []
+    for link, _href, path in iter_links(document, collection_dir, ("item", "child")):
+        if link["rel"] == "item":
+            item_paths.append(path)
+        elif path.name == "catalog.json" and path.is_file():
+            item_paths.extend(item for _href, item in owned_item_hrefs(path))
+    # One file for each asset: the one on disk, else the decoded name.
+    return {
+        next((root / name for name in names if (root / name).is_file()), root / names[-1])
+        for path in item_paths
+        for names in _partition_files_of(path, root)
+    }
+
+
+def item_file_count(collection_dir: Path) -> int:
+    """How many partition files the items name. Zero without a ``partition:file_count``."""
+    path = collection_dir / "collection.json"
+    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    document = document if isinstance(document, dict) else {}
+    counted = isinstance(document.get("partition:file_count"), int)
+    return len(_item_files(document, collection_dir)) if counted else 0
+
+
+def lower_file_count(collection_dir: Path, before: int) -> None:
+    """Take the files that left the items since ``before`` off ``partition:file_count``."""
+    gone = before - item_file_count(collection_dir)
+    if not before or gone <= 0:
+        return
+    path = collection_dir / "collection.json"
+    if path.is_file():
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["partition:file_count"] = max(document["partition:file_count"] - gone, 0)
+        write_json_atomic(path, document)
+
+
+def _is_data_glob(asset: object) -> bool:
+    """Whether an asset is a pattern of Parquet data, the kind of asset that can repeat partitions."""
+    if not isinstance(asset, dict):
+        return False
+    href, roles, media_type = asset.get("href"), asset.get("roles"), asset.get("type")
+    return (
+        isinstance(href, str)
+        and is_glob_href(href)
+        and href.lower().endswith(".parquet")
+        and isinstance(roles, list)
+        and "data" in roles
+        and "source" not in roles
+        and (media_type is None or "parquet" in str(media_type).lower())
+    )
+
+
+def reference_partitions(
+    document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object
+) -> PartitionReference:
+    """Point ``partition:glob`` below ``remote``, and drop each asset that repeats the partitions.
+
+    An absolute ``partition:glob`` stays, because its author can name another host.
+    """
+    if not is_partitioned(document):
+        return PartitionReference(collection_path)
+    base = None
+    if isinstance(remote, str) and remote.startswith(_LISTABLE_SCHEMES):
+        base = f"{remote.rstrip('/')}/{collection_path}/"
+    declared = document.get("partition:glob") or None
+    pattern = _layout_pattern(document)
+    kept_glob = None
+    changed = False
+    authored = authored_glob(document)
+    if base is not None and authored is not None:
+        kept_glob = None if authored.startswith(base) else authored
+    elif base is not None and (own := _pattern_below(declared, None) or pattern):
+        document["partition:glob"] = base + own
+        changed = True
+
+    glob = document.get("partition:glob") if has_listable_glob(document) else None
+    published = _pattern_below(glob, base) if glob and base and glob.startswith(base) else None
+    item_files: set[Path] | None = None
+
+    def repeats(href: str) -> bool:
+        """Whether the partition reference names every file that ``href`` names, and no others."""
+        nonlocal item_files
+        if href == glob:
+            return True
+        local = _pattern_below(href, base)
+        if local is None or not (published or pattern):
+            return False
+        files = _files_of(collection_dir, local)
+        whole = published or str(pattern)
+        if item_files is None:
+            item_files = _item_files(document, collection_dir)
+        # In a partial checkout, only the items tell of the partitions that are not on disk.
+        if local != whole and (
+            not files or files != _files_of(collection_dir, whole) or item_files - files
+        ):
+            return False
+        return bool(published) or (bool(item_files) and files <= item_files)
+
+    found = document.get("assets")
+    assets: dict[str, Any] = found if isinstance(found, dict) else {}
+    removed = []
+    for key, asset in list(assets.items()):
+        if _is_data_glob(asset) and repeats(asset["href"]):
+            del assets[key]
+            removed.append((key, asset["href"]))
+    return PartitionReference(
+        collection_path, changed or bool(removed), tuple(removed), kept_glob, base
+    )
+
+
+def _pattern_below(glob: object, base: str | None) -> str | None:
+    """The part of ``glob`` below the collection: a relative glob, or one that starts with ``base``."""
+    if not isinstance(glob, str):
+        return None
+    if base is not None and glob.startswith(base):
+        glob = glob[len(base) :]
+    pattern = glob.removeprefix("./")
+    outside = "://" in pattern or pattern.startswith(("/", "../"))
+    return None if outside else pattern or None
+
+
+def configured_remote(
+    catalog_root: Path, collection_dir: Path, *, state: ConfigSource | None = None
+) -> str | None:
+    """The remote setting of a collection. None for one in ``config.yaml``, which Portolan refuses."""
+    try:
+        remote = get_setting(
+            "remote", catalog_path=catalog_root, collection_path=collection_dir, state=state
+        )
+    except ValueError:
+        return None
+    return str(remote) if remote else None
+
+
+def reference_published_partitions(
+    content: bytes,
+    collection_dir: Path,
+    collection_path: str,
+    destination: str,
+    *,
+    remote: object = None,
+) -> tuple[bytes, PartitionReference]:
+    """The bytes of a ``collection.json`` with its partition reference below ``destination``.
+
+    The URL that ``add`` built from the configured ``remote`` moves with the copy.
+    """
+    unchanged = PartitionReference(collection_path)
+    try:
+        document = json.loads(content)
+    except ValueError:
+        return content, unchanged
+    if not isinstance(document, dict):
+        return content, unchanged
+    built = [
+        f"{str(base).rstrip('/')}/{collection_path}/{_layout_pattern(document)}"
+        for base in (remote, destination)
+    ]
+    if remote and document.get("partition:glob") == built[0] != built[1]:
+        document["partition:glob"] = None
+    reference = reference_partitions(document, collection_dir, collection_path, destination)
+    if reference.changed:
+        content = json.dumps(document, indent=2).encode("utf-8")
+    return content, reference
+
+
+def tree_pattern(
+    document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object = None
+) -> str | None:
+    """The local pattern of a bucket ``partition:glob``, or None when no file on disk matches it.
+
+    A glob outside a configured ``remote`` names other files, whatever the tree holds.
+    """
+    if not has_listable_glob(document):
+        return None
+    listable = str(remote).startswith(_LISTABLE_SCHEMES)
+    if listable and not document["partition:glob"].startswith(f"{str(remote).rstrip('/')}/"):
+        return None
+    pattern = _pattern_in(collection_path, document["partition:glob"])
+    return pattern if pattern and _matches(collection_dir, pattern) else None
+
+
+def unmatched_patterns(
+    document: dict[str, Any], collection_dir: Path, collection_path: str
+) -> list[str]:
+    """Each local file pattern of a collection that no file matches."""
+    found = [
+        href.removeprefix("./")
+        for href in _glob_hrefs(document)
+        if "://" not in href
+        and not (collection_dir / href).exists()  # a file name can hold a bracket
+    ]
+    # Items name their own files. Without items, the partition: fields are the only claim.
+    links = document.get("links")
+    external = has_listable_glob(document) and not _pattern_in(
+        collection_path, document["partition:glob"]
+    )
+    if (
+        is_partitioned(document)
+        and not external
+        and not found
+        and not any(isinstance(k, dict) and k.get("rel") == "item" for k in links or ())
+    ):
+        declared = document.get("partition:glob")
+        pattern = _pattern_in(collection_path, declared) if isinstance(declared, str) else None
+        found = [found for found in (pattern or _layout_pattern(document),) if found]
+    return [
+        pattern
+        for pattern in dict.fromkeys(found)
+        if not pattern.startswith("/") and not _matches(collection_dir, pattern)
+    ]
+
+
+def missing_partitions(catalog_root: Path, collection: str, published: Iterable[str]) -> list[str]:
+    """The partition files a collection declares that neither the disk nor ``published`` holds."""
+    collection_dir = catalog_root / collection
+    path = collection_dir / "collection.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(document, dict) or not is_partitioned(document):
+        return []
+
+    remote = set(published)
+    declared: dict[str, bool] = {}
+    for _href, item_path in owned_item_hrefs(path):
+        for names in _partition_files_of(item_path, catalog_root.resolve()):
+            declared[names[0]] = any(
+                name in remote or (catalog_root / name).exists() for name in names
+            )
+    if declared:
+        return sorted(name for name, exists in declared.items() if not exists)
+    return [
+        name
+        for pattern in unmatched_patterns(document, collection_dir, collection)
+        if not fnmatch.filter(remote, name := f"{collection}/{pattern}")
+    ]
+
+
+def _partition_files_of(item_path: Path, root: Path) -> list[list[str]]:
+    """The data files of an item in a Hive directory, by the paths its href can name below root."""
+    try:
+        item = json.loads(item_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    assets = item.get("assets") if isinstance(item, dict) else None
+    files = []
+    for asset in assets.values() if isinstance(assets, dict) else ():
+        href = asset.get("href") if isinstance(asset, dict) else None
+        if not isinstance(href, str) or "://" in href or "data" not in (asset.get("roles") or ()):
+            continue
+        # A raw href can name a directory whose value holds a percent sign.
+        targets = [(item_path.parent / href).resolve(), resolve_href(item_path.parent, href)]
+        names = [
+            target.relative_to(root)
+            for target in dict.fromkeys(targets)
+            if target.is_relative_to(root)
+        ]
+        if names and any(_HIVE_DIR.match(part) for part in names[0].parts):
+            files.append([name.as_posix() for name in names])
+    return files
+
+
+def require_partitions(catalog_root: Path, collection: str, published: Iterable[str]) -> None:
+    """Refuse to publish a collection that declares partition files nobody holds."""
+    missing = missing_partitions(catalog_root, collection, published)
+    if missing:
+        from portolan_core.errors import PartitionFilesMissingError
+
+        raise PartitionFilesMissingError(collection, missing)
 
 
 def get_partition_metadata(
@@ -350,38 +719,24 @@ def detect_partitioning(directory: Path) -> dict[str, Any] | None:
     if not directory.exists() or not directory.is_dir():
         return None
 
-    # Look for Hive-style directories: column=value
-    hive_pattern = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)=.+$")
-
-    # Detect partition levels by walking the tree
+    # Only a directory that holds a Parquet file below it proves a partition key.
     partition_keys: list[str] = []
-    all_partition_dirs: list[Path] = []
 
-    def _scan_level(current_dir: Path, depth: int = 0) -> None:
-        """Recursively scan for Hive partition directories."""
-        if depth >= MAX_PARTITION_DEPTH:
+    def _scan_level(current_dir: Path, levels: tuple[str, ...] = ()) -> None:
+        """Collect the keys above each Parquet file, outermost first."""
+        if levels and any(current_dir.glob("*.parquet")):
+            partition_keys.extend(key for key in levels if key not in partition_keys)
+        if len(levels) >= MAX_PARTITION_DEPTH:
             return  # Prevent unbounded recursion
-
-        for item in current_dir.iterdir():
-            if item.is_dir():
-                match = hive_pattern.match(item.name)
-                if match:
-                    key_name = match.group(1)
-                    # Track keys in order of first encounter (preserves level order)
-                    if key_name not in partition_keys:
-                        partition_keys.append(key_name)
-                    all_partition_dirs.append(item)
-                    # Recurse to find nested partition levels
-                    _scan_level(item, depth + 1)
+        for item in sorted(current_dir.iterdir()):
+            match = _HIVE_DIR.match(item.name)
+            if match and item.is_dir():
+                _scan_level(item, (*levels, match.group(1)))
 
     _scan_level(directory)
-
-    if not partition_keys:
-        return None
-
-    # Count parquet files at leaf level
-    # Build glob pattern for all partition levels
     file_count = _count_partition_files(directory, partition_keys)
+    if not file_count:
+        return None
 
     # Try to detect strategy from column name
     strategy = None
@@ -540,7 +895,6 @@ def _directory_setting(
 ) -> Any:
     """Resolve a setting for the config hierarchy of ``directory``."""
     from portolan_cli.conversion_config import partition_override
-    from portolan_core.config import get_setting
 
     override = partition_override(directory)
     if override is not None and key in override.values:
@@ -652,8 +1006,6 @@ def partition_file(
 ) -> PartitionPreview | PartitionOutcome:
     """Partition a GeoParquet file into ``output_dir``, or preview the partition."""
     if preview:
-        from portolan_core.config import get_setting
-
         threshold_gb = get_setting("partitioning.threshold_gb") or 2.0
         enabled = get_setting("partitioning.enabled")
         return PartitionPreview(

@@ -23,7 +23,7 @@ from rashid_core.api import (
 )
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
-from portolan_cli.validation.remediation import Bucket, remediation_of
+from portolan_cli.validation.remediation import remediation_of
 from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
@@ -625,54 +625,100 @@ def _fix_item_mirror(root: Path, dry_run: bool, state: RunState | None = None) -
     return results
 
 
-# --- partition: PTL-PRT-001 ---
+# --- partition: PTL-PRT-001/002, PTL-AST-012 ---
 
 
 def _is_partitioned(node: Node) -> bool:
+    """Whether the collection claims partitions, by field, extension, or a glob asset."""
+    from portolan_cli.partitioning import detect_partitioning, is_partitioned
+    from portolan_core.constants import PARTITION_EXTENSION_URI
+    from portolan_core.stac_links import is_glob_href
+
+    extensions = node.data.get("stac_extensions")
+    if is_partitioned(node.data) or (
+        isinstance(extensions, list) and PARTITION_EXTENSION_URI in extensions
+    ):
+        return True
+    assets = node.data.get("assets")
+    has_glob = any(
+        is_glob_href(str(asset.get("href")))
+        for asset in (assets.values() if isinstance(assets, dict) else ())
+        if isinstance(asset, dict)
+    )
+    return has_glob and detect_partitioning(node.abs_path.parent) is not None
+
+
+def _populate_partition_fields(node: Node) -> bool:
+    """Fill each missing partition: field that the Hive layout on disk shows."""
+    from portolan_cli.partitioning import detect_partitioning
     from portolan_core.constants import PARTITION_EXTENSION_URI
 
-    if any(key.startswith("partition:") for key in node.data):
-        return True
-    extensions = node.data.get("stac_extensions")
-    return isinstance(extensions, list) and PARTITION_EXTENSION_URI in extensions
+    changed = False
+    detected = detect_partitioning(node.abs_path.parent) or {}
+    for name in ("partition:scheme", "partition:keys"):
+        if not node.data.get(name) and detected.get(name):
+            node.data[name] = detected[name]
+            changed = True
+    extensions = node.data.setdefault("stac_extensions", [])
+    if isinstance(extensions, list) and PARTITION_EXTENSION_URI not in extensions:
+        extensions.append(PARTITION_EXTENSION_URI)
+        changed = True
+    return changed
 
 
 def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
-    """Populate the partition: block from the Hive layout on disk."""
-    from portolan_cli.partitioning import build_glob_pattern, detect_partitioning
-    from portolan_core.constants import PARTITION_EXTENSION_URI
+    """Populate the partition: fields, and drop a glob asset that repeats them."""
+    from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.partitioning import (
+        authored_glob,
+        configured_remote,
+        has_listable_glob,
+        reference_partitions,
+    )
+    from portolan_cli.report import emit
 
+    # A check can start in a sub-catalog. The remote holds the tree of the managed root.
+    publish_root = find_catalog_root(root) or root.resolve()
     results: list[FixResult] = []
     for node in _graph(root).iter("collection"):
         if not _is_partitioned(node):
             continue
-        detected = detect_partitioning(node.abs_path.parent)
-        if detected is None:
+        collection_dir = node.abs_path.parent.resolve()
+        changed = _populate_partition_fields(node)
+        reference = reference_partitions(
+            node.data,
+            collection_dir,
+            collection_dir.relative_to(publish_root.resolve()).as_posix(),
+            configured_remote(publish_root, collection_dir),
+        )
+        notes = reference.messages(dry_run=dry_run)
+        for note in notes:
+            emit("info", note)
+        if changed or reference.changed:
+            _write_node(node, dry_run=dry_run)
+            message = "Aligned the partition reference with the disk layout"
+            results.append(_updated(node, ". ".join([message, *notes])))
+        elif notes:
+            results.append(_skipped(node.abs_path, ". ".join(notes)))
+        if not (node.data.get("partition:scheme") and node.data.get("partition:keys")):
             results.append(
                 _skipped(
                     node.abs_path,
-                    "Cannot read the partition layout: no key=value directories on disk",
+                    "Cannot read the partition layout: no Parquet file in key=value directories",
                 )
             )
-            continue
-        columns = [key["name"] for key in detected["partition:keys"]]
-        wanted: dict[str, Any] = {
-            "partition:scheme": detected["partition:scheme"],
-            "partition:keys": detected["partition:keys"],
-            "partition:glob": build_glob_pattern(partition_columns=columns),
-        }
-        changed = False
-        for name, value in wanted.items():
-            if not node.data.get(name):
-                node.data[name] = value
-                changed = True
-        extensions = node.data.setdefault("stac_extensions", [])
-        if isinstance(extensions, list) and PARTITION_EXTENSION_URI not in extensions:
-            extensions.append(PARTITION_EXTENSION_URI)
-            changed = True
-        if changed:
-            _write_node(node, dry_run=dry_run)
-            results.append(_updated(node, "Populated the partition: fields from the disk layout"))
+        if not has_listable_glob(node.data):
+            authored = authored_glob(node.data)
+            results.append(
+                _skipped(
+                    node.abs_path,
+                    f"Clients cannot list partition:glob {authored}: replace it with a bucket URL, "
+                    "or delete the field and run this again"
+                    if authored
+                    else "partition:glob needs a bucket URL: set PORTOLAN_REMOTE and run this again, "
+                    "or run `portolan push`, which writes it to the published copy",
+                )
+            )
     return results
 
 
@@ -977,12 +1023,12 @@ def _refresh_collection_fields(
 
 
 def auto_fixer_keys(findings: Iterable[Any]) -> list[str]:
-    """The distinct fixer keys the AUTO findings call for, in execution order."""
+    """The distinct fixer keys the findings call for, in execution order."""
     wanted = set()
     for finding in findings:
-        remediation = remediation_of(finding)
-        if remediation.bucket is Bucket.AUTO and remediation.fixer in FIXERS:
-            wanted.add(remediation.fixer)
+        fixer = remediation_of(finding).fixer
+        if fixer in FIXERS:
+            wanted.add(fixer)
     for composite, members in _COMPOSED_OF.items():
         if composite in wanted:
             wanted.difference_update(members)

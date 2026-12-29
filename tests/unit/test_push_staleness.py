@@ -204,13 +204,17 @@ def test_metadata_only_push_restores_a_deleted_document(catalog: Path) -> None:
 def test_metadata_only_push_resolves_the_partition_glob(catalog: Path) -> None:
     with memory_remote() as store:
         push_one(catalog)
-        edit_json(catalog / "roads" / "collection.json", description="new")
+        part = catalog / "roads" / "part=1" / "1.parquet"
+        part.parent.mkdir()
+        part.write_bytes(DATA)
+        fields = {"partition:scheme": "hive", "partition:keys": [{"name": "part"}]}
+        edit_json(catalog / "roads" / "collection.json", description="new", **fields)
 
         push_one(catalog)
 
         remote = stored_json(store, "catalog/roads/collection.json")
     assert remote["description"] == "new"
-    assert remote["assets"]["tiles"]["partition:glob"] == f"{REMOTE}/roads/part=*/*.parquet"
+    assert remote["partition:glob"] == f"{REMOTE}/roads/part=*/*.parquet"
 
 
 def test_root_catalog_with_merged_child_links_is_not_stale(

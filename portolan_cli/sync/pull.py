@@ -1212,7 +1212,7 @@ class _DocumentRefresh:
             return
         elif side == "both" and self.unpushed:
             make_local_dir(self.local_root / INCOMING_DIR)
-            copy = self.local_root / INCOMING_DIR / self.pull_id / rel
+            copy = self.record.incoming(self.pull_id) / rel
             copy.parent.mkdir(parents=True, exist_ok=True)
             incoming.replace(copy)
         else:

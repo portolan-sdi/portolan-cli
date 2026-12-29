@@ -97,9 +97,10 @@ Datetime handling:
         portolan add census/2020/ --datetime 2020-04-01
         portolan add census/2023/ --datetime 2023-04-01
 
-    If --datetime is omitted, items have a null temporal extent and carry
-    the sentinel start/end range. Run 'portolan check' to find items
-    needing dates.
+    If --datetime is omitted, an item takes defaults.temporal from
+    metadata.yaml, then the times it already has. A new item with neither
+    has a null temporal extent and carries the sentinel start/end range.
+    Run 'portolan check' to find items needing dates.
 
 ```text
 Examples:
@@ -230,9 +231,11 @@ Validation runs on rashid, which reports PTL-* rule ids citing the spec
 requirements they enforce. By default it checks metadata, STAC 1.1.0
 structure, and the asset bytes themselves. The metadata and structural
 passes are offline. The data pass reads asset bytes, including remote https
-assets over HTTP range requests. Use --data-scope local to read only the
-assets inside the catalog tree. Use --no-data to skip the pass. With --fix,
-applies the mechanical repairs and re-checks.
+assets over HTTP range requests. It lists the bucket of a partition:glob only
+when the catalog tree holds none of the partition files, or with --live. Use
+--data-scope local to read only the assets inside the catalog tree. Use
+--no-data to skip the pass. With --fix, applies the mechanical repairs and
+re-checks.
 
 The --live pass probes the published host for HTTP Range support and CORS
 headers. It also requests every link target under the base URL, and reports
@@ -1455,12 +1458,17 @@ Remove files from tracking.
 By default, removes the file from disk AND untracks it from the catalog.
 Requires --force for destructive operations (deleting files).
 
+A file takes with it only what Portolan wrote for it: its item, thumbnail,
+and sidecars. Every other file in its directory stays. A directory takes
+all files in it, and the output lists those that Portolan does not track.
+For a symlink, only the link goes.
+
 Works like git: run from anywhere inside a catalog and it auto-detects
 the catalog root. Use --portolan-dir to override.
 
 A file that is already gone from disk is still untracked, so you can drop a
-tracked asset that you deleted by hand. The removal is recorded as a new
-version.
+tracked asset that you deleted by hand. Its item goes too, unless you use
+--keep. The removal is recorded as a new version.
 
 ```text
 Safety flags:

@@ -412,7 +412,7 @@ def test_push_works_when_one_collection_holds_another(
     for rel in ("col/d.geojson", "col/sub/e.geojson"):
         shutil.copy(valid_points_geojson, root / rel)
     run_cli("add", ".", cwd=root)
-    push(root)
+    assert "Not pushed" not in push(root)
     assert text(bucket, "versions.json")
     for number in range(2):
         edit(root, "col/README.md", f"Edit {number}")

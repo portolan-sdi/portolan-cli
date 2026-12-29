@@ -187,6 +187,36 @@ def test_on_post_add_no_upload_when_remote_is_none(
 
 
 @pytest.mark.integration
+def test_on_post_add_uploads_an_item_named_otherwise(
+    iceberg_backend, parquet_file, catalog_with_stac
+):
+    """An item file can have another name than its id and its directory."""
+    catalog_root, item_dir, collection = catalog_with_stac
+    partition = item_dir.with_name("state=01")
+    item_dir.rename(partition)
+    (partition / "item1.json").unlink()
+    (partition / "01.json").write_text('{"type": "Feature", "id": "item1"}', encoding="utf-8")
+
+    remote = "gs://test-bucket/catalog"
+    mock_upload = _publish_and_upload(
+        iceberg_backend, parquet_file, catalog_root, partition, collection, remote=remote
+    )
+
+    destinations = [call.kwargs["destination"] for call in mock_upload.call_args_list]
+    assert f"{remote}/boundaries/state=01/01.json" in destinations
+
+
+@pytest.mark.unit
+def test_a_collection_document_is_no_item(tmp_path):
+    """A collection-level file can have the stem that is the collection id."""
+    from portolan_cli.backends.iceberg.backend import _item_document
+
+    collection = tmp_path / "collection.json"
+    collection.write_text('{"type": "Collection", "id": "boundaries"}', encoding="utf-8")
+    assert _item_document(tmp_path, "boundaries") is None
+
+
+@pytest.mark.integration
 def test_on_post_add_uploads_correct_remote_paths(iceberg_backend, parquet_file, catalog_with_stac):
     """Remote paths should follow the correct pattern for STAC metadata."""
     catalog_root, item_dir, collection = catalog_with_stac

@@ -10,8 +10,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import pystac
-
 from portolan_cli.collection import (
     _compute_union_bbox,
     _get_metadata_yaml_bbox,
@@ -157,7 +155,7 @@ from portolan_core.errors import (
     NoGeometryError,
     PartitionCollisionError,
 )
-from portolan_core.format_families import RASTER_EXTENSIONS, VECTOR
+from portolan_core.format_families import RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.licensing import LICENSE_REL, license_gap, resolve_license
 from portolan_core.query import (  # noqa: F401 - reexport
@@ -173,6 +171,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
     from datetime import datetime
+
+    import pystac
 
     from portolan_cli.extract.common.progress import MessageCallback
     from portolan_cli.stac_parquet import MirrorReport
@@ -230,7 +230,6 @@ def _maybe_partition_large_file(
 ) -> list[PreparedItem]:
     """Partition a large GeoParquet file if it exceeds the size threshold."""
     from portolan_cli.partitioning import (
-        build_glob_pattern,
         get_partition_metadata,
         partition_columns_of,
         strategy_of_column,
@@ -296,38 +295,8 @@ def _maybe_partition_large_file(
         )
         partitioned_items.append(partition_prepared)
 
-    # Collection-level glob asset: one URL for DuckDB/PyArrow/GDAL to read all partitions.
-    glob_pattern = build_glob_pattern(strategy, partition_columns=columns)
-    glob_asset = pystac.Asset(
-        href=glob_pattern,
-        media_type="application/vnd.apache.parquet",
-        roles=["data"],
-        title="Partitioned GeoParquet",
-        description=f"Glob pattern for {len(partition_files)} spatial partitions",
-        # partition:glob will be populated on push with the remote URL
-    )
-
-    # Partition metadata for the STAC partition extension.
-    partition_meta = get_partition_metadata(partition_output_dir, strategy)
-
-    # Create a PreparedItem for the glob asset (collection-level)
-    # Use original item_id as base to avoid collisions across collections
-    glob_item_id = f"{prepared.item_id}_partitioned"
-    glob_prepared = PreparedItem(
-        item_id=glob_item_id,
-        collection_id=prepared.collection_id,
-        format_type=VECTOR,
-        bbox=prepared.bbox,
-        asset_files={},  # No physical files - glob is a pattern reference
-        item_json_path=None,
-        is_collection_level_asset=True,
-        stac_item=None,
-        stac_assets={glob_item_id: glob_asset},
-        metadata=None,
-        partition_metadata=partition_meta,
-    )
-    partitioned_items.append(glob_prepared)
-
+    # One item carries the partition: fields of the collection to finalization.
+    partitioned_items[0].partition_metadata = get_partition_metadata(partition_output_dir, strategy)
     return partitioned_items
 
 
@@ -1658,7 +1627,7 @@ def _update_item_with_asset(
     # Re-scan assets
     stac_assets, asset_files, _ = _scan_item_assets(
         item_dir=item_dir,
-        item_id=item_id,
+        item_id=item_json_path.stem,
         primary_file=primary_file,
         collection_dir=collection_dir,
         collection_id=collection_id,

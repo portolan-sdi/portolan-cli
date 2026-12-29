@@ -222,7 +222,7 @@ class World:
             new = self.local(writer, rel)
             if new != old and old not in self.replaces[new]:
                 assert rel in output, (rel, old, new, output)
-                made = {text_of(rel, body) for path, body in now if path.endswith(f"Z/{rel}")}
+                made = {text_of(rel, body) for path, body in now if path.endswith(f"/{rel}")}
                 assert old in made, (rel, old, new, output)
             self.accept(new, old)
         for conflict in open_conflicts(self.roots[writer]):
@@ -462,6 +462,26 @@ def test_force_settles_an_open_conflict(
     output = world.run("a", lambda report: push_async(root, "roads", URL, report=report))
     assert not output.startswith("failed"), output
     assert not open_conflicts(root)
+
+
+def test_force_on_one_server_keeps_the_conflict_of_the_other(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("a")
+    world.edit("b", COLLECTION)
+    world.push("b")
+    world.pull("a")
+    root, theirs = tmp_path / "a", world.remote(COLLECTION)
+
+    world.server = world.servers["production"]
+    world.run("a", lambda report: push_async(root, "roads", URL, force=True, report=report))
+    assert world.remote(COLLECTION) == world.local("a", COLLECTION)
+
+    world.puts.clear()
+    world.server = world.servers["staging"]
+    assert world.push("a").startswith("failed")
+    assert world.remote(COLLECTION) == theirs
 
 
 def test_push_all_works_when_one_collection_holds_another(

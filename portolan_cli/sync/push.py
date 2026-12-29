@@ -9,6 +9,7 @@ import fnmatch  # Module-level import for performance (used in hot path)
 import hashlib
 import json
 import os
+import posixpath
 import threading
 import time
 import uuid
@@ -29,6 +30,12 @@ from portolan_cli.async_utils import (
 from portolan_cli.catalog import intermediate_catalog_ids
 from portolan_cli.derived_assets import is_optional_derivative
 from portolan_cli.logo import LOGO_ASSETS_DIRNAME
+from portolan_cli.partitioning import (
+    configured_remote,
+    missing_partitions,
+    reference_published_partitions,
+    require_partitions,
+)
 from portolan_cli.sync.drift import drifted_assets, recording_commands
 from portolan_cli.sync.remote_record import (
     RemoteRecord,
@@ -58,7 +65,6 @@ from portolan_cli.sync.upload import (
     stat_object_async,
 )
 from portolan_core.checksums import compute_checksum
-from portolan_core.constants import LEGACY_GLOB_FIELD
 from portolan_core.errors import LinkOutsideCatalogError, PushDriftError, PushVerifyError
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import published_tree
@@ -272,45 +278,6 @@ def format_speed(bytes_per_second: float) -> str:
     if bytes_per_second < 1024 * 1024 * 1024:
         return f"{bytes_per_second / (1024 * 1024):.1f} MiB/s"
     return f"{bytes_per_second / (1024 * 1024 * 1024):.1f} GiB/s"
-
-
-# Glob Asset Transformation
-
-
-def _transform_collection_glob_assets(
-    content: bytes,
-    destination: str,
-    collection_path: str,
-) -> bytes:
-    """Transform collection.json to populate the glob field for partitioned assets."""
-    try:
-        data = json.loads(content)
-    except json.JSONDecodeError:
-        return content  # Return unchanged if not valid JSON
-
-    modified = False
-
-    for asset_data in filter(None, (data.get("assets") or {}).values()):
-        href = asset_data.get("href", "")
-        # Check if this is a glob pattern (contains *)
-        if "*" in href:
-            # href is relative to collection.json, such as "./kdtree_cell=*/*.parquet".
-            glob_pattern = href.lstrip("./")
-            # Build URL preserving protocol separator
-            base = destination.rstrip("/")
-            remote_glob = f"{base}/{collection_path}/{glob_pattern}"
-
-            # Always overwrite to keep the field in sync with the current remote
-            if asset_data.get("partition:glob") != remote_glob:
-                asset_data["partition:glob"] = remote_glob
-                modified = True
-            if LEGACY_GLOB_FIELD in asset_data:
-                del asset_data[LEGACY_GLOB_FIELD]
-                modified = True
-
-    if modified:
-        return json.dumps(data, indent=2).encode("utf-8")
-    return content
 
 
 # Version Diffing
@@ -1138,7 +1105,15 @@ def _named_only(
     """Keep the files that ``documents`` or their items name, and warn about the rest."""
     named = published_tree(catalog_root, documents)
     kept = [f for f in files if f.relative_to(catalog_root).as_posix() in named]
-    strays = sorted(f.relative_to(catalog_root).as_posix() for f in files if f not in kept)
+    base = catalog_root / (posixpath.dirname(documents[0]) if documents else "")
+
+    def in_nested_collection(path: Path) -> bool:
+        """The push of a collection below this one uploads its own files."""
+        between = (folder for folder in path.parents if base in folder.parents)
+        return any((folder / "collection.json").is_file() for folder in between)
+
+    others = [f for f in files if f not in kept and not in_nested_collection(f)]
+    strays = sorted(f.relative_to(catalog_root).as_posix() for f in others)
     if strays:
         _warn_once(
             f"Not pushed, because no STAC document names it: {', '.join(strays)}", report=report
@@ -1190,6 +1165,15 @@ def _handle_push_dry_run(
     tell(report, "info", f"[DRY RUN] Would upload up to {asset_count} asset file(s)")
     for asset_path in asset_paths:
         tell(report, "detail", f" {asset_path.as_posix()}")
+
+    absent = missing_partitions(catalog_root, collection, ())
+    if absent:
+        tell(
+            report,
+            "warn",
+            f"[DRY RUN] No file on disk for {len(absent)} declared partition(s): "
+            f"{', '.join(absent)}. The push refuses them unless the remote holds them.",
+        )
 
     # Show metadata files that would be synced
     # A push of the whole catalog lists the files above the collections once, at the end.
@@ -1463,13 +1447,24 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
     return len(uploaded_keys), errors_list, uploaded_keys, metrics
 
 
-def _published_bytes(catalog_root: Path, destination: str, path: Path) -> bytes:
+def _published_bytes(
+    catalog_root: Path, destination: str, path: Path, *, report: Report | None = None
+) -> bytes:
     """Return the bytes that push writes for one catalog file."""
     content = path.read_bytes()
     if path.name != "collection.json":
         return content
-    collection_path = path.parent.relative_to(catalog_root).as_posix()
-    return _transform_collection_glob_assets(content, destination, collection_path)
+    content, reference = reference_published_partitions(
+        content,
+        path.parent,
+        path.parent.relative_to(catalog_root).as_posix(),
+        destination,
+        remote=configured_remote(catalog_root, path.parent),
+    )
+    # The comparison passes no report, so the lines come once, with the upload.
+    for line in reference.messages() if report else ():
+        tell(report, "info", line)
+    return content
 
 
 _REPLACED = "Replacing {} remote file(s): {}. "
@@ -1759,7 +1754,7 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
             try:
                 target_key = _target_key(catalog_root, prefix, file_path)
                 file_size = file_sizes[file_path]
-                content = _published_bytes(catalog_root, destination, file_path)
+                content = _published_bytes(catalog_root, destination, file_path, report=report)
                 put = await _put_file(store, target_key, content, found)
                 if put is not None:
                     written[target_key] = etag_of(put)
@@ -2466,6 +2461,8 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         _refuse_other_versions(local_data, remote_data)
     diff = diff_version_lists(local_versions, _version_numbers(remote_data))
 
+    require_partitions(catalog_root, collection, _snapshot_entries(_current_snapshot(remote_data)))
+
     # With --verify, check each skipped asset against the store.
     # Without the flag, push sends no request for a skipped asset.
     verified_etags: dict[str, str | None] = {}
@@ -2759,7 +2756,8 @@ def _discover_intermediate_catalog_files(
         sub_dir = catalog_root / sub
         # _should_exclude_from_push skips these two names, because other phases
         # upload them at the root and collection levels. Here this phase does.
-        for name in ("catalog.json", "README.md"):
+        holds_collection = sub in collections
+        for name in ("catalog.json",) if holds_collection else ("catalog.json", "README.md"):
             path = sub_dir / name
             if path.exists():
                 files.append(path)
@@ -2772,13 +2770,14 @@ def _discover_intermediate_catalog_files(
             and item.is_file()
             and not _should_exclude_from_push(item, catalog_root, ctx)
         ]
+        if holds_collection:
+            # The push of that collection uploads the files that its collection.json names.
+            own = published_tree(catalog_root, [f"{sub}/collection.json"])
+            named = published_tree(catalog_root, [f"{sub}/catalog.json"]) - own
+            files += [f for f in listed if f.relative_to(catalog_root).as_posix() in named]
+            continue
         files.extend(_named_only(catalog_root, listed, [f"{sub}/catalog.json"], report=report))
-    # A collection that holds another one uploads its own files, but not its catalog.json.
-    own: set[Path] = set()
-    for collection in seen.intersection(collections):
-        own |= {catalog_root / collection / "README.md"}
-        own.update(_discover_catalog_files(catalog_root, collection))
-    return [path for path in files if path not in own]
+    return files
 
 
 def _root_upload_skip_reason(

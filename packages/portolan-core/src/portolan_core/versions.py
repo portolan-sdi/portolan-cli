@@ -114,6 +114,8 @@ def read_versions(path: Path) -> VersionsFile:
 
 def _parse_versions_file(data: dict[str, Any]) -> VersionsFile:
     """Parse a dictionary into a VersionsFile; raise ``ValueError`` on a missing or bad field."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid versions.json schema: the document is not an object")
     try:
         spec_version = data["spec_version"]
         current_version = data["current_version"]

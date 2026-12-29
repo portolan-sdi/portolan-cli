@@ -64,6 +64,7 @@ from portolan_core.catalog_list import (
 from portolan_core.errors import (
     AssetKeyCollisionError,
     ConfigError,
+    ConfigParseError,
     InvalidLiveUrlError,
     MissingLicenseError,
     PortolanError,
@@ -197,7 +198,17 @@ def load_dotenv_from_catalog(catalog_path: Path | None = None) -> bool:
     if not env_file.is_file():
         return False
 
-    load_dotenv(env_file, override=False)
+    try:
+        load_dotenv(env_file, override=False)
+    except UnicodeDecodeError as err:
+        problem = ConfigParseError(str(env_file), "it is not UTF-8 text")
+        ctx = click.get_current_context(silent=True)
+        if ctx is None:
+            raise problem from err
+        use_json = should_output_json(ctx, bool(ctx.params.get("json_output")))
+        name = str(ctx.info_name)
+        emit_error(name, type(problem).__name__, str(problem), use_json=use_json, code=problem.code)
+        raise SystemExit(1) from err
     return True
 
 
@@ -1129,9 +1140,11 @@ def check(
     requirements they enforce. By default it checks metadata, STAC 1.1.0
     structure, and the asset bytes themselves. The metadata and structural
     passes are offline. The data pass reads asset bytes, including remote https
-    assets over HTTP range requests. Use --data-scope local to read only the
-    assets inside the catalog tree. Use --no-data to skip the pass. With --fix,
-    applies the mechanical repairs and re-checks.
+    assets over HTTP range requests. It lists the bucket of a partition:glob only
+    when the catalog tree holds none of the partition files, or with --live. Use
+    --data-scope local to read only the assets inside the catalog tree. Use
+    --no-data to skip the pass. With --fix, applies the mechanical repairs and
+    re-checks.
 
     The --live pass probes the published host for HTTP Range support and CORS
     headers. It also requests every link target under the base URL, and reports
@@ -1202,7 +1215,12 @@ def check(
 
     from portolan_cli.extract.common.cli_helpers import print_message
     from portolan_cli.report import reporting
+    from portolan_cli.scan.check import resolve_catalog_root_for_check
 
+    # A repair writes partition:glob below PORTOLAN_REMOTE, and both modes need the same settings.
+    load_dotenv_from_catalog(
+        find_catalog_root(path) or resolve_catalog_root_for_check(path) or path
+    )
     try:
         # The conversion steps report their notices through this scope.
         with reporting(print_message):
@@ -2395,9 +2413,10 @@ def add_cmd(
             portolan add census/2020/ --datetime 2020-04-01
             portolan add census/2023/ --datetime 2023-04-01
 
-        If --datetime is omitted, items have a null temporal extent and carry
-        the sentinel start/end range. Run 'portolan check' to find items
-        needing dates.
+        If --datetime is omitted, an item takes defaults.temporal from
+        metadata.yaml, then the times it already has. A new item with neither
+        has a null temporal extent and carries the sentinel start/end range.
+        Run 'portolan check' to find items needing dates.
 
     \b
     Examples:
@@ -2717,10 +2736,16 @@ def _render_rm_result(
     keep: bool,
     dry_run: bool,
     verbose: bool,
+    untracked: list[Path],
 ) -> None:
     """Print the styled rm result to the terminal."""
     if dry_run:
         info_output("Dry run - no files were actually removed:")
+    if untracked:
+        verb = "Would delete" if dry_run else "Deleted"
+        warn(f"{verb} {len(untracked)} file(s) that Portolan does not track:")
+        for p in untracked:
+            detail(f"  {p}")
     for p in removed:
         if dry_run:
             detail(f"  Would remove: {p.name}")
@@ -2792,12 +2817,17 @@ def rm_cmd(
     By default, removes the file from disk AND untracks it from the catalog.
     Requires --force for destructive operations (deleting files).
 
+    A file takes with it only what Portolan wrote for it: its item, thumbnail,
+    and sidecars. Every other file in its directory stays. A directory takes
+    all files in it, and the output lists those that Portolan does not track.
+    For a symlink, only the link goes.
+
     Works like git: run from anywhere inside a catalog and it auto-detects
     the catalog root. Use --portolan-dir to override.
 
     A file that is already gone from disk is still untracked, so you can drop a
-    tracked asset that you deleted by hand. The removal is recorded as a new
-    version.
+    tracked asset that you deleted by hand. Its item goes too, unless you use
+    --keep. The removal is recorded as a new version.
 
     \b
     Safety flags:
@@ -2812,7 +2842,7 @@ def rm_cmd(
         portolan rm -f demographics/census.parquet  # Force delete and untrack
         portolan rm -f vectors/                     # Force remove entire directory
     """
-    from portolan_cli.remove import SafetyError, remove_path, require_force
+    from portolan_cli.remove import SafetyError, remove_path, require_force, untracked_files
 
     use_json = should_output_json(ctx, json_output)
 
@@ -2820,7 +2850,14 @@ def rm_cmd(
     try:
         require_force(keep=keep, dry_run=dry_run, force=force)
     except SafetyError as err:
-        emit_error("rm", "SafetyError", str(err), use_json=use_json)
+        root = catalog_path or find_catalog_root()
+        try:
+            untracked = untracked_files(path, root) if root is not None else []
+        except (ValueError, TypeError, OSError):  # a broken document must not hide the refusal
+            untracked = []
+        names = "".join(f"\n  {file}" for file in untracked)
+        note = f" It would also delete files that Portolan does not track:{names}" if names else ""
+        emit_error("rm", "SafetyError", f"{err}{note}", use_json=use_json)
         if not use_json:
             detail("Examples:")
             detail("  portolan rm --keep myfile.parquet  # Untrack but keep file")
@@ -2841,7 +2878,9 @@ def rm_cmd(
                 path, catalog_root=catalog_root, keep=keep, dry_run=dry_run, force=force
             )
         if not emit_success("rm", result.to_dict(), use_json=use_json):
-            _render_rm_result(path, result.removed, result.skipped, keep, dry_run, verbose)
+            _render_rm_result(
+                path, result.removed, result.skipped, keep, dry_run, verbose, result.untracked
+            )
 
     except ValueError as err:
         emit_error("rm", "ValueError", str(err), use_json=use_json)

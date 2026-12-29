@@ -97,11 +97,16 @@ class RemoteRecord:
         documents.update(digests)
         self._write(documents, {rel: some for rel, some in sent.items() if rel not in digests})
 
+    def incoming(self, pull_id: str) -> Path:
+        """Return where one pull puts the copies of this remote."""
+        return self._root / INCOMING_DIR / f"{pull_id}-{self._path.stem}"
+
     def settle(self, rels: Iterable[str]) -> None:
-        """Close the open conflicts of ``rels`` after ``--force`` chose a side. The copies stay."""
+        """Move the copies of this remote for ``rels`` away, after ``--force`` chose a side."""
         chosen = set(rels)
         for conflict in open_conflicts(self._root):
-            if conflict["file"] in chosen:
+            directory = Path(conflict["remote_copy"]).parts[len(INCOMING_DIR.parts)]
+            if conflict["file"] in chosen and directory.endswith(f"-{self._path.stem}"):
                 make_local_dir(self._root / REPLACED_DIR)
                 copy = self._root / conflict["remote_copy"]
                 kept = self._root / REPLACED_DIR / copy.relative_to(self._root / INCOMING_DIR)

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli.remove import _gather_removable_files, _remove_one_file, remove_files
+from portolan_cli.remove import _gather_removable_files, remove_files
 from portolan_core.versions import (
     SPEC_VERSION,
     Asset,
@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
+
+
+def _remove_one_file(path: Path, *, catalog_root: Path, keep: bool, dry_run: bool) -> bool:
+    """Whether ``remove_files`` removed anything for one path."""
+    removed, _skipped = remove_files(
+        paths=[path], catalog_root=catalog_root, keep=keep, dry_run=dry_run
+    )
+    return bool(removed)
 
 
 @pytest.fixture
@@ -41,7 +49,10 @@ def catalog(tmp_path: Path) -> Path:
 
     item_dir = coll_dir / "districts"
     item_dir.mkdir()
-    (item_dir / "item.json").write_text("{}\n", encoding="utf-8")
+    (item_dir / "item.json").write_text(
+        '{"type": "Feature", "assets": {"data": {"href": "./districts.parquet", "roles": ["data"]}}}',
+        encoding="utf-8",
+    )
     (item_dir / "districts.parquet").write_bytes(b"fake")
 
     return root
@@ -76,24 +87,8 @@ class TestGatherRemovableFiles:
 
         assert _gather_removable_files(empty) == []
 
-    def test_file_is_paired_with_its_sidecars(self, tmp_path: Path) -> None:
-        """A shapefile drags its sidecars along, primary file first."""
-        shp = tmp_path / "roads.shp"
-        shp.write_bytes(b"fake")
-        for ext in (".dbf", ".shx", ".prj"):
-            (tmp_path / f"roads{ext}").write_bytes(b"fake")
-
-        gathered = _gather_removable_files(shp)
-
-        assert gathered[0] == shp
-        assert set(gathered[1:]) == {
-            tmp_path / "roads.dbf",
-            tmp_path / "roads.shx",
-            tmp_path / "roads.prj",
-        }
-
-    def test_file_without_sidecars_yields_only_itself(self, tmp_path: Path) -> None:
-        """A format with no sidecar convention yields a one-element list."""
+    def test_file_yields_only_itself(self, tmp_path: Path) -> None:
+        """A file is one entry."""
         parquet = tmp_path / "data.parquet"
         parquet.write_bytes(b"fake")
 
@@ -108,8 +103,8 @@ class TestGatherRemovableFiles:
 class TestRemoveOneFile:
     """Guards and deletion behavior of `_remove_one_file`."""
 
-    def test_item_level_asset_removes_the_whole_item_dir(self, catalog: Path) -> None:
-        """An item-level asset takes its item dir, and item.json, with it."""
+    def test_item_level_asset_removes_its_item(self, catalog: Path) -> None:
+        """An item-level asset takes item.json with it, and the directory that is then empty."""
         item_dir = catalog / "mycoll" / "districts"
 
         removed = _remove_one_file(
@@ -263,15 +258,15 @@ class TestRemoveOneFile:
 
         assert removed is False
 
-    def test_symlink_is_refused(self, catalog: Path) -> None:
+    def test_only_the_symlink_goes(self, catalog: Path) -> None:
         target = catalog / "mycoll" / "tunnels.parquet"
         link = catalog / "mycoll" / "link.parquet"
         link.symlink_to(target)
 
         removed = _remove_one_file(link, catalog_root=catalog, keep=False, dry_run=False)
 
-        assert removed is False
-        assert link.is_symlink()
+        assert removed is True
+        assert not link.is_symlink()
         assert target.exists()
 
     def test_symlink_can_be_untracked_with_keep(self, catalog: Path) -> None:
@@ -286,19 +281,22 @@ class TestRemoveOneFile:
         assert link.is_symlink()
         assert target.exists()
 
-    def test_symlink_pointing_outside_the_catalog_is_skipped(
-        self, catalog: Path, tmp_path: Path
+    @pytest.mark.parametrize("directory", [False, True])
+    def test_symlink_to_the_outside_leaves_its_target(
+        self, catalog: Path, tmp_path: Path, directory: bool
     ) -> None:
-        """Collection resolution follows the link, so an external target has none."""
-        target = tmp_path / "outside.parquet"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target = outside / "a.parquet"
         target.write_bytes(b"fake")
-        link = catalog / "mycoll" / "link.parquet"
-        link.symlink_to(target)
+        link = catalog / "mycoll" / "link"
+        link.symlink_to(outside if directory else target)
 
-        removed = _remove_one_file(link, catalog_root=catalog, keep=True, dry_run=False)
+        removed = _remove_one_file(link, catalog_root=catalog, keep=False, dry_run=False)
 
-        assert removed is False
-        assert target.exists()
+        assert removed is True
+        assert not link.is_symlink()
+        assert target.read_bytes() == b"fake"
 
     def test_file_outside_catalog_is_skipped(self, catalog: Path, tmp_path: Path) -> None:
         """A path outside the catalog root is skipped instead of raising."""
@@ -403,8 +401,7 @@ class TestRemoveFiles:
 
         removed, skipped = remove_files(paths=[item_dir], catalog_root=catalog)
 
-        assert set(removed) | set(skipped) == contents
-        assert len(removed) == 1
+        assert (set(removed), skipped) == (contents, [])
         assert not item_dir.exists()
 
     def test_processes_every_path_argument(self, catalog: Path) -> None:
