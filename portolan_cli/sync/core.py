@@ -183,34 +183,39 @@ def _step_check(
     from portolan_cli.convert import ConversionStatus
     from portolan_cli.report import reporting
     from portolan_cli.validation.fixers import repair_written_items
+    from portolan_cli.version_ops import owned_run
 
     report("info", "Checking cloud-native status...")
     try:
         # The conversion reports its notices through this scope. A library
         # caller that passes no report gets them in the log.
-        with reporting(None if report is silent else _message_callback(report)):
+        with (
+            reporting(None if report is silent else _message_callback(report)),
+            owned_run(catalog_root) as state,  # one version for a conversion and its repair
+        ):
             check_result = check_directory(
-                catalog_root, fix=fix, dry_run=dry_run, catalog_path=catalog_root
+                catalog_root,
+                fix=fix,
+                dry_run=dry_run,
+                catalog_path=catalog_root,
+                state=state,
             )
-
-        # A dry run lists each planned conversion as a success.
-        conversion = None if dry_run else check_result.conversion_report
-        written = [
-            result.output
-            for result in (conversion.results if conversion else [])
-            if result.status is ConversionStatus.SUCCESS and result.output is not None
-        ]
-        if written:
-            # A conversion in place leaves the old size and checksum in the STAC documents.
-            for repair in repair_written_items(catalog_root, written, dry_run=False):
-                if not repair.success:
-                    report("error", f"{repair.file_path}: {repair.message}")
-
-        for result in conversion.results if conversion else []:
-            if result.status in {ConversionStatus.FAILED, ConversionStatus.INVALID}:
-                report("error", f"Cannot convert {result.source}: {result.error}")
-        if written:
-            report("success", f"Converted {len(written)} file(s) to cloud-native format")
+            # A dry run lists each planned conversion as a success.
+            conversion = None if dry_run else check_result.conversion_report
+            written = []
+            for result in conversion.results if conversion else []:
+                if result.status in {ConversionStatus.FAILED, ConversionStatus.INVALID}:
+                    report("error", f"Cannot convert {result.source}: {result.error}")
+                elif result.status is ConversionStatus.SUCCESS and result.output is not None:
+                    written.append(result.output)
+            if written:
+                # A conversion in place leaves the old size and checksum in the STAC documents.
+                for repair in repair_written_items(
+                    catalog_root, written, dry_run=False, state=state
+                ):
+                    if not repair.success:
+                        report("error", f"{repair.file_path}: {repair.message}")
+                report("success", f"Converted {len(written)} file(s) to cloud-native format")
 
         if check_result.convertible_count > 0:
             if fix and dry_run:

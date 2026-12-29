@@ -200,6 +200,8 @@ def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
     item = json.loads(body(bucket, ITEM))
     sizes = [asset["file:size"] for asset in item["assets"].values() if "tif" in asset["href"]]
     assert sizes == [len(body(bucket, scene.relative_to(fault_catalog).as_posix()))]
+    versions = json.loads(body(bucket, "imagery/versions.json"))["versions"]
+    assert [version["version"] for version in versions] == ["1.0.0", "1.0.1"]
 
 
 def test_items_of_a_catalog_inside_a_collection_push_and_clone(
