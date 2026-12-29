@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from tests.catalog_invariants import RunCli
-    from tests.integration.conftest import Bucket
+    from tests.integration.conftest import Bucket, PutFaults
 
 pytestmark = pytest.mark.integration
 
@@ -320,3 +320,28 @@ def write_scene(path: Path, value: int) -> None:
             raster.write(np.full((1, 600, 600), value, dtype="int16"))
         with memory.open() as raster, rasterio.Env(GDAL_PAM_ENABLED="NO"):
             copy(raster, path, driver="COG")
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_tracked_readme_is_published_once_and_is_no_conflict(
+    table: Path, bucket: Bucket, run_cli: RunCli, fault_store: PutFaults, verify: bool
+) -> None:
+    readme = table / "tab" / "README.md"
+    readme.write_text("# One\n", encoding="utf-8")
+    track(readme)
+    run_cli("check", "--fix", str(table), expect=None)
+    run_cli("push", bucket.url, "--catalog", str(table))
+    key = bucket.key("tab/README.md")
+    if verify:
+        bucket.second_writer(key, b"other bytes of a tool")
+    else:
+        readme.write_text("# Two\n", encoding="utf-8")
+        run_cli("check", "--fix", str(table), expect=None)
+    fault_store.calls.clear()
+
+    flags = ["--verify"] if verify else []
+    run_cli("push", bucket.url, "--catalog", str(table), *flags)
+
+    assert fault_store.keys().count(key) == 1
+    held = bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
+    assert held == readme.read_bytes()

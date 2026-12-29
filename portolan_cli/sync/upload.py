@@ -737,6 +737,22 @@ SHA256_ATTRIBUTE = "sha256"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
+class ETag(str):
+    """The ETag of an object, with the version that GCS needs for a conditional write."""
+
+    __slots__ = ("version",)
+    version: str | None
+
+
+def etag_of(meta: Mapping[str, Any]) -> ETag | None:
+    """Return the ETag in the metadata of an object or in the result of a put."""
+    if not meta.get("e_tag"):
+        return None
+    etag = ETag(meta["e_tag"])
+    etag.version = meta.get("version")
+    return etag
+
+
 @dataclass(frozen=True)
 class ObjectStat:
     """What one HEAD tells about an object. ``sha256`` is None when the object does not record it."""
@@ -766,7 +782,7 @@ async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
     recorded = attributes.get(SHA256_ATTRIBUTE, "").lower()
     return ObjectStat(
         size=result.meta["size"],
-        etag=result.meta.get("e_tag"),
+        etag=etag_of(result.meta),
         content_type=attributes.get("Content-Type"),
         # A composite multipart checksum ("<value>-<parts>") does not match, so it is no digest.
         sha256=recorded if _SHA256_HEX.fullmatch(recorded) else None,

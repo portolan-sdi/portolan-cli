@@ -47,6 +47,7 @@ from portolan_cli.sync.upload import (
     content_type_for,
     content_type_writer,
     copy_object_async,
+    etag_of,
     kept_attributes,
     put_object,
     put_object_async,
@@ -357,7 +358,7 @@ def _parse_remote_versions(content_bytes: bytes, meta: Any) -> tuple[dict[str, A
 
     The ETag comes from the same get() result, which avoids a TOCTOU race.
     """
-    etag = meta.get("e_tag") if meta else None
+    etag = etag_of(meta) if meta else None
     count("versions_json.reads")
     versions_data: dict[str, Any] = json.loads(content_bytes)
     return versions_data, etag
@@ -1355,7 +1356,7 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
                 kept=kept,
                 **put_options(target_key),
             )
-        written[target_key] = put.get("e_tag")
+        written[target_key] = etag_of(put)
         duration = time.perf_counter() - start
         return target_key, size_bytes, duration
 
@@ -1386,7 +1387,7 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
             put = await put_object_async(
                 store, target_key, asset_path.read_bytes(), kept=kept, **put_options(target_key)
             )
-        written[target_key] = put.get("e_tag")
+        written[target_key] = etag_of(put)
         duration = time.perf_counter() - start
         return target_key, size_bytes, duration
 
@@ -1725,7 +1726,7 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
                     store, target_key, content, root_etags, found=found, report=report
                 )
                 if put is not None:
-                    written[target_key] = put.get("e_tag")
+                    written[target_key] = etag_of(put)
                 return target_key, file_size
             except Exception as e:
                 error_msg = f"Failed to upload {file_path}: {e}"
@@ -1799,7 +1800,10 @@ def _manifest_mode(etag: str | None, *, force: bool) -> PutMode | None:
     """Return the put mode for a versions.json write."""
     if force:
         return None
-    return {"e_tag": etag} if etag else "create"
+    if not etag:
+        return "create"
+    version = getattr(etag, "version", None)
+    return {"e_tag": str(etag), "version": version} if version else {"e_tag": str(etag)}
 
 
 async def _kept(store: ObjectStore, key: str) -> Mapping[str, Any]:
@@ -1895,7 +1899,7 @@ async def _put_file(
         body, etag = content, None
         try:
             remote = await obs.get_async(store, key)
-            etag = remote.meta.get("e_tag")
+            etag = etag_of(remote.meta)
             kept = kept_attributes(remote.attributes)
             body = merge_root_catalog(
                 content, bytes(await remote.bytes_async()), found.catalog_seen if found else None
@@ -1943,7 +1947,7 @@ async def _upload_metadata_files_async(
                 key = _target_key(catalog_root, prefix, file_path)
                 put = await _put_file(store, key, content, root_etags, found=found, report=report)
                 if put is not None:
-                    written[key] = put.get("e_tag")
+                    written[key] = etag_of(put)
                 if verbose:
                     tell(report, "detail", f" Uploaded {rel_path} ({len(content)} bytes)")
                 return True
@@ -2145,7 +2149,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
             store,
             catalog_root,
             prefix,
-            stac_files["readmes"],
+            _not_written(stac_files["readmes"], written, catalog_root, prefix),
             written=written,
             root_etags=root_etags,
             found=found,
@@ -2171,6 +2175,14 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
         metrics=metrics,
         landed=True,
     )
+
+
+def _not_written(
+    files: list[Path], written: Iterable[str], catalog_root: Path, prefix: str
+) -> list[Path]:
+    """Return the files that this push did not upload yet. An asset can also be a README."""
+    keys = set(written)
+    return [path for path in files if _target_key(catalog_root, prefix, path) not in keys]
 
 
 def _uploaded(prefix: str, written: Iterable[str], catalogs: list[Path]) -> set[str]:
@@ -2225,7 +2237,7 @@ async def _sync_collection_metadata_only(
     include_catalog_root: bool,
     concurrency: int,
     verbose: bool = False,
-    repair: Callable[[], Awaitable[list[str]]] | None = None,
+    repair: Callable[[dict[str, str | None]], Awaitable[list[str]]] | None = None,
     report: Report | None = None,
 ) -> PushResult:
     """Upload the stale documents of a collection when no version changed.
@@ -2242,12 +2254,12 @@ async def _sync_collection_metadata_only(
         concurrency=concurrency,
         report=report,
     )
-    if repair is not None and (errors := await repair()):
+    written: dict[str, str | None] = {}
+    if repair is not None and (errors := await repair(written)):
         return PushResult(success=False, files_uploaded=0, versions_pushed=0, errors=errors)
     if metadata_files or any(stac_files.values()):
         # This path writes no versions.json, so its condition cannot detect another writer.
         await _refuse_newer_manifest(store, prefix, collection, etag)
-    written: dict[str, str | None] = {}
     uploaded, stac_errors, _ = await _upload_stac_files_async(
         store,
         catalog_root,
@@ -2275,7 +2287,7 @@ async def _sync_collection_metadata_only(
             store,
             catalog_root,
             prefix,
-            files,
+            _not_written(files, written, catalog_root, prefix),
             written=written,
             root_etags=root_etags,
             found=found,
@@ -2323,7 +2335,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     assets = _get_reupload_assets(catalog_root, local_data, reupload, report=report)
     files_uploaded, uploaded_keys, metrics = 0, list[str](), UploadMetrics()
 
-    async def repair() -> list[str]:
+    async def repair(written: dict[str, str | None]) -> list[str]:
         nonlocal files_uploaded, uploaded_keys, metrics
         etags = {f"{prefix}/{href}".lstrip("/"): e for href, e in verified_etags.items()}
         files_uploaded, errors, uploaded_keys, metrics = await _upload_assets_async(
@@ -2336,6 +2348,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
             show_progress=show_progress,
             adaptive=adaptive,
             conditions=etags,
+            written=written,
             replaced={key for key, e in etags.items() if e},
             verbose=verbose,
             report=report,
@@ -2907,7 +2920,7 @@ async def _remote_etag(store: ObjectStore, key: str) -> str | None:
         if isinstance(e, FileNotFoundError) or _is_not_found(e):
             return None
         raise
-    return meta.get("e_tag")
+    return etag_of(meta)
 
 
 async def _push_all_upload_root_files(

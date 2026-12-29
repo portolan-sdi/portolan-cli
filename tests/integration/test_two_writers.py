@@ -466,3 +466,22 @@ def test_refused_verify_push_changes_no_object(
     push(second, "--verify", expect=1)
 
     assert bucket.head(key) == before
+
+
+def test_conditional_write_sends_the_version_of_the_object(
+    first: Path, bucket: Bucket, push: Callable[..., str], fault_store: PutFaults
+) -> None:
+    """GCS refuses a condition that has an ETag and no version."""
+    status = {"Status": "Enabled"}
+    bucket.client.put_bucket_versioning(Bucket=bucket.name, VersioningConfiguration=status)
+    for name in ("First edit", "Second edit"):
+        for rel in EDITED:
+            edit(first, rel, name)
+        fault_store.calls.clear()
+        push(first)
+
+    modes = {call.key: call.kwargs["mode"] for call in fault_store.calls}
+    assert {bucket.key(rel) for rel in EDITED} <= set(modes)
+    for key in map(bucket.key, EDITED):
+        assert modes[key]["e_tag"]
+        assert modes[key]["version"], key
