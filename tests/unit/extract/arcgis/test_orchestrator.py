@@ -1973,3 +1973,22 @@ def test_fetch_error_keeps_the_layer_identity(
         "Layer L (id 0) at https://x/rest/services/F/FeatureServer/0: "
         "OSError: IO Error: Failed to read GeoJSON data"
     )
+
+
+@pytest.mark.unit
+def test_a_table_with_the_name_of_a_layer_does_not_move_the_layer() -> None:
+    found = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="Roads", layer_type="Feature Layer")],
+        tables=[LayerInfo(id=1, name="Roads", layer_type="Table")],
+    )
+    service = "https://x.example/arcgis/rest/services/Base/MapServer"
+
+    def paths(url: str) -> list[str | None]:
+        source = ArcGISLayerSource()
+        found_layers = source.discover(url, LayerSourceOptions()).layers
+        return [ref.path for ref in separate_layers(found_layers)]
+
+    with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
+        assert paths(service) == ["roads"]
+        assert paths(f"{service}/0") == ["roads"]
+        assert paths(f"{service}/1") != ["roads"]

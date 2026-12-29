@@ -373,8 +373,11 @@ class ArcGISLayerSource:
         empty_reason = None
         if parsed.layer_id is not None:
             # A layer URL names one layer of the service.
+            # The paths of a whole-service run come first, so both runs agree.
             named = separate_layers(self._service_refs(found, service_url, tables=True))
-            layers = [replace(ref, explicit=True) for ref in named if ref.id == parsed.layer_id]
+            matches = [ref for ref in separate_layers(layers) if ref.id == parsed.layer_id]
+            matches = matches or [ref for ref in named if ref.id == parsed.layer_id]
+            layers = [replace(ref, explicit=True) for ref in matches]
             if not layers:
                 listed = ", ".join(f"{ref.id} ({ref.name})" for ref in named) or "none"
                 raise ArcGISDiscoveryError(
