@@ -79,6 +79,15 @@ class TestExtractPMTilesMetadata:
         assert meta.bbox[3] == pytest.approx(41.9, abs=0.01)  # max_lat
 
     @pytest.mark.unit
+    def test_center_is_lon_lat(self, sample_pmtiles: Path) -> None:
+        """The published center lies in the bounds, with the longitude first."""
+        props = extract_pmtiles_metadata(sample_pmtiles).to_stac_properties()
+
+        lon, lat, _ = props["pmtiles:center"]
+        assert -122.4 <= lon <= -73.9
+        assert 37.8 <= lat <= 41.9
+
+    @pytest.mark.unit
     def test_extracts_zoom_levels(self, sample_pmtiles: Path) -> None:
         """Extracts min/max zoom levels."""
         meta = extract_pmtiles_metadata(sample_pmtiles)

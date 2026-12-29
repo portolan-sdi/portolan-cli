@@ -26,7 +26,6 @@ from portolan_cli.extract.wfs.orchestrator import (
     ExtractionOptions,
     WFSLayer,
     WFSLayerSource,
-    _assign_slugs,
     extract_wfs_catalog,
 )
 from tests.support.extract import make_wfs_discovery, make_wfs_layer
@@ -68,7 +67,8 @@ class TestExtractSingleLayer:
     def _fetch(options: ExtractionOptions, name: str, dest: Path) -> None:
         layer = make_layer_info(name, 0)
         ref = LayerRef(id=0, name=name, data=WFSLayer(layer, "2.0.0"))
-        WFSLayerSource(options).fetch("https://example.com/wfs", ref, dest)
+        source = WFSLayerSource(options)
+        source._convert(source._query("https://example.com/wfs", ref.data, None), dest)
 
     def test_passes_page_size_and_auto_tile_to_gpio(self, tmp_path: Path) -> None:
         """page_size and auto_tile from options are forwarded to gpio."""
@@ -460,77 +460,6 @@ class TestSlugify:
     def test_slug_empty_name(self) -> None:
         """A name with no usable characters becomes 'unnamed'."""
         assert slugify("::") == "unnamed"
-
-
-class TestAssignSlugs:
-    """Tests for _assign_slugs function."""
-
-    def test_unique_names_no_hash(self) -> None:
-        """Unique layer names get slugs without hash suffixes."""
-        layers = [
-            make_layer_info("layer_a", 0),
-            make_layer_info("layer_b", 1),
-            make_layer_info("layer_c", 2),
-        ]
-        slugs = _assign_slugs(layers)
-
-        assert slugs[0] == "layer_a"
-        assert slugs[1] == "layer_b"
-        assert slugs[2] == "layer_c"
-
-    def test_collision_gets_hash(self) -> None:
-        """Colliding slugs get hash suffix."""
-        # "ns:layer" and "ns_layer" both slugify to "ns_layer"
-        layers = [
-            make_layer_info("ns:layer", 0),
-            make_layer_info("ns_layer", 1),
-        ]
-        slugs = _assign_slugs(layers)
-
-        # Both should have hash suffixes due to collision
-        assert "_" in slugs[0]
-        assert len(slugs[0].split("_")[-1]) == 6
-        assert "_" in slugs[1]
-        assert len(slugs[1].split("_")[-1]) == 6
-        # But they should be different
-        assert slugs[0] != slugs[1]
-
-    def test_partial_collision(self) -> None:
-        """Only colliding names get hash, others stay clean."""
-        # layer:a and layer_a both slugify to "layer_a" (collision)
-        # layer_b and layer_c are unique
-        layers = [
-            make_layer_info("layer:a", 0),  # Slugifies to layer_a
-            make_layer_info("layer_a", 1),  # Slugifies to layer_a (collision!)
-            make_layer_info("layer_b", 2),  # Unique
-            make_layer_info("layer_c", 3),  # Unique
-        ]
-        slugs = _assign_slugs(layers)
-
-        # layer_b and layer_c: no collision, no hash
-        assert slugs[2] == "layer_b"
-        assert slugs[3] == "layer_c"
-
-        # layer:a and layer_a: collision, both get hash
-        assert len(slugs[0].split("_")[-1]) == 6
-        assert len(slugs[1].split("_")[-1]) == 6
-        assert slugs[0] != slugs[1]
-
-    def test_identical_names_different_ids(self) -> None:
-        """Identical names with different IDs produce different slugs."""
-        # Edge case: exact same name but different layer IDs
-        # (could happen with bad WFS data or duplicate entries)
-        layers = [
-            make_layer_info("buildings", 0),
-            make_layer_info("buildings", 1),
-        ]
-        slugs = _assign_slugs(layers)
-
-        # Both should have hash suffixes
-        assert len(slugs[0].split("_")[-1]) == 6
-        assert len(slugs[1].split("_")[-1]) == 6
-        # Critical: they must be DIFFERENT despite identical names
-        assert slugs[0] != slugs[1]
 
 
 class TestExtractionProgressError:

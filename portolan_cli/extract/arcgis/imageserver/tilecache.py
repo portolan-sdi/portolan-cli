@@ -477,10 +477,10 @@ async def _download_cache_tile(
     shown = redact_credentials(url)  # A message names the tile, not the credential.
     try:
         response = await client.get(url)
-    except httpx.TimeoutException as exc:
-        raise TileCacheError(f"Timeout while reading {shown}.") from exc
+    except httpx.TimeoutException:
+        raise TileCacheError(f"Timeout while reading {shown}.") from None
     except httpx.RequestError as exc:
-        raise TileCacheError(redact_credentials(f"Failed to read {url}: {exc}")) from exc
+        raise TileCacheError(redact_credentials(f"Failed to read {url}: {exc}")) from None
 
     if response.status_code == HTTPStatus.NOT_FOUND:
         return None

@@ -18,3 +18,5 @@ not contain `SECRET`. The recording does not check the token.
 - Each feature page keeps 2 features. Each geometry keeps its largest ring,
   with 40 vertices or fewer.
 - Each count response says 2.
+- Each `page1` response is written by hand. It is the `page0` response with no
+  feature, because the page after the last feature is empty.

@@ -105,6 +105,7 @@ def extract_carto_cmd(
     json_output: bool,
     auto: bool,
     raw: bool,
+    verbose: bool,
 ) -> None:
     r"""Extract tables from a Carto SQL API account.
 
@@ -175,7 +176,9 @@ def extract_carto_cmd(
         license_url=license_url,
     )
 
-    on_progress = cli_helpers.make_extract_progress_callback(skipped_message="  ↪ Skipped")
+    on_progress = cli_helpers.make_extract_progress_callback(
+        skipped_message="  ↪ Skipped", verbose=verbose
+    )
 
     cli_helpers.confirm_extraction(
         url=url,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from pathlib import Path
@@ -26,17 +27,19 @@ from portolan_cli.extract.arcgis.orchestrator import (
     _discover_and_filter_services,
     _ensure_geoparquet_crs,
     _is_wgs84_crs,
-    _service_output_dir,
+    _service_dirs,
     extract_arcgis_catalog,
     list_services,
 )
 from portolan_cli.extract.common.progress import ExtractionProgress
+from portolan_cli.extract.common.report import save_report
 from portolan_cli.extract.common.source import (
     Discovery,
     LayerRef,
     LayerSourceOptions,
     NoLayersSelectedError,
     seed_collections,
+    separate_layers,
     slugify,
 )
 from tests.support.extract import make_layer_result, make_report
@@ -69,6 +72,8 @@ def _extract_root(
     output_dir: Path,
     services: list[ServiceInfo],
     layers: ServiceDiscoveryResult | list[ServiceDiscoveryResult],
+    *,
+    resume: bool = False,
     **kwargs: Any,
 ) -> tuple[ExtractionReport, MagicMock, MagicMock]:
     """Extract a fake services root in raw mode."""
@@ -91,16 +96,105 @@ def _extract_root(
         report = extract_arcgis_catalog(
             url=TEST_SERVICES_ROOT_URL,
             output_dir=output_dir,
-            options=ExtractionOptions(raw=True),
+            options=ExtractionOptions(raw=True, resume=resume),
             **kwargs,
         )
     return report, mock_discover_layers, mock_fetch
 
 
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_resume_checks_the_service_identity_of_a_colliding_layer(tmp_path: Path) -> None:
+    found = ServiceDiscoveryResult(layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")])
+    prior, _, _ = _extract_root(tmp_path, [ServiceInfo("Flood Risk", "MapServer")], found)
+    again, _, fetch = _extract_root(
+        tmp_path, [ServiceInfo("flood_risk", "MapServer")], found, resume=True
+    )
+
+    assert again.layers[0].output_path == prior.layers[0].output_path
+    assert fetch.call_count == 1
+    assert again.layers[0].to_dict()["source_identity"] == [
+        f"{TEST_SERVICES_ROOT_URL}/flood_risk/MapServer",
+        "0",
+    ]
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_resume_refetches_with_changed_output_crs(tmp_path: Path) -> None:
+    found = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="roads", layer_type="Feature Layer")]
+    )
+    with (
+        patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found),
+        patch.object(ArcGISLayerSource, "fetch", autospec=True, side_effect=_fake_fetch()) as fetch,
+    ):
+        first = extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL,
+            tmp_path,
+            options=ExtractionOptions(raw=True, output_crs="EPSG:4326"),
+        )
+        extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL,
+            tmp_path,
+            options=ExtractionOptions(raw=True, resume=True, output_crs="EPSG:4326"),
+        )
+        assert fetch.call_count == 1
+        report = extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL, tmp_path, options=ExtractionOptions(raw=True, resume=True)
+        )
+
+    assert fetch.call_count == 2
+    assert report.layers[0].source_options_sha256 != first.layers[0].source_options_sha256
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_resume_refetches_layers_overwritten_by_a_legacy_table(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "roads/roads.parquet"
+    path.parent.mkdir()
+    pq.write_table(pa.table({"id": [2]}), path)
+    prior = make_report(
+        [
+            make_layer_result(layer_id=i, name="roads", output_path="roads/roads.parquet")
+            for i in (0, 2)
+        ],
+        TEST_FEATURE_SERVER_URL,
+    )
+    save_report(prior, tmp_path / ".portolan/extraction-report.json")
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=i, name=name, layer_type="Feature Layer")
+            for i, name in enumerate(("roads", "roads_table"))
+        ],
+        tables=[LayerInfo(id=2, name="roads", layer_type="Table")],
+    )
+
+    def fetch(self: ArcGISLayerSource, source: str, layer: LayerRef, dest: Path) -> int:
+        pq.write_table(pa.table({"id": [layer.id]}), dest)
+        return 1
+
+    with (
+        patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found),
+        patch.object(ArcGISLayerSource, "fetch", autospec=True, side_effect=fetch),
+    ):
+        report = extract_arcgis_catalog(
+            TEST_FEATURE_SERVER_URL,
+            tmp_path,
+            options=ExtractionOptions(raw=True, resume=True, include_tables=True),
+        )
+
+    assert [layer.id for layer in report.layers] == [0, 1, 2]
+    for layer in report.layers:
+        assert layer.output_path is not None
+        assert pq.read_table(tmp_path / layer.output_path)["id"].to_pylist() == [layer.id]
+        assert layer.source_identity == (TEST_FEATURE_SERVER_URL, str(layer.id))
+
+
 def _fetch_layer(url: str, layer: LayerInfo, dest: Path, options: ExtractionOptions) -> int:
-    """Fetch one layer through ArcGISLayerSource.fetch and return its row count."""
+    """Write one layer with the gpio double, without the row checks, and return its row count."""
     ref = LayerRef(id=layer.id, name=layer.name, data=ArcGISLayer(layer, url))
-    return ArcGISLayerSource(options).fetch(url, ref, dest)
+    return ArcGISLayerSource(options)._write(ref, dest)
 
 
 def _install_gpio(monkeypatch: pytest.MonkeyPatch, extract_arcgis: Callable[..., object]) -> None:
@@ -1075,15 +1169,156 @@ def test_list_services_no_recurse_skips_coverage(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.unit
-def test_service_output_dir_nests_folders(tmp_path: Path) -> None:
-    assert (
-        _service_output_dir(tmp_path, "ecml/active_faults") == tmp_path / "ecml" / "active_faults"
+def test_service_dirs_nest_folders() -> None:
+    names = ["ecml/active_faults", "Top", "RDH_hazard/Flood Risk"]
+    assert _service_dirs([ServiceInfo(name, "MapServer") for name in names]) == [
+        "ecml/active_faults",
+        "top",
+        "rdh_hazard/flood_risk",
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_root_gives_each_colliding_service_its_own_directory(tmp_path: Path) -> None:
+    services = [
+        ServiceInfo("Flood Risk", "FeatureServer"),
+        ServiceInfo("flood_risk", "FeatureServer"),
+        ServiceInfo("Parks", "FeatureServer"),
+        ServiceInfo("Parks", "MapServer"),
+        ServiceInfo("Roads", "MapServer"),
+    ]
+    found = [
+        ServiceDiscoveryResult(layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")])
+        for _ in services
+    ]
+
+    report, _, _ = _extract_root(tmp_path, services, found)
+
+    paths = [layer.output_path or "" for layer in report.layers]
+    # One published service has both types. The FeatureServer keeps the plain path.
+    assert paths[2:] == [
+        "parks/parks.parquet",
+        "parks_mapserver/parks_mapserver.parquet",
+        "roads/roads.parquet",
+    ]
+    assert len(set(paths)) == len(services)
+    assert [path.split("/")[0].rpartition("_")[0] for path in paths[:2]] == ["flood_risk"] * 2
+    assert all((tmp_path / path).is_file() for path in paths)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+@pytest.mark.parametrize("service_filter", [None, ["flood_risk"]])
+def test_a_collection_at_the_old_path_of_a_collision_is_named(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, service_filter: list[str] | None
+) -> None:
+    services = [
+        ServiceInfo("Flood Risk", "FeatureServer"),
+        ServiceInfo("flood_risk", "FeatureServer"),
+        ServiceInfo("Parks", "FeatureServer"),
+        ServiceInfo("Parks", "MapServer"),
+    ]
+    one_layer = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")]
     )
-    assert _service_output_dir(tmp_path, "Top") == tmp_path / "top"
-    assert (
-        _service_output_dir(tmp_path, "RDH_hazard/Flood Risk")
-        == tmp_path / "rdh_hazard" / "flood_risk"
+    for name in ("flood_risk", "parks"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "collection.json").write_text("{}")
+
+    report, _, _ = _extract_root(tmp_path, services, one_layer, service_filter=service_filter)
+
+    named = [text for text in caplog.messages if "from an earlier run" in text]
+    assert len(named) == 1
+    assert named[0].startswith(f"{tmp_path / 'flood_risk'} holds")
+    new = {
+        (r.output_path or "").split("/")[0] for r in report.layers if "flood" in str(r.output_path)
+    }
+    assert new
+    assert all(path in named[0] for path in new)
+    assert (tmp_path / "flood_risk" / "collection.json").read_text() == "{}"
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_service_filter_does_not_change_a_colliding_directory(tmp_path: Path) -> None:
+    services = [ServiceInfo("Flood Risk", "MapServer"), ServiceInfo("flood_risk", "MapServer")]
+    one_layer = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")]
     )
+
+    both, _, _ = _extract_root(tmp_path / "both", services, one_layer)
+    second, _, _ = _extract_root(
+        tmp_path / "one", services, one_layer, service_filter=["flood_risk"]
+    )
+
+    assert [layer.output_path for layer in second.layers] == [both.layers[1].output_path]
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_layers_that_slugify_alike_in_one_service_keep_their_own_files(tmp_path: Path) -> None:
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=0, name="Labels", layer_type="Feature Layer"),
+            LayerInfo(id=4, name="labels", layer_type="Feature Layer"),
+            LayerInfo(id=5, name="Roads", layer_type="Feature Layer"),
+        ],
+        skipped_layers=[LayerInfo(id=6, name="Roads", layer_type="Raster Layer")],
+        skip_reason="no query",
+    )
+
+    report, _, _ = _extract_root(tmp_path, [ServiceInfo("Base", "MapServer")], found)
+
+    paths = [layer.output_path for layer in report.layers if layer.status == "success"]
+    assert len(set(paths)) == 3
+    assert paths[2] == "base/roads/roads.parquet"
+
+
+@pytest.mark.unit
+def test_a_style_names_the_tile_layer_of_a_colliding_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = {"type": "simple", "symbol": {"type": "esriSFS", "color": [1, 2, 3, 255]}}
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.discovery.fetch_layer_details",
+        lambda *a, **k: {"name": "L", "drawingInfo": {"renderer": renderer}},
+    )
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=0, name="Labels", layer_type="Feature Layer"),
+            LayerInfo(id=4, name="labels", layer_type="Feature Layer"),
+        ]
+    )
+
+    report, _, _ = _extract_root(tmp_path, [ServiceInfo("Base", "MapServer")], found)
+
+    for layer in report.layers:
+        data_file = tmp_path / (layer.output_path or "")
+        style = json.loads((data_file.parent / "styles" / "default.json").read_text())
+        assert {entry["source-layer"] for entry in style["layers"]} == {data_file.stem}
+
+
+@pytest.mark.unit
+def test_colliding_layer_urls_keep_the_paths_of_a_whole_service_run() -> None:
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=0, name="Labels", layer_type="Feature Layer"),
+            LayerInfo(id=4, name="labels", layer_type="Feature Layer"),
+        ]
+    )
+    service = "https://x.example/arcgis/rest/services/Base/MapServer"
+
+    with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
+        paths = [
+            ArcGISLayerSource().discover(f"{service}/{i}", LayerSourceOptions()).layers[0].path
+            for i in (0, 4)
+        ]
+
+    assert paths == [
+        ref.path for ref in separate_layers([LayerRef(0, "Labels"), LayerRef(4, "labels")])
+    ]
+    assert paths[0] != paths[1]
 
 
 # Tasks 8 + 10: recursive folder discovery, scoping, routing, coverage
@@ -1104,7 +1339,7 @@ def test_discover_and_filter_scopes_to_folder(monkeypatch: pytest.MonkeyPatch) -
     services, coverage = _discover_and_filter_services(
         "https://x/rest/services", None, None, client=ArcGISClient(), folder="ecml"
     )
-    assert [s.name for s in services] == ["ecml/active_faults"]
+    assert [s.name for s, _ in services] == ["ecml/active_faults"]
     assert coverage is not None
 
 
@@ -1157,7 +1392,7 @@ def test_discover_and_filter_no_recurse_uses_flat_discovery(
     services, coverage = _discover_and_filter_services(
         "https://x/rest/services", None, None, client=ArcGISClient(token="TKN"), recurse=False
     )
-    assert [s.name for s in services] == ["Top"]
+    assert [s.name for s, _ in services] == ["Top"]
     assert coverage is None
     assert captured["token"] == "TKN"
 
@@ -1862,3 +2097,40 @@ def test_fetch_error_keeps_the_layer_identity(
         "Layer L (id 0) at https://x/rest/services/F/FeatureServer/0: "
         "OSError: IO Error: Failed to read GeoJSON data"
     )
+
+
+@pytest.mark.unit
+def test_a_table_with_the_name_of_a_layer_does_not_move_the_layer() -> None:
+    found = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="Roads", layer_type="Feature Layer")],
+        tables=[LayerInfo(id=1, name="Roads", layer_type="Table")],
+    )
+    service = "https://x.example/arcgis/rest/services/Base/MapServer"
+
+    def paths(url: str, *, include_tables: bool = False) -> list[str | None]:
+        source = ArcGISLayerSource(ExtractionOptions(include_tables=include_tables))
+        found_layers = source.discover(url, LayerSourceOptions()).layers
+        return [ref.path for ref in separate_layers(found_layers)]
+
+    with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
+        assert paths(service) == ["roads"]
+        assert paths(f"{service}/0") == ["roads"]
+        assert paths(f"{service}/1") == ["roads_table"]
+        assert paths(service, include_tables=True) == ["roads", "roads_table"]
+        assert paths(f"{service}/0", include_tables=True) == ["roads"]
+
+
+@pytest.mark.unit
+def test_a_table_does_not_take_the_path_of_another_layer() -> None:
+    names = ["Roads", "Roads table"]
+    found = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=i, name=n, layer_type="Feature Layer") for i, n in enumerate(names)],
+        tables=[LayerInfo(id=2, name="Roads", layer_type="Table")],
+    )
+    source = ArcGISLayerSource(ExtractionOptions(include_tables=True))
+
+    with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
+        refs = source.discover("https://x.example/rest/services/B/MapServer", LayerSourceOptions())
+
+    paths = [ref.path for ref in separate_layers(refs.layers)]
+    assert paths == ["roads", "roads_table", "roads_table_table"]

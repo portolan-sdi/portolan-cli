@@ -73,6 +73,25 @@
       "request": "GetFeature",
       "typeNames": "topp:tasmania_roads",
       "outputFormat": "application/json",
+      "count": "1",
+      "startIndex": "2",
+      "srsName": "urn:ogc:def:crs:EPSG::4326"
+    },
+    "content_type": "application/json;charset=UTF-8",
+    "body_file": "GetFeature_end.json",
+    "requires_query": [
+      "api_key"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/geoserver/wfs",
+    "query_subset": {
+      "service": "WFS",
+      "version": "2.0.0",
+      "request": "GetFeature",
+      "typeNames": "topp:tasmania_roads",
+      "outputFormat": "application/json",
       "srsName": "urn:ogc:def:crs:EPSG::4326"
     },
     "content_type": "application/json;charset=UTF-8",

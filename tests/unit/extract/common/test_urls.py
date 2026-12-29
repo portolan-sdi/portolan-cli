@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -12,6 +13,11 @@ from portolan_cli.extract.common.urls import (
     redact_credentials,
     sanitize_published_string,
 )
+from portolan_cli.utils import mask_credentials
+from tests.support.growth import LINEAR, growth
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.unit
 
@@ -163,6 +169,7 @@ class TestRedactCredentials:
             ("Failed 'https://al'ice:pw@h.example/x'", "Failed 'https://h.example/x'"),
             ("'https://alice:12'34@h.example/x'", "'https://h.example/x'"),
             ("'https://alice:12',secret@h.example/x'", "'https://h.example/x'"),
+            ("'https://us',er:pw@h.example/x'", "'https://h.example/x'"),
             ("'https://secret'token@h.example/x'", "'https://h.example/x'"),
             ("'https://secret'-token@h.example/x'", "'https://h.example/x'"),
             ("'https://secret'.token@h.example/x'", "'https://h.example/x'"),
@@ -190,6 +197,20 @@ class TestRedactCredentials:
         """A quote that closes a quoted URL ends it, so a later @ is not its userinfo."""
         assert redact_credentials(text) == text
 
+    @pytest.mark.parametrize("suffix", [",bob@example.com", ",'bob@example.com'"])
+    def test_quoted_url_with_a_login_keeps_the_separate_address(self, suffix: str) -> None:
+        text = f"'https://user:p@ssword@h.example'{suffix}"
+        clean = f"'https://h.example'{suffix}"
+        assert redact_credentials(text) == clean
+        assert mask_credentials(text) == clean
+
+    @pytest.mark.parametrize("suffix", ["/x'", "'"])
+    def test_a_quote_and_comma_inside_a_login_do_not_end_the_url(self, suffix: str) -> None:
+        text = f"'https://user:p@ss',word@h.example{suffix}"
+        clean = f"'https://h.example{suffix}"
+        assert redact_credentials(text) == clean
+        assert mask_credentials(text) == clean
+
 
 @pytest.mark.parametrize(
     "text",
@@ -210,3 +231,68 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
     start = time.perf_counter()
     redact_credentials(text)
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize(
+    ("redact", "length"), [(redact_credentials, 4_000), (mask_credentials, 40_000)]
+)
+@pytest.mark.parametrize(
+    "part",
+    [
+        "ab12",
+        "=/",
+        "(/",
+        "%3A%2F%2Fu",
+        "%3A//u%40",
+        "%25",
+        "?token=a&",
+        "a://b:",
+        "a://b@/",
+        "&#38;",
+        "https://outer/?url=http://inner/https://u:p@ss'word@h&email=ops@example.com ",
+    ],
+)
+def test_the_time_of_a_redaction_grows_with_the_length(
+    redact: Callable[[str], str], length: int, part: str
+) -> None:
+    assert growth(redact, part * (length // len(part))) < LINEAR
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "url: /proxy/https://{}h.example/x",
+        "url: /proxy/https://{}h.example/x?size=1",
+        "url: /proxy?url=https://{}h.example/x",
+        "https://a.example/proxy?url=https://{}h.example/x",
+    ],
+)
+def test_a_login_with_an_at_sign_in_a_nested_url_is_removed(text: str) -> None:
+    assert redact_credentials(text.format("user:p@ss@")) == text.format("")
+
+
+def test_a_path_before_a_path_with_a_query_loses_only_the_credential() -> None:
+    assert redact_credentials("=/a=/b /c?token=K&x=1 /d") == "=/a=/b /c?x=1 /d"
+
+
+def test_a_credential_in_an_encoded_url_is_masked_in_place() -> None:
+    text = '<x href="https://h.example/proxy?url=https%3A%2F%2Fh%2Ficon.png%3Ftoken%3DSECRET%26size%3D1"/>'
+
+    assert mask_credentials(text) == text.replace("SECRET", "***")
+    assert mask_credentials("/sql?token=SECRET%26SECRET&size=1") == "/sql?token=***&size=1"
+
+
+@pytest.mark.parametrize(
+    ("text", "clean"),
+    [
+        ("next=https%3A%2F%2Fu%3Apw%40h.example%2Fwfs", "next=https%3A%2F%2Fh.example%2Fwfs"),
+        ("next=https%253a%252f%252fu%253apw%2540h", "next=https%253a%252f%252fh"),
+        ("next=https%3A//u%3Apw%40h/wfs", "next=https%3A//h/wfs"),
+        ("next=https%3A//h/a%40b", "next=https%3A//h/a%40b"),
+        ("next=https%3A%2F%2Fh%2Fa%40b", "next=https%3A%2F%2Fh%2Fa%40b"),
+        ("next=https%3A%2F%2Fh&mail=a%40b", "next=https%3A%2F%2Fh&mail=a%40b"),
+    ],
+)
+def test_the_login_of_an_encoded_url_is_removed(text: str, clean: str) -> None:
+    assert redact_credentials(text) == clean
+    assert mask_credentials(text) == clean

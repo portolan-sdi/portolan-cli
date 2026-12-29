@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from dataclasses import dataclass, field, replace
-from pathlib import Path
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from portolan_cli.conversion_config import VectorSettings, get_vector_settings
@@ -23,6 +22,14 @@ from portolan_cli.extract.arcgis.discovery import (
 )
 from portolan_cli.extract.arcgis.metadata import extract_arcgis_metadata
 from portolan_cli.extract.arcgis.url_parser import ArcGISURLType, parse_arcgis_url
+from portolan_cli.extract.common.completeness import (
+    NextRow,
+    check_rows,
+    has_column,
+    holds,
+    repeated_rows,
+    shared_id_warnings,
+)
 from portolan_cli.extract.common.report import (
     FolderCoverage,
     MetadataExtracted,
@@ -30,19 +37,25 @@ from portolan_cli.extract.common.report import (
 )
 from portolan_cli.extract.common.source import (
     Discovery,
+    LayerFetch,
     LayerMetadata,
     LayerRef,
     LayerSourceOptions,
     SourceLink,
+    assign_paths,
     run_layer_extraction,
+    separate_layers,
     slugify,
 )
 from portolan_cli.extract.common.styles import extract_esri_style
+from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacted_logs
 from portolan_core.licensing import license_url_from_text
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
+    from pathlib import Path
 
     from portolan_cli.extract.arcgis.imageserver.extractor import TileProgress
     from portolan_cli.extract.arcgis.imageserver.orchestrator import (
@@ -118,15 +131,18 @@ def list_services(
 
     client = ArcGISClient(timeout=timeout, token=token)
     types = list(service_types) if service_types else None
-    if recurse:
-        services, traversal = discover_services_recursive(url, client=client, service_types=types)
-        coverage: FolderCoverage | None = _coverage_from_traversal(traversal)
-        folders = traversal.visited
-    else:
-        services, folders = discover_services(
-            url, client=client, service_types=types, return_folders=True
-        )
-        coverage = None
+    with redacted_logs(url, token):
+        if recurse:
+            services, traversal = discover_services_recursive(
+                url, client=client, service_types=types
+            )
+            coverage: FolderCoverage | None = _coverage_from_traversal(traversal)
+            folders = traversal.visited
+        else:
+            services, folders = discover_services(
+                url, client=client, service_types=types, return_folders=True
+            )
+            coverage = None
 
     if service_filter:
         service_names = [s.name for s in services]
@@ -145,16 +161,26 @@ def list_services(
     )
 
 
-def _service_output_dir(output_dir: Path, service_name: str) -> Path:
-    """Map a (possibly folder-qualified) service name to a nested directory.
+def _plain_dir(service: ServiceInfo) -> str:
+    """Return the catalog directory of a service when no other service has its slug."""
+    return "/".join(slugify(part) for part in service.name.split("/") if part)
 
-    Known limit: names that slugify alike (``Flood Risk``, ``flood_risk``) share one directory.
-    """
-    parts = [slugify(p) for p in service_name.split("/") if p]
-    result = output_dir
-    for part in parts:
-        result /= part
-    return result
+
+def _service_dirs(services: list[ServiceInfo]) -> list[str]:
+    """Return the catalog directory of each service, nested by folder and unique."""
+    # ArcGIS lists one published service as both types. The FeatureServer keeps the plain path.
+    features = {service.name for service in services if service.service_type == "FeatureServer"}
+    return assign_paths(
+        [
+            (
+                f"{_plain_dir(service)}_mapserver"
+                if service.service_type == "MapServer" and service.name in features
+                else _plain_dir(service),
+                f"{service.name}/{service.service_type}",
+            )
+            for service in services
+        ]
+    )
 
 
 @dataclass
@@ -177,6 +203,7 @@ class ExtractionOptions:
     output_crs: str = "native"
     catalog_id: str | None = None
     include_tables: bool = False
+    allow_incomplete: bool = False
 
     def client(self) -> ArcGISClient:
         """Return the discovery client with this run's token, timeout, and retries."""
@@ -261,8 +288,8 @@ def _discover_and_filter_services(
     client: ArcGISClient,
     folder: str | None = None,
     recurse: bool = True,
-) -> tuple[list[ServiceInfo], FolderCoverage | None]:
-    """Discover services (recursively by default), scope to a folder, and apply filters."""
+) -> tuple[list[tuple[ServiceInfo, str]], FolderCoverage | None]:
+    """Discover services, scope to a folder, and filter. Return each with its directory."""
     from portolan_cli.extract.common.filters import filter_services
 
     coverage: FolderCoverage | None
@@ -276,21 +303,23 @@ def _discover_and_filter_services(
         )
         coverage = None
 
+    # Before the filters, so a second run with another filter cannot reuse a directory.
+    placed = list(zip(services, _service_dirs(services), strict=True))
     if folder:
         prefix = f"{folder.rstrip('/')}/"
-        services = [s for s in services if s.name.startswith(prefix)]
+        placed = [(s, path) for s, path in placed if s.name.startswith(prefix)]
 
     if service_filter or service_exclude:
-        service_names = [s.name for s in services]
+        service_names = [s.name for s, _ in placed]
         filtered_names = filter_services(
             service_names,
             include=service_filter,
             exclude=service_exclude,
             case_sensitive=False,
         )
-        services = [s for s in services if s.name in filtered_names]
+        placed = [(s, path) for s, path in placed if s.name in filtered_names]
 
-    return services, coverage
+    return placed, coverage
 
 
 def _service_metadata(url: str, found: ServiceDiscoveryResult) -> MetadataExtracted:
@@ -335,6 +364,70 @@ class ArcGISLayer:
         return f"{self.service_url.rstrip('/')}/{self.info.id}"
 
 
+@contextlib.contextmanager
+def _named_error(layer: LayerRef) -> Iterator[None]:
+    """Name the layer in a gpio error. A DuckDB error names only a temp file."""
+    try:
+        yield
+    except Exception as err:
+        raise ArcGISLayerError(
+            f"Layer {layer.name} (id {layer.id}) at {layer.data.url}: {type(err).__name__}: {err}"
+        ) from err
+
+
+@dataclass(frozen=True)
+class _LayerCount:
+    """The server's row count of a layer, with the facts that a page check needs."""
+
+    rows: int
+    page_size: int
+    oid_field: str | None
+
+
+def _layer_count(url: str, options: ExtractionOptions) -> _LayerCount:
+    """Count the rows with the predicate that ``gpio.extract_arcgis`` uses."""
+    from geoparquet_io.core.arcgis import get_layer_info
+
+    info = get_layer_info(url, token=options.token, timeout=options.timeout)
+    oid = next((f["name"] for f in info.fields if f.get("type") == "esriFieldTypeOID"), None)
+    return _LayerCount(info.total_count, max(info.max_record_count, 1), oid)
+
+
+def _page_rows(url: str, page_size: int, options: ExtractionOptions) -> int:
+    """Measure how many rows the server puts in one page of ``page_size``."""
+    from geoparquet_io.core.arcgis import fetch_features_page
+
+    # A WKID selects the JSON format, which every ArcGIS server has.
+    page = fetch_features_page(
+        url, 0, page_size, token=options.token, timeout=options.timeout, output_wkid=_WGS84_EPSG
+    )
+    return max(len(page.get("features", [])), 1)
+
+
+def _next_row(url: str, path: Path, rows: int, oid: str, options: ExtractionOptions) -> NextRow:
+    """Ask for the row after the last one. geoparquet-io stops at the count, which can be low."""
+    from geoparquet_io.core.arcgis import fetch_features_page
+
+    try:
+        page = fetch_features_page(
+            url,
+            rows,
+            1,
+            out_fields=oid,
+            token=options.token,
+            timeout=options.timeout,
+            output_wkid=_WGS84_EPSG,
+        )
+    except Exception as err:  # a server with no paging gives no answer
+        logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
+        return "no_answer"
+    if not page.get("features"):
+        return "none"
+    found = page["features"][0].get("attributes", {}).get(oid)
+    # A server that ignores the offset sends a row that the download has.
+    return "no_answer" if found is None or holds(path, oid, found) else "found"
+
+
 class ArcGISLayerSource:
     """ArcGIS FeatureServer and MapServer layers as a ``LayerSource``."""
 
@@ -368,7 +461,7 @@ class ArcGISLayerSource:
         empty_reason = None
         if parsed.layer_id is not None:
             # A layer URL names one layer of the service.
-            named = self._service_refs(found, service_url, tables=True)
+            named = separate_layers(self._service_refs(found, service_url, tables=True))
             layers = [replace(ref, explicit=True) for ref in named if ref.id == parsed.layer_id]
             if not layers:
                 listed = ", ".join(f"{ref.id} ({ref.name})" for ref in named) or "none"
@@ -407,27 +500,40 @@ class ArcGISLayerSource:
         *,
         tables: bool | None = None,
         service: ServiceInfo | None = None,
+        service_dir: str | None = None,
     ) -> list[LayerRef]:
         """Return a service's layers, then its tables, then its skipped layers."""
         extractable = [(info, "layer") for info in found.layers]
         if self.options.include_tables if tables is None else tables:
             extractable += [(info, "table") for info in found.tables]
-        service_dir = _service_output_dir(Path(), service.name).as_posix() if service else None
         refs: list[LayerRef] = []
+        layer_slugs = {slugify(info.name) for info in found.layers}
         for info, kind in extractable:
-            path = None
+            path, plain = slugify(info.name), None
+            while kind == "table" and path in layer_slugs:
+                # The layer keeps its path when a later run adds --include-tables.
+                path = f"{path}_table"
             if service_dir is not None:
                 # A single-layer service is one collection at the service directory.
                 # A multi-layer service is a subcatalog with one collection per layer.
                 single = len(extractable) == 1
-                path = service_dir if single else f"{service_dir}/{slugify(info.name)}"
+                # The plain path of the MapServer twin belongs to its FeatureServer.
+                if service is not None and service_dir != f"{_plain_dir(service)}_mapserver":
+                    plain = _plain_dir(service) if single else f"{_plain_dir(service)}/{path}"
+                path = service_dir if single else f"{service_dir}/{path}"
             refs.append(
                 LayerRef(
                     id=info.id,
                     name=info.name,
                     path=path,
+                    plain_path=plain,
                     data=ArcGISLayer(info, service_url),
                     kind="table" if kind == "table" else "layer",
+                    source_identity=(service_url, str(info.id)),
+                    source_options={
+                        "output_crs": self.options.output_crs,
+                        "vector": asdict(self.options.vector),
+                    },
                 )
             )
         reason = found.skip_reason
@@ -440,6 +546,7 @@ class ArcGISLayerSource:
                 path=f"{service_dir}/{slugify(info.name)}" if service_dir else None,
                 data=ArcGISLayer(info, service_url),
                 skip_reason=reason,
+                source_identity=(service_url, str(info.id)),
             )
             for info in found.skipped_layers
         ]
@@ -459,7 +566,7 @@ class ArcGISLayerSource:
         layers: list[LayerRef] = []
         errors: list[str] = []
         attributions: set[str] = set()
-        for service in services:
+        for service, service_dir in services:
             service_url = service.get_url(base_url)
             try:
                 found = discover_layers(service_url, client)
@@ -467,7 +574,9 @@ class ArcGISLayerSource:
                 errors.append(f"{service.name}: {err}")
                 logger.warning("Failed to discover layers from service '%s': %s", service.name, err)
                 continue
-            layers += self._service_refs(found, service_url, service=service)
+            layers += self._service_refs(
+                found, service_url, service=service, service_dir=service_dir
+            )
             if found.copyright_text and found.copyright_text.strip():
                 attributions.add(found.copyright_text.strip())
         extractable = [ref.data.info for ref in layers if ref.skip_reason is None]
@@ -514,7 +623,56 @@ class ArcGISLayerSource:
             root_metadata=(title, description),
         )
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:  # noqa: ARG002 - LayerSource signature
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:  # noqa: ARG002 - LayerSource signature
+        """Write the layer, and compare the rows with the server's count."""
+        url = layer.data.url
+        with _named_error(layer):
+            before = _layer_count(url, self.options)
+        rows = self._write(layer, dest)
+        warnings: tuple[str, ...] = ()
+        options = "--exclude-layers leaves the layer out."
+        if rows < before.rows:
+            # gpio skips by the page size it asked for, not by the rows it got.
+            # https://github.com/geoparquet/geoparquet-io/issues/1536
+            with _named_error(layer):
+                size = _page_rows(url, before.page_size, self.options)
+            warnings = (
+                f"The server returned {rows:,} of {before.rows:,} rows, so the layer was read "
+                f"again with {size:,} rows per page.",
+            )
+            rows = self._write(layer, dest, batch_size=size)
+            options = (
+                "If the server sends pages of different sizes, geoparquet-io skips rows, and no "
+                "option changes that (https://github.com/geoparquet/geoparquet-io/issues/1536). "
+                f"{options}"
+            )
+        oid = before.oid_field if has_column(dest, before.oid_field) else None
+        next_row = (
+            _next_row(url, dest, rows, oid, self.options) if oid and rows >= before.rows else None
+        )
+        after = None
+        with contextlib.suppress(Exception):  # the first count still checks the rows
+            from geoparquet_io.core.arcgis import get_feature_count
+
+            after = get_feature_count(url, token=self.options.token, timeout=self.options.timeout)
+        # Only a row that comes back with its object id is proof of a repeated page.
+        equal = repeated_rows(dest)
+        again = repeated_rows(dest, known=oid) if equal and oid else 0
+        check, incomplete = check_rows(
+            layer.name,
+            before=before.rows,
+            after=after,
+            returned=rows,
+            repeated=again or equal,
+            proven=again > 0,
+            next_row=next_row,
+            options=options,
+        )
+        if oid and not equal:
+            warnings += shared_id_warnings(dest, oid)
+        return LayerFetch(rows, check, warnings=(*warnings, *check.warnings), incomplete=incomplete)
+
+    def _write(self, layer: LayerRef, dest: Path, *, batch_size: int | None = None) -> int:
         """Write the layer with ``gpio.extract_arcgis``, then restore its CRS."""
         arcgis_layer: ArcGISLayer = layer.data
         options = self.options
@@ -526,6 +684,8 @@ class ArcGISLayerSource:
         # so older gpio versions continue to work without modification).
         sig = inspect.signature(gpio.extract_arcgis)
         kwargs: dict[str, object] = {}
+        if batch_size is not None and "batch_size" in sig.parameters:
+            kwargs["batch_size"] = batch_size
         if "max_workers" in sig.parameters:
             kwargs["max_workers"] = options.workers
         if options.token and "token" in sig.parameters:
@@ -542,15 +702,8 @@ class ArcGISLayerSource:
                 "Output uses WGS84 (EPSG:4326), not '%s'.",
                 options.output_crs,
             )
-        try:
+        with _named_error(layer):
             table = gpio.extract_arcgis(arcgis_layer.url, **kwargs)
-        except Exception as err:
-            # gpio reads the features through DuckDB, whose error names only a
-            # temp file. Keep the layer identity with it.
-            raise ArcGISLayerError(
-                f"Layer {layer.name} (id {layer.id}) at {arcgis_layer.url}: "
-                f"{type(err).__name__}: {err}"
-            ) from err
 
         # Capture the CRS before the write: the gpio writer emits crs: null for a native SR.
         # Only a PROJJSON dict restamps a valid CRS.
@@ -612,7 +765,7 @@ class ArcGISLayerSource:
         except ArcGISDiscoveryError as err:
             logger.warning("Could not fetch the ESRI layer JSON for %s: %s", layer.name, err)
             return []
-        style = extract_esri_style(layer_json, collection_dir, source_layer=slugify(layer.name))
+        style = extract_esri_style(layer_json, collection_dir, source_layer=collection_dir.name)
         if style:
             logger.debug("Extracted style for %s: %s", layer.name, style.path)
         return style.warnings if style else []
@@ -651,13 +804,15 @@ def extract_arcgis_catalog(
         catalog_id=options.catalog_id,
         license=options.license,
         license_url=options.license_url,
+        allow_incomplete=options.allow_incomplete,
     )
     layer_source = ArcGISLayerSource(
         options, service_filter=service_filter, service_exclude=service_exclude
     )
-    return run_layer_extraction(
-        layer_source, url, output_dir, driver, on_progress=on_progress, on_message=on_message
-    )
+    with redacted_logs(url, options.token):
+        return run_layer_extraction(
+            layer_source, url, output_dir, driver, on_progress=on_progress, on_message=on_message
+        )
 
 
 def run_extract_arcgis(

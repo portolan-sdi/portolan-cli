@@ -58,6 +58,7 @@ def build_command(layer_source: LayerSource) -> click.Command:
         json_output: bool,
         auto: bool,
         raw: bool,
+        verbose: bool,
     ) -> None:
         from portolan_cli.extract.common.report import ExtractRunResult
         from portolan_cli.extract.common.source import LayerSourceOptions, run_layer_extraction
@@ -99,7 +100,9 @@ def build_command(layer_source: LayerSource) -> click.Command:
                 url,
                 target,
                 options,
-                on_progress=None if use_json else cli_helpers.make_extract_progress_callback(),
+                on_progress=None
+                if use_json
+                else cli_helpers.make_extract_progress_callback(verbose=verbose),
                 on_message=cli_helpers.print_message,
             )
         except MissingLicenseError as e:

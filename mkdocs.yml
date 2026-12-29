@@ -103,6 +103,7 @@ nav:
   - Home: index.md
   - Examples: examples.md
   - Guides:
+    - Check an extracted layer: guides/extract.md
     - Iceberg: guides/iceberg.md
     - Write a plugin: guides/plugins.md
     - Write a catalog from Python: guides/python-writer.md
