@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -26,9 +26,28 @@ class WFSQuery:
     typename: str
     version: str
     crs: str
-    bbox: tuple[float, float, float, float] | None
+    bbox: tuple[float, float, float, float] | None  # x,y in ``crs``
     limit: int | None
     page_size: int
+    axis_order: str = "auto"
+
+    def bbox_parameter(self) -> str | None:
+        """Return the bbox as the request sends it, with its CRS label."""
+        from geoparquet_io.core.wfs import _build_bbox_param
+
+        if self.bbox is None:
+            return None
+        return str(_build_bbox_param(self.bbox, self.crs, self.version, self.axis_order))
+
+    def other_axis_order(self) -> WFSQuery | None:
+        """Return the query with the bbox in the other axis order, if that has rows."""
+        if self.bbox is None or self.version == "1.0.0":
+            return None
+        for order in ("latlon", "xy"):
+            other = replace(self, axis_order=order)
+            if other.bbox_parameter() != self.bbox_parameter() and other.count():
+                return other
+        return None
 
     def count(self) -> int | None:
         """Return the server's row count, or None. WFS 2.0.0 first, as geoparquet-io does."""
@@ -43,6 +62,7 @@ class WFSQuery:
                 version,
                 bbox=self.bbox,
                 crs=self.crs,
+                axis_order=self.axis_order,
                 warn_on_failure=False,
             )
             if found is not None:
@@ -67,7 +87,9 @@ class WFSQuery:
         except Exception as err:  # gpio cannot read features that have no id
             logger.debug("No feature ids for %s: %s", self.typename, redact_credentials(str(err)))
             return equal, False
-        if again.num_rows != rows or not _stable(again.column("_wfs_fid")):
+        # GML with no gml:id at all gives no id column.
+        has_ids = "_wfs_fid" in again.column_names
+        if not has_ids or again.num_rows != rows or not _stable(again.column("_wfs_fid")):
             return equal, False
         plain = path.with_name(f"{path.stem}.ids.parquet")
         try:
@@ -77,6 +99,18 @@ class WFSQuery:
             return repeated_rows(plain, "_wfs_fid") or max(fewer, 0), True
         finally:
             plain.unlink(missing_ok=True)
+
+    def declared_crs(self) -> str | None:
+        """Read one feature, and return the CRS that the response declares."""
+        from geoparquet_io.core.wfs import _read_server_crs
+
+        try:
+            sample = replace(self, limit=1)._with_ids(1)
+        except Exception as err:  # the CRS is only a fact for the report
+            logger.debug("No CRS sample for %s: %s", self.typename, redact_credentials(str(err)))
+            return None
+        declared: str | None = _read_server_crs(sample)
+        return declared
 
     def _with_ids(self, rows: int) -> pa.Table:
         """Read the layer again with the request of the download, and keep the feature ids."""
@@ -95,6 +129,7 @@ class WFSQuery:
             bbox=self.bbox,
             crs=self.crs,
             page_size=self.page_size,
+            axis_order=self.axis_order,
             extract_fid=True,
             sort_by=info.sortable_attribute if self.version != "1.0.0" else None,
             total_count=rows,

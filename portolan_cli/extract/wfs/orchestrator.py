@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.extract.common.completeness import check_rows
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
+from portolan_cli.extract.common.retry import PermanentError
 from portolan_cli.extract.common.source import (
     Discovery,
     EmptyLayerError,
@@ -22,6 +23,18 @@ from portolan_cli.extract.common.source import (
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, discover_layers
+from portolan_cli.extract.wfs.placement import (
+    Box,
+    MisplacedLayerError,
+    Placement,
+    check_placement,
+    crs_label,
+    parse_crs,
+    reproject_file,
+    rows_outside,
+    same_crs,
+    transform_box,
+)
 from portolan_cli.extract.wfs.query import WFSQuery, negotiate_crs
 from portolan_core.licensing import license_url_from_text
 
@@ -116,6 +129,11 @@ class WFSLayerSource:
         wfs_layer: WFSLayer = layer.data
         query = self._query(source, wfs_layer)
         before = query.count()
+        if query.bbox and before == 0:
+            query = query.other_axis_order() or query
+            before = query.count()
+        if query.bbox:
+            logger.info("Layer %s: sending bbox %s", layer.name, query.bbox_parameter())
         try:
             rows = self._convert(query, dest)
         except EmptyLayerError:
@@ -126,6 +144,10 @@ class WFSLayerSource:
             if _is_timeout(err):
                 self._shrink_pages(query, before)
             raise
+        if not rows and not before and query.bbox:
+            raise EmptyLayerError(
+                f"No feature of {layer.name} matches the bbox {query.bbox_parameter()}."
+            )
         after = query.count()
         repeated, proven = query.repeated(dest, rows) if rows else (0, True)
         check = check_rows(
@@ -137,18 +159,72 @@ class WFSLayerSource:
             proven=proven,
             limit=query.limit,
         )
-        return LayerFetch(rows, check, {"wfs_version": wfs_layer.version}, check.warnings)
+        request = {"wfs_version": wfs_layer.version, **self._place(query, wfs_layer.info, dest)}
+        return LayerFetch(rows, check, request, check.warnings)
+
+    def _place(self, query: WFSQuery, info: LayerInfo, dest: Path) -> dict[str, str | None]:
+        """Check the CRS and the location of a download, and return them for the report."""
+        output_crs = self.options.output_crs
+        target = parse_crs(output_crs) if output_crs else None
+        requested = parse_crs(query.crs)
+        found = Placement.read(dest)
+        outcome = check_placement(info, requested, found)
+        if query.bbox and requested and found.bounds:
+            self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
+        returned = found.label
+        if target is not None:
+            # gpio reprojects a response in another CRS, so ask the server what it declares.
+            returned = query.declared_crs() or returned
+        if output_crs and target is not None and not same_crs(target, found.crs):
+            logger.warning(
+                "Layer %s does not offer %s. Reprojecting it from %s.",
+                info.name,
+                output_crs,
+                found.label,
+            )
+            reproject_file(dest, output_crs)
+            found = Placement.read(dest)
+        facts: dict[str, str | None] = {
+            "requested_crs": crs_label(requested) if requested else query.crs,
+            "returned_crs": returned,
+            "published_crs": found.label,
+            "axis_order": "xy",
+            "placement": outcome,
+        }
+        if query.bbox:
+            facts["bbox"] = query.bbox_parameter()
+        return facts
+
+    @staticmethod
+    def _check_bbox(query: WFSQuery, dest: Path, box: Box) -> None:
+        """Fail when the server did not apply the bbox to the rows that it sent."""
+        outside = rows_outside(dest, box)
+        if not outside:
+            return
+        if query.axis_order != "auto":
+            # The other axis order matched another area, so the asked area is empty.
+            raise EmptyLayerError(f"No feature of {query.typename} lies in the bbox {query.bbox}.")
+        raise MisplacedLayerError(
+            f"{outside:,} rows of {query.typename} lie far outside the bbox. "
+            f"The server ignored or misread {query.bbox_parameter()}."
+        )
 
     def _query(self, source: str, layer: WFSLayer) -> WFSQuery:
         """Build the query with the request CRS that geoparquet-io picks for the layer."""
         options = self.options
         typename = layer.info.typename
+        crs = negotiate_crs(layer.info.crs_list, options.output_crs)
+        bbox, requested = options.bbox, parse_crs(crs)
+        target = parse_crs(options.output_crs) if options.output_crs else None
+        if bbox and requested and target:
+            # The user gives the bbox in the output CRS, which the layer need not offer.
+            bbox = transform_box(bbox, target, requested)
         return WFSQuery(
             source=source,
             typename=typename,
             version=layer.version,
-            crs=negotiate_crs(layer.info.crs_list, options.output_crs),
-            bbox=options.bbox,
+            crs=crs,
+            bbox=bbox,
             limit=options.limit,
             page_size=self._page_sizes.get(typename, options.page_size),
         )
@@ -176,6 +252,7 @@ class WFSLayerSource:
                 output_file=str(dest),
                 version=query.version,
                 bbox=query.bbox,
+                axis_order=query.axis_order,
                 output_crs=options.output_crs,
                 limit=query.limit,
                 page_size=query.page_size,
@@ -185,6 +262,11 @@ class WFSLayerSource:
         except Exception as err:
             if _is_empty_layer_error(str(err)):
                 raise EmptyLayerError(str(err)) from err
+            if "srsname" in str(err).lower():
+                raise PermanentError(
+                    f"{err} geoparquet-io sends srsName as a URN, and some servers accept only "
+                    "the EPSG: form. Try --wfs-version 1.0.0, which sends no srsName."
+                ) from err
             raise
         return parquet_row_count(dest)
 

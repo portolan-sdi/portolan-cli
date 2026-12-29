@@ -176,13 +176,13 @@ class FakeWFS(_LoopbackServer):
         return 200, "application/json", json.dumps(body)
 
     def _gml(self, rows: list[Row]) -> str:
-        def feature_id(row: Row) -> str:
-            return f' gml:id="t.{row.get("id", row["fid"])}"' if self.feature_ids else ""
+        def gml_id(value: str) -> str:
+            return f' gml:id="{value}"' if self.feature_ids else ""
 
         members = "".join(
-            f"<wfs:member><app:t{feature_id(row)}>"
+            f"<wfs:member><app:t{gml_id('t.' + str(row.get('id', row['fid'])))}>"
             f"<app:fid>{row['fid']}</app:fid><app:name>{row['name']}</app:name>"
-            f'<app:geom><gml:Point gml:id="g.{row["fid"]}" srsName="{WFS_URN}">'
+            f'<app:geom><gml:Point{gml_id("g." + str(row["fid"]))} srsName="{WFS_URN}">'
             f"<gml:pos>{row['y']} {row['x']}</gml:pos></gml:Point></app:geom></app:t></wfs:member>"
             for row in rows
         )

@@ -37,13 +37,14 @@ from portolan_core.errors import MissingLicenseError
     "--output-crs",
     type=str,
     default=None,
-    help="Target CRS for output (e.g., 'EPSG:4326'). Default keeps source CRS.",
+    help="Target CRS for output (e.g., 'EPSG:4326'). Default: EPSG:4326 when the layer offers "
+    "it, else the layer's default CRS.",
 )
 @click.option(
     "--bbox",
     type=str,
     default=None,
-    help="Bounding box filter: minx,miny,maxx,maxy in output CRS.",
+    help="Bounding box filter: minx,miny,maxx,maxy in output CRS, longitude first.",
 )
 @click.option(
     "--limit",

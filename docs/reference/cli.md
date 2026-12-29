@@ -817,8 +817,8 @@ portolan extract wfs [OPTIONS] URL [OUTPUT_DIR]
 | `--layers` | text | Include layers by name or glob (comma-separated). A pattern matches the full workspace:layer name or the part after the ':'. Example: 'roads,ws:build*' | None |
 | `--exclude-layers` | text | Exclude layers by name or glob (comma-separated), matched as for --layers. Example: 'test_*' | None |
 | `--wfs-version` | choice (`1.0.0` &#x7C; `1.1.0` &#x7C; `2.0.0` &#x7C; `auto`) | WFS version (default: auto-detect). | `auto` |
-| `--output-crs` | text | Target CRS for output (e.g., 'EPSG:4326'). Default keeps source CRS. | None |
-| `--bbox` | text | Bounding box filter: minx,miny,maxx,maxy in output CRS. | None |
+| `--output-crs` | text | Target CRS for output (e.g., 'EPSG:4326'). Default: EPSG:4326 when the layer offers it, else the layer's default CRS. | None |
+| `--bbox` | text | Bounding box filter: minx,miny,maxx,maxy in output CRS, longitude first. | None |
 | `--limit` | integer range (`1` and above) | Maximum features per layer. | None |
 | `--workers` | integer range (`1` and above) | Parallel workers for layer extraction (default: 1). Each layer is extracted independently. | `1` |
 | `--retries` | integer range (`1` and above) | Attempts per layer for a transient failure (default: 3). | `3` |

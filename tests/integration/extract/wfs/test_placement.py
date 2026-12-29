@@ -1,0 +1,133 @@
+"""A WFS layer lands in the right place and CRS, or the extraction says why not."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from portolan_cli.extract.wfs.orchestrator import ExtractionOptions, extract_wfs_catalog
+from portolan_cli.extract.wfs.placement import Placement
+from tests.support.feature_servers import WFS_URN, Answer, FakeWFS, WFSType, moldova_rows
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from portolan_cli.extract.common.report import LayerResult
+
+pytestmark = pytest.mark.integration
+
+MERCATOR = "urn:ogc:def:crs:EPSG::3857"
+BBOX = (28.0045, 47.0045, 28.0105, 47.0105)  # rows 5 to 10
+
+
+def _extract(server: FakeWFS, out: Path, **options: Any) -> LayerResult:
+    options = {"raw": True, "no_styles": True, "retries": 3, **options}
+    with server:
+        report = extract_wfs_catalog(server.url, out, options=ExtractionOptions(**options))
+    return report.layers[0]
+
+
+def _places(crs: tuple[str, ...] = (WFS_URN,), **faults: Any) -> FakeWFS:
+    return FakeWFS([WFSType("a:places", moldova_rows(40), crs=crs)], **faults)
+
+
+def test_the_report_records_each_crs(tmp_path: Path) -> None:
+    layer = _extract(_places(), tmp_path)
+
+    assert layer.request == {
+        "wfs_version": "2.0.0",
+        "requested_crs": "EPSG:4326",
+        "returned_crs": "OGC:CRS84",
+        "published_crs": "OGC:CRS84",
+        "axis_order": "xy",
+        "placement": "verified",
+    }
+
+
+@pytest.mark.parametrize("declared", [WFS_URN, None])
+def test_swapped_coordinates_fail_without_a_retry(tmp_path: Path, declared: str | None) -> None:
+    layer = _extract(_places(lat_lon_body=True, declared_crs=declared), tmp_path)
+
+    assert (layer.status, layer.attempts) == ("failed", 1)
+    assert "latitude and longitude swapped" in (layer.error or "")
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("offered", [(WFS_URN,), (WFS_URN, MERCATOR)])
+def test_output_crs_is_the_published_crs(tmp_path: Path, offered: tuple[str, ...]) -> None:
+    """The server answers in EPSG:4326 in both cases, and it says so."""
+    layer = _extract(_places(crs=offered), tmp_path, output_crs="EPSG:3857")
+
+    assert layer.request is not None
+    assert layer.output_path is not None
+    assert layer.request["published_crs"] == "EPSG:3857"
+    assert layer.request["returned_crs"] == "EPSG:4326"
+    bounds = Placement.read(tmp_path / layer.output_path).bounds
+    assert bounds == pytest.approx((3116945.7, 5942074.1, 3121287.2, 5948441.9), abs=1)
+
+
+def test_a_bbox_is_logged_and_recorded_as_sent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="portolan_cli")
+    layer = _extract(_places(), tmp_path, bbox=BBOX)
+
+    assert layer.features == 6
+    assert layer.request is not None
+    sent = layer.request["bbox"]
+    assert sent == "28.0045,47.0045,28.0105,47.0105,urn:ogc:def:crs:OGC:1.3:CRS84"
+    assert f"sending bbox {sent}" in caplog.text
+
+
+def test_a_bbox_goes_out_northing_first_for_a_urn(tmp_path: Path) -> None:
+    etrs89 = "urn:ogc:def:crs:EPSG::4258"
+    layer = _extract(_places(crs=(etrs89,), declared_crs=etrs89), tmp_path, bbox=BBOX)
+
+    assert layer.features == 6
+    assert layer.request is not None
+    assert layer.request["bbox"] == f"47.0045,28.0045,47.0105,28.0105,{etrs89}"
+
+
+def test_a_server_that_reads_the_bbox_lat_lon_still_gives_the_rows(tmp_path: Path) -> None:
+    layer = _extract(_places(lat_lon_bbox=True), tmp_path, bbox=BBOX)
+
+    assert (layer.status, layer.features) == ("success", 6)
+
+
+def test_a_bbox_in_an_output_crs_that_the_layer_lacks(tmp_path: Path) -> None:
+    bbox = (3117446.7, 5942789.0, 3118115.0, 5943769.0)  # BBOX in EPSG:3857
+    layer = _extract(_places(), tmp_path, bbox=bbox, output_crs="EPSG:3857")
+
+    assert (layer.status, layer.features) == ("success", 6)
+
+
+def test_an_ignored_bbox_fails(tmp_path: Path) -> None:
+    layer = _extract(_places(ignore_bbox=True), tmp_path, bbox=BBOX)
+
+    assert layer.status == "failed"
+    assert "ignored or misread 28.0045,47.0045" in (layer.error or "")
+
+
+def test_no_match_keeps_the_previous_file(tmp_path: Path) -> None:
+    first = _extract(_places(), tmp_path)
+    assert first.output_path is not None
+    data = (tmp_path / first.output_path).read_bytes()
+
+    second = _extract(_places(), tmp_path, bbox=(10.0, 10.0, 11.0, 11.0))
+
+    assert second.status == "empty"
+    assert "No feature of a:places matches the bbox 10.0,10.0" in (second.error or "")
+    assert (tmp_path / first.output_path).read_bytes() == data
+
+
+def test_a_rejected_urn_says_what_to_do(tmp_path: Path) -> None:
+    def urn_rejected(query: dict[str, str]) -> Answer | None:
+        if query.get("srsname", "").startswith("urn:"):
+            return 400, "text/xml", "<ServiceException>srsName error: not valid.</ServiceException>"
+        return None
+
+    layer = _extract(_places(crs=("EPSG:4326",), fail=urn_rejected), tmp_path)
+
+    assert (layer.status, layer.attempts) == ("failed", 1)
+    assert "Try --wfs-version 1.0.0" in (layer.error or "")
