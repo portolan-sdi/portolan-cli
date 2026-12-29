@@ -78,11 +78,11 @@ CREDENTIAL_QUERY_PARAMS = frozenset(
 )
 
 # A credential parameter anywhere in a text, also in a URL with no scheme,
-# such as "phl.carto.com/api/v2/sql?api_key=K". Its value goes.
+# such as "phl.carto.com/api/v2/sql?api_key=K". XML ends an ampersand with ";".
 _CREDENTIAL_VALUE = re.compile(
-    r"([?&](?:"
+    r"([?&;](?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")=)[^&\s<>\"'`]+",
+    + r")=)(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
 _URL_IN_TEXT = re.compile(
@@ -90,8 +90,8 @@ _URL_IN_TEXT = re.compile(
 )
 
 
-# The userinfo of a URL: the text between "://" and the first "@" before the path.
-_USERINFO = re.compile(r"(://)[^/@\s]*@")
+# The userinfo of a URL: the text between "://" and the last "@" before the path.
+_USERINFO = re.compile(r"(://)[^/?#\s<>]*@")
 # A URL with userinfo, with the quote before it. A scheme has at most 64
 # characters, so a long run of letters costs linear time.
 _QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
@@ -102,6 +102,32 @@ def redact_credentials(text: str) -> str:
     text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
     text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
+
+
+# One character of an XML text, as it is or as a numeric reference.
+_XML_CHARACTER = re.compile(r"&#(?:\d{1,9}|x[0-9a-f]{1,9});|.", re.IGNORECASE | re.DOTALL)
+
+
+def mask_credentials(text: str) -> str:
+    """Remove each credential in place, so an XML text or a CDATA section stays well-formed."""
+    characters = _XML_CHARACTER.findall(text)
+    # A bracket ends the value of a parameter, but not a login.
+    for pattern, mask, inner in ((_USERINFO, "", "<>"), (_CREDENTIAL_VALUE, "***", "")):
+        # One character for each entry, so a position in ``plain`` is a position in the list.
+        plain = "".join(_read_reference(character, inner) for character in characters)
+        for match in reversed(list(pattern.finditer(plain))):
+            characters[match.end(1) : match.end()] = mask
+    return "".join(characters)
+
+
+def _read_reference(character: str, inner: str) -> str:
+    """Return the character of a numeric XML reference, or U+FFFD for one that ends no credential."""
+    if len(character) == 1:
+        return character
+    digits = character[2:-1].lower()
+    code = int(digits[1:], 16) if digits.startswith("x") else int(digits)
+    ends = code <= ord("~") and chr(code) not in inner
+    return chr(code) if ends else "\N{REPLACEMENT CHARACTER}"
 
 
 def _drop_userinfo(match: re.Match[str]) -> str:
