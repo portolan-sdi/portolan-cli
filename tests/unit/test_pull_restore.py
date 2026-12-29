@@ -8,8 +8,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.unit.conftest import no_document_refresh
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+pytestmark = pytest.mark.usefixtures(no_document_refresh.__name__)
 
 # Test Fixtures
 

@@ -14,11 +14,14 @@ from portolan_cli.sync.pull import (
     PullResult,
     pull_async,
 )
+from tests.unit.conftest import no_document_refresh
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from portolan_core.versions import VersionsFile
+
+pytestmark = pytest.mark.usefixtures(no_document_refresh.__name__)
 
 # Test Fixtures
 

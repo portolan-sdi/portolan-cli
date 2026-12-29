@@ -11,8 +11,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.unit.conftest import no_document_refresh
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+pytestmark = pytest.mark.usefixtures(no_document_refresh.__name__)
 
 # Test Fixtures
 

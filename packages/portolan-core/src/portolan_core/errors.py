@@ -782,7 +782,8 @@ class PushDriftError(SyncError):
         super().__init__(
             f"{len(hrefs)} tracked asset(s) differ from the recorded size or checksum: "
             f"{', '.join(hrefs)}. Run 'portolan add' on the changed data, or run "
-            "'portolan check --fix', then push again.",
+            "'portolan check --fix', then push again. When only a sidecar of a shapefile "
+            "changed, run 'portolan add --force' on the .shp file.",
             hrefs=hrefs,
         )
 

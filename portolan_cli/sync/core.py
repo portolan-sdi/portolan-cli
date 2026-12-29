@@ -180,6 +180,7 @@ def _step_check(
 ) -> tuple[CheckReport | None, str | None]:
     """Execute check step. Returns (check_result, error_msg)."""
     from portolan_cli.report import reporting
+    from portolan_cli.validation.fixers import repair_written_items
 
     report("info", "Checking cloud-native status...")
     try:
@@ -188,6 +189,15 @@ def _step_check(
         with reporting(None if report is silent else _message_callback(report)):
             check_result = check_directory(
                 catalog_root, fix=fix, dry_run=dry_run, catalog_path=catalog_root
+            )
+
+        converted = check_result.conversion_report
+        if fix and not dry_run and converted is not None:
+            # A conversion in place leaves the old size and checksum in the STAC documents.
+            repair_written_items(
+                catalog_root,
+                [result.output for result in converted.results if result.output is not None],
+                dry_run=False,
             )
 
         if check_result.convertible_count > 0:

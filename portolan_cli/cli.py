@@ -3126,6 +3126,8 @@ def push(
     that the catalog records. When one differs, push names each such file,
     uploads nothing, and exits with an error. Run `portolan add` on changed
     data. Run `portolan check --fix` for any other file, such as a thumbnail.
+    When only a sidecar of a shapefile changed, such as the .dbf file, run
+    `portolan add --force` on the .shp file.
     Then push again. Push does not read a file whose size and modification
     time match versions.json. It hashes each other file, so the first push
     after a clone or a pull reads all local data. A file that is not on disk
@@ -3364,6 +3366,10 @@ def pull_command(
 
     If --collection is specified, pulls that collection only. If --collection
     is omitted, pulls all collections in the catalog.
+
+    A new version also replaces the STAC files, README, AGENTS.md, and styles
+    of the collection. When a local one differs, pull names it and keeps the
+    old file in .portolan/replaced/.
 
     \b
     Examples:

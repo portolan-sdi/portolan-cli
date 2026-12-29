@@ -912,34 +912,50 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
 
     A changed source keeps its old record, because only ``add`` converts it again.
     """
-    from portolan_cli.derived_assets import is_optional_derivative
     from portolan_cli.finalization import stage_rewritten
-    from portolan_cli.scan.classify import SIDECAR_EXTENSIONS
-    from portolan_core.constants import GEOSPATIAL_EXTENSIONS, TABULAR_EXTENSIONS
     from portolan_core.run_state import stat_matches
+    from portolan_core.stac_links import catalog_collections
 
     root = state.catalog_root
-    data_suffixes = GEOSPATIAL_EXTENSIONS | TABULAR_EXTENSIONS | SIDECAR_EXTENSIONS
-    replaced: list[Path] = []
-    for document in sorted(root.rglob("collection.json")):
-        for asset in state.tracked_assets(document.parent).values():
-            path = root / asset.href
-            if "://" in asset.href or not path.is_file():
-                continue
-            if stat_matches(path.stat(), asset.mtime, asset.size_bytes):
-                continue
-            if path.suffix.lower() in data_suffixes and not is_optional_derivative(
-                root, asset.href
-            ):
-                continue
-            if state.checksum(path) != asset.sha256:
-                replaced.append(path)
-    if not dry_run:
-        stage_rewritten(state, replaced)
-    return [
-        FixResult(path, FixAction.UPDATED, True, "Recorded the new size and checksum")
-        for path in replaced
-    ]
+    results: list[FixResult] = []
+    for collection in catalog_collections(root):
+        directory = state.collection_dir(collection)
+        try:
+            assets = state.tracked_assets(directory)
+            replaced = [
+                path
+                for asset in assets.values()
+                if (path := root / asset.href).is_file()
+                and not stat_matches(path.stat(), asset.mtime, asset.size_bytes)
+                and not _is_source(root, asset.href)
+                and state.checksum(path) != asset.sha256
+            ]
+            if not dry_run:
+                stage_rewritten(state, replaced)
+        except (OSError, ValueError) as exc:
+            path = directory / "versions.json"
+            results.append(FixResult(path, FixAction.SKIPPED, False, f"Cannot read assets: {exc}"))
+            continue
+        results.extend(
+            FixResult(path, FixAction.UPDATED, True, "Recorded the new size and checksum")
+            for path in replaced
+        )
+    return results
+
+
+def _is_source(root: Path, href: str) -> bool:
+    """Report whether ``add`` converts this file, alone or as a part of a shapefile."""
+    from portolan_cli.derived_assets import is_optional_derivative
+    from portolan_core.constants import GEOSPATIAL_EXTENSIONS
+
+    path = root / href
+    if path.suffix.lower() in GEOSPATIAL_EXTENSIONS:
+        return not is_optional_derivative(root, href)
+    stem = path.name.partition(".")[0]
+    return any(
+        part.suffix.lower() == ".shp" and part.name.partition(".")[0] == stem
+        for part in path.parent.iterdir()
+    )
 
 
 def _refresh_collection_fields(

@@ -1,0 +1,129 @@
+"""A checkout that follows another writer keeps the documents of that writer."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from tests.catalog_invariants import RunCli
+    from tests.integration.conftest import Bucket
+
+pytestmark = pytest.mark.integration
+
+ITEM = "imagery/scene-a/scene-a.json"
+
+
+def body(bucket: Bucket, rel: str) -> bytes:
+    response = bucket.client.get_object(Bucket=bucket.name, Key=bucket.key(rel))
+    content: bytes = response["Body"].read()
+    return content
+
+
+@pytest.fixture
+def behind(
+    fault_catalog: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    tmp_path: Path,
+    change_scenes: Callable[[Path], None],
+) -> Path:
+    """A clone of version 1, after the first checkout published changed scenes and a README."""
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    clone = tmp_path / "clone"
+    run_cli("clone", bucket.url, str(clone))
+    change_scenes(fault_catalog)
+    (fault_catalog / "imagery" / "README.md").write_text("from the other writer", encoding="utf-8")
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    return clone
+
+
+@pytest.mark.parametrize("command", ["pull-push", "sync"])
+def test_checkout_without_edits_follows_a_new_version(
+    behind: Path, bucket: Bucket, run_cli: RunCli, command: str
+) -> None:
+    """The pull brings the documents too, so the push neither fails nor reverts them."""
+    published = {rel: body(bucket, rel) for rel in (ITEM, "imagery/README.md")}
+    if command == "sync":
+        run_cli("sync", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+    else:
+        run_cli("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+        assert {rel: (behind / rel).read_bytes() for rel in published} == published
+        run_cli("push", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+    assert {rel: body(bucket, rel) for rel in published} == published
+
+
+def test_pull_keeps_a_copy_of_the_document_it_replaces(
+    behind: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    (behind / "imagery" / "README.md").write_text("my edit", encoding="utf-8")
+    result = run_cli("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+    assert (behind / "imagery" / "README.md").read_text() == "from the other writer"
+    kept = behind / ".portolan" / "replaced"
+    assert (kept / "imagery" / "README.md").read_text() == "my edit"
+    assert "imagery/README.md" in result.output
+    # A document with the same bytes on both sides leaves no copy.
+    assert {path.relative_to(kept).as_posix() for path in kept.rglob("*") if path.is_file()} <= {
+        "imagery/README.md",
+        "imagery/collection.json",
+        ITEM,
+        "imagery/scene-b/scene-b.json",
+    }
+
+
+def test_failed_document_download_keeps_the_old_version(
+    behind: Path, bucket: Bucket, run_cli: RunCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next pull repeats the work, because the local versions.json did not move."""
+    from portolan_cli.sync import pull
+
+    before = json.loads((behind / "imagery" / "versions.json").read_text())["current_version"]
+    arguments = ("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError("injected")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pull, "stat_object_async", fail)
+        assert run_cli(*arguments, expect=None).exit_code == 1
+    after = json.loads((behind / "imagery" / "versions.json").read_text())["current_version"]
+    assert after == before
+    run_cli(*arguments)
+    assert (behind / ITEM).read_bytes() == body(bucket, ITEM)
+
+
+def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
+    fault_catalog: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    """The conversion in place also updates file:size and file:checksum of the item."""
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    scene = next((fault_catalog / "imagery" / "scene-a").glob("*.tif"))
+    with rasterio.open(scene) as source:
+        crs, bounds = source.crs, source.bounds
+    with rasterio.open(
+        scene,
+        "w",
+        driver="GTiff",
+        width=700,
+        height=700,
+        count=1,
+        dtype="uint8",
+        crs=crs,
+        transform=from_bounds(*bounds, 700, 700),
+    ) as target:
+        target.write(np.full((1, 700, 700), 7, dtype="uint8"))
+
+    run_cli("sync", bucket.url, "--fix", "--collection", "imagery", "--catalog", str(fault_catalog))
+
+    item = json.loads(body(bucket, ITEM))
+    sizes = [asset["file:size"] for asset in item["assets"].values() if "tif" in asset["href"]]
+    assert sizes == [len(body(bucket, scene.relative_to(fault_catalog).as_posix()))]

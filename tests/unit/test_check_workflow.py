@@ -241,3 +241,59 @@ class TestReplacedFiles:
         with owned_run(catalog) as state:
             assert record_replaced_files(state, dry_run=False) == []
         assert (catalog / "roads" / "versions.json").read_bytes() == before
+
+    @pytest.mark.unit
+    def test_companion_metadata_is_recorded_and_a_shapefile_part_is_not(
+        self, catalog: Path
+    ) -> None:
+        """`add` skips an .xml file, and it converts a .shp file with its parts."""
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        roads = catalog / "roads"
+        manifest = json.loads((roads / "versions.json").read_text())
+        for name in ("iso.xml", "parcels.shp", "parcels.dbf"):
+            (roads / name).write_text("new")
+            manifest["versions"][0]["assets"][name] = {
+                "href": f"roads/{name}",
+                "sha256": "0" * 64,
+                "size_bytes": 3,
+            }
+        (roads / "versions.json").write_text(json.dumps(manifest))
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=False)
+        assert [result.file_path.name for result in results] == ["iso.xml"]
+
+    @pytest.mark.unit
+    def test_unreadable_manifest_fails_alone(self, catalog: Path) -> None:
+        import shutil
+
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        shutil.copytree(catalog / "roads", catalog / "broken")
+        (catalog / "broken" / "versions.json").write_text('{"versions": [{}]}')
+        (catalog / "roads" / "thumb.png").write_text("new")
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=False)
+
+        assert [(result.success, result.file_path.parent.name) for result in results] == [
+            (False, "broken"),
+            (True, "roads"),
+        ]
+        versions = json.loads((catalog / "roads" / "versions.json").read_text())["versions"]
+        assert versions[-1]["changes"] == ["thumb.png"]
+
+    @pytest.mark.unit
+    def test_hidden_checkout_is_not_a_collection(self, catalog: Path) -> None:
+        import shutil
+
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        shutil.copytree(catalog / "roads", catalog / ".worktrees" / "x" / "roads")
+        (catalog / "roads" / "thumb.png").write_text("new")
+        with owned_run(catalog) as state:
+            assert len(record_replaced_files(state, dry_run=False)) == 1
+        with owned_run(catalog) as state:
+            assert record_replaced_files(state, dry_run=False) == []

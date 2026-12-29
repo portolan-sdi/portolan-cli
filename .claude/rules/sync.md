@@ -219,6 +219,11 @@ The dry-run summary counts must match the files it lists, no "Would push N" then
 
 ## Pull must never destroy the last good local copy
 
+- A pull of a new version also brings the documents of the collection
+  (`_refresh_documents`): `collection.json`, the items, and the side files they
+  name. Without that, the next push reverts the documents of the other writer.
+  A local document that differs goes to `.portolan/replaced/`, and pull names
+  it. `versions.json` moves last, so a failed pull repeats.
 - Download to a **temp file** and `os.replace()` only on success. Never `unlink`
   the existing target before the new bytes are durably written, a transient
   network failure otherwise deletes good data.
