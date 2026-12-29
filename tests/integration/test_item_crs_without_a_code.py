@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 import rasterio
 from pyproj import CRS
@@ -46,6 +47,24 @@ def root(tmp_path: Path, run_cli: RunCli, crs: tuple[str, str | None]) -> Path:
     _raster(root / "g" / "one" / "one.tif", crs[0])
     run_cli("add", str(root / "g"), "--portolan-dir", str(root))
     return root
+
+
+FEET = CRS("+proj=tmerc +lat_0=41 +lon_0=-99.3 +k=0.9998 +units=us-ft +datum=NAD83").to_wkt()
+
+
+def test_the_mirror_holds_a_crs_in_feet(tmp_path: Path, run_cli: RunCli) -> None:
+    """PROJJSON gives the unit of a foot CRS as an object, and that of a metre CRS as a string."""
+    root = tmp_path / "cat"
+    run_cli("init", "--auto", str(root), "--license", "CC-BY-4.0")
+    for name, crs in (("feet", FEET), ("metres", CUSTOM), ("utm", "EPSG:32618")):
+        _raster(root / "g" / name / f"{name}.tif", crs)
+    run_cli("add", str(root / "g"), "--portolan-dir", str(root), "--stac-geoparquet")
+
+    rows = {row["id"]: row for row in pq.read_table(root / "g" / "items.parquet").to_pylist()}
+
+    assert CRS(json.loads(rows["feet"]["proj:projjson"])) == CRS(FEET)
+    assert CRS(json.loads(rows["metres"]["proj:projjson"])) == CRS(CUSTOM)
+    assert rows["utm"]["proj:projjson"] is None
 
 
 def _json(path: Path) -> dict[str, Any]:

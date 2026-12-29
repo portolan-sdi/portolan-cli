@@ -133,6 +133,13 @@ def _mirror_is_current(run: RunState, collection_path: Path, fingerprint: str) -
     return run.unchanged(output_path, record)
 
 
+def _set_projjson_text(item: dict[str, Any]) -> None:
+    """Hold each PROJJSON as text. Its ``unit`` is a string or an object, and a column has one type."""
+    for owner in (item.get("properties"), *(item.get("assets") or {}).values()):
+        if isinstance(owner, dict) and isinstance(owner.get("proj:projjson"), dict):
+            owner["proj:projjson"] = json.dumps(owner["proj:projjson"])
+
+
 def _set_numeric_nodata(item: dict[str, Any]) -> None:
     """Make each nodata value of an item a float, because an Arrow column holds one type.
 
@@ -174,6 +181,7 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
         items = _load_item_dicts(collection_path, owned)
         for item in items:
             _set_numeric_nodata(item)
+            _set_projjson_text(item)
         # parse_stac_items_to_arrow returns a RecordBatchReader
         table = stac_geoparquet.arrow.parse_stac_items_to_arrow(items).read_all()
         stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), output_path)
