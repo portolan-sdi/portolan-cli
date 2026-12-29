@@ -213,6 +213,21 @@ def test_the_local_pattern_has_a_level_for_each_key() -> None:
     assert "read_parquet('year=*/month=*/*.parquet')" in text
 
 
+def test_the_local_pattern_of_plain_directories_has_no_key_names() -> None:
+    text = _keyed({"partition:scheme": "directory"}, pattern_asset=False)
+
+    assert "read_parquet('*/*.parquet')" in text
+
+
+def test_partitioned_rasters_keep_the_raster_example() -> None:
+    stac = {"items": [_tile("a", [0, 0, 1, 1])], "partition:keys": [{"name": "s"}]}
+
+    text = "\n".join(quick_start_lines(stac, SITE))
+
+    assert "/a/a.tif" in text
+    assert "read_parquet" not in text
+
+
 def test_partitions_on_another_web_server_give_an_example_of_one_file() -> None:
     text = _keyed({}, pattern_asset=False, base="https://up.org/")
 

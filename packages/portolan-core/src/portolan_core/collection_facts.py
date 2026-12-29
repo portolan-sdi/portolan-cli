@@ -453,12 +453,15 @@ def _partition_files(stac: dict[str, Any], files: list[AssetFile]) -> list[Asset
     tables = [file for file in files if file.family == "parquet"]
     if not names or not all(names) or any("*" in file.path for file in tables):
         return []
+    if files and not tables:
+        return []
     glob = stac.get("partition:glob")
     listable = isinstance(glob, str) and is_url(glob) and _http_url(glob) is None
     # The local pattern matches nothing when each partition is on another host.
     if not listable and tables and all(is_url(file.path) for file in tables):
         return []
-    pattern = "/".join([*(f"{name}=*" for name in names), "*.parquet"])
+    hive = stac.get("partition:scheme", "hive") == "hive"
+    pattern = "/".join([*(f"{name}=*" if hive else "*" for name in names), "*.parquet"])
     if isinstance(glob, str) and glob and not is_url(glob):
         pattern = glob.removeprefix("./")
     return [AssetFile("partitions", encode_href(pattern), {}, None, "partitions")]
