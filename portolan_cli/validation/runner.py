@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from pathlib import Path, PurePath
+from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -16,7 +16,9 @@ from portolan_core.errors import InvalidLiveUrlError
 from portolan_core.trace import span
 
 if TYPE_CHECKING:
-    from rashid_core.api import Report
+    from pathlib import Path
+
+    from rashid_core.api import CatalogGraph, Report
 
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
@@ -41,6 +43,9 @@ class WorkflowNotice:
     unregistered: list[str]
     missing: list[str]
     message: str
+    no_metadata: list[str] = field(default_factory=list)
+    unmatched_patterns: list[str] = field(default_factory=list)
+    duplicate_items: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -52,6 +57,33 @@ class CheckOutcome:
     legacy_note: str | None
     live_hint: LiveHint | None
     workflow_notice: WorkflowNotice | None = None
+
+
+def _tree_partition_reader(graph: CatalogGraph, *, root: Path, local: bool) -> Any:
+    """A rashid reader, after each partition pattern is pointed at the files on disk.
+
+    The metadata rules ran on the bucket URL before rashid asks for a reader.
+    """
+    from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.partitioning import configured_remote, has_listable_glob, tree_pattern
+
+    managed_root = find_catalog_root(root) or root
+    for node in graph.iter("collection"):
+        if not has_listable_glob(node.data):
+            continue
+        directory = node.abs_path.parent
+        remote = configured_remote(managed_root, directory)
+        pattern = tree_pattern(node.data, directory, node.path.parent.as_posix(), remote)
+        if pattern is not None:
+            node.data["partition:glob"] = f"./{pattern}"
+    reader = LocalOnlyReader(graph)
+    return reader if local else reader._inner
+
+
+def _reader(data_scope: str, root: Path, *, live: bool) -> Any:
+    """The rashid reader of the data pass. None is rashid's own default."""
+    local = data_scope == "local"
+    return None if live and not local else partial(_tree_partition_reader, root=root, local=local)
 
 
 def _resolve_root(path: Path) -> Path:
@@ -94,7 +126,13 @@ def _live_hint(
     )
 
 
-def _notice_message(unregistered: list[str], missing: list[str]) -> str:
+def _notice_message(
+    unregistered: list[str],
+    missing: list[str],
+    no_metadata: list[str],
+    unmatched: list[str],
+    duplicates: dict[str, list[str]],
+) -> str:
     """Say what is unaccounted for, and who can settle it."""
     parts = []
     if unregistered:
@@ -106,6 +144,22 @@ def _notice_message(unregistered: list[str], missing: list[str]) -> str:
         parts.append(
             f"{len(missing)} registered asset(s) are missing from disk; restore the files, "
             "or remove the assets from the catalog"
+        )
+    if no_metadata:
+        parts.append(
+            f"{len(no_metadata)} data file(s) on disk have no stored metadata; "
+            "run `portolan check --fix` to create their items"
+        )
+    if unmatched:
+        parts.append(
+            f"No files match {len(unmatched)} partition pattern(s): {', '.join(unmatched)}; "
+            "restore the files, or remove the partition fields from the collection"
+        )
+    if duplicates:
+        listed = "; ".join(f"{file} in {', '.join(items)}" for file, items in duplicates.items())
+        parts.append(
+            f"{len(duplicates)} data file(s) belong to more than one item: {listed}; keep one item "
+            "per file, and delete each other item file and its link by hand"
         )
     return f"{'. '.join(parts)}."
 
@@ -120,23 +174,31 @@ def _workflow_notice(root: Path, *, state: RunState) -> WorkflowNotice | None:
     except FileNotFoundError:
         return None
 
-    def _paths(status: MetadataStatus) -> list[str]:
-        return [
-            PurePath(result.file_path.relative_to(root)).as_posix()
-            if result.file_path.is_absolute() and result.file_path.is_relative_to(root)
-            else PurePath(result.file_path).as_posix()
-            for result in report.results
-            if result.status is status
-        ]
+    def _relative(path: Path) -> str:
+        return (path.relative_to(root) if path.is_relative_to(root) else path).as_posix()
 
-    unregistered = _paths(MetadataStatus.ORPHANED)
-    missing = _paths(MetadataStatus.MISSING)
-    if not unregistered and not missing:
+    def _paths(status: MetadataStatus) -> list[Path]:
+        return [result.file_path for result in report.results if result.status is status]
+
+    unregistered = [_relative(path) for path in _paths(MetadataStatus.ORPHANED)]
+    # MISSING covers a registered file that is gone, and a file with no item.
+    gaps = _paths(MetadataStatus.MISSING)
+    missing = [_relative(path) for path in gaps if not path.exists()]
+    no_metadata = [_relative(path) for path in gaps if path.exists()]
+    unmatched = [_relative(path) for path in report.unmatched_patterns]
+    duplicates = {
+        _relative(path): [_relative(item) for item in items]
+        for path, items in report.shared_files.items()
+    }
+    if not (unregistered or gaps or unmatched or duplicates):
         return None
     return WorkflowNotice(
         unregistered=unregistered,
         missing=missing,
-        message=_notice_message(unregistered, missing),
+        message=_notice_message(unregistered, missing, no_metadata, unmatched, duplicates),
+        no_metadata=no_metadata,
+        unmatched_patterns=unmatched,
+        duplicate_items=duplicates,
     )
 
 
@@ -184,7 +246,7 @@ def run_check(
                     schema=schema,
                     schema_validator=schema_validator,
                     data=data,
-                    data_reader_factory=LocalOnlyReader if data_scope == "local" else None,
+                    data_reader_factory=_reader(data_scope, root, live=live),
                     live=live,
                     live_prober=live_prober,
                     live_base_url=public_url or load_public_url(root, state=state),

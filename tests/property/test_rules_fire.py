@@ -54,7 +54,9 @@ def _unrecorded(root: Path) -> list[str]:
 
 
 def _check(run: CliHarness, root: Path) -> set[str]:
-    return _defects(json.loads(run("check", str(root), "--json", expect=None).stdout))
+    # Local scope: the bucket of the partitioned base does not exist.
+    args = ("check", str(root), "--json", "--data-scope", "local")
+    return _defects(json.loads(run(*args, expect=None).stdout))
 
 
 @pytest.fixture(scope="session")
@@ -111,12 +113,12 @@ def test_fix_repairs_the_rule_and_a_second_fix_is_a_no_op(
     rule_id: str, base: Base, data: st.DataObject
 ) -> None:
     with _broken(rule_id, base, data) as (run, root):
-        run("check", str(root), "--fix", expect=None)
+        run("check", str(root), "--fix", "--data-scope", "local", expect=None)
         fixed = _check(run, root)
         assert rule_id not in fixed, sorted(fixed)
         assert _unrecorded(root) == []
 
         before = _tree(root)
-        run("check", str(root), "--fix", expect=None)
+        run("check", str(root), "--fix", "--data-scope", "local", expect=None)
         after = _tree(root)
         assert {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)} == set()
