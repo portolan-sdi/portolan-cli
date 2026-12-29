@@ -144,6 +144,9 @@ def transform_bbox_to_wgs84(
     # A longitude past ±180 wraps in the transform, which would swap west and east.
     if src_crs.is_geographic and src_crs.axis_info[0].unit_name == "degree":
         bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
+        if bbox[2] - bbox[0] >= 2 * _HALF_TURN:
+            # A whole turn ends where it starts, so a 0-360 grid fails as it does in EPSG:4326.
+            _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
 
     # Transform bbox to WGS84 polygon and compute RFC 7946 compliant bbox
     try:

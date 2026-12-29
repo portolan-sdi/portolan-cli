@@ -222,6 +222,17 @@ def test_a_projected_grid_of_the_whole_world_holds_every_longitude(
     assert bbox[1] < 0 < bbox[3]
 
 
+@pytest.mark.parametrize("crs", ["EPSG:4326", "EPSG:4269", "EPSG:4258"])
+@given(cells=st.integers(72, 43_200), top=st.floats(1.0, 90.0))
+def test_a_grid_from_0_to_360_fails_in_every_geographic_crs(
+    crs: str, cells: int, top: float
+) -> None:
+    cell = 360.0 / cells
+
+    with pytest.raises(CRSMismatchError):
+        transform_bbox_to_wgs84((0.0, -top, 360.0, top), crs, cell_size=(cell, cell))
+
+
 @given(west=st.floats(100.0, 179.0), width=st.floats(82.0, 170.0))
 def test_a_nad83_bbox_past_180_crosses_the_antimeridian(west: float, width: float) -> None:
     bbox = transform_bbox_to_wgs84((west, 10.0, west + width, 20.0), "EPSG:4269")
