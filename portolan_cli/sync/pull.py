@@ -1189,20 +1189,20 @@ async def _walk_documents(
     """Fetch each STAC document, the files it names that are ``wanted``, and its items."""
     walked: set[str] = set()
 
-    async def walk(document_rel: str) -> None:
+    async def walk(document_rel: str, in_collection: bool) -> None:
         if document_rel in walked:
             return
         walked.add(document_rel)
         if not await fetch(document_rel):
             return
         document = json.loads((local_root / document_rel).read_text(encoding="utf-8"))
-        files, items = published_files(document, document_rel)
+        files, below = published_files(document, document_rel, in_collection=in_collection)
         await asyncio.gather(
             *(fetch(rel) for rel in sorted(wanted(files))),
-            *(walk(rel) for rel in sorted(items)),
+            *(walk(rel, in_collection) for rel in sorted(below)),
         )
 
-    await asyncio.gather(*(walk(rel) for rel in documents))
+    await asyncio.gather(*(walk(rel, rel.endswith("collection.json")) for rel in documents))
 
 
 async def _download_stac_tree(

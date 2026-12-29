@@ -159,3 +159,39 @@ def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
     item = json.loads(body(bucket, ITEM))
     sizes = [asset["file:size"] for asset in item["assets"].values() if "tif" in asset["href"]]
     assert sizes == [len(body(bucket, scene.relative_to(fault_catalog).as_posix()))]
+
+
+def test_items_of_a_catalog_inside_a_collection_push_and_clone(
+    fault_catalog: Path, bucket: Bucket, run_cli: RunCli, tmp_path: Path
+) -> None:
+    """A collection can group its items under a child catalog, and that catalog can hold another."""
+    imagery = fault_catalog / "imagery"
+    collection = json.loads((imagery / "collection.json").read_text(encoding="utf-8"))
+    links = [link for link in collection["links"] if link["rel"] != "item"]
+    links.append({"rel": "child", "href": "./years/catalog.json", "type": "application/json"})
+    (imagery / "collection.json").write_text(json.dumps({**collection, "links": links}))
+    scenes = [{"rel": "item", "href": f"../../{s}/{s}.json"} for s in ("scene-a", "scene-b")]
+    for rel, below in (
+        ("years/catalog.json", [{"rel": "child", "href": "./2024/catalog.json"}]),
+        ("years/2024/catalog.json", scenes),
+    ):
+        path = imagery / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        document = {
+            "type": "Catalog",
+            "stac_version": "1.1.0",
+            "id": path.parent.name,
+            "description": "Scenes of one period",
+            "links": below,
+        }
+        path.write_text(json.dumps(document), encoding="utf-8")
+    documents = [ITEM, "imagery/years/catalog.json", "imagery/years/2024/catalog.json"]
+
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    for rel in documents:
+        assert body(bucket, rel) == (fault_catalog / rel).read_bytes()
+
+    clone = tmp_path / "clone"
+    run_cli("clone", bucket.url, str(clone))
+    for rel in documents:
+        assert (clone / rel).read_bytes() == (fault_catalog / rel).read_bytes()

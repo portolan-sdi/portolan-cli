@@ -95,13 +95,21 @@ def _published_path(base: str, href: object) -> str | None:
     return None if path == ".." or path.startswith("../") else path
 
 
-def published_files(document: dict[str, Any], document_rel: str) -> tuple[set[str], set[str]]:
-    """Return the files that one STAC object publishes, and its item documents."""
+def published_files(
+    document: dict[str, Any], document_rel: str, *, in_collection: bool = False
+) -> tuple[set[str], set[str]]:
+    """Return the files that one STAC object publishes, and the documents below it.
+
+    A child catalog counts only ``in_collection``, where it groups the items.
+    """
     base = posixpath.dirname(document_rel)
     links = [link for link in document.get("links", []) if isinstance(link, dict)]
     named = [asset.get("href") for asset in document.get("assets", {}).values()]
     named += [link.get("href") for link in links if link.get("rel") not in TREE_RELS]
-    items = [link.get("href") for link in links if link.get("rel") == "item"]
+    below = [link.get("href") for link in links if link.get("rel") == "item"]
+    if in_collection:
+        children = [link.get("href") for link in links if link.get("rel") == "child"]
+        below += [c for c in children if posixpath.basename(str(c)) == "catalog.json"]
 
     def resolve(hrefs: list[Any]) -> set[str]:
         paths = (_published_path(base, href) for href in hrefs)
@@ -109,16 +117,16 @@ def published_files(document: dict[str, Any], document_rel: str) -> tuple[set[st
 
     files = resolve(named) | {posixpath.join(base, name) for name in SIDE_FILES}
     files |= {f + GDAL_PAM_SUFFIX for f in files if f.lower().endswith((".tif", ".tiff"))}
-    return files, resolve(items)
+    return files, resolve(below)
 
 
 def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:
     """Return the files that local STAC objects, and the items below them, publish."""
-    pending = list(documents)
+    pending = [(rel, posixpath.basename(rel) == "collection.json") for rel in documents]
     files: set[str] = set()
     read: set[str] = set()
     while pending:
-        rel = pending.pop()
+        rel, in_collection = pending.pop()
         path = catalog_root / rel
         if rel in read or not path.is_file():
             continue
@@ -129,9 +137,9 @@ def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:
             continue
         if not isinstance(document, dict):
             continue
-        named, items = published_files(document, rel)
+        named, below = published_files(document, rel, in_collection=in_collection)
         files |= named
-        pending += sorted(items)
+        pending += [(child, in_collection) for child in sorted(below)]
     return files | read
 
 

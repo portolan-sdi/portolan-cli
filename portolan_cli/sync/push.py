@@ -1015,7 +1015,9 @@ def _is_stac_item_file(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool
 
 def _should_exclude_from_push(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
     """Report whether the catalog-file discovery must skip this file."""
-    if path.name in _HANDLED_SEPARATELY:
+    # A catalog.json inside a collection groups its items. No other step uploads it.
+    groups_items = ctx.collection and path.name == "catalog.json" and path.parent != base_dir
+    if path.name in _HANDLED_SEPARATELY and not groups_items:
         return True
     if path.relative_to(base_dir).as_posix() in ctx.versioned_asset_paths:
         return True
