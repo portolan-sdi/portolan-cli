@@ -487,6 +487,10 @@ def add_collection_properties_from_metadata(
     # proj:epsg is the extractors' internal CRS handoff; it never lands in
     # published STAC. Translate to proj:code on the data asset below.
     epsg = props.pop("proj:epsg", None)
+    code = None if epsg is None else f"EPSG:{epsg}"
+    if code is None and getattr(metadata, "crs", None) == "OGC:CRS84":
+        # The GeoParquet default CRS has no EPSG code.
+        code = "OGC:CRS84"
 
     for key, value in props.items():
         collection.extra_fields[key] = value
@@ -494,7 +498,7 @@ def add_collection_properties_from_metadata(
     # Migration: older catalogs carried proj:epsg on the collection top level.
     collection.extra_fields.pop("proj:epsg", None)
 
-    if epsg is None:
+    if code is None:
         return
 
     if asset_keys is None:
@@ -506,7 +510,7 @@ def add_collection_properties_from_metadata(
     for key in targets:
         asset = collection.assets[key]
         if "data" in (asset.roles or []):
-            asset.extra_fields["proj:code"] = f"EPSG:{epsg}"
+            asset.extra_fields["proj:code"] = code
             wrote_proj_code = True
 
     if wrote_proj_code:

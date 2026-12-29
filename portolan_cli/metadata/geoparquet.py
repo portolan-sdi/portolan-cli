@@ -157,6 +157,9 @@ def geoparquet_metadata_of(pf: pq.ParquetFile) -> GeoParquetMetadata:
 
     # Extract CRS
     crs = _extract_crs(column_meta)
+    if column_meta and "crs" not in column_meta:
+        # GeoParquet: no key means OGC:CRS84, and an explicit null means an undefined CRS.
+        crs = "OGC:CRS84"
 
     # Extract geometry type
     geometry_type = _extract_geometry_type(column_meta)
