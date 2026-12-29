@@ -9,6 +9,7 @@ import posixpath
 import shutil
 import tempfile
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1100,7 +1101,7 @@ def pull(
 _CLONE_ATTEMPTS = 3
 
 
-#: Where a pull keeps the local document that a remote one replaced.
+#: Where a pull keeps each local document that a remote one replaced, in a directory per pull.
 REPLACED_DIR = Path(".portolan") / "replaced"
 
 
@@ -1123,6 +1124,8 @@ async def _refresh_documents(
     _, prefix = parse_object_store_url(remote_url)
     semaphore = asyncio.Semaphore(concurrency)
     replaced: list[str] = []
+    # Each pull has its own directory, so a later pull cannot overwrite a kept file.
+    kept_dir = REPLACED_DIR / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     failed = False
 
     async def fetch(rel: str) -> bool:
@@ -1137,14 +1140,16 @@ async def _refresh_documents(
                 local = compute_checksum(target)
                 if (await stat_object_async(store, key)).sha256 == local:
                     return True
-                kept = local_root / REPLACED_DIR / rel
+                incoming = target.with_name(target.name + ".remote")
+                await _download_file_async(store, key, incoming)
+                if compute_checksum(incoming) == local:
+                    incoming.unlink()
+                    return True
+                kept = local_root / kept_dir / rel
                 kept.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(target, kept)
-                await _download_file_async(store, key, target)
-                if compute_checksum(target) == local:
-                    kept.unlink()
-                else:
-                    replaced.append(rel)
+                incoming.replace(target)
+                replaced.append(rel)
             except FileNotFoundError:
                 return False
             except Exception as e:
@@ -1163,7 +1168,7 @@ async def _refresh_documents(
         report(
             "warn",
             f"Replaced {len(replaced)} local document(s) with the remote ones: "
-            f"{', '.join(sorted(replaced))}. The old files are in {REPLACED_DIR.as_posix()}/",
+            f"{', '.join(sorted(replaced))}. The old files are in {kept_dir.as_posix()}/",
         )
     if failed:
         return False

@@ -946,15 +946,17 @@ def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
 def _is_source(root: Path, href: str) -> bool:
     """Report whether ``add`` converts this file, alone or as a part of a shapefile."""
     from portolan_cli.derived_assets import is_optional_derivative
-    from portolan_core.constants import GEOSPATIAL_EXTENSIONS
+    from portolan_cli.plugins.formats import plugin_extensions
+    from portolan_core.constants import GEOSPATIAL_EXTENSIONS, SIDECAR_PATTERNS
 
     path = root / href
-    if path.suffix.lower() in GEOSPATIAL_EXTENSIONS:
+    if path.suffix.lower() in GEOSPATIAL_EXTENSIONS | plugin_extensions():
         return not is_optional_derivative(root, href)
-    stem = path.name.partition(".")[0]
+    name = path.name.lower()
+    stems = {name.removesuffix(part) for part in SIDECAR_PATTERNS[".shp"] if name.endswith(part)}
     return any(
-        part.suffix.lower() == ".shp" and part.name.partition(".")[0] == stem
-        for part in path.parent.iterdir()
+        other.suffix.lower() == ".shp" and other.stem.lower() in stems
+        for other in (path.parent.iterdir() if stems else ())
     )
 
 

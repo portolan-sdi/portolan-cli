@@ -1218,7 +1218,7 @@ is omitted, pulls all collections in the catalog.
 
 A new version also replaces the STAC files, README, AGENTS.md, and styles
 of the collection. When a local one differs, pull names it and keeps the
-old file in .portolan/replaced/.
+old file in a directory of this pull below .portolan/replaced/.
 
 ```text
 Examples:

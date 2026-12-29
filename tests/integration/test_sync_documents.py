@@ -65,16 +65,34 @@ def test_pull_keeps_a_copy_of_the_document_it_replaces(
     (behind / "imagery" / "README.md").write_text("my edit", encoding="utf-8")
     result = run_cli("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
     assert (behind / "imagery" / "README.md").read_text() == "from the other writer"
-    kept = behind / ".portolan" / "replaced"
-    assert (kept / "imagery" / "README.md").read_text() == "my edit"
     assert "imagery/README.md" in result.output
-    # A document with the same bytes on both sides leaves no copy.
-    assert {path.relative_to(kept).as_posix() for path in kept.rglob("*") if path.is_file()} <= {
-        "imagery/README.md",
-        "imagery/collection.json",
-        ITEM,
-        "imagery/scene-b/scene-b.json",
-    }
+    assert kept_readmes(behind) == ["my edit"]
+
+
+def kept_readmes(root: Path) -> list[str]:
+    kept = sorted((root / ".portolan" / "replaced").glob("*/imagery/README.md"))
+    return [path.read_text(encoding="utf-8") for path in kept]
+
+
+@pytest.mark.parametrize("digest", [True, False], ids=["digest", "no-digest"])
+def test_later_pull_keeps_the_first_copy(
+    behind: Path, bucket: Bucket, run_cli: RunCli, digest: bool
+) -> None:
+    """An older portolan wrote no digest, so pull downloads the README to compare it."""
+    arguments = ("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
+    (behind / "imagery" / "README.md").write_text("my edit", encoding="utf-8")
+    run_cli(*arguments)
+    if not digest:
+        key = bucket.key("imagery/README.md")
+        bucket.client.put_object(
+            Bucket=bucket.name, Key=key, Body=body(bucket, "imagery/README.md")
+        )
+    manifest = json.loads(body(bucket, "imagery/versions.json"))
+    manifest["versions"].append({**manifest["versions"][-1], "version": "8.0.0", "changes": []})
+    manifest["current_version"] = "8.0.0"
+    bucket.second_writer(bucket.key("imagery/versions.json"), json.dumps(manifest).encode())
+    run_cli(*arguments)
+    assert kept_readmes(behind) == ["my edit"]
 
 
 def test_failed_document_download_keeps_the_old_version(

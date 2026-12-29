@@ -246,13 +246,14 @@ class TestReplacedFiles:
     def test_companion_metadata_is_recorded_and_a_shapefile_part_is_not(
         self, catalog: Path
     ) -> None:
-        """`add` skips an .xml file, and it converts a .shp file with its parts."""
+        """`add` skips an .xml file. It converts a plugin format, and a .shp file with its parts."""
         from portolan_cli.validation.fixers import record_replaced_files
         from portolan_cli.version_ops import owned_run
 
         roads = catalog / "roads"
         manifest = json.loads((roads / "versions.json").read_text())
-        for name in ("iso.xml", "parcels.shp", "parcels.dbf"):
+        names = ["iso.xml", "parcels.shp", "parcels.dbf", "parcels.shp.xml", "parcels.thumb.jpg"]
+        for name in [*names, "survey.myfmt"]:
             (roads / name).write_text("new")
             manifest["versions"][0]["assets"][name] = {
                 "href": f"roads/{name}",
@@ -260,9 +261,13 @@ class TestReplacedFiles:
                 "size_bytes": 3,
             }
         (roads / "versions.json").write_text(json.dumps(manifest))
-        with owned_run(catalog) as state:
+        plugin_formats = "portolan_cli.plugins.formats.plugin_extensions"
+        with (
+            patch(plugin_formats, return_value=frozenset({".myfmt"})),
+            owned_run(catalog) as state,
+        ):
             results = record_replaced_files(state, dry_run=False)
-        assert [result.file_path.name for result in results] == ["iso.xml"]
+        assert [result.file_path.name for result in results] == ["iso.xml", "parcels.thumb.jpg"]
 
     @pytest.mark.unit
     def test_unreadable_manifest_fails_alone(self, catalog: Path) -> None:
