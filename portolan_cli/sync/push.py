@@ -1480,6 +1480,8 @@ class _Comparison:
     def _note(self, rel: str, remote: str) -> Side:
         side = changed_side(self.digests[rel], remote, self.record.get(rel))
         if self.force:
+            if side in {"both", "remote"}:
+                self.replaced.append(rel)
             return "local"
         noted = {"both": self.conflicts, "unknown": self.replaced, "remote": self.behind}
         if side in noted:
