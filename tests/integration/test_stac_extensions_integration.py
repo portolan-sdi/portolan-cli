@@ -72,13 +72,16 @@ class TestProjectionExtensionVector:
     """Integration tests for Projection extension with vector data."""
 
     @pytest.mark.integration
-    def test_projection_extension_skips_when_crs_none(self, open_buildings_path: Path) -> None:
-        """Projection extension does nothing when CRS is None."""
+    @pytest.mark.parametrize("crs", ["OGC:CRS84", None])
+    def test_projection_extension_follows_the_crs(
+        self, open_buildings_path: Path, crs: str | None
+    ) -> None:
+        """A file without a ``crs`` key is CRS84. An undefined CRS adds nothing."""
         metadata = extract_geoparquet_metadata(open_buildings_path)
         assert metadata.bbox is not None
 
-        # Many GeoParquet files have CRS=None (implied WGS84)
-        assert metadata.crs is None
+        assert metadata.crs == "OGC:CRS84"
+        metadata.crs = crs
 
         item = create_item(
             item_id="open-buildings-item",
@@ -87,8 +90,7 @@ class TestProjectionExtensionVector:
 
         add_projection_extension(item, metadata)
 
-        # No projection extension should be added
-        assert "proj:code" not in item.properties
+        assert item.properties.get("proj:code") == crs
 
     @pytest.mark.integration
     def test_projection_extension_with_utm_data(self, fixtures_dir: Path) -> None:
@@ -294,12 +296,7 @@ class TestEndToEndWorkflow:
         assert "table:row_count" in collection.extra_fields
         assert "table:columns" in collection.extra_fields
 
-        # Projection extension only added if CRS is present
-        # (Open Buildings has CRS=None, so no projection extension)
-        if metadata.crs is None:
-            assert "proj:code" not in item.properties
-        else:
-            assert "proj:code" in item.properties
+        assert item.properties["proj:code"] == "OGC:CRS84"
 
     @pytest.mark.integration
     def test_vector_workflow_with_crs_adds_all_extensions(self, fixtures_dir: Path) -> None:

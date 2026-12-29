@@ -352,7 +352,14 @@ def remove_files(
         skipped += left
 
     if removed and not dry_run:
+        from portolan_cli.finalization import refresh_table_facts
         from portolan_cli.validation.fixers import repair_written_items
+
+        for directory in sorted({file.parent for file in removed}):
+            try:
+                refresh_table_facts(directory)
+            except (ValueError, OSError) as exc:
+                logger.warning("Cannot count the features of %s again: %s", directory, exc)
 
         for result in repair_written_items(catalog_root, removed, dry_run=False):
             if not result.success:

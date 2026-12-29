@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -769,3 +770,67 @@ class TestGeometryTypes:
         from portolan_cli.viz.pmtiles import _style_geometry_type
 
         assert _style_geometry_type(declared) == drawn
+
+
+@pytest.mark.parametrize(
+    ("declared", "crs", "code"),
+    [
+        ({}, "OGC:CRS84", "OGC:CRS84"),
+        ({"crs": None}, None, None),
+        ({"crs": {"id": {"authority": "EPSG", "code": 32631}}}, "EPSG:32631", "EPSG:32631"),
+    ],
+)
+@pytest.mark.unit
+def test_an_absent_crs_is_recorded_and_a_null_crs_is_not(
+    tmp_path: Path, declared: dict[str, object], crs: str | None, code: str | None
+) -> None:
+    """GeoParquet gives an absent ``crs`` and a null one different meanings."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pystac
+
+    from portolan_cli.stac import add_collection_properties_from_metadata
+    from portolan_core.collection_facts import spatial_lines
+
+    column = {"encoding": "WKB", "geometry_types": ["Point"], **declared}
+    geo = {"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": column}}
+    table = pa.table({"geometry": pa.array([b""])})
+    path = tmp_path / "a.parquet"
+    pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), path)
+    collection = pystac.Collection.from_dict(
+        {
+            "type": "Collection",
+            "stac_version": "1.1.0",
+            "id": "c",
+            "description": "d",
+            "license": "other",
+            "links": [],
+            "extent": {
+                "spatial": {"bbox": [[0, 0, 1, 1]]},
+                "temporal": {"interval": [[None, None]]},
+            },
+        }
+    )
+    collection.add_asset("data", pystac.Asset("./a.parquet", roles=["data"]))
+
+    metadata = extract_geoparquet_metadata(path)
+    add_collection_properties_from_metadata(collection, metadata)
+
+    assert metadata.crs == crs
+    assert collection.assets["data"].extra_fields.get("proj:code") == code
+    stac = {**collection.to_dict(include_self_link=False), "table:primary_geometry": "geometry"}
+    assert f"- **Native CRS**: {code or 'not stated'}" in spatial_lines(stac)
+
+
+@pytest.mark.unit
+def test_two_names_of_wgs84_are_not_a_crs_mismatch(recwarn: pytest.WarningsRecorder) -> None:
+    """A file without a ``crs`` key and one that declares EPSG:4326 agree."""
+    from types import SimpleNamespace
+
+    from portolan_cli.stac import _warn_on_mismatches
+
+    _warn_on_mismatches([SimpleNamespace(crs="OGC:CRS84"), SimpleNamespace(crs="EPSG:4326")])
+    assert not recwarn.list
+
+    _warn_on_mismatches([SimpleNamespace(crs="OGC:CRS84"), SimpleNamespace(crs="EPSG:32631")])
+    assert "CRS mismatch" in str(recwarn.pop(UserWarning).message)
