@@ -171,6 +171,55 @@ def test_a_partitioned_file_set_uses_its_bucket_pattern(arguments: dict[str, Any
     assert "portolan pull" not in text
 
 
+def _keyed(fields: dict[str, Any], *, pattern_asset: bool, base: str = "") -> str:
+    """A partitioned collection with an item per partition, with or without a pattern asset."""
+    items = []
+    for value in "ab":
+        part = _asset(f"{base}s={value}/x.parquet", PARQUET, "data", **{"file:size": 1024})
+        items.append({"id": f"s={value}", "assets": {"data": part}})
+    assets = {"p": _asset("./s=*/*.parquet", PARQUET, "data")} if pattern_asset else {}
+    keys = [{"name": "s", "type": "string"}]
+    stac = {"assets": assets, "items": items, "partition:keys": keys, **fields}
+    return "\n".join(quick_start_lines(stac, SITE))
+
+
+@pytest.mark.parametrize("pattern_asset", [True, False])
+@pytest.mark.parametrize(
+    ("glob", "location"),
+    [
+        (None, "s=*/*.parquet"),
+        ("./s=*/*.parquet", "s=*/*.parquet"),
+        ("https://h.org/c/roads/s=*/*.parquet", "s=*/*.parquet"),
+        ("s3://b/c/s=*/*.parquet", "s3://b/c/s=*/*.parquet"),
+    ],
+)
+def test_the_example_of_a_partitioned_collection_reads_every_partition(
+    pattern_asset: bool, glob: str | None, location: str
+) -> None:
+    fields = {} if glob is None else {"partition:glob": glob}
+
+    text = _keyed(fields, pattern_asset=pattern_asset)
+
+    assert "The example reads the files that match `s=*/*.parquet`." in text
+    assert text.count(f"read_parquet('{location}')") == 2
+    assert "x.parquet" not in text
+
+
+def test_the_local_pattern_has_a_level_for_each_key() -> None:
+    keys = [{"name": "year", "type": "integer"}, {"name": "month", "type": "integer"}]
+
+    text = _keyed({"partition:keys": keys}, pattern_asset=False)
+
+    assert "read_parquet('year=*/month=*/*.parquet')" in text
+
+
+def test_partitions_on_another_web_server_give_an_example_of_one_file() -> None:
+    text = _keyed({}, pattern_asset=False, base="https://up.org/")
+
+    assert "read_parquet('https://up.org/s=a/x.parquet')" in text
+    assert "*.parquet" not in text
+
+
 def test_a_pattern_on_another_web_server_gives_no_quick_start() -> None:
     pattern = _asset("https://up.org/cell=*/*.parquet", PARQUET, "data")
     plain = _asset("https://up.org/sample.parquet", PARQUET, "data")

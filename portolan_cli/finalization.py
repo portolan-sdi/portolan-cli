@@ -1051,8 +1051,9 @@ def refresh_table_facts(collection_dir: Path) -> bool:
     data = json.loads(path.read_text(encoding="utf-8"))
     stated = {k for k in data if k.startswith("geoparquet:") or k in _TABLE_FACTS}
     assets = [a for a in (data.get("assets") or {}).values() if isinstance(a, dict)]
-    # A partition pattern stands for files that this function does not read.
-    if not stated or any("*" in str(asset.get("href")) for asset in assets):
+    # A partition field or pattern stands for files that this function does not read.
+    partitioned = any(key.startswith("partition:") for key in data)
+    if not stated or partitioned or any("*" in str(asset.get("href")) for asset in assets):
         return False
     try:
         collection = pystac.Collection.from_file(str(path))
