@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -228,3 +229,95 @@ def test_push_keeps_the_root_index_entries_of_another_writer(
     published = text(bucket, "versions.json")
     push(second)
     assert text(bucket, "versions.json") == published
+
+
+def add_scene(root: Path, name: str, run_cli: RunCli) -> Path:
+    path = root / "imagery" / name / f"{name}.tif"
+    path.parent.mkdir()
+    shutil.copy(next((root / "imagery" / "scene-a").glob("*.tif")), path)
+    run_cli("add", "--portolan-dir", str(root), str(path))
+    return path
+
+
+def test_each_writer_adds_another_file_under_one_version_number(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    push: Callable[..., str],
+    pull: Callable[..., str],
+) -> None:
+    """Neither 1.0.1 changes a file of the other, yet they are two different versions."""
+    add_scene(first, "scene-first", run_cli)
+    add_scene(second, "scene-second", run_cli)
+    push(first)
+
+    output = push(second, expect=1)
+    assert "1.0.1" in output
+    pull(second, expect=1)
+    assert "scene-second" not in text(bucket, "imagery/collection.json")
+
+
+def test_check_fix_of_a_replaced_raster_makes_a_version_that_push_publishes(
+    first: Path, bucket: Bucket, run_cli: RunCli, push: Callable[..., str]
+) -> None:
+    target = add_scene(first, "scene-c", run_cli)
+    push(first)
+    shutil.copy(next((first / "imagery" / "scene-b").glob("*.tif")), target)
+    later = target.stat().st_mtime + 60
+    os.utime(target, (later, later))
+    run_cli("check", "--fix", str(first), expect=None)
+
+    versions = json.loads((first / "imagery" / "versions.json").read_text())["versions"]
+    assert [version["version"] for version in versions] == ["1.0.0", "1.0.1", "1.0.2"]
+    push(first)
+    key = bucket.key(target.relative_to(first).as_posix())
+    body = bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
+    assert body == target.read_bytes()
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",)], ids=["plain", "force"])
+def test_document_that_cannot_be_compared_stops_the_push(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    push: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+) -> None:
+    """The other writer changed the file, and this push cannot read it."""
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+
+    from portolan_cli.sync.upload import stat_object_async as real
+
+    async def stat(store: Any, key: str) -> Any:
+        if key.endswith("imagery/README.md"):
+            raise OSError("503 Slow Down")
+        return await real(store, key)
+
+    monkeypatch.setattr("portolan_cli.sync.push.stat_object_async", stat)
+    before = text(bucket, "imagery/README.md")
+    output = push(second, *flags, expect=0 if flags else 1)
+    assert flags or ("imagery/README.md" in output and "503 Slow Down" in output)
+    assert (text(bucket, "imagery/README.md") == before) is not bool(flags)
+
+
+def test_conflict_in_a_checkout_with_an_unpushed_version_has_a_way_out(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    change_scenes: Callable[[Path], None],
+    push: Callable[..., str],
+) -> None:
+    """Pull refuses while a version is unpushed, so the advice is to copy the edit by hand."""
+    edit(first, "imagery/collection.json", "First edit")
+    push(first)
+    change_scenes(second)
+    edit(second, "imagery/collection.json", "Second edit")
+
+    assert "unpushed version" in push(second, expect=1)
+    edit(second, "imagery/collection.json", "Both edits")
+    push(second, "--force")
+    assert "Both edits" in text(bucket, "imagery/collection.json")
+    push(second)

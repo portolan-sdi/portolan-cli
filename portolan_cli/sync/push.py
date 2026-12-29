@@ -1502,7 +1502,8 @@ class _Comparison:
             raise PushConflictError(
                 "These files changed here and on the remote: "
                 f"{', '.join(sorted(self.conflicts))}. Run 'portolan pull' to take the remote "
-                "files, which keeps your copies in .portolan/replaced/, or push with --force"
+                "files, which keeps your copies in .portolan/replaced/. With an unpushed version, "
+                "pull refuses: copy the remote changes into your files and push with --force"
             )
         if self.behind:
             tell(
@@ -1556,9 +1557,15 @@ async def _compare_files(
                 found.digests[rel] = document_digest(rel, content)
                 key = _target_key(catalog_root, prefix, path)
                 stale = await found.is_stale(store, rel, key, content)
-            except Exception:
-                # Push cannot prove that the object is current. The upload reports a real fault.
+            except Exception as error:
                 stale = True
+                missing = isinstance(error, FileNotFoundError) or _is_not_found(error)
+                if not missing and not force and found.record.get(rel) is not None:
+                    # The object was there, so it can hold the edit of another writer.
+                    raise PushConflictError(
+                        f"Could not compare {rel} with the remote: {error}. Push again, or use "
+                        "--force to upload your copy"
+                    ) from error
         if stale:
             found.stale.add(path)
         elif rel not in found.behind:
@@ -2102,20 +2109,24 @@ async def _refuse_newer_manifest(
 
 def _refuse_other_data(local_data: dict[str, Any], remote_data: dict[str, Any]) -> None:
     """Raise when both sides hold one version number with different data."""
-    remote = {v.get("version"): v.get("assets", {}) for v in remote_data.get("versions", [])}
-    for version in local_data.get("versions", []):
-        number = version.get("version")
-        theirs = {a.get("href"): a.get("sha256") for a in remote.get(number, {}).values()}
-        hrefs = sorted(
-            str(asset.get("href"))
-            for asset in version.get("assets", {}).values()
-            if theirs.get(asset.get("href"), asset.get("sha256")) != asset.get("sha256")
-        )
-        if hrefs:
+
+    def digests(data: dict[str, Any]) -> dict[Any, set[tuple[str, Any]]]:
+        return {
+            version.get("version"): {
+                (str(asset.get("href")), asset.get("sha256"))
+                for asset in version.get("assets", {}).values()
+            }
+            for version in data.get("versions", [])
+        }
+
+    remote = digests(remote_data)
+    for number, ours in digests(local_data).items():
+        if hrefs := {href for href, _ in ours ^ remote.get(number, ours)}:
             raise PushConflictError(
-                f"Version {number} on the remote holds other data for: {', '.join(hrefs)}. "
-                "Another writer published it. Run 'portolan pull --force' to take the remote "
-                "version and then add your data again, or push with --force"
+                f"Version {number} on the remote holds other data for: "
+                f"{', '.join(sorted(hrefs))}. To publish the local data, push with --force. "
+                "To take the remote version, copy your changed files to another directory, "
+                "run 'portolan pull --force', and add them again"
             )
 
 

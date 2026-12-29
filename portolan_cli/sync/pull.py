@@ -260,10 +260,9 @@ def find_missing_files(
 
 def _holds_other_data(local: Version, remote: Version) -> bool:
     """Report whether one version number names different bytes on the two sides."""
-    return any(
-        name in remote.assets and remote.assets[name].sha256 != asset.sha256
-        for name, asset in local.assets.items()
-    )
+    return {name: asset.sha256 for name, asset in local.assets.items()} != {
+        name: asset.sha256 for name, asset in remote.assets.items()
+    }
 
 
 def diff_versions(

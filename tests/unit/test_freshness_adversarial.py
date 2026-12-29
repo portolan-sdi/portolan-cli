@@ -13,6 +13,7 @@ import pytest
 from portolan_cli.metadata.detection import detect_changes, is_stale, judge_staleness
 from portolan_cli.metadata.models import FileMetadataState, MetadataCheckResult, MetadataStatus
 from portolan_cli.metadata.update import update_versions_tracking
+from portolan_cli.version_ops import commit_run
 from portolan_core.run_state import RunState
 from portolan_core.versions import Asset, Version, VersionsFile, read_versions, write_versions
 
@@ -73,6 +74,7 @@ def test_repair_refreshes_content_record(
                 MetadataCheckResult(path, MetadataStatus.STALE, "changed"), collection, state=run
             )
             assert result.success, result.message
+            commit_run(run)
         else:
             update_versions_tracking(path, versions_path)
         hashes = trace.counters()["checksum.files"]

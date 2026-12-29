@@ -239,6 +239,7 @@ def update_versions_tracking(
     if not file_path.exists():
         raise FileNotFoundError(f"Data file not found: {file_path}")
 
+    from portolan_cli.version_ops import commit_run
     from portolan_core.run_state import RunState
 
     run = state if state is not None else RunState.open(versions_path.parent.parent)
@@ -276,20 +277,18 @@ def update_versions_tracking(
         mtime=current_mtime,
     )
 
-    # Create updated assets dict
-    updated_assets = dict(current_version.assets)
-    updated_assets[asset_name] = updated_asset
-
-    # Create updated version
-    updated_version = replace(current_version, assets=updated_assets)
-
-    # Create updated versions list
-    updated_versions = list(versions_file.versions[:-1])
-    updated_versions.append(updated_version)
-
-    # Create updated versions file
-    updated_versions_file = replace(versions_file, versions=updated_versions)
-
-    # Write updated versions.json
-    write_versions(versions_path, updated_versions_file)
-    run.invalidate(versions_path)
+    if checksum == old_asset.sha256:
+        updated = replace(
+            current_version, assets={**current_version.assets, asset_name: updated_asset}
+        )
+        write_versions(
+            versions_path,
+            replace(versions_file, versions=[*versions_file.versions[:-1], updated]),
+        )
+        run.invalidate(versions_path)
+        return
+    # Other bytes are a new version. A published version never changes.
+    collection_id = collection_dir.resolve().relative_to(run.catalog_root.resolve()).as_posix()
+    run.stage(collection_id, assets={asset_name: updated_asset})
+    if state is None:
+        commit_run(run)
