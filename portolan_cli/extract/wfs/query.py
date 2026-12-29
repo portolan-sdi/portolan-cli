@@ -30,6 +30,14 @@ class WFSQuery:
     limit: int | None
     page_size: int
     axis_order: str = "auto"
+    advertised_formats: tuple[str, ...] = ()
+
+    def requested_format(self) -> str | None:
+        """Return the outputFormat that geoparquet-io picks. None takes the server's default."""
+        from geoparquet_io.core.wfs import _detect_best_output_format
+
+        found: str | None = _detect_best_output_format(list(self.advertised_formats))
+        return found
 
     def bbox_parameter(self) -> str | None:
         """Return the bbox as the request sends it, with its CRS label."""

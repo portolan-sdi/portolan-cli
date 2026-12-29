@@ -29,6 +29,7 @@ class LayerInfo:
     bbox: tuple[float, float, float, float] | None = None
     id: int = 0
     crs_list: list[str] = field(default_factory=list)
+    output_formats: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -130,7 +131,20 @@ def _extract_service_metadata(wfs: Any) -> dict[str, Any]:
     return result
 
 
-def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
+def _output_formats(wfs: Any) -> list[str]:
+    """Return the GetFeature formats that a WFS 1.1.0 or 2.0.0 service advertises."""
+    for operation in getattr(wfs, "operations", None) or []:
+        if getattr(operation, "name", None) != "GetFeature":
+            continue
+        for name, parameter in (getattr(operation, "parameters", None) or {}).items():
+            if name.lower() == "outputformat":
+                return [str(value) for value in parameter.get("values", [])]
+    return []
+
+
+def _build_layer_info(
+    typename: str, layer: Any, layer_id: int, output_formats: list[str]
+) -> LayerInfo:
     """Build LayerInfo from OWSLib layer object."""
     keywords: list[str] | None = None
     if hasattr(layer, "keywords") and layer.keywords:
@@ -154,6 +168,7 @@ def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
         bbox=bbox,
         id=layer_id,
         crs_list=[str(crs) for crs in getattr(layer, "crsOptions", None) or []],
+        output_formats=output_formats,
     )
 
 
@@ -171,9 +186,10 @@ def discover_layers(
     try:
         wfs = get_wfs_capabilities(service_url, version)
         svc = _extract_service_metadata(wfs)
+        formats = _output_formats(wfs)
 
         layers = [
-            _build_layer_info(typename, layer, i)
+            _build_layer_info(typename, layer, i, formats)
             for i, (typename, layer) in enumerate(wfs.contents.items())
         ]
 

@@ -23,6 +23,7 @@ from portolan_cli.extract.common.source import (
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
 from portolan_cli.extract.common.urls import merge_query, redact_credentials
 from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, discover_layers
+from portolan_cli.extract.wfs.metadata import public_keywords
 from portolan_cli.extract.wfs.placement import (
     Box,
     MisplacedLayerError,
@@ -36,6 +37,7 @@ from portolan_cli.extract.wfs.placement import (
     transform_box,
 )
 from portolan_cli.extract.wfs.query import WFSQuery, negotiate_crs
+from portolan_core.errors import PortolanError
 from portolan_core.licensing import license_url_from_text
 
 if TYPE_CHECKING:
@@ -50,6 +52,8 @@ if TYPE_CHECKING:
     from portolan_cli.extract.wfs.metadata import WFSMetadata
 
 logger = logging.getLogger(__name__)
+
+_FORMAT_ERRORS = ("outputformat", "failed to parse", "expected a feature collection")
 
 
 @dataclass
@@ -72,6 +76,15 @@ class ExtractionOptions:
     license: str | None = None
     license_url: str | None = None
     catalog_id: str | None = None
+
+
+class UnreadableFormatError(PortolanError):
+    """Raised when the server and geoparquet-io share no output format.
+
+    Error code: PRTLN-EXT005
+    """
+
+    code = "PRTLN-EXT005"
 
 
 @dataclass(frozen=True)
@@ -107,7 +120,14 @@ class WFSLayerSource:
     ) -> Discovery:
         """Turn a GetCapabilities result into the driver's ``Discovery``."""
         metadata = _build_metadata(source, found)
-        title, description = _derive_catalog_titles(found)
+        # The service of many layers describes itself. Only the report keeps that text.
+        single = len(found.layers) == 1
+        title, description = _derive_catalog_titles(found) if single else (None, None)
+        seed = replace(
+            _report_metadata_to_wfs_metadata(metadata),
+            service_abstract=description,
+            keywords=public_keywords(found.keywords, [found.layers[0].name]) if single else None,
+        )
         # GetCapabilities carries the licence in Fees and AccessConstraints.
         license_text = "; ".join(part for part in (found.fees, found.access_constraints) if part)
         return Discovery(
@@ -117,11 +137,11 @@ class WFSLayerSource:
                 for layer in found.layers
             ],
             metadata=metadata,
-            catalog_seed=_report_metadata_to_wfs_metadata(metadata).to_extracted(),
+            catalog_seed=seed.to_extracted(),
             license_url=license_url_from_text(license_text),
             catalog_title=title,
             catalog_description=description,
-            root_metadata=(title, description),
+            root_metadata=(title, description) if title or description else None,
         )
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
@@ -227,6 +247,7 @@ class WFSLayerSource:
             bbox=bbox,
             limit=options.limit,
             page_size=self._page_sizes.get(typename, options.page_size),
+            advertised_formats=tuple(layer.info.output_formats),
         )
 
     def _shrink_pages(self, query: WFSQuery, rows: int | None) -> None:
@@ -267,6 +288,12 @@ class WFSLayerSource:
                     f"{err} geoparquet-io sends srsName as a URN, and some servers accept only "
                     "the EPSG: form. Try --wfs-version 1.0.0, which sends no srsName."
                 ) from err
+            if _is_format_error(str(err)):
+                asked = query.requested_format() or "the server's default format"
+                offered = ", ".join(query.advertised_formats) or "none"
+                raise UnreadableFormatError(
+                    f"{err} Requested output format: {asked}. Advertised formats: {offered}."
+                ) from err
             raise
         return parquet_row_count(dest)
 
@@ -290,7 +317,7 @@ class WFSLayerSource:
         return LayerMetadata(
             title=info.title,
             description=info.abstract,
-            keywords=info.keywords,
+            keywords=public_keywords(info.keywords, [info.name]),
             source_url=layer_url,
         )
 
@@ -406,6 +433,12 @@ def _is_timeout(error: BaseException) -> bool:
     """Check for a request that the server or a gateway gave up on."""
     text = str(error).lower()
     return "http 504" in text or "error 504" in text or "timeout" in text or "timed out" in text
+
+
+def _is_format_error(message: str) -> bool:
+    """Check for a response that geoparquet-io cannot read, or an outputFormat rejection."""
+    text = message.lower()
+    return any(part in text for part in _FORMAT_ERRORS)
 
 
 def _is_empty_layer_error(error_msg: str | None) -> bool:
