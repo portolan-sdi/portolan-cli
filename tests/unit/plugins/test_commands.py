@@ -70,6 +70,27 @@ def test_portolan_error_becomes_an_envelope_with_the_full_command_name(path: lis
     assert (text.exit_code, "nowhere" in text.output) == (1, True)
 
 
+def test_error_in_a_plain_group_has_the_full_name_and_a_value_is_no_flag() -> None:
+    root = _root()
+
+    @click.group()
+    def example() -> None:
+        """A group of a plugin that is a plain Click group."""
+
+    @example.command()
+    @click.argument("value", required=False)
+    @click.option("--json", "as_json", is_flag=True)
+    def fail(value: str | None, as_json: bool) -> None:
+        raise CatalogNotFoundError("nowhere")
+
+    root.add_command(example)
+    result = CliRunner().invoke(root, ["example", "fail", "--json"])
+    assert json.loads(result.stdout)["command"] == "example fail"
+    text = CliRunner().invoke(root, ["example", "fail", "--", "--json"])
+    assert text.exit_code == 1
+    assert not text.stdout.startswith("{")
+
+
 def test_help_lists_plugin_command_without_importing_it(
     installed: list[EntryPoint],
 ) -> None:

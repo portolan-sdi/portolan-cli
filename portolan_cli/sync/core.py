@@ -210,11 +210,11 @@ def _step_check(
                     written.append(result.output)
             if written:
                 # A conversion in place leaves the old size and checksum in the STAC documents.
-                for repair in repair_written_items(
-                    catalog_root, written, dry_run=False, state=state
-                ):
-                    if not repair.success:
-                        report("error", f"{repair.file_path}: {repair.message}")
+                repairs = repair_written_items(catalog_root, written, dry_run=False, state=state)
+                failed = [f"{r.file_path}: {r.message}" for r in repairs if not r.success]
+                if failed:
+                    # A version must not name bytes that the STAC documents do not name.
+                    return None, f"Check failed: {'; '.join(failed)}"
                 report("success", f"Converted {len(written)} file(s) to cloud-native format")
 
             # A commit with nothing staged would rewrite the root versions.json.

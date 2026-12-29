@@ -370,7 +370,11 @@ class TestCircuitBreaker:
 
         async def operation(item: str) -> str:
             started.append(item)
-            await asyncio.sleep(0.05 if item == "1" else 0.001)
+            # Item 1 ends last. Its success would reset the count of the breaker.
+            await asyncio.sleep(0)
+            # One error leaves the adaptive executor one slot, so item 1 must not hold it.
+            while item == "1" and not (adaptive or executor._circuit_breaker.is_open):
+                await asyncio.sleep(0)
             ended.append(item)
             if item == "1":
                 return item
@@ -404,7 +408,11 @@ class TestCircuitBreaker:
             await AsyncIOExecutor[str](concurrency=2).execute(
                 [str(i) for i in range(50)], operation, on_complete=on_complete
             )
-        assert len(started) <= 5
+        stopped_at = len(started)
+        # A task that the executor left behind would start the next operations here.
+        rest = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.gather(*rest, return_exceptions=True)
+        assert len(started) == stopped_at <= 5
 
 
 # AsyncProgressReporter Tests

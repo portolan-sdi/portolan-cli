@@ -45,6 +45,12 @@ def test_repeated_key_fails_with_its_name(text: str) -> None:
         safe_load(text)
 
 
+@pytest.mark.parametrize("text", ["1: a\n01: b\n", "yes: a\ntrue: b\n", "~: a\nnull: b\n"])
+def test_two_spellings_of_one_key_are_a_repeated_key(text: str) -> None:
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        safe_load(text)
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

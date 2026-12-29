@@ -114,8 +114,11 @@ class PluginGroup(click.Group):
         try:
             return super().invoke(ctx)
         except PortolanError as error:
+            if "--" in arguments:
+                # The words after the terminator are values, not options.
+                arguments = arguments[: arguments.index("--")]
             as_json = (ctx.find_root().obj or {}).get("format") == "json" or "--json" in arguments
-            path = [*_group_path(ctx).split("."), ctx.invoked_subcommand or ""]
+            path = [*_group_path(ctx).split("."), *self._command_names(ctx, arguments)]
             emit_error(
                 " ".join(filter(None, path)),
                 type(error).__name__,
@@ -124,6 +127,17 @@ class PluginGroup(click.Group):
                 code=error.code,
             )
             ctx.exit(1)
+
+    def _command_names(self, ctx: click.Context, arguments: list[str]) -> list[str]:
+        """Return the invoked command, and the commands below it in a plain Click group."""
+        names: list[str] = []
+        group: click.Command | None = self
+        for word in arguments:
+            command = group.get_command(ctx, word) if isinstance(group, click.Group) else None
+            if command is not None:
+                names.append(word)
+                group = command
+        return names
 
     def _rows(self, ctx: click.Context) -> list[tuple[str, str | click.Command]]:
         """Return each visible command with its built-in or its plugin label."""

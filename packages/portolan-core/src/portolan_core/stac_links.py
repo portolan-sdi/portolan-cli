@@ -103,13 +103,12 @@ def published_files(
     A child catalog counts only ``in_collection``, where it groups the items.
     """
     base = posixpath.dirname(document_rel)
-    links = [link for link in document.get("links", []) if isinstance(link, dict)]
-    named = [asset.get("href") for asset in document.get("assets", {}).values()]
+    links = [link for link in document.get("links") or [] if isinstance(link, dict)]
+    assets = (document.get("assets") or {}).values()
+    named = [asset.get("href") for asset in assets if isinstance(asset, dict)]
     named += [link.get("href") for link in links if link.get("rel") not in TREE_RELS]
     below = [link.get("href") for link in links if link.get("rel") == "item"]
-    if in_collection:
-        children = [link.get("href") for link in links if link.get("rel") == "child"]
-        below += [c for c in children if posixpath.basename(str(c)) == "catalog.json"]
+    children = [link.get("href") for link in links if link.get("rel") == "child"]
 
     def resolve(hrefs: list[Any]) -> set[str]:
         paths = (_published_path(base, href) for href in hrefs)
@@ -117,7 +116,9 @@ def published_files(
 
     files = resolve(named) | {posixpath.join(base, name) for name in SIDE_FILES}
     files |= {f + GDAL_PAM_SUFFIX for f in files if f.lower().endswith((".tif", ".tiff"))}
-    return files, resolve(below)
+    # The name of a child counts after the decoding, as in catalog%2ejson.
+    grouping = {c for c in resolve(children) if posixpath.basename(c) == "catalog.json"}
+    return files, resolve(below) | (grouping if in_collection else set())
 
 
 def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:

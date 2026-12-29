@@ -268,8 +268,11 @@ def get_config_path(catalog_path: Path) -> Path:
     return catalog_path / ".portolan" / CONFIG_FILENAME
 
 
-def _reject_repeated_keys(document: yaml.Node | None) -> None:
-    """Check every mapping as it is written, before a ``<<`` merge adds keys to one."""
+def _reject_repeated_keys(document: yaml.Node | None, value_of: Callable[[Any], Any]) -> None:
+    """Check every mapping as it is written, before a ``<<`` merge adds keys to one.
+
+    ``value_of`` gives the value of a scalar node, so ``1`` and ``01`` are one key.
+    """
     pending, seen = [document], set[int]()
     while pending:
         node = pending.pop()
@@ -279,15 +282,18 @@ def _reject_repeated_keys(document: yaml.Node | None) -> None:
         if isinstance(node, yaml.SequenceNode):
             pending.extend(node.value)
         elif isinstance(node, yaml.MappingNode):
-            keys = set[tuple[str, str]]()
+            keys = set[Any]()
             for key, value in node.value:
                 pending += (key, value)
                 if isinstance(key, yaml.ScalarNode):
-                    if (key.tag, key.value) in keys:
+                    # A merge key has no value, and no scalar is a tuple.
+                    merge = key.tag == "tag:yaml.org,2002:merge"
+                    name = (key.value,) if merge else value_of(key)
+                    if name in keys:
                         raise yaml.constructor.ConstructorError(
                             problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
                         )
-                    keys.add((key.tag, key.value))
+                    keys.add(name)
 
 
 @lru_cache
@@ -296,7 +302,7 @@ def _unique_key_loader(base: Any) -> Any:
 
     def get_single_node(self: Any) -> yaml.Node | None:
         document: yaml.Node | None = base.get_single_node(self)
-        _reject_repeated_keys(document)
+        _reject_repeated_keys(document, self.construct_object)
         return document
 
     return type("UniqueKeyLoader", (base,), {"get_single_node": get_single_node})

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -87,6 +88,10 @@ def test_rm_warns_about_a_corrupted_index_under_quiet(mirrored: Path) -> None:
     ]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="geoparquet-io segfaults on malformed input on Windows (upstream bug)",
+)
 def test_sync_check_reports_what_the_conversion_did(tmp_path: Path) -> None:
     """A dry run and a failed conversion do not read as a converted file."""
     from portolan_cli.sync.core import _step_check

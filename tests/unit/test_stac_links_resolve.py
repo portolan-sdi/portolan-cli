@@ -76,3 +76,19 @@ def test_the_tree_walk_reads_no_document_outside_the_catalog(tmp_path: Path) -> 
     published = published_tree(catalog_root, ["catalog.json"])
 
     assert published == {"catalog.json", "README.md", "AGENTS.md"}
+
+
+def test_grouping_catalog_with_an_encoded_name_is_published(tmp_path: Path) -> None:
+    group = tmp_path / "roads" / "group"
+    group.mkdir(parents=True)
+    links = [{"rel": "child", "href": "./group/catalog%2ejson"}]
+    (tmp_path / "roads" / "collection.json").write_text(json.dumps({"links": links}))
+    (group / "catalog.json").write_text(json.dumps({"links": []}))
+
+    assert "roads/group/catalog.json" in published_tree(tmp_path, ["roads/collection.json"])
+
+
+@pytest.mark.parametrize("document", [{"assets": {"a": None}}, {"assets": None, "links": None}])
+def test_null_asset_names_no_file(document: dict[str, object]) -> None:
+    files, below = published_files(document, "roads/collection.json")
+    assert (files, below) == ({"roads/README.md", "roads/AGENTS.md"}, set())
