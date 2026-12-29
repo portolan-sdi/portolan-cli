@@ -128,7 +128,8 @@ KNOWN_SETTINGS: dict[str, str] = {
     "thumbnails.basemap.api_key": "str",
     "check.disabled": "list",
     "check.severity.*": "str",
-    "publish.public_url": "str",
+    "publish.public_url": "str",  # Base URL of the published data
+    "publish.docs_url": "str",  # Base URL of the pages that show the READMEs
 }
 
 #: The settings that a reader resolves per collection, as key prefixes. Any
@@ -431,6 +432,15 @@ def load_catalog_config(catalog_path: Path, *, state: ConfigSource | None = None
     if state is not None:
         return CatalogConfig(state.config(catalog_path))
     return CatalogConfig(with_env(catalog_file_config(catalog_path).data))
+
+
+def load_publish_url(
+    catalog_path: Path, name: str, *, state: ConfigSource | None = None
+) -> str | None:
+    """Return the ``publish.<name>`` URL of the catalog, or None when it is unset or blank."""
+    publish = load_catalog_config(catalog_path, state=state).data.get("publish")
+    url = publish.get(name) if isinstance(publish, dict) else None
+    return url if isinstance(url, str) and url.strip() else None
 
 
 def catalog_file_config(catalog_path: Path, read: YamlReader = parse_yaml) -> CatalogConfig:

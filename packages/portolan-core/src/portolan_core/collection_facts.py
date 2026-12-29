@@ -1,0 +1,539 @@
+"""The collection facts that README.md and AGENTS.md share, read from STAC."""
+
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, unquote, urljoin
+
+from rashid_core.api import is_pmtiles_asset
+
+from portolan_core.bbox import BBOX_2D_LEN, to_2d_bbox
+from portolan_core.config import load_publish_url
+from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
+from portolan_core.stac_links import owned_item_hrefs
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from portolan_core.config import ConfigSource
+
+#: A file above this size gets only a query that reads a part of it.
+WHOLE_FILE_LIMIT = 100 * 1024 * 1024
+#: The default raster window is about this many pixels wide.
+_WINDOW_PIXELS = 256
+#: The part of the item bbox that the window takes when STAC gives no ``proj:shape``.
+_WINDOW_FRACTION = 0.01
+_NOT_STATED = "not stated"
+
+# (family, media type parts, file suffixes), in the order a quick start prefers them.
+_FAMILIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("parquet", ("parquet",), (".parquet", ".geoparquet")),
+    ("cog", ("geotiff", "cloud-optimized", "image/tiff"), (".tif", ".tiff")),
+    ("geopackage", ("geopackage",), (".gpkg",)),
+    ("geojson", ("geo+json", "geojson"), (".geojson",)),
+)
+_FAMILY_ORDER = {family: rank for rank, (family, _, _) in enumerate(_FAMILIES)}
+_VSI_PREFIX = {"http": "/vsicurl/", "https": "/vsicurl/", "s3": "/vsis3/", "gs": "/vsigs/"}
+
+
+@dataclass(frozen=True)
+class AssetFile:
+    """One asset of a collection or of its items. ``href`` is encoded and collection-relative."""
+
+    key: str
+    href: str
+    asset: dict[str, Any]
+    item: dict[str, Any] | None = None
+
+    @property
+    def roles(self) -> list[str]:
+        """The STAC roles, or an empty list."""
+        roles = self.asset.get("roles")
+        return [str(role) for role in roles] if isinstance(roles, list) else []
+
+    @property
+    def size(self) -> int | None:
+        """``file:size`` in bytes, or None when STAC does not record it."""
+        size = self.asset.get("file:size")
+        return size if isinstance(size, int) and not isinstance(size, bool) else None
+
+    @property
+    def path(self) -> str:
+        """The href as a reader types it: decoded, and without ``./``."""
+        return self.href if is_url(self.href) else unquote(self.href).removeprefix("./")
+
+    @property
+    def document(self) -> str | None:
+        """The href of the STAC document that describes the file, when it is known."""
+        return "collection.json" if self.item is None else self.item.get("href")
+
+    @property
+    def family(self) -> str | None:
+        """The reader family of the media type, or of the suffix when there is no media type."""
+        media = str(self.asset.get("type") or "").lower()
+        suffix = PurePosixPath(self.path.partition("?")[0]).suffix.lower()
+        for family, parts, suffixes in _FAMILIES:
+            if any(part in media for part in parts) or (not media and suffix in suffixes):
+                return family
+        return None
+
+
+def read_object(path: Path) -> dict[str, Any] | None:
+    """Parse a JSON object, or return None when it is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def rebase_href(href: str, directory: str) -> str:
+    """Rebase an href that is relative to ``directory`` onto the parent of ``directory``."""
+    encoded = encode_href(href)
+    if not href or is_url(href) or href.startswith("/"):
+        return encoded
+    return posixpath.normpath(f"{quote(directory)}/{encoded}")
+
+
+def load_collection_stac(collection_path: Path) -> dict[str, Any]:
+    """Load ``collection.json`` with its items attached.
+
+    Each item gains its own ``href``. That one and the asset hrefs are collection-relative.
+    """
+    collection_json = collection_path / "collection.json"
+    if not collection_json.exists():
+        return {}
+    stac: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
+    items = []
+    for _href, item_path in owned_item_hrefs(collection_json):
+        item = read_object(item_path)
+        if item is not None:
+            directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
+            document = rebase_href(quote(item_path.name), directory)
+            items.append({**_rebase_item(item, directory), "href": document})
+    if items:
+        stac["items"] = items
+    return stac
+
+
+def _rebase_item(item: dict[str, Any], directory: str) -> dict[str, Any]:
+    """Copy an item with its asset hrefs relative to the collection."""
+    assets = item.get("assets")
+    if not isinstance(assets, dict):
+        return item
+    return {
+        **item,
+        "assets": {
+            key: {**asset, "href": rebase_href(asset["href"], directory)}
+            if isinstance(asset, dict) and isinstance(asset.get("href"), str)
+            else asset
+            for key, asset in assets.items()
+        },
+    }
+
+
+@dataclass(frozen=True)
+class Site:
+    """Where one catalog directory is published. The default is a directory with no URL."""
+
+    root_url: str | None = None  # the published catalog root
+    url: str | None = None  # this directory, for the data files
+    docs_url: str | None = None  # this directory, for the links that a person clicks
+
+    @classmethod
+    def of(cls, catalog_root: Path, directory: Path, state: ConfigSource | None = None) -> Site:
+        """Read ``publish.public_url``, or the root self link, and ``publish.docs_url``."""
+        root_url = _http_url(load_publish_url(catalog_root, "public_url", state=state))
+        root_url = root_url or _self_url(catalog_root)
+        docs_url = _http_url(load_publish_url(catalog_root, "docs_url", state=state))
+        relative = directory.resolve().relative_to(catalog_root.resolve()).as_posix()
+        below = "" if relative == "." else f"/{quote(relative)}"
+        return cls(
+            root_url,
+            None if root_url is None else root_url + below,
+            None if docs_url is None else docs_url + below,
+        )
+
+    def data_href(self, href: str) -> str:
+        """The URL of a data file, or its relative href when the catalog has no URL."""
+        return join_url(self.url, href)
+
+    def is_upstream(self, href: str) -> bool:
+        """True for a file on another host, which this catalog names and does not publish."""
+        return is_url(href) and not (self.root_url and href.startswith(f"{self.root_url}/"))
+
+
+def _http_url(value: str | None) -> str | None:
+    """Return a web URL without its trailing slash, or None for anything else."""
+    return value.rstrip("/") if value and value.startswith(("https://", "http://")) else None
+
+
+def _self_url(catalog_root: Path) -> str | None:
+    """The directory URL that the ``self`` link of the root catalog names."""
+    links = (read_object(catalog_root / "catalog.json") or {}).get("links")
+    for link in links if isinstance(links, list) else []:
+        if isinstance(link, dict) and link.get("rel") == "self":
+            href = _http_url(str(link.get("href") or ""))
+            if href is not None:
+                return urljoin(href, ".").rstrip("/")
+    return None
+
+
+def asset_files(stac: dict[str, Any]) -> list[AssetFile]:
+    """Every file the collection and its items name, once, without the README itself."""
+    owners: list[tuple[dict[str, Any], dict[str, Any] | None]] = [(stac, None)]
+    owners += [(item, item) for item in stac.get("items", []) if isinstance(item, dict)]
+    files: dict[str, AssetFile] = {}
+    for owner, item in owners:
+        assets = owner.get("assets")
+        for key, asset in assets.items() if isinstance(assets, dict) else ():
+            href = asset.get("href") if isinstance(asset, dict) else None
+            if not isinstance(href, str) or not href:
+                continue
+            file = AssetFile(key, encode_href(href).removeprefix("./"), asset, item)
+            if file.path != "README.md":
+                files.setdefault(file.href, file)
+    return list(files.values())
+
+
+def data_files(stac: dict[str, Any], site: Site) -> list[AssetFile]:
+    """The files a reader can analyze, best first: published, ``data`` role, collection level."""
+    ranked = []
+    for file in asset_files(stac):
+        family = file.family
+        if family is None or (file.roles and "data" not in file.roles):
+            continue
+        rank = (
+            site.is_upstream(file.href),
+            not file.roles,
+            file.item is not None,
+            _FAMILY_ORDER[family],
+        )
+        ranked.append((rank, file))
+    return [file for _, file in sorted(ranked, key=lambda pair: pair[0])]
+
+
+# ---- Schema and CRS ----
+
+
+def _collection_assets(stac: dict[str, Any]) -> list[dict[str, Any]]:
+    """The asset objects of the collection itself."""
+    assets = stac.get("assets")
+    return [a for a in assets.values() if isinstance(a, dict)] if isinstance(assets, dict) else []
+
+
+def _data_assets(stac: dict[str, Any]) -> list[dict[str, Any]]:
+    """The collection-level assets with the ``data`` role."""
+    return [asset for asset in _collection_assets(stac) if "data" in (asset.get("roles") or [])]
+
+
+def table_columns(stac: dict[str, Any]) -> list[dict[str, Any]]:
+    """The ``table:columns`` of the collection, of its first data asset, or of its summaries."""
+    for holder in (stac, *_data_assets(stac), stac.get("summaries")):
+        columns = holder.get("table:columns") if isinstance(holder, dict) else None
+        if isinstance(columns, list) and columns:
+            return [column for column in columns if isinstance(column, dict)]
+    return []
+
+
+def schema_lines(stac: dict[str, Any]) -> list[str]:
+    """The column table, or no lines when STAC records no columns."""
+    rows = [
+        (table_cell(c.get("name")), code_cell(c.get("type")), table_cell(c.get("description")))
+        for c in table_columns(stac)
+    ]
+    return table(("Column", "Type", "Description"), rows) if rows else []
+
+
+def _crs_codes(stac: dict[str, Any]) -> list[str]:
+    """Every CRS code the data assets and the summaries give, once each."""
+    values: list[Any] = [asset.get("proj:code") for asset in _data_assets(stac)]
+    summaries = stac.get("summaries")
+    summary = summaries.get("proj:code") if isinstance(summaries, dict) else None
+    values += summary if isinstance(summary, list) else [summary]
+    return list(dict.fromkeys(str(value) for value in values if value))
+
+
+def _geometry_text(stac: dict[str, Any]) -> str | None:
+    """The primary geometry column with its geometry types and storage type."""
+    name = stac.get("table:primary_geometry")
+    if not name:
+        return None
+    text = f"column `{name}`"
+    types = stac.get("geoparquet:geometry_type")
+    if types:
+        text += f", {', '.join(map(str, types)) if isinstance(types, list) else types}"
+    stored = next((c.get("type") for c in table_columns(stac) if c.get("name") == name), None)
+    return f"{text}, stored as `{stored}`" if stored else text
+
+
+def stac_bbox(value: Any) -> list[float] | None:
+    """Return a STAC bbox as four numbers, or None when it is not one."""
+    if not isinstance(value, list) or len(value) < BBOX_2D_LEN:
+        return None
+    if not all(isinstance(n, int | float) and not isinstance(n, bool) for n in value):
+        return None
+    return to_2d_bbox(value)
+
+
+def extent_bbox(stac: dict[str, Any]) -> list[float] | None:
+    """The first bbox of the collection extent as four numbers."""
+    extent = stac.get("extent")
+    spatial = extent.get("spatial") if isinstance(extent, dict) else None
+    boxes = spatial.get("bbox") if isinstance(spatial, dict) else None
+    return stac_bbox(boxes[0]) if isinstance(boxes, list) and boxes else None
+
+
+def spatial_lines(stac: dict[str, Any]) -> list[str]:
+    """The extent, geometry, and CRS of the collection, one fact per line."""
+    facts: list[tuple[str, str]] = []
+    bbox = extent_bbox(stac)
+    if bbox is not None:
+        west, south, east, north = bbox
+        box = f"[{west}, {south}, {east}, {north}]"
+        facts.append(("Bounding box", f"{box} (longitude and latitude, WGS 84)"))
+    geometry = _geometry_text(stac)
+    if geometry:
+        facts.append(("Geometry", geometry))
+    codes = _crs_codes(stac)
+    if codes or geometry:
+        facts.append(("Native CRS", ", ".join(codes) or _NOT_STATED))
+    native = [found for a in _data_assets(stac) if (found := stac_bbox(a.get("proj:bbox")))]
+    if len(native) == 1:
+        facts.append(("Native extent", str(native[0])))
+    if any(is_pmtiles_asset(asset) for asset in _collection_assets(stac)):
+        facts.append(("Map tiles", "Web Mercator (EPSG:3857), for display and not for analysis"))
+    return [f"- **{name}**: {text}" for name, text in facts]
+
+
+# ---- Quick start ----
+
+
+def format_size(size_bytes: int) -> str:
+    """Format a file size for a reader."""
+    size = float(size_bytes)
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:  # noqa: PLR2004 - bytes per unit
+            return f"{size_bytes} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def quick_start_lines(
+    stac: dict[str, Any],
+    site: Site,
+    window: Sequence[float] | None = None,
+) -> list[str]:
+    """Examples that read a part of the analytical file, or no lines when there is none."""
+    candidates = data_files(stac, site)
+    if not candidates:
+        return []
+    file = candidates[0]
+    peers = [c for c in candidates if c.key == file.key and c.family == file.family]
+    if file.family == "cog" and window is not None:
+        file = next((c for c in peers if _covers(_file_bbox(c, stac), window)), file)
+    location = site.data_href(file.href)
+    remote = is_url(location)
+    lines = [_intro(file, len(peers), remote=remote)]
+    if not remote:
+        location = file.path
+        lines += [
+            "",
+            "This catalog states no published URL, so the path is relative to this directory. "
+            "Get the files with `portolan clone` or `portolan pull`, then run the example here.",
+        ]
+    if file.family == "parquet":
+        blocks = _parquet_blocks(stac, file, location)
+    elif file.family == "cog":
+        blocks = _cog_blocks(stac, file, location, window)
+    else:
+        blocks = [("python", _vector_code(location))]
+    for language, code in blocks:
+        lines += ["", f"```{language}", code, "```"]
+    return lines
+
+
+def _intro(file: AssetFile, count: int, *, remote: bool) -> str:
+    """Name the example file, its size, and how much the example reads."""
+    size = format_size(file.size) if file.size is not None else "of unknown size"
+    text = f"The example file `{file.path.rsplit('/', 1)[-1]}` is {size}"
+    text += f", one of {count:,} data files." if count > 1 else "."
+    if file.family == "geojson" and remote:
+        return f"{text} GeoJSON has no index, so a reader downloads all of it."
+    return f"{text} The first query reads only a part of it."
+
+
+def _python_string(text: str) -> str:
+    """Return ``text`` as a double-quoted Python literal."""
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
+    """False only when STAC describes the columns and none of them holds a geometry."""
+    if stac.get("table:primary_geometry") or file.asset.get("proj:code"):
+        return True
+    names = {str(column.get("name")).lower() for column in table_columns(stac)}
+    return not names or bool(names & {"geometry", "geom", "wkb_geometry"})
+
+
+def _parquet_blocks(stac: dict[str, Any], file: AssetFile, location: str) -> list[tuple[str, str]]:
+    """A bounded DuckDB query, then a full read when the file is small."""
+    sql_path = location.replace("'", "''")
+    query = f"SELECT * FROM read_parquet('{sql_path}') LIMIT 10"  # noqa: S608 - text for a guide
+    blocks = [("sql", f"-- DuckDB\n{query};")]
+    if "*" in location or file.size is None or file.size > WHOLE_FILE_LIMIT:
+        code = f"import duckdb\n\nduckdb.sql({_python_string(query)}).show()"
+        return [*blocks, ("python", code)]
+    module, alias, name = (
+        ("geopandas", "gpd", "gdf") if _has_geometry(stac, file) else ("pandas", "pd", "df")
+    )
+    path = _python_string(location)
+    if is_url(location):
+        code = (
+            f"# pip install {module} fsspec aiohttp pyarrow\n"
+            f"import fsspec\nimport {module} as {alias}\n\n"
+            f"with fsspec.open({path}) as file:\n"
+            f"    {name} = {alias}.read_parquet(file)\nprint({name}.head())"
+        )
+    else:
+        code = f"import {module} as {alias}\n\n{name} = {alias}.read_parquet({path})\nprint({name}.head())"
+    return [*blocks, ("python", code)]
+
+
+def _vector_code(location: str) -> str:
+    """A GeoPandas read of the first rows of a GeoPackage or a GeoJSON file."""
+    path = _python_string(location)
+    return f"import geopandas as gpd\n\ngdf = gpd.read_file({path}, rows=10)\nprint(gdf.head())"
+
+
+def _file_bbox(file: AssetFile, stac: dict[str, Any]) -> list[float] | None:
+    """The WGS 84 bbox of the item that holds the file, or of the collection."""
+    return extent_bbox(stac) if file.item is None else stac_bbox(file.item.get("bbox"))
+
+
+def _covers(bbox: Sequence[float] | None, window: Sequence[float]) -> bool:
+    """True when the centre of ``window`` is inside ``bbox``, across the antimeridian too."""
+    if bbox is None:
+        return False
+    lon, lat = (window[0] + window[2]) / 2, (window[1] + window[3]) / 2
+    west, south, east, north = bbox
+    inside = west <= lon <= east if west <= east else lon >= west or lon <= east
+    return inside and south <= lat <= north
+
+
+def _projection(file: AssetFile, key: str) -> Any:
+    """A projection field of the asset, or of the item that holds it."""
+    properties = (file.item or {}).get("properties")
+    inherited = properties.get(key) if isinstance(properties, dict) else None
+    return file.asset.get(key, inherited)
+
+
+def default_window(bbox: Sequence[float], shape: Any = None) -> tuple[float, ...]:
+    """A small longitude and latitude box at the centre of ``bbox``, inside it."""
+    west, south, east, north = bbox
+    width = east - west if east >= west else east + 360 - west
+    height = north - south
+    fractions = [_WINDOW_FRACTION, _WINDOW_FRACTION]
+    if isinstance(shape, list) and [type(n) for n in shape] == [int, int] and min(shape) > 0:
+        fractions = [min(0.5, _WINDOW_PIXELS / shape[1]), min(0.5, _WINDOW_PIXELS / shape[0])]
+    lon, lat = west + width / 2, south + height / 2
+    if lon > 180:  # noqa: PLR2004 - the antimeridian
+        lon -= 360
+    half_width, half_height = width * fractions[0] / 2, height * fractions[1] / 2
+    return (
+        round(max(lon - half_width, -180.0), 7),
+        round(lat - half_height, 7),
+        round(min(lon + half_width, 180.0), 7),
+        round(lat + half_height, 7),
+    )
+
+
+def _band_comment(file: AssetFile) -> list[str]:
+    """Comment lines that name the band order and a nodata value that only STAC may hold."""
+    raw = file.asset.get("bands")
+    bands = [band for band in raw if isinstance(band, dict)] if isinstance(raw, list) else []
+    names = [str(b["name"]).replace("\n", " ") for b in bands if b.get("name")]
+    lines = ["    # The array shape is (bands, rows, columns), with the bands in file order."]
+    if names:
+        shown = ", ".join(names[:8]) + (", ..." if len(names) > 8 else "")  # noqa: PLR2004 - fits a line
+        lines.append(f"    # Bands: {shown}.")
+    nodata = list(dict.fromkeys(str(b["nodata"]) for b in bands if b.get("nodata") is not None))
+    if nodata:
+        lines.append(
+            f"    # Nodata in STAC: {', '.join(nodata)}. "
+            "src.nodata is None when the file itself does not state it."
+        )
+    return lines
+
+
+def _cog_blocks(
+    stac: dict[str, Any], file: AssetFile, location: str, window: Sequence[float] | None
+) -> list[tuple[str, str]]:
+    """A windowed read and an overview read, then a point query and a crop with GDAL."""
+    bbox = _file_bbox(file, stac)
+    overview = (
+        "    # An overview read gives the whole extent at low resolution.\n"
+        "    step = max(1, max(src.shape) // 512)\n"
+        "    overview = src.read(1, out_shape=(src.height // step, src.width // step))\n"
+        "    print(overview.shape)"
+    )
+    head = f"path = {_python_string(location)}\n"
+    if bbox is None:
+        return [
+            ("python", f"import rasterio\n\n{head}with rasterio.open(path) as src:\n{overview}")
+        ]
+    if window is not None and _covers(bbox, window):
+        box = tuple(window)
+    else:
+        box = default_window(bbox, _projection(file, "proj:shape"))
+    python = "\n".join(
+        (
+            "import rasterio",
+            "from rasterio.warp import transform_bounds",
+            "from rasterio.windows import from_bounds",
+            "",
+            f"{head}# West, south, east, north in longitude and latitude (EPSG:4326)",
+            f"box = {box}",
+            "with rasterio.open(path) as src:",
+            '    bounds = transform_bounds("EPSG:4326", src.crs, *box)',
+            "    window = from_bounds(*bounds, transform=src.transform)",
+            "    data = src.read(window=window)",
+            *_band_comment(file),
+            "    print(data.shape, src.crs, src.nodata)",
+            overview,
+        )
+    )
+    blocks = [("python", python)]
+    source = _gdal_path(location)
+    if source is not None:
+        west, south, east, north = box
+        lon, lat = round((west + east) / 2, 7), round((south + north) / 2, 7)
+        options = "export GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR\n\n" if is_url(location) else ""
+        blocks.append(
+            (
+                "bash",
+                f"{options}# The value at one point\n"
+                f"gdallocationinfo -wgs84 {source} {lon} {lat}\n\n"
+                "# The same box as a GeoTIFF\n"
+                "gdal_translate -projwin_srs EPSG:4326 \\\n"
+                f"  -projwin {west} {north} {east} {south} \\\n"
+                f"  {source} window.tif",
+            )
+        )
+    return blocks
+
+
+def _gdal_path(location: str) -> str | None:
+    """The shell-quoted GDAL path of a file, or None for a scheme GDAL has no reader for."""
+    if is_url(location):
+        prefix = _VSI_PREFIX.get(location.partition("://")[0].lower())
+        if prefix is None:
+            return None
+        location = prefix + (location if prefix == "/vsicurl/" else location.partition("://")[2])
+    escaped = location.replace("'", "'\\''")
+    return f"'{escaped}'"

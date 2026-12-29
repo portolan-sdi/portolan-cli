@@ -251,7 +251,7 @@ def _save_collection_with_links(
 
     from portolan_core.agents_md import ensure_agents_md
 
-    ensure_agents_md(collection_json_path)
+    ensure_agents_md(collection_json_path, catalog_root=catalog_root)
 
 
 # Roles of collection-level assets that describe the collection itself, not data.

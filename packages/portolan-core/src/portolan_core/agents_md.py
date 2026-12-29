@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import json
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rashid_core.api import CatalogGraph, sidecar_link_gaps
 
+from portolan_core.collection_facts import (
+    Site,
+    load_collection_stac,
+    quick_start_lines,
+    schema_lines,
+    spatial_lines,
+)
 from portolan_core.json_io import write_json_atomic
+from portolan_core.markdown import link as markdown_link
 from portolan_core.stac_links import visible_stac_files
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
 
 #: Canonical filename for the AI/agent metadata file (uppercase, matching the
 #: cross-tool ``AGENTS.md`` convention — like ``README.md``).
@@ -77,7 +88,33 @@ def agents_link_is_wellformed(link: dict[str, Any]) -> bool:
     )
 
 
-def scaffold_content(title: str, *, is_catalog: bool) -> str:
+_ACCESS_HEADING = "## Accessing the data"
+_SCHEMA_HEADING = "## Schema & field notes"
+
+
+def collection_sections(stac: dict[str, Any], site: Site) -> dict[str, list[str]]:
+    """The facts of a collection by scaffold heading, in the words the README uses."""
+    access = quick_start_lines(stac, site)
+    if access:
+        access += ["", f"{markdown_link('README.md', 'README.md')} lists every published file."]
+    links = stac.get("links")
+    upstream = [
+        f"- {markdown_link(link.get('title') or link['href'], link['href'])}"
+        for link in (links if isinstance(links, list) else [])
+        if isinstance(link, dict) and link.get("rel") == "via" and isinstance(link.get("href"), str)
+    ]
+    if upstream:
+        access += ["", "The upstream source, which this catalog does not host:", "", *upstream]
+    spatial, schema = spatial_lines(stac), schema_lines(stac)
+    return {
+        _ACCESS_HEADING: access,
+        _SCHEMA_HEADING: [*spatial, *([""] if spatial and schema else []), *schema],
+    }
+
+
+def scaffold_content(
+    title: str, *, is_catalog: bool, facts: Mapping[str, Sequence[str]] | None = None
+) -> str:
     """Return minimal ``AGENTS.md`` template text for a catalog or collection."""
     heading = f"# AGENTS.md — {title}\n"
     scope = "catalog" if is_catalog else "collection"
@@ -86,6 +123,12 @@ def scaffold_content(title: str, *, is_catalog: bool) -> str:
         "supplements the README with practical, agent-oriented notes. Replace the "
         "prompts below with real content; delete anything that does not apply.\n"
     )
+
+    if not is_catalog:
+        intro += (
+            "\nThe facts below come from `collection.json`, as it was when Portolan wrote this "
+            "file. If the two differ, `collection.json` is right.\n"
+        )
 
     if is_catalog:
         sections = [
@@ -104,11 +147,11 @@ def scaffold_content(title: str, *, is_catalog: bool) -> str:
         sections = [
             ("## Overview", "What this collection contains and when to use it."),
             (
-                "## Accessing the data",
+                _ACCESS_HEADING,
                 "Working code to load the data (e.g. DuckDB SQL, Python).",
             ),
             (
-                "## Schema & field notes",
+                _SCHEMA_HEADING,
                 "Field names, types, meanings, and any coded or sentinel values.",
             ),
             (
@@ -122,7 +165,12 @@ def scaffold_content(title: str, *, is_catalog: bool) -> str:
             ),
         ]
 
-    body = "".join(f"\n{header}\n\n<!-- {prompt} -->\n" for header, prompt in sections)
+    body = ""
+    for header, prompt in sections:
+        body += f"\n{header}\n\n<!-- {prompt} -->\n"
+        lines = (facts or {}).get(header)
+        if lines:
+            body += "\n" + "\n".join(lines) + "\n"
     return heading + intro + body
 
 
@@ -137,8 +185,11 @@ def _title_for(data: dict[str, Any]) -> str:
     return "Portolan"
 
 
-def ensure_agents_md(stac_json: Path) -> bool:
-    """Ensure a STAC object has an ``AGENTS.md`` file and a well-formed link."""
+def ensure_agents_md(stac_json: Path, *, catalog_root: Path | None = None) -> bool:
+    """Ensure a STAC object has an ``AGENTS.md`` file and a well-formed link.
+
+    A new collection file states the facts of the STAC. ``catalog_root`` gives them a URL.
+    """
     try:
         data = json.loads(stac_json.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -150,8 +201,13 @@ def ensure_agents_md(stac_json: Path) -> bool:
     agents_path = stac_json.parent / AGENTS_MD_FILENAME
     if not agents_path.exists():
         is_catalog = data.get("type") == "Catalog"
+        facts = {}
+        if stac_json.name == "collection.json":
+            directory = stac_json.parent
+            site = Site.of(catalog_root, directory) if catalog_root is not None else Site()
+            facts = collection_sections(load_collection_stac(directory), site)
         agents_path.write_text(
-            scaffold_content(_title_for(data), is_catalog=is_catalog),
+            scaffold_content(_title_for(data), is_catalog=is_catalog, facts=facts),
             encoding="utf-8",
         )
         changed = True
@@ -178,6 +234,6 @@ def ensure_agents_md_tree(catalog_root: Path) -> bool:
     """Scaffold ``AGENTS.md`` and its link across a whole catalog tree."""
     changed_any = False
     for stac_json in visible_stac_files(catalog_root):
-        if ensure_agents_md(stac_json):
+        if ensure_agents_md(stac_json, catalog_root=catalog_root):
             changed_any = True
     return changed_any

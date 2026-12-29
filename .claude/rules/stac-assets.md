@@ -212,6 +212,11 @@ pystac fights this in two ways.
   behind `rel="agents"`. `catalog.ensure_schema_uris` / `readme.ensure_readmes`
   / `agents_md.ensure_agents_md` are the single writers, shared by `init`,
   `add`, and `check --fix`.
+- `portolan_core.collection_facts` picks the example asset and states the schema,
+  CRS, and quick start for both guides. `portolan_core.markdown` encodes every
+  href and escapes every table cell. Do not format these facts anywhere else.
+- Links between READMEs come from STAC `child` and `item` links, never from a
+  directory listing.
 - The catalog **logo** is a `rel="icon"` link on the ROOT `catalog.json` only,
   never a collection, with the image copied to `_assets/` and a relative href
   (PORTO-CORE-074..077). `logo.set_catalog_logo` is the single writer, shared by
