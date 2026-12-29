@@ -1435,9 +1435,15 @@ def _finalize_batch(
         if p.item_json_path is not None:
             state.mark_item_written(p.item_json_path, state.collection_dir(p.collection_id))
 
-    _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
+    from portolan_cli.preparation import (
+        complete_items,
+        rank_collection_batch_assets,
+        refresh_linked_items,
+    )
 
-    from portolan_cli.preparation import complete_items, refresh_linked_items
+    for items in by_collection.values():
+        rank_collection_batch_assets(items)
+    _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
 
     for items in by_collection.values():
         complete_items(items, catalog_root, state)

@@ -3355,11 +3355,13 @@ def test_successor_keeps_explicit_nondata_roles(tmp_path: Path) -> None:
         "roles": ["visual"],
         "title": "Authored alias",
     }
+    document["assets"]["source-band"] = {**document["assets"]["s1_red"], "roles": ["source"]}
     path.write_text(json.dumps(document), "utf-8")
 
     remove_files(paths=[directory / "s1_nir.tif"], catalog_root=root)
 
     after = json.loads(path.read_text("utf-8"))
+    assert after["assets"]["source-band"]["roles"] == ["source"]
     assert after["assets"]["provider"]["roles"] == ["metadata"]
     assert after["assets"]["visual-band"]["roles"] == ["visual"]
     assert after["assets"]["visual-band"]["title"] == "Authored alias"
@@ -3367,3 +3369,198 @@ def test_successor_keeps_explicit_nondata_roles(tmp_path: Path) -> None:
     remove_files(paths=[directory / "s1_red.tif"], catalog_root=root)
     assert not path.exists()
     assert provider.read_text("utf-8") == "name\nprovider\n"
+
+
+def test_batch_never_adopts_another_sources_output(tmp_path: Path) -> None:
+    from portolan_cli import api
+
+    root = _catalog(tmp_path / "c")
+    directory = root / "v"
+    directory.mkdir()
+    occupied = directory / "a.parquet"
+    frame = geopandas.GeoDataFrame({"value": [1]}, geometry=[Point(5, 52)], crs="EPSG:4326")
+    sibling = directory / "0.parquet"
+    frame.to_parquet(sibling)
+    _add(root, sibling, collection_id="v")
+    sibling_before = sibling.read_bytes()
+    frame.to_parquet(occupied)
+    before = occupied.read_bytes()
+    sources = [directory / name for name in ("a.geojson", "z.geojson")]
+    for source in sources:
+        frame.to_file(source)
+
+    with patch.object(api, "partition_vector_file", return_value=[]) as partition:
+        _add(root, *sources, collection_id="v")
+
+    assert occupied.read_bytes() == before
+    assert sibling.read_bytes() == sibling_before
+    assert {call.args[0] for call in partition.call_args_list} == {
+        directory / "a-geojson.parquet",
+        directory / "z.parquet",
+    }
+    assert occupied.name not in {
+        Path(asset["href"]).name for asset in _collection(root)["assets"].values()
+    }
+    version = json.loads((directory / "versions.json").read_text("utf-8"))
+    assert occupied.name not in version["versions"][-1]["assets"]
+
+
+def test_batch_refresh_keeps_deferred_companion_identity(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    nested = _scene(root, 100)
+    raster = (nested / "s1_nir.tif").rename(nested.parent / "a.tif")
+    companion = raster.with_suffix(".csv")
+    companion.write_text("value\n1\n", "utf-8")
+    _add(root, raster, collection_id="scenes")
+    path = raster.with_suffix(".json")
+    document = json.loads(path.read_text("utf-8"))
+    key = next(
+        k for k, asset in document["assets"].items() if Path(asset["href"]).name == companion.name
+    )
+    authored = document["assets"].pop(key)
+    authored.update(title="Authored", roles=["metadata"], **{"provider:detail": "keep"})
+    document["assets"]["provider-table"] = authored
+    path.write_text(json.dumps(document), "utf-8")
+    companion.write_text("value\n2\n", "utf-8")
+
+    _add(root, raster, companion, force=True)
+
+    after = json.loads(path.read_text("utf-8"))["assets"]
+    assert {k for k, asset in after.items() if Path(asset["href"]).name == companion.name} == {
+        "provider-table"
+    }
+    assert after["provider-table"]["title"] == "Authored"
+    assert after["provider-table"]["roles"] == ["metadata"]
+    assert after["provider-table"]["provider:detail"] == "keep"
+    assert (
+        after["provider-table"]["file:checksum"]
+        == "1220" + sha256(companion.read_bytes()).hexdigest()
+    )
+
+
+def test_output_first_reconversion_describes_final_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    source = (directory / "s1_nir.tif").rename(directory / "a.tiff")
+    _add(root, source, collection_id="scenes")
+    output = source.with_suffix(".tif")
+    _scene(root, 200)
+    (directory / "s1_nir.tif").replace(source)
+    with rasterio.open(source, "r+") as raster:
+        raster.transform = from_origin(7, 53, 0.002, 0.002)
+
+    _add(root, output, source, force=True, reconvert=True, workers=2)
+
+    after = json.loads((directory / "s1.json").read_text("utf-8"))
+    assert after["bbox"] == pytest.approx([7, 51, 9, 53])
+    assert after["properties"]["proj:transform"][:6] == pytest.approx([7, 0.002, 0, 53, 0, -0.002])
+    assert after["assets"]["data"]["bands"][0]["statistics"]["maximum"] == 200
+    assert (
+        after["assets"]["data"]["file:checksum"] == "1220" + sha256(output.read_bytes()).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("parquet_first", [True, False])
+@pytest.mark.parametrize("workers", [1, 2])
+def test_same_stem_collection_batch_uses_ranked_keys(
+    tmp_path: Path, parquet_first: bool, workers: int
+) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = root / "v"
+    directory.mkdir()
+    parquet = directory / "roads.parquet"
+    fgb = directory / "roads.fgb"
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+    frame.to_parquet(parquet)
+    frame.to_file(fgb)
+    paths = [parquet, fgb] if parquet_first else [fgb, parquet]
+
+    _add(root, *paths, collection_id="v", workers=workers)
+
+    assets = _collection(root)["assets"]
+    assert Path(assets["roads"]["href"]).name == parquet.name
+    assert Path(assets["roads.fgb"]["href"]).name == fgb.name
+
+
+def test_directory_refresh_keeps_recorded_flat_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    nested = _scene(root, 100, 200)
+    directory = nested.parent
+    primary = (nested / "s1_red.tif").rename(directory / "z.tif")
+    secondary = (nested / "s1_nir.tif").rename(directory / "a.tif")
+    _add(root, primary, collection_id="scenes", item_id="scene")
+    assert not run_add([primary], catalog_root=root, force=True, generate_thumbnails=False).failures
+    mirror = directory / "items.parquet"
+    assert mirror.is_file()
+    path = directory / "scene.json"
+    before = json.loads(path.read_text("utf-8"))
+    _scene(root, 300, 400)
+    (nested / "s1_red.tif").replace(primary)
+    (nested / "s1_nir.tif").replace(secondary)
+
+    add_module.add_directory(path=directory, catalog_root=root, collection_id="scenes", force=True)
+
+    after = json.loads(path.read_text("utf-8"))
+    assert {p.name for p in directory.glob("*.json")} == {
+        "scene.json",
+        "collection.json",
+        "versions.json",
+    }
+    manifest = json.loads((directory / "collection.json").read_text("utf-8"))
+    assert {
+        tuple(asset["roles"])
+        for asset in manifest["assets"].values()
+        if Path(asset["href"]).name == mirror.name
+    } == {("collection-mirror",)}
+    assert after["id"] == before["id"] == "scene"
+    assert Path(after["assets"]["data"]["href"]).name == primary.name
+    assert after["assets"]["data"]["bands"][0]["statistics"]["maximum"] == 400
+    assert after["assets"]["a"]["bands"][0]["statistics"]["maximum"] == 300
+
+
+def test_force_refresh_unchanged_shared_vector_uses_current_settings(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = root / "v" / "first"
+    directory.mkdir(parents=True)
+    vector = directory / "points.parquet"
+    geopandas.GeoDataFrame(
+        {"value": [1, 2]}, geometry=[Point(5, 52), Point(6, 53)], crs="EPSG:4326"
+    ).to_parquet(vector)
+    _add(root, vector, collection_id="v")
+    path = directory / "first.json"
+    linked = directory.parent / "second.json"
+    document = json.loads(path.read_text("utf-8"))
+    assert "table:column_statistics" in document["properties"]
+    document["id"] = "second"
+    document["assets"]["data"]["href"] = "first/points.parquet"
+    linked.write_text(json.dumps(document), "utf-8")
+    collection = directory.parent / "collection.json"
+    manifest = json.loads(collection.read_text("utf-8"))
+    manifest["links"].append({"rel": "item", "href": "second.json"})
+    collection.write_text(json.dumps(manifest), "utf-8")
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nstatistics:\n  enabled: false\n", "utf-8"
+    )
+    checksum = sha256(vector.read_bytes()).hexdigest()
+
+    assert not run_add([vector], catalog_root=root, force=True, generate_thumbnails=False).failures
+
+    for item in (path, linked):
+        assert "table:column_statistics" not in json.loads(item.read_text("utf-8"))["properties"]
+    assert sha256(vector.read_bytes()).hexdigest() == checksum
+    from portolan_cli import preparation
+    from portolan_core.json_io import write_json_atomic
+
+    linked_before = linked.read_bytes()
+    versions = directory.parent / "versions.json"
+    version_before = versions.read_bytes()
+    mirror = directory.parent / "items.parquet"
+    mirror_before = mirror.read_bytes()
+    with patch.object(preparation, "write_json_atomic", wraps=write_json_atomic) as write:
+        assert not run_add(
+            [vector], catalog_root=root, force=True, generate_thumbnails=False
+        ).failures
+    assert all(call.args[0] != linked for call in write.call_args_list)
+    assert linked.read_bytes() == linked_before
+    assert versions.read_bytes() == version_before
+    assert mirror.read_bytes() == mirror_before

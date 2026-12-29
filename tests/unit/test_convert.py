@@ -2712,6 +2712,7 @@ class TestPartitionedOutputWithGeoparquetIO:
             is_collection_level_asset=True,
             format_name="geoparquet",
             created_output=created_output,
+            source_paths={path: path.name},
         )
 
     @pytest.mark.unit

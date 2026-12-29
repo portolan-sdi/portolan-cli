@@ -24,7 +24,7 @@ from portolan_cli.conversion_config import (
     resolve_partition_settings,
     settings_override,
 )
-from portolan_cli.convert import claim_output, convert_multilayer_file
+from portolan_cli.convert import claim_output, convert_multilayer_file, distinct_output_path
 from portolan_cli.discovery import get_sidecars, iter_files_with_sidecars, iter_geospatial_files
 from portolan_cli.finalization import (
     CompanionAsset,
@@ -196,10 +196,13 @@ def _is_parquet_no_geometry_error(err: ValueError) -> bool:
 
 
 def _batch_sibling_paths(
-    sources: list[Path], catalog_root: Path, state: RunState | None = None
-) -> dict[Path, set[Path]]:
-    """The exact source and claimed output paths of each batch input."""
+    sources: list[Path],
+    catalog_root: Path,
+    state: RunState | None = None,
+) -> tuple[dict[Path, set[Path]], frozenset[Path]]:
+    """The exact source and claimed output paths, and conflicting destinations."""
     planned: dict[Path, set[Path]] = {}
+    conflicts: set[Path] = set()
     for source in sources:
         paths = planned[source] = {source.resolve()}
         try:
@@ -214,10 +217,18 @@ def _batch_sibling_paths(
             continue
         for output in outputs:
             try:
-                paths.add(claim_output(source, output, state=state).resolve())
+                claimed = claim_output(source, output, state=state)
+                paths.add(claimed.resolve())
+                if claimed != output:
+                    conflicts.add(output.resolve())
             except Exception:
+                conflicts.update(
+                    candidate.resolve()
+                    for candidate in (output, distinct_output_path(source, output))
+                    if candidate.exists()
+                )
                 logger.debug("Cannot claim planned output %s", output, exc_info=True)
-    return planned
+    return planned, frozenset(conflicts)
 
 
 @dataclass
@@ -252,15 +263,10 @@ def _maybe_partition_large_file(
     if partition is None:
         return [prepared]
 
-    parquet_files = [
-        path
-        for filename, (path, _checksum, _size) in prepared.asset_files.items()
-        if filename.endswith(".parquet")
-    ]
-    if not parquet_files:
+    primary_parquet = next(iter(prepared.source_paths), None)
+    if primary_parquet is None or primary_parquet.suffix.lower() != ".parquet":
         return [prepared]
 
-    primary_parquet = parquet_files[0]
     partition_output_dir = primary_parquet.parent
     # The handler takes no state, so the settings reach it through the override.
     override = (
@@ -434,27 +440,33 @@ def add_directory(
     reconvert: bool = False,
 ) -> list[ItemInfo]:
     """Add all geospatial files in a directory to a collection."""
-    files = list(iter_geospatial_files(path, recursive=recursive))
+    files = [
+        file
+        for file in iter_geospatial_files(path, recursive=recursive)
+        if file.name != PARQUET_FILENAME and not is_rewrite_temp(file)
+    ]
 
     # Skip cross-item siblings in collection-level asset scans so per-file work stays O(n).
     from portolan_cli.version_ops import owned_run
 
     with owned_run(catalog_root) as state:
-        planned = _batch_sibling_paths(files, catalog_root, state)
-        batch_exclude_paths = frozenset(file for paths in planned.values() for file in paths)
-        # Phase 1: Prepare all items (GDAL work, parallelizable)
-        prepared = [
-            prepare_item(
-                path=file_path,
+        records = {file: _recorded_source_items(file, state) for file in files}
+        for file, owners in records.items():
+            _validate_add_destinations(file, collection_id, owners, state)
+        opts = _plan_batch(
+            [(file, collection_id) for file in files],
+            _PrepareOptions(
                 catalog_root=catalog_root,
-                collection_id=collection_id,
+                item_id=None,
+                item_datetime=None,
                 force=force,
                 reconvert=reconvert,
-                exclude_sibling_paths=batch_exclude_paths,
+                skip_partitioning=True,
                 state=state,
-            )
-            for file_path in files
-        ]
+                recorded_items={file: owners for file, owners in records.items() if owners},
+            ),
+        )
+        prepared = [_prepare_batch_item(file, collection_id, opts) for file in files]
 
         # Phase 2: Finalize (collection.json once, one staged version)
         return finalize_items(catalog_root=catalog_root, prepared=prepared, state=state)
@@ -908,13 +920,13 @@ class _PrepareOptions:
     force: bool
     reconvert: bool
     skip_partitioning: bool
-    batch_exclude_paths: frozenset[Path]
+    batch_exclude_paths: frozenset[Path] = frozenset()
     state: RunState | None = None
     #: The ``conversion.vector`` settings of the catalog, resolved once per batch.
     vector_settings: VectorSettings | None = None
     recorded_items: dict[Path, list[_RecordedItem]] = field(default_factory=dict)
     batch_item_files: dict[Path, set[Path]] = field(default_factory=dict)
-    batch_paths: dict[Path, set[Path]] = field(default_factory=dict)
+    conflicting_outputs: frozenset[Path] = frozenset()
 
 
 @dataclass
@@ -993,6 +1005,7 @@ def _prepare_multilayer_file(
                     force=opts.force,
                     reconvert=opts.reconvert,
                     exclude_sibling_paths=opts.batch_exclude_paths,
+                    conflicting_outputs=opts.conflicting_outputs,
                     state=state,
                 )
                 prepared.created_output = result.output not in existing
@@ -1057,6 +1070,43 @@ def _selected_recorded_item(
     )
 
 
+def _plan_batch(files: list[tuple[Path, str]], opts: _PrepareOptions) -> _PrepareOptions:
+    """Reserve exact paths and recorded Item relationships before preparing the batch."""
+    planned, conflicts = _batch_sibling_paths(
+        [file for file, _ in files], opts.catalog_root, opts.state
+    )
+    batch_item_files: dict[Path, set[Path]] = {}
+    for file, collection_id in files:
+        recorded = _selected_recorded_item(file, collection_id, opts)
+        if recorded is not None:
+            batch_item_files.setdefault(recorded[0], set()).update(planned[file])
+    return replace(
+        opts,
+        batch_exclude_paths=frozenset(file for paths in planned.values() for file in paths),
+        batch_item_files=batch_item_files,
+        conflicting_outputs=conflicts,
+    )
+
+
+def _prepare_batch_item(file: Path, collection_id: str, opts: _PrepareOptions) -> PreparedItem:
+    recorded = _selected_recorded_item(file, collection_id, opts)
+    return prepare_item(
+        path=file,
+        catalog_root=opts.catalog_root,
+        collection_id=collection_id,
+        item_id=opts.item_id,
+        item_datetime=opts.item_datetime,
+        force=opts.force,
+        reconvert=opts.reconvert,
+        exclude_sibling_paths=opts.batch_exclude_paths,
+        conflicting_outputs=opts.conflicting_outputs,
+        state=opts.state,
+        **_recorded_preparation(
+            recorded, opts.batch_item_files.get(recorded[0]) if recorded else None
+        ),
+    )
+
+
 def _prepare_file(
     file_path: Path,
     coll_id: str,
@@ -1075,21 +1125,7 @@ def _prepare_file(
             and _has_no_tabular_geometry(file_path)
         ):
             return ([], [], (file_path, file_path.parent, coll_id), {})
-        recorded = _selected_recorded_item(file_path, coll_id, opts)
-        prepared = prepare_item(
-            path=file_path,
-            catalog_root=opts.catalog_root,
-            collection_id=coll_id,
-            item_id=opts.item_id,
-            item_datetime=opts.item_datetime,
-            force=opts.force,
-            reconvert=opts.reconvert,
-            exclude_sibling_paths=opts.batch_exclude_paths,
-            state=opts.state,
-            **_recorded_preparation(
-                recorded, opts.batch_item_files.get(recorded[0]) if recorded else None
-            ),
-        )
+        prepared = _prepare_batch_item(file_path, coll_id, opts)
         # Partitioning returns several PreparedItems; otherwise [prepared].
         partitioned = _maybe_partition_large_file(
             prepared=prepared,
@@ -1192,12 +1228,6 @@ def _phase_process(
     from portolan_cli.convert import _batch_has_output_inputs
 
     result = _ProcessResult()
-    for file, collection_id in files_to_process:
-        recorded = _selected_recorded_item(file, collection_id, opts)
-        if recorded is not None:
-            opts.batch_item_files.setdefault(recorded[0], set()).update(
-                opts.batch_paths.get(file, {file.resolve()})
-            )
     if workers > 1 and _batch_has_output_inputs(
         [path for path, _ in files_to_process], opts.catalog_root, opts.state
     ):
@@ -1339,20 +1369,19 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
                 run_state,
             )
 
-        # Each batch input reserves only the paths it will actually publish.
-        planned = _batch_sibling_paths([fp for fp, _ in files_to_process], catalog_root, run_state)
-        opts = _PrepareOptions(
-            catalog_root=catalog_root,
-            item_id=item_id,
-            item_datetime=item_datetime,
-            force=force,
-            reconvert=reconvert,
-            skip_partitioning=skip_partitioning,
-            batch_exclude_paths=frozenset(file for paths in planned.values() for file in paths),
-            batch_paths=planned,
-            state=run_state,
-            vector_settings=get_vector_settings(catalog_root, state=run_state),
-            recorded_items=recorded_items,
+        opts = _plan_batch(
+            files_to_process,
+            _PrepareOptions(
+                catalog_root=catalog_root,
+                item_id=item_id,
+                item_datetime=item_datetime,
+                force=force,
+                reconvert=reconvert,
+                skip_partitioning=skip_partitioning,
+                state=run_state,
+                vector_settings=get_vector_settings(catalog_root, state=run_state),
+                recorded_items=recorded_items,
+            ),
         )
 
         # Phase 2: prepare each file (GDAL work), accumulating prepared items.

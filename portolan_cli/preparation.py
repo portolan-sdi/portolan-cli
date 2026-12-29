@@ -247,6 +247,7 @@ def _scan_item_assets(
     *,
     collection_id: str,
     exclude_paths: frozenset[Path] = frozenset(),
+    conflicting_outputs: frozenset[Path] = frozenset(),
     include_paths: AbstractSet[Path] = frozenset(),
     collection_level: bool = False,
     ignored_patterns: list[str] | None = None,
@@ -279,9 +280,11 @@ def _scan_item_assets(
             continue
         # Only exact source and output paths assigned to other batch items are excluded.
         if (
-            in_collection_dir
-            and file_path != primary_file
-            and resolved_dir / file_path.name in exclude_paths
+            file_path != primary_file
+            and (
+                resolved_dir / file_path.name in conflicting_outputs
+                or (in_collection_dir and resolved_dir / file_path.name in exclude_paths)
+            )
             and resolved_dir / file_path.name not in include_paths
         ):
             continue
@@ -482,6 +485,8 @@ class PreparedItem:
     earlier_data: Path | None = None
     #: Files of the batch that belong to other items, when the item lies in the collection directory.
     exclude_paths: frozenset[Path] = frozenset()
+    conflicting_outputs: frozenset[Path] = frozenset()
+    batch_files: frozenset[Path] = frozenset()
     force: bool = False
     measured_bands: list[dict[str, Any]] | None = None
     statistics_read: bool = False
@@ -1282,6 +1287,48 @@ def describe_raster_item(
     add_raster_extension(item, metadata, asset_key=asset_key)
 
 
+def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
+    """Resolve competing stem keys across the collection's separate scans."""
+    claims: dict[str, list[tuple[PreparedItem, _ScannedFile]]] = {}
+    for prepared in items:
+        for key, asset in (prepared.stac_assets or {}).items():
+            name = PurePosixPath(asset.href).name
+            facts = prepared.asset_files.get(name)
+            if (
+                key != PurePosixPath(name).stem
+                or facts is None
+                or "data" not in (asset.roles or [])
+            ):
+                continue
+            file, checksum, size = facts
+            scanned = _ScannedFile(
+                file.resolve(), checksum, size, _get_media_type(file), _get_asset_role(file)
+            )
+            claims.setdefault(key, []).append((prepared, scanned))
+    for stem, members in claims.items():
+        files = {scanned.path: scanned for _, scanned in members}
+        if len(files) <= 1:
+            continue
+        ranked = _resolve_assets(
+            list(files.values()),
+            min(files),
+            collection_id=items[0].collection_id,
+            collection_level=True,
+        )
+        keys = {scanned.path: key for key, (scanned, _) in ranked.items()}
+        for prepared, scanned in members:
+            assets = prepared.stac_assets or {}
+            asset = assets[stem]
+            key = keys[scanned.path]
+            if key == stem:
+                continue
+            if key in assets:
+                raise AssetKeyCollisionError(
+                    prepared.collection_id, key, assets[key].href, asset.href
+                )
+            assets[key] = assets.pop(stem)
+
+
 def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:
     """Describe every file of each item, once all of its files are converted.
 
@@ -1294,7 +1341,11 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
         # Workers finish in any order, and the data asset must not depend on it.
-        group.sort(key=lambda entry: min(entry[0].source_paths, default=path))
+        group.sort(
+            key=lambda entry: min(
+                (file.resolve() for file in entry[0].source_paths), default=path.resolve()
+            )
+        )
         lead = _earlier_lead(group, path.stem, catalog_root, state)
         first, item = lead or _primary_preparation(group, path)
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
@@ -1304,11 +1355,15 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
             others = group[0][0].exclude_paths
             outputs = {file.resolve() for member, _ in group for file in member.source_paths}
             outputs.update(file.resolve() for file in first.source_paths)
-            group_paths = outputs | {
-                (collection_dir / source).resolve()
-                for member, _ in group
-                for source in member.source_paths.values()
-            }
+            group_paths = (
+                outputs
+                | {file for member, _ in group for file in member.batch_files}
+                | {
+                    (collection_dir / source).resolve()
+                    for member, _ in group
+                    for source in member.source_paths.values()
+                }
+            )
             files = _rescan_assets(
                 item,
                 path,
@@ -1338,7 +1393,7 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
 def _primary_preparation(
     group: list[tuple[PreparedItem, pystac.Item]], path: Path
 ) -> tuple[PreparedItem, pystac.Item]:
-    """Prefer the preparation that actually described the recorded primary."""
+    """Prefer the last preparation of the recorded primary, in conversion order."""
     first = group[0]
     primary = (
         first[0].earlier_data
@@ -1349,7 +1404,7 @@ def _primary_preparation(
     return next(
         (
             entry
-            for entry in group
+            for entry in reversed(group)
             if any(file.resolve() == primary for file in entry[0].source_paths)
         ),
         first,
@@ -1492,8 +1547,8 @@ def _record_again(
         for key in item.keys_of(file):
             asset = document["assets"][key]
             changed = not fields.items() <= asset.items()
-            refresh_bands = changed or (file in cache.forced and file not in measured_here)
-            if not refresh_bands:
+            refresh = changed or (file in cache.forced and file not in measured_here)
+            if not refresh:
                 continue
             asset.update(fields)
             owner = max(
@@ -1516,11 +1571,13 @@ def _record_again(
                         ),
                         statistics_read=statistics_read,
                     )
-            if changed and key == item.primary:
+            if key == item.primary and (changed or file.suffix.lower() not in RASTER_EXTENSIONS):
                 _refresh_linked_primary(document, file, owner, state)
 
     if document != item.item:
         _reconcile_item_extensions(document, item.item)
+    document_changed = document != item.item
+    if document_changed:
         if prepared:
             refreshed = pystac.Item.from_dict(document, href=str(item.path), migrate=False)
             for member in prepared:
@@ -1529,7 +1586,7 @@ def _record_again(
         else:
             write_json_atomic(item.path, document)
     # A prepared item can already be newer than another owner's mirror.
-    if prepared or document != item.item:
+    if prepared or document_changed:
         affected.update(owner for owners in valid.values() for owner in owners)
     prepared_owners = {state.collection_dir(member.collection_id).resolve() for member in prepared}
     other_owners = affected - prepared_owners
@@ -1668,6 +1725,7 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
     listed = ItemFile(item_path, before)
     assets = dict(before["assets"])
     described = {}
+    successor_key = data_asset_key({key: listed.assets[key] for key in listed.keys_of(data_file)})
     for asset in after["assets"].values():
         successor = href_names(data_file.parent, asset["href"], data_file)
         for old in listed.keys_of(data_file.parent / asset["href"]):
@@ -1680,13 +1738,13 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
                 if successor
                 and "data" not in listed.assets
                 and "data" not in described
-                and data_asset_key({old: stated_asset}) is not None
+                and old == successor_key
                 else old
             )
             described[new] = _merge_measured_asset(
                 {**asset, **stated_asset, "roles": asset.get("roles", [])},
                 stated_asset,
-                prepared_output=successor,
+                prepared_output=successor and old == successor_key,
             )
     stated = before.get("properties") or {}
     properties = _merge_item_properties(stated, after["properties"], prepared.metadata)
@@ -1808,6 +1866,8 @@ def _earlier_lead(
                 item_id=stem,
                 item_datetime=item.datetime,
                 exclude_sibling_paths=first.exclude_paths,
+                conflicting_outputs=first.conflicting_outputs,
+                batch_files=first.batch_files,
                 state=state,
                 describe_only=first.item_json_path if in_place else None,
             )
@@ -1870,6 +1930,7 @@ def _rescan_assets(
         collection_dir,
         collection_id=first.collection_id,
         exclude_paths=exclude_paths,
+        conflicting_outputs=first.conflicting_outputs,
         include_paths=group_paths,
         ignored_patterns=get_ignored_files(catalog_root, state=state),
         state=state,
@@ -1877,7 +1938,9 @@ def _rescan_assets(
     enrich_cog_assets(assets, catalog_root, state=state)
     current = ItemFile(item_json_path, item.to_dict(include_self_link=False, transform_hrefs=False))
     primary_file = next(iter(first.source_paths))
-    retain_primary = _retains_primary(current, primary_file, primary_file, files, state, outputs)
+    retain_primary = _retains_primary(
+        current, primary_file, primary_file, files, state, group_paths
+    )
     assets.update(
         _scan_keys(
             assets,
@@ -1886,7 +1949,7 @@ def _rescan_assets(
             first.collection_id,
             state,
             retain_primary=retain_primary,
-            batch_files=outputs,
+            batch_files=group_paths,
         )
     )
     for key, asset in assets.items():
@@ -2114,6 +2177,17 @@ def _item_for(data_file: Path, item_id: str, items: list[ItemFile]) -> ItemFile 
     return next(iter(found), None)
 
 
+def _owned_conflicts(previous: ItemFile | None, conflicts: frozenset[Path]) -> set[Path]:
+    """The conflicting destinations this Item explicitly names."""
+    if previous is None or not conflicts:
+        return set()
+    return {
+        file
+        for key in previous.assets
+        if (file := previous.asset_file(key)) is not None and file in conflicts
+    }
+
+
 def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs and steps
     *,
     path: Path,
@@ -2126,6 +2200,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
     force: bool = False,
     reconvert: bool = False,
     exclude_sibling_paths: frozenset[Path] = frozenset(),
+    conflicting_outputs: frozenset[Path] = frozenset(),
     describe_only: Path | None = None,
     state: RunState | None = None,
     recorded_item: tuple[Path, str] | None = None,
@@ -2243,13 +2318,8 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
             else (state.original_item(item_json_path) or ItemFile.read_stac(item_json_path))
         )
         exclude_paths = exclude_sibling_paths if item_id is None else frozenset()
-        # A conflicting default output belongs to another source unless this Item lists it.
-        exclude_paths = (
-            exclude_paths | {planned_output.resolve()}
-            if target != planned_output
-            and (previous is None or not previous.keys_of(planned_output))
-            else exclude_paths
-        )
+        conflicting_outputs |= {planned_output.resolve()} - {target.resolve()}
+        batch_files = frozenset(batch_files) | _owned_conflicts(previous, conflicting_outputs)
         stac_assets, asset_files, _asset_paths = _scan_item_assets(
             item_dir=item_dir,
             item_id=item_json_path.stem,
@@ -2257,6 +2327,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
             collection_dir=collection_dir,
             collection_id=collection_id,
             exclude_paths=exclude_paths,
+            conflicting_outputs=conflicting_outputs,
             include_paths=batch_files | {path.resolve(), output_path.resolve()},
             collection_level=collection_level,
             ignored_patterns=get_ignored_files(catalog_root, state=state),
@@ -2376,6 +2447,8 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
         statistics_read=statistics_read,
         # With an --item-id, the rasters of the directory are one item.
         exclude_paths=exclude_paths,
+        conflicting_outputs=conflicting_outputs,
+        batch_files=frozenset(batch_files),
     )
 
 

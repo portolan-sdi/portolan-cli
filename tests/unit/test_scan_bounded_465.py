@@ -136,9 +136,10 @@ def test_loose_non_geo_companions_are_not_dropped(
 
 def test_batch_sibling_paths_includes_multilayer_outputs(fixtures_dir: Path) -> None:
     gpkg = fixtures_dir / "multilayer" / "multilayer.gpkg"
-    paths = _batch_sibling_paths([gpkg], fixtures_dir)[gpkg]
+    planned, conflicts = _batch_sibling_paths([gpkg], fixtures_dir)
 
-    assert paths == {
+    assert not conflicts
+    assert planned[gpkg] == {
         gpkg,
         gpkg.with_name("multilayer_lines.parquet"),
         gpkg.with_name("multilayer_points.parquet"),
@@ -152,4 +153,7 @@ def test_batch_sibling_paths_reserve_only_the_actual_conversion_output(tmp_path:
     source.write_bytes(b"source")
     occupied.write_bytes(b"other file")
 
-    assert _batch_sibling_paths([source], tmp_path)[source] == {source, tmp_path / "a-tiff.tif"}
+    planned, conflicts = _batch_sibling_paths([source], tmp_path)
+
+    assert planned[source] == {source, tmp_path / "a-tiff.tif"}
+    assert conflicts == {occupied}
