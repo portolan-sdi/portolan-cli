@@ -430,7 +430,7 @@ def _sweep_catalog(catalog_root: Path, state: RunState) -> None:
 
     apply_catalog_human_titles(catalog_root, state=state)
     ensure_link_titles(catalog_root)
-    ensure_agents_md_tree(catalog_root)
+    ensure_agents_md_tree(catalog_root, state=state)
     ensure_schema_uris(catalog_root)
     ensure_readmes(catalog_root, state=state)
     update_catalog_provenance(catalog_root)
@@ -1506,7 +1506,9 @@ def _write_companion_collection(
     def finish(data: dict[str, Any]) -> None:
         add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 
-    _save_collection_with_links(collection, collection_dir, catalog_root, coll_id, finish)
+    _save_collection_with_links(
+        collection, collection_dir, catalog_root, coll_id, finish, state=state
+    )
     return True
 
 

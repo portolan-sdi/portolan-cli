@@ -228,6 +228,7 @@ def _save_collection_with_links(
     finish: Callable[[dict[str, Any]], None] | None = None,
     *,
     readme_link: bool = True,
+    state: RunState | None = None,
 ) -> None:
     """Write ``collection.json`` once, with its links and conformance links."""
     collection_json_path = collection_dir / "collection.json"
@@ -251,7 +252,7 @@ def _save_collection_with_links(
 
     from portolan_core.agents_md import ensure_agents_md
 
-    ensure_agents_md(collection_json_path, catalog_root=catalog_root)
+    ensure_agents_md(collection_json_path, catalog_root=catalog_root, state=state)
 
 
 # Roles of collection-level assets that describe the collection itself, not data.
@@ -1131,7 +1132,9 @@ def _finalize_collection(
         if companions:
             add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 
-    _save_collection_with_links(collection, collection_dir, catalog_root, collection_id, finish)
+    _save_collection_with_links(
+        collection, collection_dir, catalog_root, collection_id, finish, state=state
+    )
 
     # Run the enrichment hooks on the saved files. A backend may upload the
     # STAC JSON when it publishes, so the hooks run first.
@@ -1224,7 +1227,7 @@ def _finalize_batch(
     from portolan_core.agents_md import ensure_agents_md_tree
 
     ensure_schema_uris(catalog_root)
-    ensure_agents_md_tree(catalog_root)
+    ensure_agents_md_tree(catalog_root, state=state)
     ensure_readmes(catalog_root, state=state)
 
     # A catalog whose collections are all mirrors carries the sync time. It needs the whole tree.

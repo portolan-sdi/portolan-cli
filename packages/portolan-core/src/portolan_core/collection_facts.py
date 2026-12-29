@@ -236,13 +236,16 @@ def _data_assets(stac: dict[str, Any]) -> list[dict[str, Any]]:
     return [asset for asset in _collection_assets(stac) if "data" in (asset.get("roles") or [])]
 
 
+def _columns_of(holder: Any) -> list[dict[str, Any]]:
+    """The ``table:columns`` of one STAC object."""
+    columns = holder.get("table:columns") if isinstance(holder, dict) else None
+    return [c for c in columns if isinstance(c, dict)] if isinstance(columns, list) else []
+
+
 def table_columns(stac: dict[str, Any]) -> list[dict[str, Any]]:
     """The ``table:columns`` of the collection, of its first data asset, or of its summaries."""
-    for holder in (stac, *_data_assets(stac), stac.get("summaries")):
-        columns = holder.get("table:columns") if isinstance(holder, dict) else None
-        if isinstance(columns, list) and columns:
-            return [column for column in columns if isinstance(column, dict)]
-    return []
+    holders = (stac, *_data_assets(stac), stac.get("summaries"))
+    return next((columns for holder in holders if (columns := _columns_of(holder))), [])
 
 
 def schema_lines(stac: dict[str, Any]) -> list[str]:
@@ -341,14 +344,13 @@ def quick_start_lines(
     peers = [c for c in candidates if c.key == file.key and c.family == file.family]
     if file.family == "cog" and window is not None:
         file = next((c for c in peers if _covers(_file_bbox(c, stac), window)), file)
-    location = site.data_href(file.href)
+    location, gap = _location(file, site)
     remote = is_url(location)
     lines = [_intro(file, len(peers), remote=remote)]
-    if not remote:
-        location = file.path
+    if gap:
         lines += [
             "",
-            "This catalog states no published URL, so the path is relative to this directory. "
+            f"{gap}, so the path is relative to this directory. "
             "Get the files with `portolan clone` or `portolan pull`, then run the example here.",
         ]
     if file.family == "parquet":
@@ -362,8 +364,21 @@ def quick_start_lines(
     return lines
 
 
+def _location(file: AssetFile, site: Site) -> tuple[str, str | None]:
+    """The path that the example reads, and why it is a local one."""
+    url = site.data_href(file.href)
+    if "*" not in file.path or is_url(file.path):
+        return (url, None) if is_url(url) else (file.path, "This catalog states no published URL")
+    bucket = file.asset.get("partition:glob")
+    if isinstance(bucket, str) and is_url(bucket) and _http_url(bucket) is None:
+        return bucket, None
+    return file.path, "A web server cannot list the files that match a pattern"
+
+
 def _intro(file: AssetFile, count: int, *, remote: bool) -> str:
     """Name the example file, its size, and how much the example reads."""
+    if "*" in file.path:
+        return f"The example reads the files that match `{file.path}`. The query stops at 10 rows."
     size = format_size(file.size) if file.size is not None else "of unknown size"
     text = f"The example file `{file.path.rsplit('/', 1)[-1]}` is {size}"
     text += f", one of {count:,} data files." if count > 1 else "."
@@ -378,11 +393,13 @@ def _python_string(text: str) -> str:
 
 
 def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
-    """False only when STAC describes the columns and none of them holds a geometry."""
-    if stac.get("table:primary_geometry") or file.asset.get("proj:code"):
+    """False only when STAC describes the columns of the file and none holds a geometry."""
+    primary = stac.get("table:primary_geometry")
+    columns = _columns_of(file.asset)
+    if not columns and (primary or file.asset.get("proj:code")):
         return True
-    names = {str(column.get("name")).lower() for column in table_columns(stac)}
-    return not names or bool(names & {"geometry", "geom", "wkb_geometry"})
+    names = {str(column.get("name")).lower() for column in columns or table_columns(stac)}
+    return not names or bool(names & {"geometry", "geom", "wkb_geometry", str(primary).lower()})
 
 
 def _parquet_blocks(stac: dict[str, Any], file: AssetFile, location: str) -> list[tuple[str, str]]:

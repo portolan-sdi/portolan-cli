@@ -364,6 +364,41 @@ class TestBandsOfManyItems:
         assert f"| 1 | dem | {low} | {high} |" in self._block(_tiles(*tiles))
         assert self._block(_tiles(*tiles)) == self._block(_tiles(*reversed(tiles)))
 
+    @pytest.mark.unit
+    def test_items_with_their_own_asset_keys_are_all_counted(self) -> None:
+        stac = _tiles([_stat_band(1, 5)], [_stat_band(-3, 2)])
+        for number, item in enumerate(stac["items"]):
+            [asset] = item["assets"].values()
+            item["assets"] = {f"t{number}": asset}
+
+        assert "| 1 | dem | -3 | 5 |" in self._block(stac)
+
+    @pytest.mark.unit
+    def test_an_item_without_the_asset_removes_the_range(self) -> None:
+        stac = _tiles([_stat_band(1, 5)], [_stat_band(-3, 2)])
+        stac["items"][1]["assets"] = {}
+
+        block = self._block(stac)
+
+        assert "dem" in block
+        assert "Max" not in block
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_nan_nodata_is_equal_to_itself(self, count: int) -> None:
+        tiles = [[{"name": "dem", "nodata": float("nan")}] for _ in range(count)]
+
+        block = self._block(_tiles(*tiles))
+
+        assert "| 1 | dem | nan |" in block
+
+    @pytest.mark.unit
+    def test_declared_bands_remain_when_one_item_has_no_bands(self) -> None:
+        stac = _tiles([{"name": "dem"}], [])
+        stac["summaries"] = {"bands": [{"name": "dem", "unit": "m"}]}
+
+        assert "| 1 | dem | m |" in self._block(stac)
+
 
 class TestItemAssetHrefs:
     """Item asset hrefs are rebased onto the collection the README sits in."""

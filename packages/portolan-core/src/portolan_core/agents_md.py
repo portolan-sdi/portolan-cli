@@ -22,6 +22,8 @@ from portolan_core.stac_links import visible_stac_files
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from portolan_core.config import ConfigSource
+
 #: Canonical filename for the AI/agent metadata file (uppercase, matching the
 #: cross-tool ``AGENTS.md`` convention — like ``README.md``).
 AGENTS_MD_FILENAME = "AGENTS.md"
@@ -185,7 +187,9 @@ def _title_for(data: dict[str, Any]) -> str:
     return "Portolan"
 
 
-def ensure_agents_md(stac_json: Path, *, catalog_root: Path | None = None) -> bool:
+def ensure_agents_md(
+    stac_json: Path, *, catalog_root: Path | None = None, state: ConfigSource | None = None
+) -> bool:
     """Ensure a STAC object has an ``AGENTS.md`` file and a well-formed link.
 
     A new collection file states the facts of the STAC. ``catalog_root`` gives them a URL.
@@ -204,7 +208,7 @@ def ensure_agents_md(stac_json: Path, *, catalog_root: Path | None = None) -> bo
         facts = {}
         if stac_json.name == "collection.json":
             directory = stac_json.parent
-            site = Site.of(catalog_root, directory) if catalog_root is not None else Site()
+            site = Site.of(catalog_root, directory, state) if catalog_root is not None else Site()
             facts = collection_sections(load_collection_stac(directory), site)
         agents_path.write_text(
             scaffold_content(_title_for(data), is_catalog=is_catalog, facts=facts),
@@ -230,10 +234,10 @@ def ensure_agents_md(stac_json: Path, *, catalog_root: Path | None = None) -> bo
     return True
 
 
-def ensure_agents_md_tree(catalog_root: Path) -> bool:
+def ensure_agents_md_tree(catalog_root: Path, *, state: ConfigSource | None = None) -> bool:
     """Scaffold ``AGENTS.md`` and its link across a whole catalog tree."""
     changed_any = False
     for stac_json in visible_stac_files(catalog_root):
-        if ensure_agents_md(stac_json, catalog_root=catalog_root):
+        if ensure_agents_md(stac_json, catalog_root=catalog_root, state=state):
             changed_any = True
     return changed_any

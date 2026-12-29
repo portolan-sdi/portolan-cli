@@ -184,7 +184,8 @@ def _merge_bands(per_file: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
         for _, key in _BAND_COLUMNS:
             values = [_band_field(one, key) for one in band]
             if key not in _BAND_STAT_KEYS:
-                same = all(value == values[0] for value in values)
+                # A nodata of NaN is not equal to itself, so compare the text too.
+                same = all(value == values[0] or str(value) == str(values[0]) for value in values)
                 fields[key] = values[0] if same else "varies"
             elif len(band) == 1:
                 fields.setdefault("statistics", {})[key] = values[0]
@@ -209,9 +210,16 @@ def _find_bands(stac: dict[str, Any], site: Site) -> list[dict[str, Any]]:
         )
     if not banded or (len(banded) > 1 and any(band.get("statistics") for band in declared)):
         return declared
-    # Every item with this asset key counts, so a file without bands leaves the range unknown.
-    peers = [f for f in files if f.item is not None and f.key == banded[0].key]
-    return _merge_bands([_bands_of(file.asset) for file in peers])
+    first = banded[0]
+    peers = [f for f in files if f.item is not None and f.key == first.key]
+    count = len(stac.get("items", []))
+    if len(peers) < count and len({id(f.item) for f in banded}) == len(banded) == count:
+        # Each item has one raster, under a key of its own.
+        peers = banded
+    bands = _merge_bands([_bands_of(file.asset) for file in peers])
+    if len(peers) < count:
+        bands = [{**band, "statistics": None} for band in bands]
+    return bands or declared
 
 
 def _add_bands_section(sections: list[str], stac: dict[str, Any], site: Site) -> None:

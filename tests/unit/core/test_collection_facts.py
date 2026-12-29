@@ -100,6 +100,35 @@ def test_a_table_without_geometry_uses_pandas() -> None:
     assert "geopandas" not in text
 
 
+def _partitioned(**fields: Any) -> str:
+    asset = _asset("./cell=*/*.parquet", PARQUET, "data", **fields)
+    return "\n".join(quick_start_lines({"assets": {"d": asset}}, SITE))
+
+
+def test_a_partitioned_file_set_is_not_read_through_http() -> None:
+    text = _partitioned()
+
+    assert "https://" not in text
+    assert "The example reads the files that match `cell=*/*.parquet`." in text
+    assert "`portolan clone` or `portolan pull`" in text
+    assert "read_parquet('cell=*/*.parquet')" in text
+
+
+def test_a_partitioned_file_set_uses_its_recorded_bucket_pattern() -> None:
+    text = _partitioned(**{"partition:glob": "s3://b/c/cell=*/*.parquet"})
+
+    assert text.count("read_parquet('s3://b/c/cell=*/*.parquet')") == 2
+    assert "portolan pull" not in text
+
+
+def test_the_columns_of_the_file_decide_whether_it_has_a_geometry() -> None:
+    columns = [{"name": "id", "type": "int64"}]
+    asset = _asset("d.parquet", PARQUET, "data", **{"file:size": 9, "table:columns": columns})
+    stac = {"table:primary_geometry": "geometry", "assets": {"d": asset}}
+
+    assert "import pandas as pd" in "\n".join(quick_start_lines(stac, SITE))
+
+
 def test_a_local_example_names_the_step_that_gets_the_data() -> None:
     stac = {"assets": {"d": _asset("./it's 1%25.parquet", PARQUET, "data", **{"file:size": 9})}}
 
@@ -329,6 +358,10 @@ def test_both_guides_state_the_same_facts(tmp_path: Path) -> None:
         assert "\n".join(block) in agents
     assert "| geo_change | `string` | One \\| two<br>- a<br>- `b\\|c` |" in readme
     assert "- [Original source](https://up.org/roads)" in agents
+
+    collection_json.write_text(json.dumps(FACTS | {"table:columns": []}), encoding="utf-8")
+    ensure_agents_md(collection_json, catalog_root=tmp_path)
+    assert (tmp_path / "roads" / AGENTS_MD_FILENAME).read_text(encoding="utf-8") == agents
 
 
 def test_malformed_stac_does_not_break_the_facts() -> None:
