@@ -344,7 +344,9 @@ def quick_start_lines(
     peers = [c for c in candidates if c.key == file.key and c.family == file.family]
     if file.family == "cog" and window is not None:
         file = next((c for c in peers if _covers(_file_bbox(c, stac), window)), file)
-    location, gap = _location(file, site)
+    location, gap = _location(stac, file, site)
+    if location is None:
+        return []
     remote = is_url(location)
     lines = [_intro(file, len(peers), remote=remote)]
     if gap:
@@ -364,14 +366,16 @@ def quick_start_lines(
     return lines
 
 
-def _location(file: AssetFile, site: Site) -> tuple[str, str | None]:
-    """The path that the example reads, and why it is a local one."""
+def _location(stac: dict[str, Any], file: AssetFile, site: Site) -> tuple[str | None, str | None]:
+    """The path that the example reads, or None, and why it is a local one."""
     url = site.data_href(file.href)
-    if "*" not in file.path or is_url(file.path):
+    if "*" not in file.path:
         return (url, None) if is_url(url) else (file.path, "This catalog states no published URL")
-    bucket = file.asset.get("partition:glob")
-    if isinstance(bucket, str) and is_url(bucket) and _http_url(bucket) is None:
-        return bucket, None
+    for pattern in (file.path, file.asset.get("partition:glob"), stac.get("partition:glob")):
+        if isinstance(pattern, str) and is_url(pattern) and _http_url(pattern) is None:
+            return pattern, None
+    if is_url(file.path):
+        return None, None
     return file.path, "A web server cannot list the files that match a pattern"
 
 
@@ -394,9 +398,11 @@ def _python_string(text: str) -> str:
 
 def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
     """False only when STAC describes the columns of the file and none holds a geometry."""
+    if file.asset.get("table:primary_geometry") or file.asset.get("proj:code"):
+        return True
     primary = stac.get("table:primary_geometry")
     columns = _columns_of(file.asset)
-    if not columns and (primary or file.asset.get("proj:code")):
+    if primary and not columns:
         return True
     names = {str(column.get("name")).lower() for column in columns or table_columns(stac)}
     return not names or bool(names & {"geometry", "geom", "wkb_geometry", str(primary).lower()})

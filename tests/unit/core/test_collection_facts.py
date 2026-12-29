@@ -100,9 +100,16 @@ def test_a_table_without_geometry_uses_pandas() -> None:
     assert "geopandas" not in text
 
 
-def _partitioned(**fields: Any) -> str:
-    asset = _asset("./cell=*/*.parquet", PARQUET, "data", **fields)
-    return "\n".join(quick_start_lines({"assets": {"d": asset}}, SITE))
+BUCKET = {"partition:glob": "s3://b/c/cell=*/*.parquet"}
+
+
+def _partitioned(
+    href: str = "./cell=*/*.parquet",
+    asset: dict[str, str] | None = None,
+    collection: dict[str, str] | None = None,
+) -> str:
+    data = _asset(href, PARQUET, "data", **(asset or {}))
+    return "\n".join(quick_start_lines({"assets": {"d": data}, **(collection or {})}, SITE))
 
 
 def test_a_partitioned_file_set_is_not_read_through_http() -> None:
@@ -114,11 +121,36 @@ def test_a_partitioned_file_set_is_not_read_through_http() -> None:
     assert "read_parquet('cell=*/*.parquet')" in text
 
 
-def test_a_partitioned_file_set_uses_its_recorded_bucket_pattern() -> None:
-    text = _partitioned(**{"partition:glob": "s3://b/c/cell=*/*.parquet"})
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"asset": BUCKET},
+        {"collection": BUCKET},
+        {"href": BUCKET["partition:glob"]},
+        {"href": "https://up.org/cell=*/*.parquet", "collection": BUCKET},
+    ],
+)
+def test_a_partitioned_file_set_uses_its_bucket_pattern(arguments: dict[str, Any]) -> None:
+    text = _partitioned(**arguments)
 
     assert text.count("read_parquet('s3://b/c/cell=*/*.parquet')") == 2
     assert "portolan pull" not in text
+
+
+def test_a_pattern_on_another_web_server_gives_no_quick_start() -> None:
+    assert _partitioned("https://up.org/cell=*/*.parquet") == ""
+
+
+@pytest.mark.parametrize(
+    "fields", [{"proj:code": "EPSG:4326"}, {"table:primary_geometry": "shape"}]
+)
+def test_a_geometry_fact_of_the_file_selects_geopandas(fields: dict[str, str]) -> None:
+    columns = [{"name": "id"}, {"name": "shape"}]
+    asset = _asset(
+        "d.parquet", PARQUET, "data", **{"file:size": 9, "table:columns": columns}, **fields
+    )
+
+    assert "geopandas" in "\n".join(quick_start_lines({"assets": {"d": asset}}, SITE))
 
 
 def test_the_columns_of_the_file_decide_whether_it_has_a_geometry() -> None:
