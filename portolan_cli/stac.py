@@ -476,8 +476,11 @@ def proj_code(metadata: object) -> str | None:
     epsg = _get_stac_properties(metadata).get("proj:epsg")
     if epsg is not None:
         return f"EPSG:{epsg}"
+    crs = getattr(metadata, "crs", None)
+    if isinstance(crs, dict):
+        return _projjson_code(crs)
     # The GeoParquet default CRS has no EPSG code.
-    return "OGC:CRS84" if getattr(metadata, "crs", None) == "OGC:CRS84" else None
+    return "OGC:CRS84" if crs == "OGC:CRS84" else None
 
 
 def add_collection_properties_from_metadata(

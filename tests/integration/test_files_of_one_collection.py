@@ -137,6 +137,24 @@ def test_a_null_crs_is_null_and_a_plain_table_has_no_crs_field(tmp_path: Path) -
     assert line in spatial_lines(stac)
 
 
+def test_a_crs_without_an_epsg_code_is_still_described(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    dutch, esri, custom = (root / "v" / f"{n}.parquet" for n in ("dutch", "esri", "custom"))
+    _write_vector(dutch)
+    frame = geopandas.GeoDataFrame(geometry=[Point(-100, 40)], crs="EPSG:4326")
+    frame.to_crs("ESRI:102003").to_parquet(esri)
+    frame.to_crs("+proj=laea +lat_0=41 +lon_0=-99 +datum=WGS84").to_parquet(custom)
+
+    _add(root, dutch, esri, custom)
+
+    stac = _collection(root)
+    assert stac["assets"]["esri"]["proj:code"] == "ESRI:102003"
+    assert stac["assets"]["custom"]["proj:code"] is None
+    assert stac["assets"]["custom"]["proj:projjson"]["type"] == "ProjectedCRS"
+    [crs] = [line for line in spatial_lines(stac) if "Native CRS" in line]
+    assert crs.endswith("(the files differ, and 1 file states no CRS code)")
+
+
 def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     points, line = root / "v" / "points.parquet", root / "v" / "line.parquet"

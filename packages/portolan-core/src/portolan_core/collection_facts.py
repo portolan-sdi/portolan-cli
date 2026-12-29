@@ -380,7 +380,7 @@ def spatial_lines(stac: dict[str, Any]) -> list[str]:
         # In GeoParquet, both of these codes mean longitude, then latitude on WGS 84.
         differ = len(codes) > 1 and bool(set(codes) - {"OGC:CRS84", "EPSG:4326"})
         notes = ["the files differ"] if differ else []
-        # The projection extension gives null to a file whose CRS is unknown.
+        # The projection extension gives null to a file whose CRS is unknown or has no code.
         count = sum(a.get("proj:code", "") is None for a in _data_assets(stac))
         if codes and count:
             notes.append(f"{count} {'file states' if count == 1 else 'files state'} no CRS code")

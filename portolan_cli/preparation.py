@@ -984,9 +984,11 @@ def _with_own_proj_codes(
         code = proj_code(own)
         if code is not None:
             asset.extra_fields["proj:code"] = code
-        elif getattr(own, "has_geo", own is not None) and getattr(own, "crs", None) is None:
-            # The projection extension gives null to a file whose CRS is unknown.
+        elif hasattr(own, "crs") and getattr(own, "has_geo", True):
+            # The projection extension gives null to a file whose CRS is unknown or has no code.
             asset.extra_fields["proj:code"] = None
+            if isinstance(own.crs, dict):
+                asset.extra_fields["proj:projjson"] = own.crs
     return assets
 
 
