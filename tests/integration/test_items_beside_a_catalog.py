@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from typing import TYPE_CHECKING, Any
 
 import geopandas
@@ -84,6 +85,29 @@ def test_check_fix_keeps_the_order_and_an_external_item(group: Path, run_cli: Ru
     assert _all_hrefs(path, "parent") == ["../catalog.json"]
     assert _all_hrefs(path, "item") == ["./b/b.json", external["href"], "./a/a.json"]
     assert external in _json(path)["links"]
+
+
+@pytest.mark.parametrize("has_collection_below", [False, True])
+def test_an_item_of_an_organizing_catalog_keeps_its_collection(
+    group: Path, run_cli: RunCli, has_collection_below: bool
+) -> None:
+    """A person put item b under a catalog that organizes the items of the collection."""
+    if has_collection_below:
+        (group / "b" / "w").mkdir()
+        shutil.copy(group / "v" / "v.parquet", group / "b" / "w" / "w.parquet")
+        run_cli("add", str(group / "b" / "w"), "--portolan-dir", str(group.parent))
+    catalog = _json(group / "catalog.json") | {"id": "b-group", "links": []}
+    (group / "b" / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    item = group / "b" / "b.json"
+    assert _all_hrefs(item, "collection") == ["../collection.json"]
+    assert _all_hrefs(item, "parent") == ["./catalog.json"]
+    assert _all_hrefs(group / "b" / "catalog.json", "item") == ["./b.json"]
+    if not has_collection_below:
+        assert _all_hrefs(group / "b" / "catalog.json", "parent") == ["../collection.json"]
+        assert _all_hrefs(group / "collection.json", "child") == ["./b/catalog.json"]
 
 
 def test_check_fix_restores_the_item_links(group: Path, run_cli: RunCli) -> None:

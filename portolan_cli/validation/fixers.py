@@ -8,10 +8,10 @@ import logging
 import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -71,17 +71,46 @@ _CELL_SIZE = "raster:spatial_resolution"
 # --- shared plumbing ---
 
 
-class _Graph(CatalogGraph):
-    """A catalog tree where an item belongs to the collection of a directory that also has a catalog.
+_HELD: tuple[Literal["item"], Literal["collection"]] = ("item", "collection")
 
-    rashid gives such an item to the catalog, so its collection would lose the link.
+
+class _Graph(CatalogGraph):
+    """A catalog tree where items belong to the collection of a directory that also has a catalog.
+
+    rashid gives such items to the catalog, so their collection would lose the links.
     """
 
     def parent_of(self, node: Node) -> Node | None:
         parent = super().parent_of(node)
-        if node.kind != "item" or parent is None or parent.kind != "catalog":
+        if node.kind == "collection" or parent is None or parent.kind != "catalog":
+            return parent
+        if node.kind == "catalog" and not self._organizes_items(node):
             return parent
         return self.nodes.get(parent.path.with_name("collection.json"), parent)
+
+    def enclosing_collection_of(self, node: Node) -> Node | None:
+        current = self.parent_of(node)
+        while current is not None:
+            beside = self.nodes.get(current.path.with_name("collection.json"))
+            if beside is not None and beside.kind == "collection" and beside is not node:
+                return beside
+            current = self.parent_of(current)
+        return None
+
+    def _organizes_items(self, catalog: Node) -> bool:
+        """Whether a catalog holds items and no collection, so that it is part of a collection."""
+        above_items, above_collections = self._holders
+        directory = catalog.path.parent
+        return directory in above_items and directory not in above_collections
+
+    @cached_property
+    def _holders(self) -> tuple[set[PurePosixPath], set[PurePosixPath]]:
+        """The directories that hold an item, and those that hold a collection, at any depth."""
+        items, collections = (
+            {directory for node in self.iter(kind) for directory in node.path.parents}
+            for kind in _HELD
+        )
+        return items, collections
 
 
 def _graph(root: Path) -> CatalogGraph:
