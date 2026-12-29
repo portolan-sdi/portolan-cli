@@ -110,3 +110,30 @@ def test_sync_check_reports_what_the_conversion_did(tmp_path: Path) -> None:
     assert [level for level, _ in failed] == ["error"]
     assert "Cannot convert" in failed[0][1]
     assert "roads.geojson" in failed[0][1]
+
+
+def test_sync_check_makes_no_version_when_a_repair_failed(
+    mirrored: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from portolan_cli.convert import ConversionStatus
+    from portolan_cli.sync.core import _step_check
+
+    scene = mirrored / "imagery" / "scene" / "scene.tif"
+    converted = SimpleNamespace(status=ConversionStatus.SUCCESS, source=scene, output=scene)
+    report = SimpleNamespace(conversion_report=SimpleNamespace(results=[converted]))
+    monkeypatch.setattr("portolan_cli.sync.core.check_directory", lambda *_a, **_k: report)
+    failed = SimpleNamespace(success=False, file_path=scene, message="cannot write")
+    monkeypatch.setattr(
+        "portolan_cli.validation.fixers.repair_written_items", lambda *_a, **_k: [failed]
+    )
+    (mirrored / "versions.json").write_text('{"collections": {}}')
+    versions = mirrored / "imagery" / "versions.json"
+    before = versions.read_bytes()
+
+    _, error = _step_check(mirrored, True, False)
+
+    assert error is not None
+    assert "cannot write" in error
+    assert versions.read_bytes() == before

@@ -1345,7 +1345,7 @@ async def _refresh_collection(
             documents,
             assets={str(asset["href"]) for asset in diff.remote_assets.values()},
             new_version=new_version,
-            unpushed=diff.is_local_ahead,
+            unpushed=diff.is_local_ahead and not force,
             force=force,
             concurrency=concurrency,
             report=report,

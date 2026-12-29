@@ -380,3 +380,15 @@ def test_damaged_remote_document_does_not_replace_the_local_one(
     REAL["put"](world.server, key, good)
     world.run("a", lambda report: pull_async(URL, root, "roads", report=report))
     assert world.local("a", COLLECTION) == "555"
+
+
+def test_forced_pull_discards_the_unpushed_version_and_its_documents(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("a")
+    world.edit("b", COLLECTION)
+    world.push("b")
+    root = tmp_path / "a"
+    world.run("a", lambda report: pull_async(URL, root, "roads", force=True, report=report))
+    assert world.local("a", COLLECTION) == world.remote(COLLECTION) == world.local("b", COLLECTION)

@@ -1863,9 +1863,6 @@ async def _put_manifest(
         raise PushConflictError("Remote changed during push, re-run push to try again") from e
 
 
-# The documents at the catalog root that a push of any collection rewrites.
-# Two writers of different collections race on them.
-_ROOT_DOCUMENTS = ("catalog.json", "README.md", "AGENTS.md", "versions.json")
 # Push merges these two with the remote ones, collection by collection.
 _MERGED_DOCUMENTS = ("catalog.json", "versions.json")
 # The number of root catalog.json writes before the push gives up.
@@ -1901,6 +1898,8 @@ async def _put_file(
         except Exception as e:
             if not (isinstance(e, FileNotFoundError) or _is_not_found(e)):
                 raise
+            if found.collection is not None:
+                body = without_dead_links(content, b"{}", found.collection)
         try:
             put = await put_object_async(
                 store, key, body, mode=_manifest_mode(etag, force=False), kept=kept

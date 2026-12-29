@@ -385,6 +385,19 @@ def test_conflict_in_a_checkout_with_an_unpushed_version_ends_without_force(
     assert "Both edits" in text(bucket, rel)
 
 
+def test_first_push_of_one_collection_links_only_that_one(
+    fault_catalog: Path, bucket: Bucket, push: Callable[..., str]
+) -> None:
+    def children() -> list[str]:
+        links = json.loads(text(bucket, "catalog.json"))["links"]
+        return [link["href"] for link in links if link["rel"] == "child"]
+
+    push(fault_catalog, "--collection", "imagery")
+    assert children() == ["./imagery/collection.json"]
+    push(fault_catalog)
+    assert len(children()) > 1
+
+
 def test_push_of_one_collection_adds_no_link_to_another_one(
     first: Path, bucket: Bucket, push: Callable[..., str]
 ) -> None:

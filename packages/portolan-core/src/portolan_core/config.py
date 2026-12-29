@@ -286,9 +286,9 @@ def _reject_repeated_keys(document: yaml.Node | None, value_of: Callable[[Any], 
             for key, value in node.value:
                 pending += (key, value)
                 if isinstance(key, yaml.ScalarNode):
-                    # A merge key has no value, and no scalar is a tuple.
-                    merge = key.tag == "tag:yaml.org,2002:merge"
-                    name = (key.value,) if merge else value_of(key)
+                    # PyYAML has no value for the keys `<<` and `=`.
+                    bare = {"tag:yaml.org,2002:merge": (key.value,), "tag:yaml.org,2002:value": "="}
+                    name = bare[key.tag] if key.tag in bare else value_of(key)
                     if name in keys:
                         raise yaml.constructor.ConstructorError(
                             problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark

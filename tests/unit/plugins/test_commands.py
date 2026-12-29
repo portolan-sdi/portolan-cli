@@ -74,7 +74,8 @@ def test_error_in_a_plain_group_has_the_full_name_and_a_value_is_no_flag() -> No
     root = _root()
 
     @click.group()
-    def example() -> None:
+    @click.option("--mode")
+    def example(mode: str | None) -> None:
         """A group of a plugin that is a plain Click group."""
 
     @example.command()
@@ -85,6 +86,8 @@ def test_error_in_a_plain_group_has_the_full_name_and_a_value_is_no_flag() -> No
 
     root.add_command(example)
     result = CliRunner().invoke(root, ["example", "fail", "--json"])
+    assert json.loads(result.stdout)["command"] == "example fail"
+    result = CliRunner().invoke(root, ["example", "--mode", "example", "fail", "--json"])
     assert json.loads(result.stdout)["command"] == "example fail"
     text = CliRunner().invoke(root, ["example", "fail", "--", "--json"])
     assert text.exit_code == 1

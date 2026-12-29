@@ -56,6 +56,7 @@ def test_two_spellings_of_one_key_are_a_repeated_key(text: str) -> None:
     [
         ("a: {title: x}\nb: {title: y}\n", {"a": {"title": "x"}, "b": {"title": "y"}}),
         ("1: a\n'1': b\n", {1: "a", "1": "b"}),
+        ("=: a\n", {"=": "a"}),
         # A key that overrides a merged one is the purpose of a merge.
         (
             "base: &b {title: x, year: 1}\nchild: &c\n  <<: *b\n  title: y\nlast:\n  <<: *c\n  year: 2\n",
@@ -66,7 +67,7 @@ def test_two_spellings_of_one_key_are_a_repeated_key(text: str) -> None:
             },
         ),
     ],
-    ids=["two-mappings", "two-types", "merge"],
+    ids=["two-mappings", "two-types", "equals-sign", "merge"],
 )
 def test_distinct_keys_load(text: str, expected: dict[Any, Any]) -> None:
     assert safe_load(text) == expected

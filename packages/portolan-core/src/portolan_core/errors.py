@@ -562,7 +562,7 @@ class OutputExistsError(ConversionError):
     output: str
 
     def __init__(self, source: str, output: str, second: str | None = None) -> None:
-        # Portolan 0.8 wrote the second name without the record of its source.
+        # `check --fix` in 0.9 could leave the second name without the record of its source.
         stray = f" If an old Portolan version wrote {second}, delete it." if second else ""
         super().__init__(
             f"converting {source} would replace {output}, which no add of {source} wrote. "

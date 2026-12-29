@@ -131,12 +131,13 @@ class PluginGroup(click.Group):
     def _command_names(self, ctx: click.Context, arguments: list[str]) -> list[str]:
         """Return the invoked command, and the commands below it in a plain Click group."""
         names: list[str] = []
-        group: click.Command | None = self
-        for word in arguments:
-            command = group.get_command(ctx, word) if isinstance(group, click.Group) else None
-            if command is not None:
-                names.append(word)
-                group = command
+        command: click.Command | None = self
+        while isinstance(command, click.Group) and arguments:
+            names.append(arguments[0])
+            command = command.get_command(ctx, arguments[0])
+            if isinstance(command, click.Group):
+                parser = command.make_parser(click.Context(command))
+                _, arguments, _ = parser.parse_args(arguments[1:])
         return names
 
     def _rows(self, ctx: click.Context) -> list[tuple[str, str | click.Command]]:

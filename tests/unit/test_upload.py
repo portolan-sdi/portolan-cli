@@ -1957,3 +1957,17 @@ def _stored_bytes(store: Any, key: str) -> bytes:
     import obstore as obs
 
     return bytes(obs.get(store, key).bytes())
+
+
+@pytest.mark.unit
+def test_server_of_an_azure_store_is_its_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The URL gives the container only, and the account can come from the environment."""
+    from obstore.store import from_url
+
+    from portolan_cli.sync.upload import server_of
+
+    servers = []
+    for account in ("staging", "production"):
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", account)
+        servers.append(server_of(from_url("az://container")))
+    assert servers == ["staging", "production"]

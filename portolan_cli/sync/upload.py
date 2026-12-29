@@ -935,7 +935,12 @@ def server_of(store: ObjectStore) -> str:
     endpoint = config.get("endpoint")
     if type(store).__name__ == "S3Store":
         endpoint = endpoint or os.environ.get("AWS_ENDPOINT_URL")
-    return str(endpoint or config.get("account_name") or "").rstrip("/")
+    elif type(store).__name__ == "AzureStore":
+        # obstore reads the account from the environment and leaves it out of the config.
+        names = ("STORAGE_ENDPOINT", "ENDPOINT", "STORAGE_ACCOUNT_NAME", "ACCOUNT_NAME")
+        given = [os.environ.get(f"AZURE_{name}") for name in names]
+        endpoint = next(filter(None, [endpoint, config.get("account_name"), *given]), None)
+    return str(endpoint or "").rstrip("/")
 
 
 def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], None] | None:
@@ -950,6 +955,12 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
     except ImportError:
         return None
     bucket = store.config["bucket"]
+    locks: list[bool] = []
+
+    def bucket_has_locks() -> bool:
+        if not locks:
+            locks.append(_bucket_has_locks(client, bucket))
+        return locks[0]
 
     def write(key: str, content_type: str, stat: ObjectStat) -> None:
         if stat.size > COPY_SOURCE_LIMIT:
@@ -961,7 +972,7 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
             raise ValueError("the copy would drop the ACL of the object")
         head = client.head_object(Bucket=bucket, Key=key, IfMatch=stat.etag)
         # The HEAD omits a lock that the caller may not read, so the bucket decides.
-        if head.get("VersionId") and _bucket_has_locks(client, bucket):
+        if head.get("VersionId") and bucket_has_locks():
             raise ValueError("the bucket has Object Lock, and the copy would drop a lock")
         client.copy_object(
             **{name: head[name] for name in _KEPT_FIELDS if head.get(name)},
