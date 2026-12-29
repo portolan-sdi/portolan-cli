@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -12,6 +14,10 @@ _HEAD = (
     'xmlns:ogc="http://www.opengis.net/ogc"><NamedLayer><Name>ws:x</Name><UserStyle>'
 )
 _TAIL = "</UserStyle></NamedLayer></StyledLayerDescriptor>"
+
+
+class ExpressionError(Exception):
+    """A MapLibre expression that has no value for a feature."""
 
 
 def document(*styles: str) -> str:
@@ -112,9 +118,23 @@ def _to_string(value: Any) -> str:
         return ""
     if isinstance(value, bool):
         return str(value).lower()
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
+    if isinstance(value, float):
+        # JavaScript writes an exponent only below 1e-6 and from 1e21.
+        size = abs(value)
+        digits = np.format_float_positional(value, trim="-")
+        exponent = np.format_float_scientific(value, trim="-", exp_digits=1)
+        return digits if size == 0 or 1e-6 <= size < 1e21 else exponent
     return str(value)
+
+
+def _to_number(*values: Any) -> float:
+    """Return the first value that is a number, or fail as MapLibre does."""
+    for value in values:
+        try:
+            return float(value or 0)
+        except ValueError:
+            continue
+    raise ExpressionError(f"{values[0]!r} is not a number")
 
 
 _FUNCTIONS: dict[str, Callable[..., Any]] = {
@@ -127,7 +147,7 @@ _FUNCTIONS: dict[str, Callable[..., Any]] = {
     ">=": lambda left, right: left >= right,
     "in": lambda value, values: value in values,
     "to-string": _to_string,
-    "to-number": lambda value: float(value or 0),
+    "to-number": _to_number,
 }
 # These stop at the first result that decides them, so they evaluate their own arguments.
 _LAZY: dict[str, Callable[[list[Any], dict[str, Any]], Any]] = {
@@ -150,11 +170,19 @@ def evaluate(expression: Any, feature: dict[str, Any]) -> Any:
     return _FUNCTIONS[operator](*(evaluate(argument, feature) for argument in arguments))
 
 
+def _passes(test: Any, feature: dict[str, Any]) -> bool:
+    """Return a filter result. MapLibre drops a feature when its filter fails."""
+    try:
+        return bool(evaluate(test, feature))
+    except ExpressionError:
+        return False
+
+
 def drawn(style: dict[str, Any], feature: dict[str, Any], zoom: float = 10) -> list[dict[str, Any]]:
     """Return the paint of each layer that draws the feature, from the lowest layer up."""
     return [
         {name: evaluate(value, feature) for name, value in layer["paint"].items()}
         for layer in style["layers"]
         if layer.get("minzoom", 0) <= zoom < layer.get("maxzoom", 24)
-        and evaluate(layer.get("filter", True), feature)
+        and _passes(layer.get("filter", True), feature)
     ]

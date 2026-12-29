@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -13,6 +15,8 @@ if TYPE_CHECKING:
     from portolan_cli.extract.common.converters.base import Expression
 
 _MAX_SAFE_INTEGER = 2**53 - 1
+# JavaScript writes any other number with an exponent.
+_PLAIN_NUMBERS = (1e-6, 1e21)
 
 _COMPARISONS = {
     "PropertyIsEqualTo": "==",
@@ -71,6 +75,29 @@ def parse_number(text: str | None) -> float | None:
 def json_number(number: float) -> int | float:
     """Write an integral number as an integer."""
     return int(number) if number.is_integer() and abs(number) <= _MAX_SAFE_INTEGER else number
+
+
+def _number_text(number: float) -> str:
+    """Write a number as MapLibre does when it turns the number into text."""
+    text = repr(number + 0.0)
+    low, high = _PLAIN_NUMBERS
+    if number and not low <= abs(number) < high:
+        mantissa, _, exponent = text.partition("e")
+        return f"{mantissa.removesuffix('.0')}e{int(exponent):+d}"
+    return format(Decimal(text), "f").removesuffix(".0")
+
+
+def is_number(source: Expression) -> list[Expression]:
+    """Return the tests that an order comparison needs before it reads its input.
+
+    A null is in no range, and text such as ``n/a`` stops ``to-number`` with an error.
+    """
+    if source[0] == "get":
+        return [["!=", source, None]]
+    value = source[1]
+    # The second argument is the result for text that is no number. An empty text gives 0.
+    readable: Expression = ["==", ["to-number", value, 0], ["to-number", value, 1]]
+    return [["!=", ["to-string", value], ""], readable]
 
 
 @dataclass(frozen=True)
@@ -164,11 +191,10 @@ class FilterReader:
         if kind is bool:
             literal = literal.lower()
         elif kind in (int, float) and number is not None:
-            integral = number.is_integer()
-            if kind is int and integral and abs(number) <= _MAX_SAFE_INTEGER:
+            if kind is int and isinstance(json_number(number), int):
                 return source, int(number)
             # A match label is an integer or a string, so a decimal is compared as text.
-            literal = str(int(number)) if integral else repr(number)
+            literal = _number_text(number)
         return ["to-string", source], literal
 
     def _order(self, column: str) -> Expression:
@@ -177,20 +203,23 @@ class FilterReader:
         return source if self.columns.get(column) in (int, float) else ["to-number", source]
 
     def _compare(self, column: str, operator: str, literal: str) -> Expression:
+        kind = self.columns.get(column)
+        if kind is datetime or (kind is date and "T" in literal):
+            self.warn(f"the filter compares the time in column '{column}' as text, and can miss")
+        number = parse_number(literal)
         if operator in ("==", "!="):
+            if kind in (int, float) and number is not None:
+                return [operator, ["get", column], json_number(number)]
             source, label = self._equality(column, literal)
             compared: Expression = [operator, source, label]
             # ``<> ''`` asks for a value, and a null has none.
             has_value = operator == "!=" and not literal
             return ["all", ["!=", source, None], compared] if has_value else compared
-        number = parse_number(literal)
-        test: Expression = (
-            [operator, ["to-string", ["get", column]], literal]
-            if number is None
-            else [operator, self._order(column), json_number(number)]
-        )
-        # A null is in no range. MapLibre reads it as 0, or stops with an error.
-        return ["all", ["!=", ["get", column], None], test]
+        if number is None:
+            text: Expression = ["to-string", ["get", column]]
+            return ["all", ["!=", ["get", column], None], [operator, text, literal]]
+        source = self._order(column)
+        return ["all", *is_number(source), [operator, source, json_number(number)]]
 
     def _classify(self, column: str, operator: str, literal: str) -> ValueTest | RangeTest | None:
         if operator == "==":

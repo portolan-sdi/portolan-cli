@@ -137,6 +137,10 @@ class TestStepExpression:
         )
         assert expr == ["step", ["get", "value"], 10, 100, 20]
 
+    def test_step_expression_one_class_is_its_value(self) -> None:
+        """MapLibre rejects a step with no break."""
+        assert make_step_expression(field="value", breaks=[(0, 10)]) == 10
+
     def test_step_expression_empty_raises(self) -> None:
         """Empty breaks raises ValueError."""
         import pytest

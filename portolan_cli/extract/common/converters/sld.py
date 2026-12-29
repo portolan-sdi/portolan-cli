@@ -23,12 +23,14 @@ from portolan_cli.extract.common.converters.sld_filter import (
     RangeTest,
     UnsupportedError,
     ValueTest,
+    is_number,
     json_number,
     parse_number,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from collections.abc import Set as AbstractSet
     from xml.etree.ElementTree import Element  # type annotation only
 
     Warn = Callable[[str], None]
@@ -368,12 +370,13 @@ def _label_pieces(element: Element) -> list[Any]:
 def _anchor(point: Element | None, warn: Warn) -> str:
     """Return the MapLibre anchor nearest to an SLD AnchorPoint."""
 
-    def side(axis: str, low: str, high: str) -> str:
-        position = _number(_find(point, f"AnchorPoint{axis}"), f"AnchorPoint{axis}", 0.5, warn)
+    def side(axis: str, default: float, low: str, high: str) -> str:
+        position = _number(_find(point, f"AnchorPoint{axis}"), f"AnchorPoint{axis}", default, warn)
         return low if position < 1 / 3 else high if position > 2 / 3 else ""
 
-    # SLD counts the anchor up from the bottom of the text.
-    sides = [side("Y", "bottom", "top"), side("X", "left", "right")]
+    # SLD counts the anchor up from the bottom of the text. The defaults are those of GeoServer:
+    # https://github.com/geotools/geotools/blob/main/modules/library/main/src/main/java/org/geotools/styling/PointPlacementImpl.java
+    sides = [side("Y", 0.5, "bottom", "top"), side("X", 0.0, "left", "right")]
     return "-".join(filter(None, sides)) or "center"
 
 
@@ -402,10 +405,11 @@ def _text_parts(symbolizer: Element, warn: Warn) -> list[_Part]:
         "text-field": pieces[0] if len(pieces) == 1 else ["concat", *pieces],
         "text-font": [LABEL_FONT],
     }
-    if symbolizer.find("LabelPlacement/LinePlacement") is not None:
-        fixed["symbol-placement"] = "line"
     placement = symbolizer.find("LabelPlacement/PointPlacement")
-    fixed["text-anchor"] = _anchor(_find(placement, "AnchorPoint"), warn)
+    if symbolizer.find("LabelPlacement/LinePlacement") is not None:
+        fixed |= {"symbol-placement": "line", "text-anchor": "center"}
+    else:
+        fixed["text-anchor"] = _anchor(_find(placement, "AnchorPoint"), warn)
     # MapLibre offsets a label in ems with y down, SLD in pixels with y up.
     right, up = (
         _number(_find(placement, f"Displacement/{name}"), name, 0.0, warn)
@@ -656,7 +660,7 @@ def _write_values(
 def _range_test(interval: RangeTest) -> Expression:
     """Return the filter of one range, with the operators of the SLD."""
     source = interval.input
-    tests: list[Any] = [["!=", source if source[0] == "get" else source[1], None]]
+    tests = is_number(source)
     (low, above), (high, through) = interval.lower, interval.upper
     if math.isfinite(low):
         tests.append([">" if above else ">=", source, json_number(low)])
@@ -685,7 +689,7 @@ def _write_ranges(
         else:
             segments.append(interval)
 
-    def write(name: str) -> Expression:
+    def write(name: str) -> Any:
         breaks = [(json_number(start), part.value(name)) for start, part in classes.items()]
         return make_step_expression(members[0][0].input, breaks)
 
@@ -741,17 +745,30 @@ def _group_layers(group: _Group, source_layer: str) -> list[dict[str, Any]]:
     return layers
 
 
-def _keep_marks_on_points(layers: list[dict[str, Any]], warn: Warn) -> None:
-    """Limit circles to point features when the style also draws lines or polygons.
+def _fit_geometry(
+    layers: list[dict[str, Any]], geometries: AbstractSet[str], warn: Warn
+) -> list[dict[str, Any]]:
+    """Keep each layer to the features that it draws as the SLD does, and report the others.
 
     MapLibre draws a circle on each vertex of a line or polygon. An SLD draws one mark.
     """
-    circles = [layer for layer in layers if layer["type"] == "circle"]
-    if circles and any(layer["type"] in ("line", "fill") for layer in layers):
+    types = {layer["type"] for layer in layers}
+    others = geometries - {"Point"} if geometries else types & {"line", "fill"}
+    if "circle" in types and others:
         warn("PointSymbolizer draws on point features only, and not on lines or polygons")
-        for layer in circles:
-            test = ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]]
-            layer["filter"] = ["all", test, layer["filter"]] if "filter" in layer else test
+        for layer in layers:
+            if layer["type"] == "circle":
+                test = ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]]
+                layer["filter"] = ["all", test, layer["filter"]] if "filter" in layer else test
+    if not geometries:
+        return layers
+    if "fill" in types and geometries != {"Polygon"}:
+        warn("PolygonSymbolizer fills polygon features only, and not lines or points")
+    along = any(layer.get("layout", {}).get("symbol-placement") == "line" for layer in layers)
+    if along and "Point" in geometries:
+        warn("a label along a line is not drawn on point features")
+    needs = {"circle": "Point", "fill": "Polygon"}
+    return [layer for layer in layers if needs.get(layer["type"]) in {None, *geometries}]
 
 
 def _pick_user_style(root: Element, warn: Warn) -> Element | None:
@@ -776,6 +793,7 @@ def convert_sld(
     source_layer: str,
     *,
     columns: Mapping[str, type] | None = None,
+    geometries: AbstractSet[str] = ...,
     return_warnings: Literal[False] = False,
 ) -> dict[str, Any]: ...
 
@@ -786,6 +804,7 @@ def convert_sld(
     source_layer: str,
     *,
     columns: Mapping[str, type] | None = None,
+    geometries: AbstractSet[str] = ...,
     return_warnings: Literal[True],
 ) -> tuple[dict[str, Any], list[str]]: ...
 
@@ -795,11 +814,12 @@ def convert_sld(
     source_layer: str,
     *,
     columns: Mapping[str, type] | None = None,
+    geometries: AbstractSet[str] = frozenset(),
     return_warnings: bool = False,
 ) -> dict[str, Any] | tuple[dict[str, Any], list[str]]:
     """Convert SLD XML to a MapLibre GL style, with one warning for each lost construct.
 
-    ``columns`` gives the type of each data column, and types the filters.
+    ``columns`` types the data columns. ``geometries`` holds its kinds: Point, LineString, Polygon.
     """
     try:
         root = ET.fromstring(sld_xml)
@@ -821,7 +841,9 @@ def convert_sld(
         rules, fallbacks = _read_rules(style, columns or {}, warnings.append)
         for group in _group_rules(rules, fallbacks):
             layers += _group_layers(group, source_layer)
-    _keep_marks_on_points(layers, warnings.append)
+    if root.find(".//LayerFeatureConstraints//Filter") is not None:
+        warnings.append("the filter in LayerFeatureConstraints is not supported")
+    layers = _fit_geometry(layers, geometries, warnings.append)
     warnings = list(dict.fromkeys(warnings))
     if not layers:
         raise SLDConverterError("; ".join(["No valid symbolizers found in SLD rules", *warnings]))

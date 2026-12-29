@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,11 @@ pytestmark = pytest.mark.unit
 FIXTURES_DIR = Path(__file__).parents[4] / "fixtures" / "styles"
 
 RED, BLUE, GREY = "#e31a1c", "#1f78b4", "#747474"
+
+MARK = "PointSymbolizer draws on point features only, and not on lines or polygons"
+FILL = "PolygonSymbolizer fills polygon features only, and not lines or points"
+LABEL = "a label along a line is not drawn on point features"
+ALONG = text("a", "<LabelPlacement><LinePlacement/></LabelPlacement>")
 
 
 def convert(*styles: str, **columns: type) -> tuple[list[dict[str, Any]], list[str]]:
@@ -234,6 +240,42 @@ class TestCategories:
 
             assert drawn({"layers": layers}, {"a": None}) == []
 
+    def test_the_else_rule_draws_text_in_a_column_of_numbers(self) -> None:
+        layers, _ = convert(
+            rule(line(RED), compare("GreaterThan", "a", 5)) + rule(line(GREY), "else"), a=str
+        )
+
+        for value, color in (("7", RED), ("3", GREY), ("n/a", GREY), ("", GREY), (None, GREY)):
+            paint = drawn({"layers": layers}, {"a": value})
+            assert [layer["line-color"] for layer in paint] == [color]
+
+    @pytest.mark.parametrize(
+        ("number", "label"),
+        [("0.00001", "0.00001"), ("1e-7", "1e-7"), ("2.50", "2.5"), ("1.5E22", "1.5e+22")],
+    )
+    def test_a_decimal_is_compared_as_maplibre_writes_it(self, number: str, label: str) -> None:
+        """A single rule compares numbers. The labels of a ``match`` are text."""
+        first = rule(line(RED), equal("a", number))
+        (alone,), _ = convert(first, a=float)
+        (both_rules,), _ = convert(first + rule(line(BLUE), equal("a", 1)), a=float)
+
+        assert alone["filter"] == ["==", ["get", "a"], float(number)]
+        assert both_rules["paint"]["line-color"][2::2][:2] == [label, "1"]
+
+    @pytest.mark.parametrize(
+        ("kind", "literal", "lossy"),
+        [
+            (datetime, "2020-01-01T00:00:00Z", True),
+            (date, "2020-01-01T00:00:00Z", True),
+            (date, "2020-01-01", False),
+        ],
+    )
+    def test_a_filter_on_a_time_is_reported(self, kind: type, literal: str, lossy: bool) -> None:
+        _, warnings = convert(rule(line(RED), compare("GreaterThan", "a", literal)), a=kind)
+
+        loss = "rule '1': the filter compares the time in column 'a' as text, and can miss"
+        assert warnings == [loss] * lossy
+
     def test_only_some_classes_have_an_outline(self) -> None:
         outline = css(stroke=GREY, stroke_width=3)
         style = convert_sld(
@@ -323,6 +365,15 @@ class TestGraduated:
 
         assert len(style["layers"]) == 1
         assert drawn(style, {"nbi": 5}) == [{"fill-color": BLUE if order == 1 else RED}]
+
+    def test_a_class_with_no_integer_leaves_one_value(self) -> None:
+        """MapLibre rejects a ``step`` with no break."""
+        (layer,), _ = convert(
+            rule(line(RED), self.half_open(0, 0.5)) + rule(line(BLUE), self.half_open(0.5, 5)),
+            nbi=int,
+        )
+
+        assert layer["paint"]["line-color"] == BLUE
 
     def test_a_gap_and_a_null_are_not_drawn(self) -> None:
         style = convert_sld(
@@ -431,6 +482,37 @@ class TestPaint:
         assert "PointSymbolizer draws on point features only, and not on lines or polygons" in (
             warnings
         )
+
+    @pytest.mark.parametrize(
+        ("body", "geometries", "drawn_types", "losses"),
+        [
+            (point("circle"), {"Point"}, ["circle"], []),
+            (
+                point("circle") + polygon(RED),
+                {"Point", "Polygon"},
+                ["circle", "fill"],
+                [MARK, FILL],
+            ),
+            (polygon(RED), {"Polygon"}, ["fill"], []),
+            (point("circle") + line(RED), {"LineString"}, ["line"], [MARK]),
+            (polygon(RED) + line(RED), {"LineString"}, ["line"], [FILL]),
+            (ALONG, {"Point", "LineString"}, ["symbol"], [LABEL]),
+        ],
+    )
+    def test_a_layer_fits_the_geometry_of_the_data(
+        self, body: str, geometries: set[str], drawn_types: list[str], losses: list[str]
+    ) -> None:
+        style, warnings = convert_sld(
+            document(rule(body)), "x", geometries=geometries, return_warnings=True
+        )
+
+        assert [layer["type"] for layer in style["layers"]] == drawn_types
+        assert [loss for loss in warnings if loss in {MARK, FILL, LABEL}] == losses
+        assert ("filter" in style["layers"][0]) == (drawn_types[0] == "circle" and bool(losses))
+
+    def test_a_mark_on_polygon_data_leaves_nothing_to_draw(self) -> None:
+        with pytest.raises(SLDConverterError, match="PointSymbolizer draws on point features only"):
+            convert_sld(document(rule(point("circle"))), "x", geometries={"Polygon"})
 
     def test_a_mark_with_only_a_stroke_is_hollow(self) -> None:
         layers, _ = convert(rule(point(f"<Stroke>{css(stroke=BLUE)}</Stroke>")))
@@ -554,10 +636,27 @@ class TestLabels:
     def test_defaults(self) -> None:
         layers, warnings = convert(rule(text(self.NAME)))
 
-        assert layers[0]["layout"]["text-anchor"] == "center"
+        assert layers[0]["layout"]["text-anchor"] == "left"
         assert layers[0]["layout"]["text-size"] == 12
         assert layers[0]["paint"] == {"text-color": "#000000"}
         assert warnings == []
+
+    @pytest.mark.parametrize(
+        ("placement", "anchor"),
+        [
+            ("<PointPlacement/>", "left"),
+            (
+                "<PointPlacement><AnchorPoint><AnchorPointX>0.5</AnchorPointX></AnchorPoint>"
+                "</PointPlacement>",
+                "center",
+            ),
+            ("<LinePlacement/>", "center"),
+        ],
+    )
+    def test_the_default_anchor_is_that_of_geoserver(self, placement: str, anchor: str) -> None:
+        layers, _ = convert(rule(text(self.NAME, f"<LabelPlacement>{placement}</LabelPlacement>")))
+
+        assert layers[0]["layout"]["text-anchor"] == anchor
 
     def test_a_label_along_a_line(self) -> None:
         extra = "<LabelPlacement><LinePlacement/></LabelPlacement>"
@@ -605,6 +704,18 @@ class TestLabels:
 
 
 class TestDocuments:
+    @pytest.mark.parametrize("filtered", [True, False])
+    def test_a_filter_on_the_whole_layer_is_reported(self, filtered: bool) -> None:
+        test = f"<ogc:Filter>{equal('a', 1)}</ogc:Filter>" * filtered
+        sld = document(rule(line(RED))).replace(
+            "<UserStyle>",
+            f"<LayerFeatureConstraints><FeatureTypeConstraint>{test}</FeatureTypeConstraint>"
+            "</LayerFeatureConstraints><UserStyle>",
+        )
+        _, warnings = convert_sld(sld, "x", return_warnings=True)
+
+        assert warnings == ["the filter in LayerFeatureConstraints is not supported"] * filtered
+
     """Whole documents that are broken, empty, or in SLD 1.1."""
 
     @pytest.mark.parametrize("sld", ["not valid xml", b"\xff\xfe\x00"])

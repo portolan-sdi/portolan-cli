@@ -64,16 +64,16 @@ def make_match_expression(
 def make_step_expression(
     field: str | Expression,
     breaks: list[tuple[Any, Any]],
-) -> Expression:
-    """Build a Mapbox GL step expression for graduated styling."""
+) -> Any:
+    """Build a Mapbox GL step expression, or return the one value that a single break draws."""
     if not breaks:
         raise ValueError("make_step_expression requires at least one break point")
 
-    expr: list[Any] = ["step", _input(field)]
-
     # First tuple provides the initial value (output below first break)
     _, initial = breaks[0]
-    expr.append(initial)
+    if len(breaks) == 1:
+        return initial
+    expr: list[Any] = ["step", _input(field), initial]
 
     # Remaining tuples are break points
     for threshold, value in breaks[1:]:
