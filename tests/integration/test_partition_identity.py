@@ -11,11 +11,15 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+import duckdb
 import geopandas
+import numpy as np
 import pystac
 import pytest
+import rasterio
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
+from rasterio.transform import from_origin
 from shapely.geometry import Point
 
 from portolan_cli.partitioning import tree_pattern
@@ -639,6 +643,58 @@ def test_add_reports_each_url_that_it_replaces(
     assert "in place of https://example.org/other.parquet" in result.output
 
 
+def _write_raster(path: Path, value: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(
+        path, "w", driver="GTiff", width=8, height=8, count=1, dtype="uint8", nodata=0,
+        crs="EPSG:4326", transform=from_origin(0, 1, 0.1, 0.1),
+    ) as target:  # fmt: skip
+        target.write(np.full((1, 8, 8), value, dtype="uint8"))
+
+
+def test_a_second_raster_joins_the_item_and_keeps_its_times(
+    tmp_path: Path, run_cli: RunCli
+) -> None:
+    """The item has its own file name, id, and range. None of them come from the directory."""
+    root = tmp_path / "catalog"
+    run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    scene = root / "images" / "scene"
+    _write_raster(scene / "a.tif", 1)
+    add = ("add", "--portolan-dir", str(root))
+    result = run_cli(*add, "--item-id", "custom", str(scene / "a.tif"))
+    assert "its datetime stays" not in result.output
+    item = _load(scene / "custom.json")
+    times = {
+        "datetime": "2020-04-01T00:00:00Z",
+        "start_datetime": "2020-01-01T00:00:00Z",
+        "end_datetime": "2021-01-01T00:00:00Z",
+    }
+    item["properties"] |= times
+    item["id"] = "my-scene"
+    _dump(scene / "custom.json", item)
+
+    _write_raster(scene / "b.tif", 2)
+    run_cli(*add, str(scene / "b.tif"))
+    run_cli(*add, "--force", str(scene))
+
+    assert [path.name for path in scene.glob("*.json")] == ["custom.json"]
+    item = _load(scene / "custom.json")
+    assert item["id"] == "my-scene"
+    assert item["assets"]["data"]["href"].endswith("a.tif")
+    assert {key: item["properties"].get(key) for key in times} == times
+
+
+def test_a_new_item_reports_no_kept_datetime(tmp_path: Path, run_cli: RunCli) -> None:
+    root = tmp_path / "catalog"
+    run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    for name in ("a", "b"):
+        _write_raster(root / "images" / "scene" / f"{name}.tif", 1)
+
+    result = run_cli("add", "--portolan-dir", str(root), str(root / "images"))
+
+    assert "its datetime stays" not in result.output
+
+
 def test_a_kept_range_of_changed_data_is_reported(plain: Path, run_cli: RunCli) -> None:
     path = plain / "state_fips=01" / "state_fips=01.json"
     item = _load(path)
@@ -1130,3 +1186,23 @@ class TestNestedPartitions:
         result = run_cli("check", str(series.parent), "--json", expect=None)
         workflow = json.loads(result.stdout)["data"]["workflow"]
         assert workflow["unregistered"] == ["series/year=2024/month=02/part.parquet"]
+
+
+@pytest.mark.parametrize("remote", [None, REMOTE])
+def test_the_readme_query_reads_every_partition(
+    tmp_path: Path, run_cli: RunCli, remote: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bucket is not real, so its query runs on the tree in its place."""
+    if remote:
+        monkeypatch.setenv("PORTOLAN_REMOTE", remote)
+    blocks = _build(tmp_path / "catalog", run_cli)
+
+    text = (blocks / "README.md").read_text(encoding="utf-8")
+    query = text.split("```sql")[1].split("```")[0]
+    assert (f"'{REMOTE}/blocks/" in query) is bool(remote)
+
+    monkeypatch.chdir(blocks)
+    with duckdb.connect() as connection:
+        rows = connection.execute(query.replace(REMOTE, blocks.parent.as_posix())).fetchdf()
+    assert len(rows) == 9
+    assert rows["state_fips"].nunique() == len(STATES)

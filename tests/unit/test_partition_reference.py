@@ -127,12 +127,13 @@ def test_a_push_moves_only_the_glob_that_add_built(
     assert json.loads(content)["partition:glob"] == expected
 
 
-def test_a_push_to_the_parent_of_the_remote_moves_the_glob(tmp_path: Path) -> None:
+@pytest.mark.parametrize("folder", ["staging", "blocks"])
+def test_a_push_to_the_parent_of_the_remote_moves_the_glob(tmp_path: Path, folder: str) -> None:
     document = {
         "type": "Collection",
         "partition:keys": [{"name": "s", "type": "string"}],
         "partition:scheme": "hive",
-        "partition:glob": "s3://bucket/staging/blocks/s=*/*.parquet",
+        "partition:glob": f"s3://bucket/{folder}/blocks/s=*/*.parquet",
     }
 
     content, _reference = reference_published_partitions(
@@ -140,7 +141,7 @@ def test_a_push_to_the_parent_of_the_remote_moves_the_glob(tmp_path: Path) -> No
         tmp_path,
         "blocks",
         "s3://bucket",
-        remote="s3://bucket/staging",
+        remote=f"s3://bucket/{folder}",
     )
 
     assert json.loads(content)["partition:glob"] == "s3://bucket/blocks/s=*/*.parquet"

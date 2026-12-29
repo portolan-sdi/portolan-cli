@@ -208,12 +208,25 @@ def test_an_item_goes_when_its_only_data_is_a_link_of_another(tmp_path: Path) ->
     ("name", "text"),
     [("versions.json", "{"), ("versions.json", "[]"), ("collection.json", "[]")],
 )
-def test_a_broken_document_does_not_hide_the_refusal(tmp_path: Path, name: str, text: str) -> None:
+@pytest.mark.parametrize("option", ["--force", "--dry-run", None])
+def test_a_broken_document_gives_no_traceback(
+    tmp_path: Path, name: str, text: str, option: str | None
+) -> None:
     collection = _build(tmp_path, {"a.parquet"}, {})
     (collection / name).write_text(text, encoding="utf-8")
 
     result = CliRunner().invoke(
-        cli, ["rm", "--json", "--portolan-dir", str(tmp_path), str(collection)]
+        cli,
+        [
+            "rm",
+            "--json",
+            *([option] if option else []),
+            "--portolan-dir",
+            str(tmp_path),
+            str(collection),
+        ],
     )
 
-    assert json.loads(result.stdout)["errors"][0]["type"] == "SafetyError"
+    envelope = json.loads(result.stdout)
+    if option is None:
+        assert envelope["errors"][0]["type"] == "SafetyError"

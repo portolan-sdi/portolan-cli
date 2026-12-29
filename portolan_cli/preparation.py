@@ -104,7 +104,7 @@ from portolan_core.errors import (
 )
 from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, ItemIndex, item_of
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -207,7 +207,12 @@ def _scan_item_assets(
     # The item JSON sits in item_dir, so an item's hrefs are bare names.
     href_prefix = "./" if collection_level else ""
 
-    other_items = _other_items(item_dir, item_id, state) if in_collection_dir else []
+    found = _items_in(item_dir, state) if in_collection_dir else []
+    others = [item for item in found if item.path.stem != item_id]
+    other_paths = {item.path for item in others}
+    stems = _primary_stems(others) | {primary_file.stem}
+    # A worker can write the item of a batch sibling during this scan.
+    other_paths |= {item_dir / f"{Path(name).stem}.json" for name in exclude_names if is_flat}
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
     for file_path in sorted(item_dir.iterdir()):
@@ -223,7 +228,9 @@ def _scan_item_assets(
             continue
         if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
             continue
-        if _belongs_to_another(file_path, primary_file, other_items):
+        if file_path in other_paths and file_path != primary_file:
+            continue
+        if _owned_by(file_path, stems) not in (None, primary_file.stem):
             continue
         # The primary is the file this add publishes. The input filter already
         # accepted its source, so a pattern never drops it here.
@@ -258,9 +265,9 @@ def _distinct_stem(source: Path) -> str:
     return distinct_output_path(source, source.with_suffix(".parquet")).stem
 
 
-def _other_items(directory: Path, item_id: str, state: RunState | None) -> list[ItemFile]:
-    """The items in ``directory`` but for ``item_id``. A run reads each item file once."""
-    paths = [path for path in sorted(directory.glob("*.json")) if path.stem != item_id]
+def _items_in(directory: Path, state: RunState | None) -> list[ItemFile]:
+    """The items in ``directory``. A run reads each item file once."""
+    paths = sorted(directory.glob("*.json"))
     if state is None:
         found = [ItemFile.read(path) for path in paths]
     else:
@@ -268,19 +275,24 @@ def _other_items(directory: Path, item_id: str, state: RunState | None) -> list[
     return [item for item in found if item is not None]
 
 
-def _belongs_to_another(file_path: Path, primary_file: Path, items: list[ItemFile]) -> bool:
-    """Whether a file is another item, or the data of one, or shares the stem of that data."""
-    if any(file_path == item.path for item in items):
-        return True
-    stems = {
+def _primary_stems(items: list[ItemFile]) -> set[str]:
+    """The stems of the data files of ``items``."""
+    return {
         Path(name).stem
         for item in items
         for name, keys in item.keys.items()
         if item.primary in keys
     }
-    # The longest stem owns a name, so ``a.b.tif`` belongs to ``a.b`` and not to ``a``.
-    owners = [s for s in {*stems, primary_file.stem} if file_path.name.startswith(f"{s}.")]
-    return bool(owners) and max(owners, key=len) != primary_file.stem
+
+
+def _owned_by(file_path: Path, stems: set[str]) -> str | None:
+    """The longest of ``stems`` that starts the name: ``a.b.tif`` belongs to ``a.b``, not to ``a``."""
+    # A source belongs to the output that took its distinct name.
+    if (distinct := _distinct_stem(file_path)) in stems:
+        return distinct
+    name = file_path.name
+    prefixes = (name[:i] for i in range(len(name) - 1, 0, -1) if name[i] == ".")
+    return next((prefix for prefix in prefixes if prefix in stems), None)
 
 
 def _in_batch(name: str, batch_names: frozenset[str]) -> bool:
@@ -730,14 +742,15 @@ def _stored_times(item_json_path: Path) -> dict[str, Any]:
     return {**{key: times[key] for key in required}, "datetime": parsed.get("datetime")}
 
 
-def _data_changed(item_json_path: Path, stac_assets: dict[str, pystac.Asset]) -> bool:
-    """Whether the primary file differs from the checksum that the item on disk has for it."""
-    stored, data = ItemFile.read(item_json_path), stac_assets.get("data")
-    if stored is None or data is None:
-        return False
-    same = [a for a in stored.assets.values() if isinstance(a, dict) and a.get("href") == data.href]
-    before = same[0].get("file:checksum") if same else None
-    return before is not None and before != data.extra_fields.get("file:checksum")
+def _data_changed(
+    data_file: Path, collection_dir: Path, files: dict[str, tuple[Path, str, int]], state: RunState
+) -> bool:
+    """Whether a file differs from the last version that tracks it."""
+    tracked = state.tracked_assets(collection_dir).get(
+        versions_asset_key(data_file, collection_dir)
+    )
+    measured = files.get(data_file.name)
+    return tracked is not None and measured is not None and tracked.sha256 != measured[1]
 
 
 def _create_and_save_item(
@@ -750,13 +763,14 @@ def _create_and_save_item(
     describe: Callable[[pystac.Item], None],
     metadata: AllMetadata,
     item_json_path: Path,
+    data_changed: bool,
 ) -> tuple[pystac.Item, Path | None]:
     """Create, describe, and save a STAC item. The last value is the data file of the item it replaced.
 
     Without ``item_datetime``, a new version of an item keeps the times that it already has.
     """
     kept = {} if item_datetime is not None else _stored_times(item_json_path)
-    if kept and _data_changed(item_json_path, stac_assets):
+    if kept and data_changed:
         times = [kept["datetime"]] if kept["datetime"] else [kept[k] for k in _TIME_PROPERTIES[1:]]
         shown = [t if isinstance(t, str) else pystac.utils.datetime_to_str(t) for t in times]
         emit(
@@ -983,6 +997,11 @@ def _earlier_lead(
             continue
         if lead.stac_item is not None:
             lead.item_id = lead.stac_item.id = first.item_id
+            lead.stac_item.datetime = item.datetime
+            for key in _TIME_PROPERTIES[1:]:
+                lead.stac_item.properties.pop(key, None)
+                if key in item.properties:
+                    lead.stac_item.properties[key] = item.properties[key]
             return lead, lead.stac_item
     return None
 
@@ -1135,38 +1154,54 @@ def _item_bbox(
 
 
 def _item_document(
-    data_file: Path, item_dir: Path, item_id: str, *, reuse: bool, collection_level: bool
+    data_file: Path,
+    item_dir: Path,
+    item_id: str,
+    *,
+    reuse: bool,
+    collection_level: bool,
+    state: RunState,
 ) -> tuple[Path, str]:
     """The item file and id for ``data_file``: with ``reuse``, those of the item it already has."""
-    existing = item_of(data_file, names=(item_id,), primary_only=True) if reuse else None
-    if existing is not None:
-        return existing[0], str(existing[1].get("id") or item_id)
-    path, found_id = item_dir / f"{item_id}.json", item_id
+    path = item_dir / f"{item_id}.json"
     if collection_level:
-        return path, found_id
-    remote = _item_of_remote_copy(data_file, path, by_name=reuse)
-    if remote is not None:
-        item, href = remote
-        if reuse:
-            path, found_id = item.path, str(item.item.get("id") or item_id)
+        return path, item_id
+    items = _items_in(item_dir, state)
+    if reuse:
+        item = _item_for(data_file, item_id, items)
+    else:
+        item = next((item for item in items if item.path == path), None)
+    if item is None:
+        return path, item_id
+    found_id = str(item.item.get("id") or item_id) if reuse else item_id
+    href = _data_href(item)
+    if "://" in href:
         emit("info", f"Item '{found_id}' now names {data_file.name} on disk in place of {href}")
-    return path, found_id
+    return item.path, found_id
 
 
-def _item_of_remote_copy(
-    data_file: Path, item_path: Path, *, by_name: bool
-) -> tuple[ItemFile, str] | None:
-    """The item whose data is a URL: the one that ends in the same file name, or ``item_path``."""
-    found, own = [], None
-    for item in ItemIndex(data_file.parent).items.values():
-        href = item.assets[item.primary].get("href") if item.primary else None
-        if not isinstance(href, str) or "://" not in href:
-            continue
-        if by_name and item.primary in item.keys.get(data_file.name, ()):
-            found.append((item, href))
-        if item.path == item_path:
-            own = (item, href)
-    return found[0] if len(found) == 1 else own
+def _data_href(item: ItemFile) -> str:
+    href = item.assets[item.primary].get("href") if item.primary else None
+    return href if isinstance(href, str) else ""
+
+
+def _item_for(data_file: Path, item_id: str, items: list[ItemFile]) -> ItemFile | None:
+    """The item in a directory that a data file belongs to. The only item takes a new file."""
+    items = sorted(items, key=lambda item: item.path.stem not in (item_id, data_file.stem))
+    named = [item for item in items if item.keys_of(data_file)]
+    of_url = [
+        item
+        for item in items
+        if "://" in _data_href(item) and item.primary in item.keys.get(data_file.name, ())
+    ]
+    found = [
+        *(item for item in named if item.primary in item.keys_of(data_file)),
+        *of_url,
+        *named,
+        *(item for item in items if item.path.stem == item_id),
+        *(items if len(items) == 1 else ()),
+    ]
+    return next(iter(found), None)
 
 
 def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
@@ -1227,6 +1262,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         item_id_resolved,
         reuse=item_id is None and not is_collection_level_asset,
         collection_level=collection_level,
+        state=state,
     )
     created_output = not target.exists()
     with in_run(state):
@@ -1344,6 +1380,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         ),
         metadata=metadata,
         item_json_path=item_json_path,
+        data_changed=_data_changed(output_path, collection_dir, asset_files, state),
     )
 
     return PreparedItem(

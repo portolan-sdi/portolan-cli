@@ -202,12 +202,12 @@ def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
 
 def data_asset_key(assets: dict[str, Any]) -> str | None:
     """The key of an item's primary data asset: ``data``, else the first with that role."""
+    roles = {key: asset.get("roles") for key, asset in assets.items() if isinstance(asset, dict)}
+    # STAC lets an asset omit its roles. The key tells enough then.
     keys = [
         key
-        for key, asset in assets.items()
-        if isinstance(asset, dict)
-        # STAC lets an asset omit its roles. The key tells enough then.
-        and ("data" in (asset.get("roles") or ()) or (key == "data" and not asset.get("roles")))
+        for key, given in roles.items()
+        if (isinstance(given, list) and "data" in given) or (key == "data" and not given)
     ]
     return "data" if "data" in keys else next(iter(keys), None)
 

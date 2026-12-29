@@ -389,6 +389,7 @@ def item_file_count(collection_dir: Path) -> int:
     """How many partition files the items name. Zero without a ``partition:file_count``."""
     path = collection_dir / "collection.json"
     document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    document = document if isinstance(document, dict) else {}
     counted = isinstance(document.get("partition:file_count"), int)
     return len(_item_files(document, collection_dir)) if counted else 0
 
@@ -522,9 +523,11 @@ def reference_published_partitions(
         return content, unchanged
     if not isinstance(document, dict):
         return content, unchanged
-    own = f"{str(remote).rstrip('/')}/{collection_path}/{_layout_pattern(document)}"
-    base = f"{destination.rstrip('/')}/{collection_path}/"
-    if remote and document.get("partition:glob") == own and not own.startswith(base):
+    built = [
+        f"{str(base).rstrip('/')}/{collection_path}/{_layout_pattern(document)}"
+        for base in (remote, destination)
+    ]
+    if remote and document.get("partition:glob") == built[0] != built[1]:
         document["partition:glob"] = None
     reference = reference_partitions(document, collection_dir, collection_path, destination)
     if reference.changed:
