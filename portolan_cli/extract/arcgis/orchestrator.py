@@ -196,6 +196,7 @@ class ExtractionOptions:
     output_crs: str = "native"
     catalog_id: str | None = None
     include_tables: bool = False
+    allow_incomplete: bool = False
 
     def client(self) -> ArcGISClient:
         """Return the discovery client with this run's token, timeout, and retries."""
@@ -625,6 +626,7 @@ class ArcGISLayerSource:
             repeated=again or equal,
             proven=again > 0,
             options=options,
+            allow_incomplete=self.options.allow_incomplete,
         )
         if oid and not equal:
             warnings += shared_id_warnings(dest, oid)
@@ -761,6 +763,7 @@ def extract_arcgis_catalog(
         catalog_id=options.catalog_id,
         license=options.license,
         license_url=options.license_url,
+        allow_incomplete=options.allow_incomplete,
     )
     layer_source = ArcGISLayerSource(
         options, service_filter=service_filter, service_exclude=service_exclude

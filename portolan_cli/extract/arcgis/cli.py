@@ -360,6 +360,7 @@ def _default_arcgis_output_dir(parsed: ParsedArcGISURL) -> Path:
     default=60.0,
     help="Per-request timeout in seconds for discovery, feature, and tile requests (default: 60).",
 )
+@cli_helpers.allow_incomplete_option
 @cli_helpers.run_options("layers")
 # ImageServer-specific options
 @click.option(
@@ -437,6 +438,7 @@ def extract_arcgis_cmd(
     json_output: bool,
     auto: bool,
     raw: bool,
+    allow_incomplete: bool,
     verbose: bool,
     tile_size: int,
     coarse_scan: bool,
@@ -570,8 +572,9 @@ def extract_arcgis_cmd(
                 url,
             )
             raise SystemExit(1)
-        if verbose and not use_json:
-            info("--verbose has no effect on an ImageServer.")
+        for name, given in (("--verbose", verbose), ("--allow-incomplete", allow_incomplete)):
+            if given and not use_json:
+                info(f"{name} has no effect on an ImageServer.")
         _handle_imageserver_extraction(
             url=url,
             output_dir=output_dir,
@@ -618,6 +621,7 @@ def extract_arcgis_cmd(
         license_url=license_url,
         output_crs=output_crs,
         include_tables=include_tables,
+        allow_incomplete=allow_incomplete,
     )
 
     on_progress = cli_helpers.make_extract_progress_callback(verbose=verbose)

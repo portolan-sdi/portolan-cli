@@ -11,6 +11,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from portolan_cli.extract.common.completeness import (
+    COUNT_MISMATCHES,
     IncompleteLayerError,
     check_rows,
     repeated_rows,
@@ -90,11 +91,88 @@ def test_a_row_after_the_last_one_fails_the_layer(count: int | None) -> None:
         check_rows("roads", before=count, after=count, returned=10, more=True)
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "more", "outcome", "text"),
+    [
+        (41, 41, False, "short", "counts 41 rows, and the download has 40."),
+        (20, 20, False, "extra", "counts 20 rows, and the download has 40."),
+        (40, 43, False, "changed", "now counts 43 rows, and the download has 40."),
+        (40, 40, True, "short", "counts 40 rows and has more, and the download has 40."),
+        (None, None, True, "short", "an unknown number of rows and has more, and the"),
+    ],
+)
+def test_allow_incomplete_keeps_a_count_mismatch_with_both_numbers(
+    before: int | None, after: int | None, more: bool, outcome: str, text: str
+) -> None:
+    with pytest.raises(IncompleteLayerError, match="--allow-incomplete keeps the layer"):
+        check_rows("roads", before=before, after=after, returned=40, more=more)
+
+    check = check_rows(
+        "roads", before=before, after=after, returned=40, more=more, allow_incomplete=True
+    )
+
+    assert check.outcome == outcome
+    assert len(check.warnings) == 1
+    assert text in check.warnings[0]
+    assert "may miss rows" in check.warnings[0]
+
+
+@pytest.mark.parametrize(("before", "after"), [(5, 5), (5, 6), (4, 4)])
+def test_allow_incomplete_does_not_keep_repeated_rows(before: int, after: int) -> None:
+    with pytest.raises(IncompleteLayerError, match="repeat another row") as caught:
+        check_rows(
+            "roads", before=before, after=after, returned=5, repeated=2, allow_incomplete=True
+        )
+
+    assert "--allow-incomplete" not in str(caught.value)
+
+
+def test_allow_incomplete_does_not_keep_a_layer_without_rows() -> None:
+    with pytest.raises(IncompleteLayerError) as caught:
+        check_rows("roads", before=5, after=5, returned=0, allow_incomplete=True)
+
+    assert "--allow-incomplete" not in str(caught.value)
+
+
+@given(
+    before=_counts,
+    after=_counts,
+    returned=st.integers(1, 4),
+    repeated=st.integers(0, 1),
+    more=st.booleans(),
+)
+def test_allow_incomplete_changes_no_layer_to_verified(
+    before: int | None, after: int | None, returned: int, repeated: int, more: bool
+) -> None:
+    def check(allow: bool) -> str:
+        return check_rows(
+            "roads",
+            before=before,
+            after=after,
+            returned=returned,
+            repeated=repeated,
+            more=more,
+            allow_incomplete=allow,
+        ).outcome
+
+    try:
+        strict = check(allow=False)
+    except IncompleteLayerError:
+        if repeated:
+            with pytest.raises(IncompleteLayerError):
+                check(allow=True)
+        else:
+            assert check(allow=True) in COUNT_MISMATCHES
+    else:
+        assert check(allow=True) == strict
+
+
 def test_a_mismatch_states_both_numbers_and_the_options() -> None:
     with pytest.raises(IncompleteLayerError) as caught:
         check_rows("roads", before=41, after=41, returned=40, options="Pass --limit.")
 
-    assert "counts 41 rows, and the download has 40. Pass --limit." in str(caught.value)
+    assert "counts 41 rows, and the download has 40." in str(caught.value)
+    assert str(caught.value).endswith("Pass --limit.")
 
 
 def test_a_limit_caps_the_expected_rows() -> None:

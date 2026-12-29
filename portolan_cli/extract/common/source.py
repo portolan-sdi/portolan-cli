@@ -19,7 +19,11 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-from portolan_cli.extract.common.completeness import IncompleteLayerError, RowCheck
+from portolan_cli.extract.common.completeness import (
+    COUNT_MISMATCHES,
+    IncompleteLayerError,
+    RowCheck,
+)
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_core.errors import PortolanError
 from portolan_core.trace import count, span, submit
@@ -169,6 +173,7 @@ class LayerSourceOptions:
         catalog_id: Catalog id. None derives it from the output directory.
         license: SPDX license identifier, or ``other`` with ``license_url``.
         license_url: URL of the license text.
+        allow_incomplete: Resume keeps a layer whose rows did not match the count of the source.
     """
 
     layer_filter: list[str] | None = None
@@ -183,6 +188,7 @@ class LayerSourceOptions:
     catalog_id: str | None = None
     license: str | None = None
     license_url: str | None = None
+    allow_incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -691,7 +697,9 @@ class _Run:
         )
 
 
-def _previous_results(report_path: Path) -> tuple[dict[str, LayerResult], dict[str, LayerResult]]:
+def _previous_results(
+    report_path: Path, *, allow_incomplete: bool
+) -> tuple[dict[str, LayerResult], dict[str, LayerResult]]:
     """Read the previous report: done layers by data file, other layers by name."""
     from portolan_cli.extract.common.report import load_report
 
@@ -700,6 +708,10 @@ def _previous_results(report_path: Path) -> tuple[dict[str, LayerResult], dict[s
     layers = load_report(report_path).layers
     names = Counter(result.name for result in layers)
     for result in layers:
+        mismatch = (result.completeness or {}).get("outcome") in COUNT_MISMATCHES
+        if mismatch and not allow_incomplete:
+            # Only --allow-incomplete accepts this layer, so fetch it again.
+            continue
         if result.status in ("success", "skipped", "empty") and result.output_path:
             output_path = PurePath(result.output_path.replace("\\", "/")).as_posix()
             by_path[output_path] = replace(result, output_path=output_path)
@@ -1077,7 +1089,9 @@ def run_layer_extraction(
     report_path = output_dir / ".portolan" / "extraction-report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     done_by_path, by_name = (
-        _previous_results(report_path) if options.resume and report_path.exists() else ({}, {})
+        _previous_results(report_path, allow_incomplete=options.allow_incomplete)
+        if options.resume and report_path.exists()
+        else ({}, {})
     )
 
     total = len(layers)

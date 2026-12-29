@@ -391,6 +391,15 @@ def run_options(unit: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]
     return lambda command: _apply(command, decorators)
 
 
+allow_incomplete_option = click.option(
+    "--allow-incomplete",
+    is_flag=True,
+    help="Keep a layer when its rows and the row count of the server disagree. The output may "
+    "miss rows. The run warns, and the report records both numbers. With --resume, a layer kept "
+    "this way is downloaded again unless you pass this option again.",
+)
+
+
 def catalog_options(command: Callable[..., Any]) -> Callable[..., Any]:
     """Add ``--id``, ``--license``, and ``--license-url`` to an extract command."""
     options = [

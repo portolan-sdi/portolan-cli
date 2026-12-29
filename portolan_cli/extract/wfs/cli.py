@@ -91,6 +91,7 @@ from portolan_core.errors import MissingLicenseError
     help="Attribute that orders the pages of a layer. Default: detected from the layer's schema. "
     "Set it when the server rejects the detected attribute.",
 )
+@cli_helpers.allow_incomplete_option
 @cli_helpers.run_options("layers")
 @cli_helpers.catalog_options
 @click.pass_context
@@ -118,6 +119,7 @@ def extract_wfs_cmd(
     json_output: bool,
     auto: bool,
     raw: bool,
+    allow_incomplete: bool,
     verbose: bool,
 ) -> None:
     r"""Extract data from WFS (Web Feature Service) endpoints.
@@ -199,6 +201,7 @@ def extract_wfs_cmd(
         page_size=page_size,
         auto_tile=auto_tile,
         sort_by=sort_by,
+        allow_incomplete=allow_incomplete,
         license=license_id,
         license_url=license_url,
     )

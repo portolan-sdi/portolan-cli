@@ -669,6 +669,7 @@ portolan extract arcgis [OPTIONS] URL [OUTPUT_DIR]
 | `--workers` | integer range (`1` and above) | Parallel page requests per layer (default: 3). | `3` |
 | `--retries` | integer range (`1` and above) | Attempts per layer or tile for a transient failure (default: 3). | `3` |
 | `--timeout` | float range (`0.0` and above) | Per-request timeout in seconds for discovery, feature, and tile requests (default: 60). | `60.0` |
+| `--allow-incomplete` | boolean | Keep a layer when its rows and the row count of the server disagree. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded layers). | `False` |
 | `--dry-run` | boolean | List layers without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |
@@ -828,6 +829,7 @@ portolan extract wfs [OPTIONS] URL [OUTPUT_DIR]
 | `--page-size` | integer range (`100` and above) | Features per page for large layer pagination (default: 100000). | `100000` |
 | `--auto-tile` / `--no-auto-tile` | boolean | Subdivide the bbox and retry when a server caps maxFeatures, so capped layers extract completely (default: enabled). | `True` |
 | `--sort-by` | text | Attribute that orders the pages of a layer. Default: detected from the layer's schema. Set it when the server rejects the detected attribute. | None |
+| `--allow-incomplete` | boolean | Keep a layer when its rows and the row count of the server disagree. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded layers). | `False` |
 | `--dry-run` | boolean | List layers without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |

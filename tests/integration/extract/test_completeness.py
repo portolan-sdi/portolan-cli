@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
+import click
 import pyarrow.parquet as pq
 import pytest
+from click.testing import CliRunner, Result
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from portolan_cli.cli import cli
 from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions as ArcGISOptions
 from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog
 from portolan_cli.extract.wfs.discovery import WFSDiscoveryError, discover_layers
@@ -494,3 +498,104 @@ def test_arcgis_rows_match_the_outcome_for_any_server(
         assert whole
     if (layer.completeness or {}).get("outcome") == "verified":
         assert whole
+
+
+def _mismatched(kind: str) -> FakeWFS | FakeArcGIS:
+    rows = moldova_rows(25)
+    return _places(rows, counts=["26"]) if kind == "wfs" else FakeArcGIS(rows, counts=[26])
+
+
+def _cli(server: FakeWFS | FakeArcGIS, kind: str, out: Path, *options: str) -> Result:
+    with server:
+        args = ["extract", kind, server.url, str(out), "--raw", "--auto", "--retries", "1"]
+        return CliRunner().invoke(cli, [*args, *options])
+
+
+def _report(out: Path) -> dict[str, Any]:
+    layers = json.loads((out / ".portolan" / "extraction-report.json").read_text())["layers"]
+    found: dict[str, Any] = layers[0]
+    return found
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+@pytest.mark.parametrize("kind", ["wfs", "arcgis"])
+def test_allow_incomplete_keeps_the_layer_warns_and_reports(tmp_path: Path, kind: str) -> None:
+    strict = _cli(_mismatched(kind), kind, tmp_path / "strict")
+    kept = _cli(_mismatched(kind), kind, tmp_path / "kept", "--allow-incomplete")
+
+    assert strict.exit_code == 1
+    assert "--allow-incomplete keeps the layer, and the output may miss rows" in strict.output
+    assert kept.exit_code == 0, kept.output
+    assert "counts 26 rows, and the download has 25" in " ".join(kept.output.split())
+    layer = _report(tmp_path / "kept")
+    assert layer["completeness"] == {
+        "outcome": "short",
+        "matched": 26,
+        "returned": 25,
+        "repeated": 0,
+    }
+    assert any("counts 26 rows, and the download has 25" in text for text in layer["warnings"])
+    assert list((tmp_path / "kept").rglob("*.parquet"))
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+@pytest.mark.parametrize("kind", ["wfs", "arcgis"])
+@pytest.mark.parametrize("again", [True, False])
+def test_resume_keeps_an_incomplete_layer_only_with_the_option(
+    tmp_path: Path, kind: str, again: bool
+) -> None:
+    _cli(_mismatched(kind), kind, tmp_path, "--allow-incomplete")
+    data = next(tmp_path.rglob("*.parquet")).read_bytes()
+    server = _mismatched(kind)
+
+    resumed = _cli(server, kind, tmp_path, "--resume", *(["--allow-incomplete"] if again else []))
+
+    assert (_row_requests(server.requests) == 0) == again
+    assert resumed.exit_code == (0 if again else 1)
+    assert _report(tmp_path)["status"] == ("success" if again else "failed")
+    # A failed download leaves the earlier file in place.
+    assert next(tmp_path.rglob("*.parquet")).read_bytes() == data
+
+
+@pytest.mark.usefixtures("no_extract_side_requests")
+def test_a_failed_check_on_resume_leaves_the_catalog_in_place(tmp_path: Path) -> None:
+    server = _places(moldova_rows(25), counts=["26"])
+    _wfs(server, tmp_path, raw=False, allow_incomplete=True)
+    links = _child_links(tmp_path)
+
+    layer = _wfs(server, tmp_path, raw=False, resume=True)
+
+    assert layer.status == "failed"
+    assert len(links) == 1
+    assert _child_links(tmp_path) == links
+
+
+def _child_links(out: Path) -> list[str]:
+    links = json.loads((out / "catalog.json").read_text())["links"]
+    return [link["href"] for link in links if link["rel"] == "child"]
+
+
+def test_allow_incomplete_does_not_keep_repeated_pages_or_swapped_axes(tmp_path: Path) -> None:
+    rows = moldova_rows(25)
+    pages = _wfs(_places(rows, cap=10, ignore_start_index=True), tmp_path, allow_incomplete=True)
+    swapped = _wfs(_places(rows, counts=["26"], lat_lon_body=True), tmp_path, allow_incomplete=True)
+    offsets = _arcgis(
+        FakeArcGIS(rows, max_record_count=10, ignore_offset=True), tmp_path, allow_incomplete=True
+    )
+
+    assert {pages.status, swapped.status, offsets.status} == {"failed"}
+    assert "latitude and longitude swapped" in (swapped.error or "")
+
+
+def test_only_the_commands_that_compare_counts_have_the_option() -> None:
+    extract = cli.get_command(click.Context(cli), "extract")
+    assert isinstance(extract, click.Group)
+    context = click.Context(extract)
+    having = {
+        name
+        for name in extract.list_commands(context)
+        if (command := extract.get_command(context, name))
+        and "allow_incomplete" in {parameter.name for parameter in command.params}
+    }
+
+    assert having == {"arcgis", "wfs"}

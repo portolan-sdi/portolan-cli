@@ -81,6 +81,7 @@ class ExtractionOptions:
     page_size: int = 100000
     auto_tile: bool = True
     sort_by: str | None = None
+    allow_incomplete: bool = False
     license: str | None = None
     license_url: str | None = None
     catalog_id: str | None = None
@@ -226,6 +227,7 @@ class WFSLayerSource:
             more=rows > 0 and query.has_more(dest, rows),
             retry_short=self._first_short(layer.name, rows, before),
             options=_ROW_OPTIONS,
+            allow_incomplete=self.options.allow_incomplete,
         )
         warnings = list(check.warnings)
         if not repeated and has_column(dest, "gml_id"):
@@ -448,6 +450,7 @@ def driver_options(
         catalog_id=options.catalog_id,
         license=options.license,
         license_url=options.license_url,
+        allow_incomplete=options.allow_incomplete,
     )
 
 
