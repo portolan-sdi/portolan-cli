@@ -15,9 +15,9 @@ def growth(function: Callable[[str], object], text: str) -> float:
     def seconds(value: str) -> float:
         times = []
         for _ in range(5):
-            start = time.thread_time()
+            start = time.perf_counter()
             function(value)
-            times.append(time.thread_time() - start)
+            times.append(time.perf_counter() - start)
         return min(times)
 
     # A millisecond of slack keeps a very fast function away from the clock's noise.

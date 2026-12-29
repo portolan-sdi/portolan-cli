@@ -228,6 +228,12 @@ def test_the_time_of_a_redaction_grows_with_the_length(
     assert growth(redact, part * (10_000 // len(part))) < 8
 
 
+def test_a_login_with_an_at_sign_in_a_url_after_a_path_is_removed() -> None:
+    text = "url: /proxy/https://user:p@ss@h.example/x"
+
+    assert redact_credentials(text) == "url: /proxy/https://h.example/x"
+
+
 def test_a_path_before_a_path_with_a_query_loses_only_the_credential() -> None:
     assert redact_credentials("=/a=/b /c?token=K&x=1 /d") == "=/a=/b /c?x=1 /d"
 
