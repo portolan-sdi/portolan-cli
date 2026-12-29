@@ -151,8 +151,9 @@ that field is missing or names no entry, push uses the last entry.
   an older local version can list a file that the user deleted.
 - The diff reads only manifests. It cannot see an object that disagrees with
   its manifest. `push --verify` sends one HEAD per skipped asset. It
-  uploads the asset when the object is missing or its size differs from the
-  local `size_bytes`. The HEADs run through `AsyncIOExecutor` with the push
+  uploads the asset when the object is missing, or when its size or its
+  recorded SHA-256 differs from the manifest. An object with no recorded digest
+  gets the size check, and the report counts it (`size_only`). The HEADs run through `AsyncIOExecutor` with the push
   concurrency. Without the flag, push sends no HEAD for a skipped asset. A dry
   run never sends one.
 - With no new version and no `--force`, a verify mismatch uploads only the
@@ -169,8 +170,11 @@ that field is missing or names no entry, push uses the last entry.
   the write uses the ETag precondition. With `--force`, it has no precondition.
 - `_skipped_entries` is the one skip rule. The upload set and the verify set
   both read it, so they cannot drift. The repair count counts the flagged
-  assets that uploaded, not the flagged set. The size check cannot find a
-  wrong object of the same size.
+  assets that uploaded, not the flagged set.
+- `--verify` corrects a wrong Content-Type with a copy of the object onto itself
+  (`upload.content_type_writer`). obstore has no copy that replaces metadata, so this uses
+  boto3 and works on S3 only. Elsewhere push names the objects and warns. It
+  never uploads data again for a header.
 
 ## A missing optional derivative warns, a missing data asset raises
 

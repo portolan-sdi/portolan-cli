@@ -3071,9 +3071,10 @@ def _report_push_result(result: Any, *, dry_run: bool, use_json: bool) -> None:
     "--verify",
     is_flag=True,
     help="Send a HEAD for each asset that push skips as unchanged. Upload the asset "
-    "again when the object is missing or its size differs from the manifest. "
-    "Works with no new version. A size check cannot find a wrong object of the "
-    "same size. Without this flag, push sends no request for a skipped asset.",
+    "again when the object is missing, or its size or recorded SHA-256 differs "
+    "from the manifest. Correct a wrong Content-Type without an upload where the "
+    "store allows it. Works with no new version. Without this flag, push sends no "
+    "request for a skipped asset.",
 )
 @click.pass_context
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
@@ -3136,11 +3137,20 @@ def push(
     Push skips an asset when the remote manifest records the same sha256.
     Push does not read the object for that decision. Use --verify to check
     each skipped asset in the store. Push then sends one HEAD per skipped
-    asset. It uploads the asset again when the object is missing or its size
-    differs from the manifest. This works with no new version, and it adds
-    no version. With no new version and no --force, push uploads only those
-    assets and keeps the remote versions.json as is. The check compares
-    sizes only. It cannot find a wrong object of the same size.
+    asset. It uploads the asset again when the object is missing, or when
+    its size or its recorded SHA-256 differs from the manifest. This works
+    with no new version, and it adds no version. With no new version and no
+    --force, push uploads only those assets and keeps the remote
+    versions.json as is.
+
+    An object that another tool or an older portolan uploaded can lack the
+    recorded SHA-256. Push then compares only the size, and it reports how
+    many objects that covers.
+
+    --verify also corrects a wrong Content-Type of a skipped asset. On S3 it
+    copies the object onto itself, which uploads no data. That needs the
+    `portolan-cli[aws]` extra. In every other case push names the objects
+    and changes nothing.
 
     On Source Cooperative, use the repository as the bucket and put the
     account in the endpoint. With the account as the bucket, push cannot

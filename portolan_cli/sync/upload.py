@@ -33,6 +33,8 @@ from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsErro
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
 
@@ -830,6 +832,78 @@ async def copy_object_async(store: ObjectStore, src: str, dst: str, size: int | 
         attributes=source.attributes,
         chunk_size=chunk,
     )
+
+
+# Metadata-only Change
+
+# A copy that replaces the metadata drops each of these unless the request repeats it.
+_KEPT_FIELDS = (
+    "CacheControl",
+    "ContentDisposition",
+    "ContentEncoding",
+    "ContentLanguage",
+    "Metadata",
+    "ServerSideEncryption",
+    "SSEKMSKeyId",
+    "StorageClass",
+)
+
+
+def _s3_client(store: S3Store) -> Any:
+    """Build a boto3 client with the endpoint and the credentials of ``store``."""
+    import boto3
+    from botocore import UNSIGNED
+    from botocore.config import Config
+
+    config: dict[str, Any] = dict(store.config)
+    provider = store.credential_provider
+    credential: Any = provider() if provider is not None else config
+    settings: dict[str, Any] = {}
+    if str(config.get("virtual_hosted_style_request", "")).lower() == "false":
+        settings["s3"] = {"addressing_style": "path"}
+    if str(config.get("skip_signature", "")).lower() == "true":
+        settings["signature_version"] = UNSIGNED
+    return boto3.client(
+        "s3",
+        endpoint_url=config.get("endpoint"),
+        region_name=config.get("region"),
+        aws_access_key_id=credential.get("access_key_id"),
+        aws_secret_access_key=credential.get("secret_access_key"),
+        aws_session_token=credential.get("token") or credential.get("session_token"),
+        config=Config(**settings),
+    )
+
+
+def content_type_writer(store: ObjectStore) -> Callable[[str, str, str], None] | None:
+    """Return ``write(key, content_type, etag)``, or None when no copy can change the type.
+
+    obstore cannot change metadata in a copy. boto3 can, on S3, and the ``aws`` extra installs it.
+    """
+    if not isinstance(store, S3Store):
+        return None
+    try:
+        client = _s3_client(store)
+    except ImportError:
+        return None
+    bucket = store.config["bucket"]
+
+    def write(key: str, content_type: str, etag: str) -> None:
+        # The ETag conditions keep the bytes and the metadata of another writer.
+        head = client.head_object(Bucket=bucket, Key=key, IfMatch=etag)
+        kept = {name: head[name] for name in _KEPT_FIELDS if head.get(name)}
+        client.copy(
+            {"Bucket": bucket, "Key": key},
+            bucket,
+            key,
+            ExtraArgs={
+                **kept,
+                "ContentType": content_type,
+                "MetadataDirective": "REPLACE",
+                "CopySourceIfMatch": etag,
+            },
+        )
+
+    return write
 
 
 # Upload Functions

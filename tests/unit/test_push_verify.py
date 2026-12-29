@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -13,10 +14,13 @@ from unittest.mock import MagicMock, patch
 import obstore as obs
 import pytest
 from click.testing import CliRunner
+from hypothesis import example, given
+from hypothesis import strategies as st
 from obstore.store import MemoryStore
 
 from portolan_cli.cli import cli
 from portolan_cli.sync.push import PushAllResult, PushResult, VerifyReport
+from portolan_cli.sync.upload import ObjectStat, stat_object_async
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -82,8 +86,8 @@ def _write_catalog(root: Path, versions: dict[str, Any], files: dict[str, bytes]
 def _counting_head(
     calls: list[str],
 ) -> Callable[[Any, str], Awaitable[Any]]:
-    """Wrap obs.head_async so a test can count the HEAD requests."""
-    real_head = obs.head_async
+    """Wrap stat_object_async so a test can count the HEAD requests."""
+    real_head = stat_object_async
 
     async def head(store: Any, key: str) -> Any:
         calls.append(key)
@@ -112,9 +116,10 @@ class TestVerifySkippedAssets:
     ) -> tuple[dict[str, str | None], VerifyReport]:
         from portolan_cli.sync.push import _verify_skipped_assets_async
 
-        return asyncio.run(
+        reupload, report, _current = asyncio.run(
             _verify_skipped_assets_async(store, PREFIX, local, remote, concurrency=4)
         )
+        return reupload, report
 
     @pytest.mark.unit
     def test_size_match_keeps_the_skip(self) -> None:
@@ -127,7 +132,25 @@ class TestVerifySkippedAssets:
         reupload, report = self._run(store, data, data)
 
         assert reupload == {}
-        assert report == VerifyReport(checked=1, mismatched=0)
+        assert report == VerifyReport(checked=1, mismatched=0, size_only=1)
+
+    @pytest.mark.unit
+    @given(good=st.binary(max_size=3), held=st.binary(max_size=3), recorded=st.booleans())
+    @example(good=b"ab", held=b"ba", recorded=True)
+    @example(good=b"ab", held=b"ba", recorded=False)
+    def test_digest_decides_and_the_size_is_the_fallback(
+        self, good: bytes, held: bytes, recorded: bool
+    ) -> None:
+        data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": good}))
+        store = MemoryStore()
+        attributes = {"sha256": hashlib.sha256(held).hexdigest()} if recorded else {}
+        obs.put(store, f"{PREFIX}/test/a.parquet", held, attributes=attributes)
+
+        reupload, report = self._run(store, data, data)
+
+        differs = held != good if recorded else len(held) != len(good)
+        assert set(reupload) == ({"test/a.parquet"} if differs else set())
+        assert report.size_only == int(not recorded and not differs)
 
     @pytest.mark.unit
     def test_size_mismatch_uploads(self) -> None:
@@ -152,7 +175,7 @@ class TestVerifySkippedAssets:
         reupload, report = self._run(store, data, data)
 
         assert reupload == {"test/b.parquet": None}
-        assert report == VerifyReport(checked=2, mismatched=1)
+        assert report == VerifyReport(checked=2, mismatched=1, size_only=1)
 
     @pytest.mark.unit
     def test_only_skipped_assets_get_a_head(self) -> None:
@@ -163,12 +186,12 @@ class TestVerifySkippedAssets:
         obs.put(store, f"{PREFIX}/test/a.parquet", b"x")
         calls: list[str] = []
 
-        with patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)):
+        with patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)):
             reupload, report = self._run(store, local, remote)
 
         assert calls == [f"{PREFIX}/test/a.parquet"]
         assert reupload == {}
-        assert report == VerifyReport(checked=1, mismatched=0)
+        assert report == VerifyReport(checked=1, mismatched=0, size_only=1)
 
     @pytest.mark.unit
     def test_first_push_sends_no_head(self) -> None:
@@ -176,7 +199,7 @@ class TestVerifySkippedAssets:
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"x"}))
         calls: list[str] = []
 
-        with patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)):
+        with patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)):
             reupload, report = self._run(MemoryStore(), data, None)
 
         assert calls == []
@@ -195,7 +218,7 @@ class TestVerifySkippedAssets:
         reupload, report = self._run(store, data, data)
 
         assert reupload == {"test/b.parquet": None}
-        assert report == VerifyReport(checked=2, mismatched=1)
+        assert report == VerifyReport(checked=2, mismatched=1, size_only=1)
 
     @pytest.mark.unit
     def test_heads_run_with_bounded_concurrency(self) -> None:
@@ -207,22 +230,22 @@ class TestVerifySkippedAssets:
         in_flight = 0
         peak = 0
 
-        async def slow_head(store: Any, key: str) -> dict[str, Any]:
+        async def slow_head(store: Any, key: str) -> ObjectStat:
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
             await asyncio.sleep(0.01)
             in_flight -= 1
-            return {"size": 1}
+            return ObjectStat(size=1, etag="e", content_type=None, sha256=None)
 
-        with patch("portolan_cli.sync.push.obs.head_async", slow_head):
-            reupload, report = asyncio.run(
+        with patch("portolan_cli.sync.push.stat_object_async", slow_head):
+            reupload, report, _current = asyncio.run(
                 _verify_skipped_assets_async(MemoryStore(), PREFIX, data, data, concurrency=3)
             )
 
         assert peak == 3
         assert reupload == {}
-        assert report == VerifyReport(checked=20, mismatched=0)
+        assert report == VerifyReport(checked=20, mismatched=0, size_only=20)
 
     @pytest.mark.unit
     def test_mismatched_object_without_etag_fails_closed(self) -> None:
@@ -231,11 +254,11 @@ class TestVerifySkippedAssets:
 
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"good"}))
 
-        async def no_etag(store: Any, key: str) -> dict[str, Any]:
-            return {"size": 0, "e_tag": None}
+        async def no_etag(store: Any, key: str) -> ObjectStat:
+            return ObjectStat(size=0, etag=None, content_type=None, sha256=None)
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", no_etag),
+            patch("portolan_cli.sync.push.stat_object_async", no_etag),
             pytest.raises(PushVerifyError, match="without an ETag"),
         ):
             self._run(MemoryStore(), data, data)
@@ -251,7 +274,7 @@ class TestVerifySkippedAssets:
             raise PermissionError("403 Forbidden")
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", denied_head),
+            patch("portolan_cli.sync.push.stat_object_async", denied_head),
             pytest.raises(PushVerifyError, match=r"test/a.parquet"),
         ):
             self._run(MemoryStore(), data, data)
@@ -332,7 +355,7 @@ class TestPushAsyncVerify:
 
         checksum.assert_not_called()
         assert result.success is True, result.errors
-        assert result.verify == VerifyReport(checked=1, mismatched=0)
+        assert result.verify == VerifyReport(checked=1, mismatched=0, size_only=1)
         assert f"{PREFIX}/test/a.parquet" not in puts
         assert f"{PREFIX}/test/versions.json" not in puts
 
@@ -393,7 +416,7 @@ class TestPushAsyncVerify:
         root, store, _, _ = self._seeded(tmp_path, b"stale bytes of 1.0.4")
         calls: list[str] = []
 
-        with patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)):
+        with patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)):
             result = self._push(root, store, force=force)
 
         assert f"{PREFIX}/test/a.parquet" not in calls
@@ -415,7 +438,7 @@ class TestPushAsyncVerify:
         calls: list[str] = []
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)),
+            patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)),
             pytest.raises(PushConflictError),
         ):
             self._push(root, store, verify=True)
@@ -536,7 +559,7 @@ class TestSkipRuleHasOneSource:
         self, tmp_path: Path, order: str
     ) -> None:
         """An href is in the verify set exactly when the upload rule skips it."""
-        from portolan_cli.sync.push import _get_assets_to_upload, _skipped_asset_sizes
+        from portolan_cli.sync.push import _get_assets_to_upload, _skipped_entries
 
         aaa, bbb = b"AAA", b"BBB-longer"
         local = (
@@ -549,7 +572,9 @@ class TestSkipRuleHasOneSource:
         a_file = tmp_path / "test" / "a.parquet"
         a_file.write_bytes(bbb)
 
-        verify_set = _skipped_asset_sizes(local, remote)
+        verify_set = {
+            href: entry["size_bytes"] for href, entry in _skipped_entries(local, remote).items()
+        }
         uploads = _get_assets_to_upload(tmp_path, local, remote)
 
         if order == "remote-first":
@@ -602,7 +627,7 @@ class TestDryRunVerifyNetworkIsolation:
         with (
             patch("portolan_cli.sync.push.setup_store") as mock_setup,
             patch("portolan_cli.sync.push._fetch_remote_versions_async") as mock_fetch,
-            patch("portolan_cli.sync.push.obs.head_async") as mock_head,
+            patch("portolan_cli.sync.push.stat_object_async") as mock_head,
         ):
             result = push(root, "test", REMOTE, dry_run=True, verify=True)
 
@@ -657,7 +682,7 @@ class TestCliVerifyFlag:
         assert mock_push.call_args.kwargs["verify"] is bool(flag)
         envelope = json.loads(result.output)
         if flag:
-            assert envelope["data"]["verify"] == {"checked": 3, "mismatched": 1}
+            assert envelope["data"]["verify"] == asdict(VerifyReport(checked=3, mismatched=1))
         else:
             assert "verify" not in envelope["data"]
 
@@ -684,7 +709,7 @@ class TestCliVerifyFlag:
         assert mock_push_all.call_args.kwargs["verify"] is True
         envelope = json.loads(result.output)
         assert envelope["success"] is succeeded
-        assert envelope["data"]["verify"] == {"checked": 5, "mismatched": 2}
+        assert envelope["data"]["verify"] == asdict(VerifyReport(checked=5, mismatched=2))
         assert envelope.get("errors", []) == (
             [] if succeeded else [{"type": "PushError", "message": "col1: injected upload failure"}]
         )
@@ -754,7 +779,7 @@ class TestRepairSafety:
         if stored is not None:
             obs.put(store, key, stored)
         winner = json.dumps(_versions("1.0.1", _snapshot("1.0.1", {"a.parquet": newer}))).encode()
-        real_head = obs.head_async
+        real_head = stat_object_async
 
         async def racing_head(s: Any, target: str) -> Any:
             if target != key:
@@ -770,7 +795,7 @@ class TestRepairSafety:
             return meta
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", racing_head),
+            patch("portolan_cli.sync.push.stat_object_async", racing_head),
             patch("portolan_cli.sync.push.MULTIPART_THRESHOLD", 1 if multipart else 5 * 1024**2),
         ):
             result = TestPushAsyncVerify._push(root, store, verify=True)

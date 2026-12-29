@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -17,7 +19,9 @@ pytestmark = pytest.mark.unit
 
 COUNT = st.integers(min_value=0, max_value=1000)
 MESSAGES = st.lists(st.text(min_size=1, max_size=5), max_size=2)
-VERIFY = st.one_of(st.none(), st.builds(VerifyReport, checked=COUNT, mismatched=COUNT))
+VERIFY = st.one_of(
+    st.none(), st.builds(VerifyReport, checked=COUNT, mismatched=COUNT, type_fixed=COUNT)
+)
 
 push_results = st.builds(
     PushResult,
@@ -59,10 +63,7 @@ def test_the_data_of_a_push_holds_only_the_keys_of_its_outcome(result: PushResul
             result.versions_pushed,
         )
     if result.verify is not None:
-        assert data["verify"] == {
-            "checked": result.verify.checked,
-            "mismatched": result.verify.mismatched,
-        }
+        assert data["verify"] == asdict(result.verify)
 
 
 OUTCOMES = st.tuples(

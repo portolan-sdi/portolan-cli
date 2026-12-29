@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,8 +32,11 @@ from portolan_cli.logo import LOGO_ASSETS_DIRNAME
 from portolan_cli.sync.drift import drifted_assets
 from portolan_cli.sync.report import Report, tell
 from portolan_cli.sync.upload import (
+    ObjectStat,
     ObjectStore,
     content_type_drifted,
+    content_type_for,
+    content_type_writer,
     copy_object_async,
     put_object,
     put_object_async,
@@ -85,22 +88,36 @@ class PushConflictError(Exception):
 
 @dataclass
 class VerifyReport:
-    """Counts from ``push --verify``."""
+    """Counts from ``push --verify``.
+
+    ``size_only`` objects record no SHA-256. ``type_unfixed`` ones keep a wrong Content-Type.
+    """
 
     checked: int = 0
     mismatched: int = 0
+    size_only: int = 0
+    type_fixed: int = 0
+    type_unfixed: int = 0
 
     def merge(self, other: VerifyReport) -> None:
         """Add the counts of another report to this one."""
-        self.checked += other.checked
-        self.mismatched += other.mismatched
+        for item in fields(self):
+            setattr(self, item.name, getattr(self, item.name) + getattr(other, item.name))
 
 
 def verify_data(verify: VerifyReport | None) -> dict[str, Any]:
     """Return the ``verify`` field of the push JSON data, or no field without a verify."""
     if verify is None:
         return {}
-    return {"verify": {"checked": verify.checked, "mismatched": verify.mismatched}}
+    return {
+        "verify": {
+            "checked": verify.checked,
+            "mismatched": verify.mismatched,
+            "size_only": verify.size_only,
+            "type_fixed": verify.type_fixed,
+            "type_unfixed": verify.type_unfixed,
+        }
+    }
 
 
 @dataclass
@@ -394,18 +411,6 @@ def _skipped_entries(
     }
 
 
-def _skipped_asset_sizes(
-    versions_data: dict[str, Any],
-    remote_versions_data: dict[str, Any] | None,
-) -> dict[str, int | None]:
-    """Map each href that the snapshot diff skips to its recorded size."""
-    sizes: dict[str, int | None] = {}
-    for href, entry in _skipped_entries(versions_data, remote_versions_data).items():
-        size = entry.get("size_bytes")
-        sizes[href] = size if isinstance(size, int) else None
-    return sizes
-
-
 async def _verify_skipped_assets_async(
     store: ObjectStore,
     prefix: str,
@@ -414,46 +419,115 @@ async def _verify_skipped_assets_async(
     *,
     concurrency: int,
     report: Report | None = None,
-) -> tuple[dict[str, str | None], VerifyReport]:
-    """Find the skipped assets whose remote object disagrees with the manifest."""
-    sizes = _skipped_asset_sizes(versions_data, remote_versions_data)
-    if not sizes:
-        return {}, VerifyReport()
+) -> tuple[dict[str, str | None], VerifyReport, dict[str, ObjectStat]]:
+    """Return the ETags of the skipped assets that differ in the store, the counts, and the rest."""
+    entries = _skipped_entries(versions_data, remote_versions_data)
+    if not entries:
+        return {}, VerifyReport(), {}
 
-    async def disagrees(href: str) -> tuple[bool, str | None]:
-        key = f"{prefix}/{href}".lstrip("/")
+    async def read(href: str) -> ObjectStat | None:
         try:
-            meta = await obs.head_async(store, key)
+            return await stat_object_async(store, f"{prefix}/{href}".lstrip("/"))
         except FileNotFoundError:
-            return True, None
-        expected = sizes[href]
-        mismatched = expected is not None and meta["size"] != expected
-        etag = meta.get("e_tag")
-        if mismatched and not etag:
-            raise PushVerifyError([f"{href}: cannot safely repair an object without an ETag"])
-        return mismatched, etag
+            return None
 
-    executor = AsyncIOExecutor[tuple[bool, str | None]](
+    executor = AsyncIOExecutor[ObjectStat | None](
         concurrency=concurrency, circuit_breaker_threshold=5
     )
     try:
-        results = await executor.execute(items=list(sizes), operation=disagrees)
+        results = await executor.execute(items=list(entries), operation=read)
     except CircuitBreakerError as e:
         raise PushVerifyError([f"too many failed HEAD requests: {e}"]) from e
 
     failures = [f"{r.item}: {r.error}" for r in results if r.error is not None]
+    mismatched: dict[str, str | None] = {}
+    current: dict[str, ObjectStat] = {}
+    for result in results:
+        href, stat = result.item, result.result
+        if stat is not None and _agrees(stat, entries[href]):
+            current[href] = stat
+        elif stat is None or stat.etag:
+            mismatched[href] = None if stat is None else stat.etag
+        else:
+            failures.append(f"{href}: cannot safely repair an object without an ETag")
     if failures:
         raise PushVerifyError(failures)
 
-    mismatched = {r.item: r.result[1] for r in results if r.result and r.result[0]}
-    counts = VerifyReport(checked=len(sizes), mismatched=len(mismatched))
+    size_only = sum(1 for stat in current.values() if stat.sha256 is None)
+    counts = VerifyReport(checked=len(entries), mismatched=len(mismatched), size_only=size_only)
     tell(
         report,
         "info",
         f"Verified {counts.checked} skipped asset(s) against the store, "
-        f"{counts.mismatched} missing or with another size",
+        f"{counts.mismatched} missing or with other bytes",
     )
-    return mismatched, counts
+    if size_only:
+        tell(
+            report,
+            "info",
+            f"{size_only} of them record no sha256 in the store, so push compared only their size",
+        )
+    return mismatched, counts, current
+
+
+def _agrees(stat: ObjectStat, entry: dict[str, Any]) -> bool:
+    """Compare the size of an object, and its digest when it records one, with the manifest."""
+    size = entry.get("size_bytes")
+    if isinstance(size, int) and stat.size != size:
+        return False
+    return stat.sha256 is None or stat.sha256 == entry.get("sha256")
+
+
+async def _repair_content_types_async(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    current: dict[str, ObjectStat],
+    counts: VerifyReport,
+    *,
+    concurrency: int,
+    report: Report | None = None,
+) -> None:
+    """Correct the Content-Type of the verified assets without an upload, or name each one."""
+    semaphore = asyncio.Semaphore(concurrency)
+    wrong: dict[str, str] = {}
+
+    async def compare(href: str, stat: ObjectStat) -> None:
+        path = catalog_root / href
+        if path.is_file():
+            async with semaphore:
+                if await asyncio.to_thread(content_type_drifted, href, path, stat.content_type):
+                    wrong[href] = await asyncio.to_thread(content_type_for, href, path)
+
+    await asyncio.gather(*(compare(href, stat) for href, stat in current.items()))
+    if not wrong:
+        return
+    named = ", ".join(f"{href} ({current[href].content_type})" for href in sorted(wrong))
+    write = content_type_writer(store)
+    if write is None:
+        counts.type_unfixed = len(wrong)
+        tell(
+            report,
+            "warn",
+            f"{len(wrong)} object(s) are served with a wrong Content-Type: {named}. Push can "
+            "correct that without an upload only on S3, with 'portolan-cli[aws]' installed.",
+        )
+        return
+
+    async def correct(href: str, content_type: str) -> str | None:
+        async with semaphore:
+            try:
+                key = f"{prefix}/{href}".lstrip("/")
+                await asyncio.to_thread(write, key, content_type, current[href].etag or "")
+            except Exception as e:
+                return f"{href}: cannot correct the Content-Type: {e}"
+        return None
+
+    outcomes = await asyncio.gather(*(correct(*item) for item in wrong.items()))
+    if errors := [error for error in outcomes if error is not None]:
+        raise PushVerifyError(errors)
+    counts.type_fixed = len(wrong)
+    tell(report, "success", f"Corrected the Content-Type of {len(wrong)} object(s): {named}")
 
 
 def _drifted_assets(catalog_root: Path, collection: str, state: RunState) -> list[str]:
@@ -2123,8 +2197,17 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
     verified_etags: dict[str, str | None] = {}
     verify_report: VerifyReport | None = None
     if verify:
-        verified_etags, verify_report = await _verify_skipped_assets_async(
+        verified_etags, verify_report, current = await _verify_skipped_assets_async(
             store, prefix, local_data, remote_data, concurrency=concurrency, report=report
+        )
+        await _repair_content_types_async(
+            store,
+            catalog_root,
+            prefix,
+            current,
+            verify_report,
+            concurrency=concurrency,
+            report=report,
         )
 
     reupload = frozenset(verified_etags)
