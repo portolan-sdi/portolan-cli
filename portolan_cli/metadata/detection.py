@@ -121,6 +121,12 @@ def stored_baseline_mtime(entry: dict[str, Any]) -> float | None:
 
 def _item_registering(file_path: Path) -> dict[str, Any] | None:
     """The STAC item beside ``file_path`` that registers it, or None."""
+    found = find_registering_item(file_path)
+    return None if found is None else found[1]
+
+
+def find_registering_item(file_path: Path) -> tuple[Path, dict[str, Any]] | None:
+    """The path and the content of the STAC item beside ``file_path`` that registers it."""
     named = file_path.parent / f"{file_path.stem}.json"
     candidates = [named] if named.exists() else sorted(file_path.parent.glob("*.json"))
     target = file_path.resolve()
@@ -132,7 +138,7 @@ def _item_registering(file_path: Path) -> dict[str, Any] | None:
         if not isinstance(item, dict) or item.get("type") != "Feature":
             continue
         if path == named:
-            return item
+            return path, item
         assets = item.get("assets")
         hrefs = (
             [a.get("href") for a in assets.values() if isinstance(a, dict)]
@@ -140,7 +146,7 @@ def _item_registering(file_path: Path) -> dict[str, Any] | None:
             else []
         )
         if any(isinstance(h, str) and (path.parent / h).resolve() == target for h in hrefs):
-            return item
+            return path, item
     return None
 
 

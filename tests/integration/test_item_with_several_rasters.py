@@ -20,6 +20,7 @@ pytestmark = pytest.mark.integration
 
 UTM = ("EPSG:32618", Affine(30, 0, 500_000, 0, -30, 4_400_000), (12, 16))
 DEGREES = ("EPSG:4326", Affine(0.01, 0, -70, 0, -0.01, 45), (20, 8))
+MOVED = ("EPSG:4326", Affine(0.02, 0, -60, 0, -0.02, 45), (20, 8))
 Grid = tuple[str, Affine, tuple[int, int]]
 
 GRID_FIELDS = (
@@ -153,3 +154,21 @@ def test_check_fix_completes_an_item_of_an_older_release(scene: Path) -> None:
     settled = item_path.read_bytes()
     _portolan("check", str(root), "--fix", passes=False)
     assert item_path.read_bytes() == settled
+
+
+@pytest.mark.parametrize("changed", ["a.tif", "b.tif"])
+def test_check_fix_follows_a_changed_raster(scene: Path, changed: str) -> None:
+    _add(scene, UTM, DEGREES)
+    before = _json(scene / "scene.json")
+    _raster(scene / changed, MOVED)
+
+    result = _portolan("check", str(scene.parents[1]), "--fix", passes=False)
+
+    assert "Failed to fix" not in result
+    _assert_describes_both(scene)
+    item = _json(scene / "scene.json")
+    assert {a["href"] for a in item["assets"].values()} == {
+        a["href"] for a in before["assets"].values()
+    }
+    west, east = (-75.0, -59.84) if changed == "b.tif" else (-70.0, -59.84)
+    assert (item["bbox"][0], item["bbox"][2]) == pytest.approx((west, east), abs=1e-3)

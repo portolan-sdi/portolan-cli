@@ -50,11 +50,6 @@ def update_item_metadata(
     # scope is dropped.
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
 
-    # Extract fresh metadata from file
-    bbox, geometry = _extract_geometry_from_file(file_path)
-    item_data["bbox"] = bbox
-    item_data["geometry"] = geometry
-
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
     properties = item_data.setdefault("properties", {})
     properties.setdefault("datetime", None)
@@ -63,7 +58,8 @@ def update_item_metadata(
     # title and all other assets untouched.
     assets: dict[str, Any] = item_data.setdefault("assets", {})
     data_key = _find_data_asset_key(assets)
-    data_asset = assets.setdefault(data_key, {})
+    key = _asset_key_of(assets, file_path) or data_key
+    data_asset = assets.setdefault(key, {})
     # Keep the href spelling when it already names this file.
     if not _href_names(data_asset.get("href"), file_path):
         data_asset["href"] = file_path.name
@@ -71,11 +67,17 @@ def update_item_metadata(
     if not data_asset.get("type"):
         data_asset["type"] = _get_media_type(file_path)
     data_asset.setdefault("roles", ["data"])
+
+    bbox, geometry = _extract_geometry_from_file(file_path)
+    if key == data_key:
+        item_data["bbox"], item_data["geometry"] = bbox, geometry
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
         raster = _raster_metadata(file_path)
         _refresh_raster_bands(data_asset, file_path, raster, state)
-        if raster is not None:
+        # The item properties describe the first raster, which the others inherit from.
+        if raster is not None and key == data_key:
             _refresh_grid(item_data, raster)
+        _refresh_other_rasters(item_data, data_key, item_path.parent)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -121,6 +123,58 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
         extensions.append(url)
     elif not declared and url in extensions:
         extensions.remove(url)
+
+
+def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: Path) -> None:
+    """State the grid of each raster but the first, and make the bbox hold every raster."""
+    from portolan_cli.raster_assets import (
+        GRID_FIELDS,
+        covering_bbox,
+        declare_grid_extensions,
+        raster_footprint,
+        set_asset_grid,
+    )
+
+    assets = item_data["assets"]
+    paths = {
+        key: item_dir / asset["href"]
+        for key, asset in assets.items()
+        if "data" in (asset.get("roles") or []) and _is_local_raster(asset.get("href"))
+    }
+    if not paths.keys() - {data_key}:
+        return
+    headers = {
+        key: header
+        for key, path in paths.items()
+        if path.is_file() and (header := _raster_metadata(path)) is not None
+    }
+    for name in GRID_FIELDS:
+        assets[data_key].pop(name, None)
+    for key in headers.keys() - {data_key}:
+        set_asset_grid(assets[key], item_data["properties"], headers[key])
+    declare_grid_extensions(item_data.setdefault("stac_extensions", []), assets.values())
+
+    boxes = [raster_footprint(header) for header in headers.values()]
+    if len(headers) < len(paths) or None in boxes:
+        # The stored bbox is the only record of a raster that was not read.
+        boxes.append(item_data.get("bbox"))
+    bbox = covering_bbox(boxes)
+    if bbox is not None and bbox != item_data.get("bbox"):
+        from portolan_cli.item import _bbox_to_polygon
+
+        item_data["bbox"], item_data["geometry"] = bbox, _bbox_to_polygon(bbox)
+
+
+def _is_local_raster(href: Any) -> bool:
+    from rashid_core.api import is_absolute_href
+
+    from portolan_cli.raster_assets import RASTER_SUFFIXES
+
+    return (
+        isinstance(href, str)
+        and href.lower().endswith(RASTER_SUFFIXES)
+        and not is_absolute_href(href)
+    )
 
 
 def _refresh_raster_bands(
@@ -237,6 +291,20 @@ def _href_names(href: Any, file_path: Path) -> bool:
         return False
     resolved = (file_path.parent / href).resolve()
     return resolved == file_path.resolve()
+
+
+def _asset_key_of(assets: dict[str, Any], file_path: Path) -> str | None:
+    """The key of the data asset that points at ``file_path``, or None."""
+    return next(
+        (
+            key
+            for key, asset in assets.items()
+            if isinstance(asset, dict)
+            and "data" in (asset.get("roles") or [])
+            and _href_names(asset.get("href"), file_path)
+        ),
+        None,
+    )
 
 
 def _find_data_asset_key(assets: dict[str, Any]) -> str:
