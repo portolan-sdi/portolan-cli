@@ -15,7 +15,7 @@ Outcome = Literal["verified", "short", "extra", "changed", "repeated", "unverifi
 # The outcomes that --allow-incomplete keeps.
 COUNT_MISMATCHES = frozenset({"short", "changed"})
 # The answer to a request for the row after the last one.
-NextRow = Literal["none", "found", "no_answer"]
+NextRow = Literal["none", "found", "no_answer", "unclear"]
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,7 @@ class RowCheck:
     """The comparison of the rows in a data file with the row count of the source.
 
     Attributes:
-        outcome: ``verified``, ``unverified`` (no count), or the mismatch with the count.
+        outcome: ``verified``, ``unverified`` (no proof), or the mismatch with the count.
         matched: Rows that the source counted for the request. None when it gave no count.
         returned: Rows in the data file.
         repeated: Rows that the data file holds more than once.
@@ -46,6 +46,11 @@ class RowCheck:
                 f"{self.repeated:,} rows equal another row, and the server gives no stable row "
                 "ids. They can be equal source rows or repeated pages, so the download is not "
                 "verified.",
+            )
+        if self.outcome == "unverified" and self.next_row == "unclear":
+            return (
+                "The server sends its rows in an unstable or unknown order, and it can have more "
+                "rows than it counts. The layer may miss rows, so the download is not verified.",
             )
         if self.outcome == "unverified":
             return ("The server gave no row count, so the download is not verified.",)
@@ -116,7 +121,8 @@ def check_rows(
     matched = first if last is None else last
     copies = repeated > 0 and proven
     counts = "gives no count" if matched is None else f"counts {matched:,} rows"
-    outcome: Outcome = "unverified" if matched is None or repeated else "verified"
+    unproven = matched is None or repeated or next_row == "unclear"
+    outcome: Outcome = "unverified" if unproven else "verified"
     reason, retry = "", False
     if first is not None and last is not None and first != last:
         outcome, retry = "changed", True

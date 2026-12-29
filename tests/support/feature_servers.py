@@ -139,6 +139,8 @@ class FakeWFS(_LoopbackServer):
                 count = self.counts.pop(0) if len(self.counts) > 1 else self.counts[0]
             attribute = "numberMatched" if version == "2.0.0" else "numberOfFeatures"
             return 200, "text/xml", f'<FeatureCollection {attribute}="{count}"/>'
+        if key := query.get("sortby", "").split(" ")[0]:
+            rows = sorted(rows, key=lambda row: row[key])
         start = 0 if self.ignore_start_index else int(query.get("startindex", 0))
         wanted = int(query.get("count") or query.get("maxfeatures") or len(rows))
         return self._features(rows[start : start + min(wanted, self.cap or wanted)], query)

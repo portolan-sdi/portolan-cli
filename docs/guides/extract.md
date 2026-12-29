@@ -22,15 +22,18 @@ last one. The `next_row` field records the answer:
 
 - `none`: the server has no more rows.
 - `found`: the server has more rows, and the layer is `short`.
-- `no_answer`: the server gave an error, or a row that proves nothing.
+- `no_answer`: the server gave an error, or it ignores the request to skip rows.
+- `unclear`: the server gave a row in an unstable or unknown order, or an error
+  when the order is unknown. The layer is `unverified`, because it may miss rows.
 - `null`: the run did not ask. It asks an ArcGIS layer that has object ids. It
   asks a WFS when the number of rows is a multiple of 10 or above the count.
 
 A layer that is `verified` with `no_answer` or `null` can still miss rows when
 the count of the server is too low.
 
-When the server limits its count, extract the layer in parts with `--bbox`.
-Each part must have fewer rows than the limit.
+When a WFS limits its count, extract the layer in parts with `--bbox`. Each part
+must have fewer rows than the limit. For ArcGIS, `--bbox` works only with an
+ImageServer.
 
 ## Check the position of a WFS layer
 

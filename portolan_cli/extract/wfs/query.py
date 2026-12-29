@@ -122,8 +122,9 @@ class WFSQuery:
         if rows == self.limit or self.version == "1.0.0" or (rows % 10 and not extra):
             return None
         output = self.requested_format()
+        attribute = self._sort_attribute()
 
-        def row_at(start: int) -> pa.Table:
+        def row_at(start: int, sort_by: str | None) -> pa.Table:
             url = _build_wfs_url(
                 self.source,
                 self.typename,
@@ -133,25 +134,48 @@ class WFSQuery:
                 bbox=self.bbox,
                 crs=self.crs,
                 axis_order=self.axis_order,
-                sort_by=self.sort_by,
+                sort_by=sort_by,
                 output_format=output,
             )
             page: pa.Table = _fetch_wfs_page(url, max_retries=1, output_format=output)
             return page
 
+        def ask(sort_by: str | None) -> NextRow:
+            try:
+                found = row_at(rows, sort_by)
+            except Exception as err:  # a server with no paging gives no answer
+                logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
+                return "no_answer"
+            if not found.num_rows:
+                return "none"
+            shape = found.column("geometry")[0].as_py()
+            # A server that ignores startIndex sends its first row, which gpio can have repaired.
+            if shape is None or shape == row_at(0, sort_by).column("geometry")[0].as_py():
+                return "no_answer"
+            # In another order, a row of the download can stand for a missing one.
+            return "unclear" if holds(path, "geometry", shape) else "found"
+
+        # geoparquet-io sorts a download only when it reads pages, and does not say if it did.
+        answers: list[NextRow] = []
+        for sort_by in dict.fromkeys((None, attribute)):
+            answers.append(ask(sort_by))
+            if answers[-1] in {"none", "found"}:
+                return answers[-1]
+        return "no_answer" if attribute and "unclear" not in answers else "unclear"
+
+    def _sort_attribute(self) -> str | None:
+        """Return the attribute that geoparquet-io sorts pages by. None when it is unknown."""
+        from geoparquet_io.core.wfs import get_layer_info
+
+        if self.sort_by:
+            return self.sort_by
         try:
-            found = row_at(rows)
-        except Exception as err:  # a server with no paging gives no answer
-            logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
-            return "no_answer"
-        if not found.num_rows:
-            return "none"
-        shape = found.column("geometry")[0].as_py()
-        # Without a page offset or a stable order, the row can be one that the download has.
-        if shape is None or holds(path, "geometry", shape):
-            return "no_answer"
-        # A server that ignores startIndex sends its first row, which gpio can have repaired.
-        return "no_answer" if shape == row_at(0).column("geometry")[0].as_py() else "found"
+            info = get_layer_info(self.source, self.typename, self.version)
+        except Exception as err:
+            logger.debug("No order for %s: %s", self.typename, redact_credentials(str(err)))
+            return None
+        found: str | None = info.sortable_attribute
+        return found
 
     def declared_crs(self) -> str | None:
         """Read one feature, and return the CRS that the response declares."""

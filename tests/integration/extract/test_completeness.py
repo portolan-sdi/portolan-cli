@@ -18,6 +18,7 @@ from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog
 from portolan_cli.extract.wfs.discovery import WFSDiscoveryError, discover_layers
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions as WFSOptions
 from portolan_cli.extract.wfs.orchestrator import extract_wfs_catalog
+from portolan_cli.extract.wfs.query import WFSQuery
 from tests.support.feature_servers import FakeArcGIS, FakeWFS, Row, WFSType, moldova_rows
 
 if TYPE_CHECKING:
@@ -480,6 +481,47 @@ def test_a_count_with_the_limit_of_the_pages_is_not_verified(
     assert (layer.status, layer.attempts) == ("failed", 1)
     assert "it has more rows after the 10 rows" in (layer.error or "")
     assert "--bbox reads one area" in (layer.error or "")
+
+
+def _unsorted(rows: list[Row]) -> list[Row]:
+    """Put the rows in an order in which row 11 is one of the first 10 rows by ``fid``."""
+    return [*rows[10:20], *rows[:10], *rows[20:]]
+
+
+@pytest.mark.parametrize("page_size", [5, 1000])
+def test_a_limited_layer_in_another_order_is_not_complete(tmp_path: Path, page_size: int) -> None:
+    """geoparquet-io sorts the pages of a download, but not a download in one request."""
+    server = _places(_unsorted(moldova_rows(25)), cap=10, counts=["10"])
+
+    layer = _wfs(server, tmp_path, page_size=page_size)
+
+    assert layer.status == "failed"
+    assert "it has more rows after the 10 rows" in (layer.error or "")
+
+
+def _no_start_index(query: dict[str, str]) -> tuple[int, str, str] | None:
+    """Reject each request that skips rows, as a server with no primary key does."""
+    return (400, "text/plain", "no natural order") if "startindex" in query else None
+
+
+@pytest.mark.parametrize(
+    ("page_size", "faults"),
+    [(5, {}), (1000, {"ignore_start_index": True}), (1000, {"fail": _no_start_index})],
+)
+def test_a_layer_in_an_unknown_order_is_not_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, page_size: int, faults: dict[str, Any]
+) -> None:
+    """geoparquet-io can find a sort attribute that the check does not find."""
+    monkeypatch.setattr(WFSQuery, "_sort_attribute", lambda self: self.sort_by)
+    server = _places(_unsorted(moldova_rows(25)), cap=10, counts=["10"], **faults)
+
+    layer = _wfs(server, tmp_path, page_size=page_size)
+
+    assert layer.status == "success"
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == "unverified"
+    assert layer.completeness["next_row"] == "unclear"
+    assert any("may miss rows" in warning for warning in layer.warnings)
 
 
 def _no_paging(query: dict[str, str]) -> tuple[int, str, str] | None:
