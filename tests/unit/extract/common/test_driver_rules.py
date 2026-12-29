@@ -346,6 +346,35 @@ class TestRunState:
         assert report.summary.wall_duration_seconds is not None
         assert 0 <= report.summary.wall_duration_seconds < 60
 
+    @pytest.mark.parametrize("same_run", [True, False])
+    def test_an_empty_layer_does_not_hide_its_namesake(
+        self, tmp_path: Path, same_run: bool
+    ) -> None:
+        """Two services of one root can both have a layer with the same name and id."""
+        first = LayerRef(0, "Places", path="a/places")
+        second = LayerRef(0, "Places", path="b/places")
+
+        class OnlySecondHasRows(_FakeSource):
+            def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+                if layer.path == first.path:
+                    raise EmptyLayerError("No features")
+                if self.empty:
+                    raise ConnectionError("busy")
+                return super().fetch(source, layer, dest)
+
+        run_layer_extraction(
+            OnlySecondHasRows([first, second] if same_run else [first], empty={"busy"}),
+            "https://h.example",
+            tmp_path,
+            _options(retries=1),
+        )
+        again = OnlySecondHasRows([first, second] if same_run else [second])
+
+        report = run_layer_extraction(again, "https://h.example", tmp_path, _options(resume=True))
+
+        assert again.fetched == ["Places"]
+        assert report.layers[-1].status == "success"
+
 
 class TestExitCode:
     def _run(self, source: _FakeSource, tmp_path: Path, *args: str) -> Any:

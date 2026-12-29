@@ -602,6 +602,7 @@ class _Run:
                     features=0,
                     size_bytes=0,
                     duration_seconds=0.0,
+                    output_path=relative,
                     warnings=["Layer has no features"],
                     error=error,
                     attempts=outcome.attempts,
@@ -696,11 +697,14 @@ def _previous_results(report_path: Path) -> tuple[dict[str, LayerResult], dict[s
 
     by_path: dict[str, LayerResult] = {}
     by_name: dict[str, LayerResult] = {}
-    for result in load_report(report_path).layers:
-        if result.status in ("success", "skipped") and result.output_path:
+    layers = load_report(report_path).layers
+    names = Counter(result.name for result in layers)
+    for result in layers:
+        if result.status in ("success", "skipped", "empty") and result.output_path:
             output_path = PurePath(result.output_path.replace("\\", "/")).as_posix()
             by_path[output_path] = replace(result, output_path=output_path)
-        elif result.status in ("empty", "skipped"):
+        elif result.status == "skipped" or (result.status == "empty" and names[result.name] == 1):
+            # An older report has no path here, so a name must tell the layer.
             by_name[result.name] = result
     return by_path, by_name
 
@@ -713,9 +717,10 @@ def _resumed_result(
 ) -> LayerResult | None:
     """Return the earlier result that a resumed run keeps, or None to fetch."""
     relative = layer_path(layer)
-    if relative in done_by_path:
-        return done_by_path[relative]
-    previous = by_name.get(layer.name)
+    previous = done_by_path.get(relative)
+    if previous is not None and previous.status != "empty":
+        return previous
+    previous = previous or by_name.get(layer.name)
     if previous is None:
         return None
     if previous.status == "empty":
