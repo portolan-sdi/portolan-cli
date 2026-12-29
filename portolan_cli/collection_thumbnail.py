@@ -70,6 +70,16 @@ def _media_type_for(path: Path) -> str:
     return _MEDIA_TYPE_MAP.get(path.suffix.lower(), "application/octet-stream")
 
 
+def _thumbnail_href(collection_path: Path, thumbnail_path: Path) -> str:
+    """Return a thumbnail's collection-relative href, requiring collection ownership."""
+    try:
+        return thumbnail_path.resolve().relative_to(collection_path.resolve()).as_posix()
+    except (OSError, ValueError) as error:
+        raise InputValidationError(
+            f"Thumbnail '{thumbnail_path}' is outside {collection_path}"
+        ) from error
+
+
 def register_collection_thumbnail(
     collection_path: Path,
     thumbnail_path: Path,
@@ -85,8 +95,8 @@ def register_collection_thumbnail(
 
     # Resolve both sides so a symlinked catalog (macOS /var) passes the containment check.
     try:
-        href = PurePath(thumbnail_path.resolve().relative_to(collection_path.resolve())).as_posix()
-    except (OSError, ValueError):
+        href = _thumbnail_href(collection_path, thumbnail_path)
+    except InputValidationError:
         logger.debug("%s is outside %s; not registering", thumbnail_path, collection_path)
         return False
 
@@ -286,8 +296,10 @@ def _resolve_for_collection(
 
     from portolan_cli.viz.pmtiles import _discover_style_for_thumbnail
 
+    destination = thumbnail_path_for(path)
+    _thumbnail_href(collection_path, destination)
     if validate_destination is not None:
-        validate_destination(thumbnail_path_for(path))
+        validate_destination(destination)
     rendered = generate_vector_thumbnail(
         pmtiles_path=None,
         geoparquet_path=path,

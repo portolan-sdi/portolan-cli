@@ -375,6 +375,7 @@ class _ScanContext:
     # Track shapefile sidecars
     shapefile_sidecars: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     shapefile_primaries: set[str] = field(default_factory=set)
+    failed_handlers: set[Path] = field(default_factory=set)
     # Track special formats (FileGDB, etc.)
     special_formats: list[SpecialFormat] = field(default_factory=list)
     # Progress callback (called for each directory scanned)
@@ -727,6 +728,7 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
                 force=True,
                 state=state,
                 on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
+                excluded_paths=ctx.failed_handlers,
             )
             targets.update(_collection_targets(files, root, state))
         except (
@@ -1276,6 +1278,10 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
 
 def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError) -> None:
     """Report a handler-selection failure on the affected file."""
+    candidate = path.resolve()
+    if candidate in ctx.failed_handlers:
+        return
+    ctx.failed_handlers.add(candidate)
     ctx.issues.append(
         ScanIssue(
             path,

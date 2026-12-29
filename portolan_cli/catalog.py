@@ -657,7 +657,7 @@ def _link_title_from_target(
 
     # Input hardening: a crafted link cannot read a file outside the catalog.
     target = contained_link_target(catalog_root, stac_file.parent, href)
-    if target is None or not target.exists():
+    if target is None or not target.is_file():
         return None
 
     try:

@@ -174,6 +174,7 @@ from portolan_core.versions import Asset, versions_asset_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Set as AbstractSet
     from contextlib import AbstractContextManager
     from datetime import datetime
 
@@ -524,6 +525,7 @@ def _collect_files_for_add(
     skip_reasons: dict[Path, str] | None = None,
     state: RunState | None = None,
     on_handler_error: Callable[[Path, ConversionError], None] | None = None,
+    excluded_paths: AbstractSet[Path] = frozenset(),
 ) -> list[tuple[Path, str]]:
     """Collect and filter files for add (Phase 1), with optional per-file handler diagnostics."""
     processed_paths: set[Path] = set()
@@ -544,7 +546,7 @@ def _collect_files_for_add(
             # Resolve symlinks to track the real file
             file_path = listed_path.resolve() if listed_path.is_symlink() else listed_path
 
-            if file_path in processed_paths:
+            if file_path in processed_paths or file_path in excluded_paths:
                 continue
             processed_paths.add(file_path)
 

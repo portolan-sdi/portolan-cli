@@ -587,13 +587,23 @@ def distinct_output_path(source: Path, output: Path) -> Path:
     return output.with_name(f"{output.stem}-{extension}{output.suffix}")
 
 
-def claim_output(source: Path, output: Path, *, state: RunState | None = None) -> Path:
+def claim_output(
+    source: Path,
+    output: Path,
+    *,
+    state: RunState | None = None,
+    validate_candidate: Callable[[Path], None] | None = None,
+) -> Path:
     """Pick the path a conversion of ``source`` writes, so it replaces no other file."""
     # A multilayer conversion prepares each new layer as its own input after
     # the container reserved it. An in-place input keeps its own name.
+    if validate_candidate is not None:
+        validate_candidate(output)
     if output.resolve() == source.resolve():
         return output
     for candidate in (output, distinct_output_path(source, output)):
+        if validate_candidate is not None and candidate != output:
+            validate_candidate(candidate)
         available = (
             not candidate.exists()
             or candidate.resolve() == source.resolve()

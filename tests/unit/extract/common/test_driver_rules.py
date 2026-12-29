@@ -1091,8 +1091,9 @@ def test_catalog_refuses_unsafe_generated_paths_before_fetch(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("kind", ["linked", "foreign"])
 def test_catalog_validates_the_thumbnail_source_selected_after_add(
-    tmp_path: Path, valid_points_parquet: Path
+    tmp_path: Path, valid_points_parquet: Path, kind: str
 ) -> None:
     import shutil
 
@@ -1108,13 +1109,33 @@ def test_catalog_validates_the_thumbnail_source_selected_after_add(
     added, _, failures = add_files(paths=[existing], catalog_root=output)
     assert len(added) == 1
     assert failures == []
-    external = tmp_path / "operator.jpg"
-    existing.with_name("aaa.thumb.jpg").symlink_to(external)
+    if kind == "linked":
+        external = tmp_path / "operator.jpg"
+        existing.with_name("aaa.thumb.jpg").symlink_to(external)
+        original = None
+    else:
+        sibling = output / "water/water.parquet"
+        sibling.parent.mkdir()
+        shutil.copyfile(valid_points_parquet, sibling)
+        added, _, failures = add_files(paths=[sibling], catalog_root=output)
+        assert len(added) == 1
+        assert not failures
+        external = sibling.with_name("water.thumb.jpg")
+        original = b"operator thumbnail"
+        external.write_bytes(original)
+        collection = existing.parent / "collection.json"
+        document = json.loads(collection.read_text())
+        foreign = dict(document["assets"]["aaa"], href="../water/water.parquet")
+        document["assets"] = {"a-foreign": foreign, **document["assets"]}
+        collection.write_text(json.dumps(document))
     source = _SpatialSource(_refs(["roads"]), valid_points_parquet)
     with pytest.raises(InputValidationError, match="outside"):
         run_layer_extraction(source, "src", output, _options(raw=False, license="CC0-1.0"))
     assert source.fetched == ["roads"]
-    assert not external.exists()
+    if original is None:
+        assert not external.exists()
+    else:
+        assert external.read_bytes() == original
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows directory junctions require Windows")

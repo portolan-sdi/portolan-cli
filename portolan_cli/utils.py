@@ -41,6 +41,13 @@ def relative_href(from_dir: PurePath, to_file: PurePath) -> str:
     )
 
 
+def local_stac_href(base: Path, href: str, decoded: Path) -> str:
+    """Return the href PySTAC should use for an existing encoded local target."""
+    if "%" in href and "://" not in href and decoded.exists():
+        return relative_href(base, decoded)
+    return href
+
+
 def get_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
     """Safely get a dict value, returning empty dict if not a dict."""
     value = data.get(key, {})

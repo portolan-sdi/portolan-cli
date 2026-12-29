@@ -2111,7 +2111,9 @@ def _mock_discovery_without_fetch(
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("destination", ["item", "reused-item", "hardlink", "raw-alias"])
+@pytest.mark.parametrize(
+    "destination", ["item", "reused-item", "hardlink", "raw-alias", "sidecar", "earlier-lead"]
+)
 async def test_imageserver_refuses_aliased_write_before_fetch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2130,7 +2132,19 @@ async def test_imageserver_refuses_aliased_write_before_fetch(
     if destination == "raw-alias":
         operator = out / "versions.json"
     operator.write_bytes(original)
-    if destination == "hardlink":
+    if destination == "sidecar":
+        other = out / "other/scene"
+        other.mkdir(parents=True)
+        raster = other / "scene.tif"
+        raster.write_bytes(b"raster")
+        (item / "tile_0_0.tfw").symlink_to(raster)
+        (other / "scene.json").symlink_to(operator)
+    elif destination == "earlier-lead":
+        (item / "old.tiff").symlink_to(operator)
+        (item / "old.json").write_text(
+            '{"type":"Feature","stac_version":"1.0.0","id":"old","assets":{"data":{"href":"old.tiff"}}}'
+        )
+    elif destination == "hardlink":
         (item / "tile_0_0_raw.tif").hardlink_to(operator)
     elif destination == "raw-alias":
         (item / "tile_0_0_raw.tif").symlink_to(operator)
@@ -2171,38 +2185,51 @@ def test_catalog_init_validates_actual_item_destination(
     assert not (out / "catalog.json").exists()
 
 
+def _catalog_with_tile(tmp_path: Path, valid_rgb_cog: Path) -> tuple[Path, Path]:
+    import shutil
+
+    from portolan_cli.catalog import init_catalog
+
+    out = tmp_path / "out"
+    init_catalog(out, license_id="CC0-1.0")
+    raster = out / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    shutil.copyfile(valid_rgb_cog, raster)
+    return out, raster
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("kind", ["regular", "hardlink", "fragment"])
+@pytest.mark.parametrize("kind", ["regular", "hardlink", "fragment", "encoded", "encoded-alias"])
 def test_catalog_init_preserves_real_item_and_raster_destinations(
     tmp_path: Path, valid_rgb_cog: Path, kind: str
 ) -> None:
     import json
-    import shutil
 
     import pystac
 
-    from portolan_cli.catalog import init_catalog
     from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
     from portolan_cli.input_hardening import InputValidationError
     from portolan_cli.stac import create_collection, create_item
 
-    out = tmp_path / "out"
-    init_catalog(out, license_id="CC0-1.0")
-    item_dir = out / "tiles/tile_0_0"
-    item_dir.mkdir(parents=True)
-    raster = item_dir / "tile_0_0.tif"
-    shutil.copyfile(valid_rgb_cog, raster)
-    original_raster = raster.read_bytes()
+    out, raster = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    item_dir = raster.parent
     collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
     item = create_item(item_id="old", bbox=[0, 0, 1, 1])
     operator = tmp_path / "operator.json"
     if kind == "fragment":
         item.add_asset("data", pystac.Asset(href=raster.name, roles=["data"]))
         item_path = item_dir / "tile_0_0.tif#old.json"
+    elif kind == "encoded-alias":
+        external = tmp_path / "external"
+        (external / "sub").mkdir(parents=True)
+        (out / "jump").symlink_to(external / "sub", target_is_directory=True)
+        item_path = external / "old item.json"
+        collection["links"].append({"rel": "item", "href": "../jump/../old%20item.json"})
     else:
-        item_path = out / "tiles/old/old.json"
+        name = "old item.json" if kind == "encoded" else "old.json"
+        item_path = out / "tiles/old" / name
         item_path.parent.mkdir()
-        collection["links"].append({"rel": "item", "href": "old/old.json"})
+        collection["links"].append({"rel": "item", "href": f"old/{name.replace(' ', '%20')}"})
     original_item = json.dumps(item.to_dict()).encode()
     if kind == "hardlink":
         operator.write_bytes(original_item)
@@ -2211,7 +2238,7 @@ def test_catalog_init_preserves_real_item_and_raster_destinations(
         item_path.write_bytes(original_item)
     (out / "tiles/collection.json").write_text(json.dumps(collection))
 
-    if kind == "regular":
+    if kind in {"regular", "encoded"}:
         alias = tmp_path / "alias"
         alias.symlink_to(out, target_is_directory=True)
         assert _auto_init_catalog(alias)
@@ -2219,15 +2246,15 @@ def test_catalog_init_preserves_real_item_and_raster_destinations(
         assert {
             link["href"].removeprefix("./") for link in saved["links"] if link["rel"] == "item"
         } == {
-            "old/old.json",
+            "old/old%20item.json" if kind == "encoded" else "old/old.json",
             "tile_0_0/tile_0_0.json",
         }
         assert json.loads(item_path.read_text())["id"] == "old"
     else:
-        with pytest.raises(InputValidationError, match=r"hard link|URL parsing"):
+        with pytest.raises(InputValidationError, match=r"hard link|URL parsing|outside"):
             _auto_init_catalog(out)
         assert item_path.read_bytes() == original_item
-        assert raster.read_bytes() == original_raster
+        assert raster.read_bytes() == valid_rgb_cog.read_bytes()
         if kind == "hardlink":
             assert operator.read_bytes() == original_item
 
@@ -2302,3 +2329,127 @@ async def test_catalog_refuses_unsafe_item_write_paths_before_fetch(
         assert operator.read_bytes() == original
     else:
         assert not operator.exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "kind", ["sidecar", "earlier-lead", "earlier-output", "earlier-thumbnail", "regular"]
+)
+def test_catalog_init_validates_all_raster_preparation_paths(
+    tmp_path: Path, valid_rgb_cog: Path, kind: str
+) -> None:
+    import json
+    import shutil
+
+    import pystac
+
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_item
+
+    out, raster = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    item_dir = raster.parent
+    operator = tmp_path / "operator"
+    foreign_thumbnail = tmp_path / "foreign.jpg"
+    if kind == "sidecar":
+        other = out / "other/scene"
+        other.mkdir(parents=True)
+        shutil.copyfile(valid_rgb_cog, other / "scene.tif")
+        (item_dir / "tile_0_0.tfw").symlink_to(other / "scene.tif")
+        operator.write_bytes(b"{}")
+        (other / "scene.json").symlink_to(operator)
+    else:
+        item = create_item(item_id="tile_0_0", bbox=[0, 0, 1, 1])
+        item.add_asset("data", pystac.Asset(href="old.tiff", roles=["data"]))
+        (item_dir / "tile_0_0.json").write_text(json.dumps(item.to_dict()))
+        shutil.copyfile(valid_rgb_cog, operator)
+        if kind == "earlier-lead":
+            (item_dir / "old.tiff").symlink_to(operator)
+        else:
+            shutil.copyfile(valid_rgb_cog, item_dir / "old.tiff")
+            if kind == "earlier-output":
+                (item_dir / "old.tif").symlink_to(operator)
+            elif kind == "earlier-thumbnail":
+                (item_dir / "old.thumb.jpg").symlink_to(foreign_thumbnail)
+    original = operator.read_bytes()
+    if kind == "regular":
+        assert _auto_init_catalog(out)
+        assert (item_dir / "old.tif").is_file()
+        assert (out / "tiles/collection.json").is_file()
+    else:
+        with pytest.raises(InputValidationError, match=r"outside|alias"):
+            _auto_init_catalog(out)
+        assert not (out / "tiles/collection.json").exists()
+        assert raster.read_bytes() == valid_rgb_cog.read_bytes()
+    assert operator.read_bytes() == original
+    assert not foreign_thumbnail.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["year=2024", "Tiles"])
+@pytest.mark.parametrize("raw", [False, True])
+async def test_catalog_mode_validates_collection_id_before_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, raw: bool
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    discover = AsyncMock(side_effect=RuntimeError("discovery reached"))
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor.discover_imageserver", discover
+    )
+    if raw:
+        with pytest.raises(RuntimeError, match="discovery reached"):
+            await extract_imageserver(
+                "https://example.com/ImageServer",
+                tmp_path,
+                config=ExtractionConfig(raw=True),
+                collection_name=name,
+            )
+        discover.assert_awaited_once()
+    else:
+        with pytest.raises(InputValidationError, match="Collection ID"):
+            await extract_imageserver(
+                "https://example.com/ImageServer",
+                tmp_path,
+                config=ExtractionConfig(),
+                collection_name=name,
+            )
+        discover.assert_not_awaited()
+
+
+@pytest.mark.integration
+def test_catalog_link_title_does_not_read_unrelated_fifo(
+    tmp_path: Path, valid_rgb_cog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+    import shutil
+
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.stac import create_collection
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("Named pipes require POSIX")
+    init_catalog(tmp_path, license_id="CC0-1.0")
+    directory = tmp_path / "tiles/tile_0_0"
+    directory.mkdir(parents=True)
+    shutil.copyfile(valid_rgb_cog, directory / "tile_0_0.tif")
+    unrelated = tmp_path / "other"
+    (unrelated / "old").mkdir(parents=True)
+    for name in ("README.md", "AGENTS.md"):
+        (unrelated / name).write_text("Existing guide")
+    fifo = unrelated / "old/old.json"
+    os.mkfifo(fifo)
+    document = create_collection(collection_id="other", description="Other").to_dict()
+    document["links"].append({"rel": "item", "href": "old/old.json"})
+    (unrelated / "collection.json").write_text(json.dumps(document))
+    read = Path.read_text
+
+    def guarded_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        assert path != fifo, "Attempted to read a named pipe"
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read)
+    assert _auto_init_catalog(tmp_path)

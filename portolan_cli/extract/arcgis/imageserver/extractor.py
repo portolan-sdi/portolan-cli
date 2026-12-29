@@ -49,6 +49,7 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
 )
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_tile_grid
 from portolan_cli.extract.common.orchestrator_base import (
+    _relative_write_path,
     validate_extraction_catalog,
     validate_extraction_destinations,
     validate_extraction_json_candidates,
@@ -58,6 +59,7 @@ from portolan_cli.extract.common.progress import emit_message
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, permanent_status
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.extract.redacted_logging import redacted_logs
+from portolan_cli.input_hardening import validate_collection_id
 from portolan_cli.metadata_seeding import seed_metadata_yaml
 from portolan_core.licensing import (
     ResolvedLicense,
@@ -71,6 +73,7 @@ if TYPE_CHECKING:
 
     from portolan_cli.extract.arcgis.imageserver.discovery import ImageServerMetadata
     from portolan_cli.extract.common.progress import MessageCallback
+    from portolan_core.run_state import RunState
 from http import HTTPStatus
 
 from portolan_core.bbox import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
@@ -738,26 +741,81 @@ def _validate_tile_destinations(
     validate_extraction_destinations(output_dir, paths)
 
 
-def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> None:
-    """Check the actual item documents add will use, including reused names."""
-    from portolan_cli.preparation import _item_for, _items_in
+def _validate_tile_preparation(
+    root: Path, data: Path, collection_id: str, state: RunState, *, item_id: str | None = None
+) -> Path | None:
+    """Check the input, conversion candidates, and item document that preparation selects."""
+    from portolan_cli.convert import claim_output
+    from portolan_cli.discovery import get_sidecars
+    from portolan_cli.plugins.formats import handler_for
+    from portolan_cli.preparation import _derive_item_id_and_asset_level, _item_document
     from portolan_cli.viz.thumbnail import thumbnail_path_for
+    from portolan_core.errors import ItemFileTakenError, OutputExistsError
+
+    def validate(path: Path) -> None:
+        validate_extraction_destinations(root, [_relative_write_path(root, path)])
+
+    validate(data)
+    for sidecar in get_sidecars(data):
+        validate(sidecar)
+    handler = handler_for(data, root, state=state)
+    if handler is None:
+        return None
+    collection_dir = root / collection_id
+    derived, flat = _derive_item_id_and_asset_level(data, collection_dir, item_id)
+    collection_level = flat and handler.asset_level == "collection"
+    validate_extraction_json_candidates(root, data.parent.relative_to(root))
+    try:
+        target = claim_output(
+            data, handler.output_path(data, data.parent), state=state, validate_candidate=validate
+        )
+        item, _ = _item_document(
+            target,
+            data.parent,
+            derived,
+            reuse=item_id is None and not flat,
+            collection_level=collection_level,
+            state=state,
+        )
+    except (ItemFileTakenError, OutputExistsError):
+        return None
+    validate(thumbnail_path_for(target))
+    if collection_level:
+        return None
+    validate_extraction_destinations(root, [item.relative_to(root)], stac=True)
+    return item
+
+
+def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> None:
+    """Use add's input expansion, output ownership and item selection before extracting tiles."""
+    from portolan_cli.add import _collect_files_for_add
+    from portolan_cli.discovery import get_sidecars
+    from portolan_cli.preparation import _data_file_of, ignored_by
+    from portolan_core.config import get_ignored_files
     from portolan_core.run_state import RunState
 
     root = output_dir.resolve()
-    files = sorted(set(paths))
+    files = list(dict.fromkeys(paths))
     validate_extraction_destinations(root, files)
+    data_paths = [root / path for path in files]
+    sidecars = {path.relative_to(root) for data in data_paths for path in get_sidecars(data)}
+    validate_extraction_destinations(root, sorted(sidecars))
     state = RunState.open(root)
-    items = set()
-    for relative in files:
-        data = root / relative
-        item_id = data.parent.name
-        validate_extraction_json_candidates(root, relative.parent)
-        existing = _item_for(data, item_id, _items_in(data.parent, state))
-        item = existing.path if existing is not None else data.parent / f"{item_id}.json"
-        items.add(item.relative_to(root))
-    validate_extraction_destinations(output_dir, sorted(items), stac=True)
-    validate_extraction_destinations(root, (thumbnail_path_for(path) for path in files))
+    candidates = _collect_files_for_add(data_paths, root, None, [], force=True, state=state)
+    collections = {collection_id for _, collection_id in candidates}
+    for collection_id in collections:
+        validate_collection_id(collection_id)
+    validate_extraction_catalog(root, (Path(key) for key in collections))
+    require_flat_collections(root, collections)
+
+    ignored = get_ignored_files(root, state=state)
+    for data, collection_id in candidates:
+        item = _validate_tile_preparation(root, data, collection_id, state)
+        if item is None:
+            continue
+        earlier = _data_file_of(item)
+        if earlier is not None and earlier != data and not ignored_by(earlier, ignored):
+            _validate_tile_preparation(root, earlier, collection_id, state, item_id=item.stem)
 
 
 def _validate_extraction_tiles(
@@ -1021,6 +1079,7 @@ def _auto_init_catalog(
     from portolan_cli.extract.common.orchestrator_base import add_extracted_files
 
     # Get list of extracted COG files (nested in item directories)
+    validate_collection_id(collection_name)
     collection_dir = output_dir / collection_name
     validate_extraction_destinations(output_dir, [Path(collection_name)], directory=True)
     cog_files = list(collection_dir.glob("*/*.tif"))
@@ -1439,6 +1498,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
         output_dir, "imageserver-resume.json", "extraction-report.json", "metadata.yaml"
     )
     if not config.raw:
+        validate_collection_id(collection_name)
         validate_extraction_catalog(output_dir, [Path(collection_name)])
         require_flat_collections(output_dir, [collection_name])
     start_time = time.monotonic()

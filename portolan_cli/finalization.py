@@ -43,7 +43,7 @@ from portolan_cli.stac import (
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
-from portolan_cli.utils import href_root, relative_href
+from portolan_cli.utils import href_root, local_stac_href, relative_href
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
@@ -205,8 +205,7 @@ class _LocalStacIO(DefaultStacIO):
         document = super().read_json(source, *args, **kwargs)
         base = Path(str(source)).parent
         for link, href, path in iter_links(document, base, ("item", "child")):
-            if "%" in href and "://" not in href and path.exists():
-                link["href"] = relative_href(base, path)
+            link["href"] = local_stac_href(base, href, path)
         return document
 
 

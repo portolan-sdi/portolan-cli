@@ -7,7 +7,6 @@ import logging
 import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import unquote
 
 from portolan_cli.input_hardening import InputValidationError, validate_safe_path
 
@@ -196,11 +195,12 @@ def _local_stac_target(output_dir: Path, node: Path, href: str, decoded: Path) -
     """Use the local path PySTAC finalization will resolve, including existing encoded hrefs."""
     from pystac.utils import make_absolute_href, safe_urlparse
 
+    from portolan_cli.utils import local_stac_href
+
+    href = local_stac_href(node.parent, href, decoded)
     parsed = safe_urlparse(href)
     if parsed.scheme not in ("", "file"):
         return None
-    if "%" in href and "://" not in href and decoded.exists():
-        href = unquote(href)
     if parsed.scheme == "":
         _validate_stac_path(Path(href))
     elif "#" in href or "?" in href or parsed.params:

@@ -375,28 +375,53 @@ def test_dry_run_preview_names_the_handler_output(
     assert [r.output for r in report.conversion_report.results] == [tmp_path / "points.points"]
 
 
-def test_scan_plugin_sidecar_ambiguity_preserves_physical_inventory(
-    register_plugin: Callable[..., None], tmp_path: Path
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("handler_error", ["ambiguous", "runtime"])
+def test_scan_plugin_sidecar_error_preserves_physical_inventory(
+    register_plugin: Callable[..., None], tmp_path: Path, nested: bool, handler_error: str
 ) -> None:
     from portolan_cli.add import add_files
     from portolan_cli.catalog import init_catalog
     from portolan_cli.scan.classify import SkippedFile
     from portolan_cli.scan.core import IssueType, scan_directory
 
-    register_plugin(_Plugin(StubHandler("one", frozenset({".dbf"}))), "one-plugin")
-    register_plugin(_Plugin(StubHandler("two", frozenset({".dbf"}))), "two-plugin")
+    calls: list[Path] = []
+
+    class BrokenOutput(StubHandler):
+        def output_path(self, source: Path, output_dir: Path) -> Path:
+            calls.append(source)
+            raise RuntimeError("cannot plan output")
+
+    if handler_error == "ambiguous":
+        register_plugin(_Plugin(StubHandler("one", frozenset({".dbf"}))), "one-plugin")
+        register_plugin(_Plugin(StubHandler("two", frozenset({".dbf"}))), "two-plugin")
+    else:
+        register_plugin(_Plugin(BrokenOutput("broken", frozenset({".dbf"}))), "broken-plugin")
     init_catalog(tmp_path, license_id="CC0-1.0")
     roads = tmp_path / "roads"
     roads.mkdir()
     for suffix in ("shp", "dbf", "shx"):
         _touch(roads, f"roads.{suffix}")
-    result = scan_directory(roads)
-    assert [(issue.path.name, issue.issue_type) for issue in result.issues] == [
-        ("roads.dbf", IssueType.FORMAT_HANDLER)
-    ]
-    assert [file.path.name for file in result.ready] == ["roads.shp"]
-    assert {
-        file.path.name if isinstance(file, SkippedFile) else file.name for file in result.skipped
-    } == {"roads.dbf", "roads.shx"}
-    with pytest.raises(AmbiguousFormatError):
+    if nested:
+        inner = roads / "sub"
+        inner.mkdir()
+        (inner / "data.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    result = scan_directory(tmp_path if nested else roads)
+    assert [
+        (issue.path.name, issue.issue_type)
+        for issue in result.issues
+        if issue.issue_type == IssueType.FORMAT_HANDLER
+    ] == [("roads.dbf", IssueType.FORMAT_HANDLER)]
+    assert any(issue.issue_type == IssueType.NESTED_COLLECTION for issue in result.issues) == nested
+    assert {file.path.name for file in result.ready} == (
+        {"roads.shp", "data.geojson"} if nested else {"roads.shp"}
+    )
+    assert calls == ([roads / "roads.dbf"] if handler_error == "runtime" else [])
+    skipped = [file.path if isinstance(file, SkippedFile) else file for file in result.skipped]
+    assert {file.name for file in skipped if file.parent == roads} == {"roads.dbf", "roads.shx"}
+    assert not any(
+        issue.issue_type in {IssueType.INCOMPLETE_SHAPEFILE, IssueType.ORPHAN_SIDECAR}
+        for issue in result.issues
+    )
+    with pytest.raises(AmbiguousFormatError if handler_error == "ambiguous" else RuntimeError):
         add_files(paths=[roads / "roads.dbf"], catalog_root=tmp_path)
