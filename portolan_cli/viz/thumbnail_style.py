@@ -7,6 +7,7 @@ import logging
 import math
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,11 @@ class ThumbnailStyle:
     edge_color: str | None
     color_field: str | None = None
     color_map: dict[Any, str] | None = None
+
+    @cached_property
+    def colors(self) -> dict[str, str]:
+        """The color of each class, by the label that MapLibre compares."""
+        return {_label(value): color for value, color in (self.color_map or {}).items()}
 
 
 def parse_match_expression(
@@ -154,10 +160,6 @@ def _label(value: Any) -> str:
     return str(value)
 
 
-def _colors_by_label(color_map: dict[Any, str]) -> dict[str, str]:
-    return {_label(value): color for value, color in color_map.items()}
-
-
 def resolve_colors_for_gdf(
     gdf: Any,
     style: ThumbnailStyle,
@@ -180,9 +182,8 @@ def resolve_colors_for_gdf(
     # Map field values to colors, using the fallback as default
     values = gdf[actual_field]
 
-    colors = _colors_by_label(style.color_map)
-
-    return values.astype(object).map(lambda value: colors.get(_label(value), default))
+    colors = values.astype(object).map(lambda value: style.colors.get(_label(value), default))
+    return colors.where(values.notna(), default)
 
 
 def _find_column_case_insensitive(
@@ -220,4 +221,4 @@ def resolve_color_for_properties(
     if value is None:
         return default
 
-    return _colors_by_label(style.color_map).get(_label(value), default)
+    return style.colors.get(_label(value), default)

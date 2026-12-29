@@ -464,6 +464,17 @@ def test_a_value_matches_its_label_as_in_maplibre(label: str | int, values: list
 
 
 @pytest.mark.unit
+def test_a_null_is_in_no_class() -> None:
+    pandas = pytest.importorskip("pandas")
+    labels = {"nan": "#ff0000", "None": "#ff0000", "<NA>": "#ff0000"}
+    style = ThumbnailStyle("#000000", 1, None, color_field="v", color_map=labels)
+
+    for column in (["a", None], pandas.array(["a", None], dtype="string"), [1.0, float("nan")]):
+        frame = pandas.DataFrame({"v": column})
+        assert list(resolve_colors_for_gdf(frame, style)) == ["#000000", "#000000"]
+
+
+@pytest.mark.unit
 def test_a_nullable_or_categorical_column_resolves() -> None:
     pandas = pytest.importorskip("pandas")
     style = ThumbnailStyle("#000000", 1, None, color_field="v", color_map={"1": "#ff0000"})
