@@ -16,7 +16,9 @@ from rasterio.transform import Affine
 from shapely.geometry import box
 
 from portolan_cli.cli import cli
+from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import update_item_metadata
+from portolan_cli.raster_assets import raster_footprint
 from portolan_cli.validation.fixers import FIXERS, repair_header_facts
 from portolan_core.bbox import bbox_geometry
 from portolan_core.errors import CRSMismatchError
@@ -471,6 +473,44 @@ def test_check_fix_only_widens_a_bbox(scene: Path, stored_east: float, east: flo
     for _run in range(2):
         repair_header_facts(scene.parents[1], False)
         assert _json(scene / "scene.json")["bbox"] == pytest.approx([0, 0, east, 10])
+
+
+def test_check_fix_leaves_the_bbox_of_a_hand_made_geometry(scene: Path) -> None:
+    _add(scene, UTM, DEGREES)
+    first = raster_footprint(extract_cog_metadata(scene / "a.tif"))
+    assert first is not None
+    outline = [[-75, 39.74], [-74.99, 39.74], [-75, 39.75], [-75, 39.74]]
+    drawn = {"bbox": first, "geometry": {"type": "Polygon", "coordinates": [outline]}}
+    item = _json(scene / "scene.json") | drawn
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+
+    repair_header_facts(scene.parents[1], False)
+
+    after = _json(scene / "scene.json")
+    assert {name: after[name] for name in drawn} == drawn
+
+
+@pytest.mark.parametrize("name", ["properties", "geometry", "assets"])
+def test_check_fix_survives_an_item_with_a_null_field(scene: Path, name: str) -> None:
+    """The repair of the second item writes the mirror of the collection again."""
+    root = scene.parents[1]
+    second = root / "grid" / "other"
+    second.mkdir(parents=True)
+    _raster(second / "o.tif", UTM)
+    _add(scene, UTM, UTM)
+    _portolan("add", str(second), "--portolan-dir", str(root))
+    broken = _json(scene / "scene.json") | {name: None}
+    (scene / "scene.json").write_text(json.dumps(broken), encoding="utf-8")
+    item = _json(second / "other.json")
+    fresh = list(item["properties"]["proj:transform"])
+    item["properties"]["proj:transform"] = list(UTM[1].to_gdal())
+    (second / "other.json").write_text(json.dumps(item), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["check", str(root), "--fix"])
+
+    assert isinstance(result.exception, SystemExit | None), result.exception
+    assert "NoneType" not in result.output
+    assert _json(second / "other.json")["properties"]["proj:transform"] == fresh
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:

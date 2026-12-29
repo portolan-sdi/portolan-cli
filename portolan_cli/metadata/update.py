@@ -53,12 +53,13 @@ def update_item_metadata(
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
 
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
-    properties = item_data.setdefault("properties", {})
+    properties = item_data["properties"] = item_data.get("properties") or {}
     properties.setdefault("datetime", None)
 
     # Refresh the href/type of the file's asset in place, leaving any human-authored
     # title and all other assets untouched.
-    assets: dict[str, Any] = item_data.setdefault("assets", {})
+    assets: dict[str, Any] = item_data.get("assets") or {}
+    item_data["assets"] = assets
     named = _asset_key_naming(assets, file_path)
     data_key = _find_data_asset_key(assets) or named or "data"
     key = named or data_key

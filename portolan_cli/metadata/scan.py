@@ -86,7 +86,7 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
     registered: set[Path] = set()
 
     collection = _safe_read_json(collection_dir / "collection.json") or {}
-    for asset in collection.get("assets", {}).values():
+    for asset in (collection.get("assets") or {}).values():
         href = _href(asset)
         if not href:
             continue
@@ -196,7 +196,7 @@ def _scan_item(
     if item is None:
         return
 
-    for asset in item.get("assets", {}).values():
+    for asset in (item.get("assets") or {}).values():
         href = _href(asset)
         if not href:
             continue

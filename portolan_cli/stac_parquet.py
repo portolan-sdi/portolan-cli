@@ -133,6 +133,18 @@ def _mirror_is_current(run: RunState, collection_path: Path, fingerprint: str) -
     return run.unchanged(output_path, record)
 
 
+def _refuse_incomplete(items: list[dict[str, Any]]) -> None:
+    """Raise ValueError for items that a mirror row cannot hold, with their ids."""
+    needed = ("geometry", "properties", "assets")
+    broken = [item for item in items if not all(isinstance(item.get(n), dict) for n in needed)]
+    if broken:
+        names = ", ".join(str(item.get("id")) for item in broken[:_MAX_HREFS_SHOWN])
+        raise ValueError(
+            f"{len(broken)} item(s) have no geometry, properties, or assets object, "
+            f"which items.parquet needs: {names}"
+        )
+
+
 def _set_projjson_text(item: dict[str, Any]) -> None:
     """Hold each PROJJSON as text. Its ``unit`` is a string or an object, and a column has one type."""
     for owner in (item.get("properties"), *(item.get("assets") or {}).values()):
@@ -179,6 +191,7 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
         items = _load_item_dicts(collection_path, owned)
+        _refuse_incomplete(items)
         for item in items:
             _set_numeric_nodata(item)
             _set_projjson_text(item)
