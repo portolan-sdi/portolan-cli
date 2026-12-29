@@ -98,8 +98,10 @@ def _extract_geometry_from_file(
 
 def _bbox_to_polygon(bbox: list[float]) -> dict[str, Any]:
     """Convert bbox to GeoJSON polygon."""
-    from portolan_core.bbox import to_2d_bbox
+    from portolan_core.bbox import crossing_bbox_geometry, is_antimeridian_crossing, to_2d_bbox
 
+    if is_antimeridian_crossing(bbox):
+        return crossing_bbox_geometry(bbox)
     west, south, east, north = to_2d_bbox(bbox)
 
     return {

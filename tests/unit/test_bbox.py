@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+from shapely.geometry import shape
 
+from portolan_cli import item, stac
+from portolan_cli.extract.arcgis.imageserver import metadata as imageserver_metadata
 from portolan_core.bbox import (
     BboxValidationResult,
     compute_bbox_union,
@@ -15,6 +20,9 @@ from portolan_core.bbox import (
     normalize_antimeridian_bbox,
     to_2d_bbox,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.unit
 
@@ -489,3 +497,31 @@ class TestWgs84EdgeTolerance:
         from portolan_core.bbox import snap_to_wgs84_range
 
         assert snap_to_wgs84_range([-180.0, -90.0, 181.0, 83.6]) == [-180.0, -90.0, 181.0, 83.6]
+
+
+@pytest.mark.parametrize(
+    "to_geometry",
+    [stac._bbox_to_polygon, item._bbox_to_polygon, imageserver_metadata._bbox_to_polygon],
+)
+@given(
+    west=st.floats(0.1, 179.9),
+    east=st.floats(-180.0, -0.1),
+    south=st.floats(-90.0, 0.0),
+    north=st.floats(1.0, 90.0),
+)
+@example(west=177.0, east=-175.0, south=-20.0, north=1.0)
+@example(west=177.0, east=-180.0, south=-20.0, north=1.0)
+def test_a_crossing_geometry_covers_the_bbox_and_no_more(
+    to_geometry: Callable[[Any], dict[str, Any]],
+    west: float,
+    east: float,
+    south: float,
+    north: float,
+) -> None:
+    geometry = shape(to_geometry([west, south, east, north]))
+
+    assert geometry.is_valid
+    assert geometry.bounds[0] >= -180.0
+    assert geometry.bounds[2] <= 180.0
+    width = east - west + 360.0
+    assert geometry.area == pytest.approx(width * (north - south), abs=1e-6)

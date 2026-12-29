@@ -237,6 +237,20 @@ def normalize_antimeridian_bbox(bbox: list[float]) -> list[list[float]]:
     return [western_part, eastern_part]
 
 
+def crossing_bbox_geometry(bbox: Sequence[float]) -> dict[str, object]:
+    """The GeoJSON geometry of a bbox that crosses the antimeridian, cut there as RFC 7946 asks."""
+    parts = normalize_antimeridian_bbox(list(bbox))
+    # A bbox that ends on the antimeridian has one part of no width.
+    kept = [part for part in parts if part[0] < part[2]] or parts
+    rings = [
+        [[west, south], [east, south], [east, north], [west, north], [west, south]]
+        for west, south, east, north in kept
+    ]
+    if len(rings) == 1:
+        return {"type": "Polygon", "coordinates": rings}
+    return {"type": "MultiPolygon", "coordinates": [[ring] for ring in rings]}
+
+
 def filter_valid_bboxes(
     bboxes: list[list[float]],
     *,

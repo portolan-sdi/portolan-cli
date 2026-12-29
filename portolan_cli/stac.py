@@ -18,7 +18,9 @@ from portolan_cli.report import emit
 from portolan_cli.viz.pmtiles_links import PMTILES_MEDIA_TYPE, pmtiles_asset_key
 from portolan_core.bbox import (
     compute_bbox_union,
+    crossing_bbox_geometry,
     get_bbox_validation_reason,
+    is_antimeridian_crossing,
     snap_to_wgs84_range,
     to_2d_bbox,
 )
@@ -216,7 +218,9 @@ def _require_wgs84(bbox: list[float]) -> list[float]:
 
 
 def _bbox_to_polygon(bbox: list[float]) -> dict[str, object]:
-    """Convert a bounding box to a GeoJSON Polygon geometry."""
+    """Convert a bounding box to a GeoJSON geometry."""
+    if is_antimeridian_crossing(bbox):
+        return crossing_bbox_geometry(bbox)
     min_x, min_y, max_x, max_y = bbox
     return {
         "type": "Polygon",
