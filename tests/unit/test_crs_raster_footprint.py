@@ -224,13 +224,23 @@ def test_a_projected_grid_of_the_whole_world_holds_every_longitude(
 
 @pytest.mark.parametrize("crs", ["EPSG:4326", "EPSG:4269", "EPSG:4258"])
 @given(cells=st.integers(72, 43_200), top=st.floats(1.0, 90.0))
+@example(cells=43_200, top=90.0)
 def test_a_grid_from_0_to_360_fails_in_every_geographic_crs(
     crs: str, cells: int, top: float
 ) -> None:
-    cell = 360.0 / cells
+    # A file can hold a rounded cell size, so the grid ends a little short of 360.
+    for cell in (360.0 / cells, math.floor(360.0 / cells * 1e13) / 1e13):
+        with pytest.raises(CRSMismatchError):
+            transform_bbox_to_wgs84((0.0, -top, cells * cell, top), crs, cell_size=(cell, cell))
 
-    with pytest.raises(CRSMismatchError):
-        transform_bbox_to_wgs84((0.0, -top, 360.0, top), crs, cell_size=(cell, cell))
+
+def test_a_guessed_grid_from_0_to_360_holds_every_longitude(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bbox = transform_bbox_to_wgs84((0.0, -80.0, 360.0, 80.0), "EPSG:4269", allow_guess=True)
+
+    assert bbox == pytest.approx((-180.0, -80.0, 180.0, 80.0), abs=1e-3)
+    assert "unchanged" not in caplog.text
 
 
 @given(west=st.floats(100.0, 179.0), width=st.floats(82.0, 170.0))
