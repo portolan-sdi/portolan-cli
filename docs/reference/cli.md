@@ -230,9 +230,11 @@ Validation runs on rashid, which reports PTL-* rule ids citing the spec
 requirements they enforce. By default it checks metadata, STAC 1.1.0
 structure, and the asset bytes themselves. The metadata and structural
 passes are offline. The data pass reads asset bytes, including remote https
-assets over HTTP range requests. Use --data-scope local to read only the
-assets inside the catalog tree. Use --no-data to skip the pass. With --fix,
-applies the mechanical repairs and re-checks.
+assets over HTTP range requests. It lists the bucket of a partition:glob only
+when the catalog tree holds none of the partition files, or with --live. Use
+--data-scope local to read only the assets inside the catalog tree. Use
+--no-data to skip the pass. With --fix, applies the mechanical repairs and
+re-checks.
 
 The --live pass probes the published host for HTTP Range support and CORS
 headers. It also requests every link target under the base URL, and reports

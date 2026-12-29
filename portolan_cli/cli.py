@@ -1128,9 +1128,11 @@ def check(
     requirements they enforce. By default it checks metadata, STAC 1.1.0
     structure, and the asset bytes themselves. The metadata and structural
     passes are offline. The data pass reads asset bytes, including remote https
-    assets over HTTP range requests. Use --data-scope local to read only the
-    assets inside the catalog tree. Use --no-data to skip the pass. With --fix,
-    applies the mechanical repairs and re-checks.
+    assets over HTTP range requests. It lists the bucket of a partition:glob only
+    when the catalog tree holds none of the partition files, or with --live. Use
+    --data-scope local to read only the assets inside the catalog tree. Use
+    --no-data to skip the pass. With --fix, applies the mechanical repairs and
+    re-checks.
 
     The --live pass probes the published host for HTTP Range support and CORS
     headers. It also requests every link target under the base URL, and reports
@@ -1203,10 +1205,11 @@ def check(
     from portolan_cli.report import reporting
     from portolan_cli.scan.check import resolve_catalog_root_for_check
 
-    # A repair writes partition:glob below PORTOLAN_REMOTE.
-    load_dotenv_from_catalog(
-        find_catalog_root(path) or resolve_catalog_root_for_check(path) or path
-    )
+    if fix:
+        # A repair writes partition:glob below PORTOLAN_REMOTE.
+        load_dotenv_from_catalog(
+            find_catalog_root(path) or resolve_catalog_root_for_check(path) or path
+        )
     try:
         # The conversion steps report their notices through this scope.
         with reporting(print_message):

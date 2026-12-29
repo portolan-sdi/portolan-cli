@@ -472,6 +472,17 @@ def reference_published_partitions(
     return content, reference
 
 
+def partitions_on_disk(
+    document: dict[str, Any], collection_dir: Path, collection_path: str
+) -> bool:
+    """Whether the catalog holds files that its bucket ``partition:glob`` names."""
+    glob = document.get("partition:glob")
+    if not isinstance(glob, str) or not has_listable_glob(document):
+        return False
+    pattern = _pattern_in(collection_path, glob)
+    return pattern is not None and _matches(collection_dir, pattern)
+
+
 def unmatched_patterns(
     document: dict[str, Any], collection_dir: Path, collection_path: str
 ) -> list[str]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -223,6 +224,42 @@ def test_a_new_version_of_an_item_keeps_a_valid_time_range(
     properties = _load(path)["properties"]
     assert properties["datetime"] is None
     assert (properties["start_datetime"], properties["end_datetime"]) == (expected or stored)
+
+
+@pytest.mark.parametrize(
+    ("option", "local_files", "listed"),
+    [((), True, False), (("--fix",), True, False), (("--live",), True, True), ((), False, True)],
+    ids=["check", "check --fix", "check --live", "no local file"],
+)
+def test_check_lists_no_bucket_for_partitions_on_disk(
+    plain: Path,
+    run_cli: RunCli,
+    monkeypatch: pytest.MonkeyPatch,
+    option: tuple[str, ...],
+    local_files: bool,
+    listed: bool,
+) -> None:
+    """``add`` writes the bucket URL, and a check of the local tree needs no network for it."""
+    (plain.parent / ".env").write_text(f"PORTOLAN_REMOTE={REMOTE}\n", encoding="utf-8")
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(plain))
+    glob = _load(plain / "collection.json")["partition:glob"]
+    assert glob == f"{REMOTE}/blocks/state_fips=*/*.parquet"
+    hosts: set[str] = set()
+
+    def refuse(host: Any, *_args: Any, **_options: Any) -> Any:
+        hosts.add(str(host))
+        raise socket.gaierror(-2, "no network in this test")
+
+    # Without the test proxy, each request resolves the name of its own host.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    gone = [] if local_files else [plain / f"state_fips={s}" / f"{s}.parquet" for s in STATES]
+    with _without(*gone):
+        run_cli("check", str(plain.parent), *option, expect=None)
+
+    assert ("s3.amazonaws.com" in hosts) is listed
 
 
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
