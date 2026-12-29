@@ -520,6 +520,8 @@ def test_check_fix_survives_an_item_with_a_null_field(scene: Path, name: str) ->
 
     assert isinstance(result.exception, SystemExit | None), result.exception
     assert "NoneType" not in result.output
+    assert "items.parquet was not written" in " ".join(result.output.split())
+    assert "which items.parquet needs: scene" in " ".join(result.output.split())
     assert _json(second / "other.json")["properties"]["proj:transform"] == fresh
 
 

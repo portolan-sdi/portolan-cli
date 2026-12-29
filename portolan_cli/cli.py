@@ -1303,6 +1303,8 @@ def _output_fix_human(
             error(f"Failed to fix {metadata_fix_report.failure_count} metadata items")
 
         _print_corrections(metadata_fix_report, dry_run=dry_run)
+        for reason in filter(None, (result.reason for result in metadata_fix_report.results)):
+            warn(reason)
 
         # Show details if verbose or failures
         if verbose or metadata_fix_report.failure_count > 0:

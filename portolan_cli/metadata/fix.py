@@ -48,6 +48,8 @@ class FixResult:
     message: str
     #: Each kind of published value that the fix corrected.
     corrections: tuple[str, ...] = ()
+    #: Why a file that needed the fix was left alone. The terminal always prints it.
+    reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""

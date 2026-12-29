@@ -1286,7 +1286,13 @@ def _refresh_mirrors(
             _write_mirror(collection, root, state)
         except (ImportError, ValueError, OSError) as exc:
             results.append(
-                FixResult(target, FixAction.SKIPPED, True, f"Cannot refresh the mirror: {exc}")
+                FixResult(
+                    target,
+                    FixAction.SKIPPED,
+                    True,
+                    f"Cannot refresh the mirror: {exc}",
+                    reason=f"{collection.name}/{target.name} was not written: {exc}",
+                )
             )
             continue
         results.append(
