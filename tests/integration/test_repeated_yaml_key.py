@@ -31,6 +31,8 @@ COMMANDS = [
     ["config", "set", "statistics.enabled", "true"],
     ["version", "current", "imagery"],
 ]
+# These need no setting, so they work.
+NEED_NO_CONFIG = {"info", "readme", "stac-geoparquet"}
 
 
 @pytest.mark.parametrize("command", COMMANDS, ids=" ".join)
@@ -47,7 +49,7 @@ def test_command_names_the_repeated_key(
     result = run_cli(*output, *command, cwd=fault_catalog, expect=None)
 
     config.write_text(clean, encoding="utf-8")
-    assert result.exit_code in {0, 1}, result.output
+    assert result.exit_code == (0 if command[0] in NEED_NO_CONFIG else 1), result.output
     if result.exit_code:
         assert "duplicate key 'label'" in result.output
     if as_json and result.exit_code:

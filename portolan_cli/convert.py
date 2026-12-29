@@ -592,19 +592,20 @@ def _is_tracked_second_output(
         (state.catalog_root / asset.href).resolve(): asset.sha256
         for asset in _tracked_beside(source, state)
     }
-    recorded = tracked.get(output.resolve())
-    return (
-        source.resolve() in tracked
-        and recorded == state.checksum(output)
-        and _has_the_columns_of(output, source, first)
-    )
+
+    def unchanged(path: Path) -> bool:
+        recorded = tracked.get(path.resolve())
+        return recorded is not None and path.is_file() and recorded == state.checksum(path)
+
+    if source.resolve() not in tracked or not unchanged(output):
+        return False
+    # The first output keeps the header that the source had before an edit.
+    earlier = first if unchanged(first) and _is_plain_table(first) else None
+    return _has_the_columns_of(output, source, earlier)
 
 
-def _has_the_columns_of(output: Path, source: Path, first: Path) -> bool:
-    """Report whether ``output`` has the columns of ``source``, a CSV or TSV file, or of ``first``.
-
-    ``first`` is the earlier output. It keeps the header that ``source`` had before an edit.
-    """
+def _has_the_columns_of(output: Path, source: Path, earlier: Path | None) -> bool:
+    """Report whether ``output`` has the columns of a CSV or TSV ``source``, or of ``earlier``."""
     import csv
 
     import pyarrow.parquet as pq
@@ -612,7 +613,7 @@ def _has_the_columns_of(output: Path, source: Path, first: Path) -> bool:
     if source.suffix.lower() not in {".csv", ".tsv"}:
         return False
     names = pq.read_schema(output).names
-    if _is_plain_table(first) and pq.read_schema(first).names == names:
+    if earlier is not None and pq.read_schema(earlier).names == names:
         return True
     with source.open(encoding="utf-8-sig", errors="replace", newline="") as lines:
         header = lines.readline()

@@ -228,7 +228,9 @@ def test_changed_companion_that_add_ignores(
     assert follow(table) == ["check --fix"]
 
 
-@pytest.mark.parametrize("own_file", ["changed-table", "other-columns", "geoparquet"])
+@pytest.mark.parametrize(
+    "own_file", ["changed-table", "other-columns", "other-tables", "geoparquet"]
+)
 def test_add_never_replaces_a_file_that_portolan_may_not_have_written(
     table: Path, valid_points_parquet: Path, run_cli: RunCli, own_file: str
 ) -> None:
@@ -239,15 +241,13 @@ def test_add_never_replaces_a_file_that_portolan_may_not_have_written(
     pq.write_table(pq.read_table(directory / "t.parquet").replace_schema_metadata(None), own)
     if own_file == "geoparquet":
         shutil.copy(valid_points_parquet, own)
-    if own_file == "other-columns":
+    if own_file.startswith("other"):
         pq.write_table(pa.table({"mine": [1]}), own)
     track(own)
     if own_file == "changed-table":
         pq.write_table(pa.table({"mine": [1]}), own)
-    pq.write_table(
-        pq.read_table(directory / "t.parquet").replace_schema_metadata(None),
-        directory / "t.parquet",
-    )
+    first = pq.read_table(own if own_file == "other-tables" else directory / "t.parquet")
+    pq.write_table(first.replace_schema_metadata(None), directory / "t.parquet")
     (directory / "t.csv").write_text(MORE_ROWS, encoding="utf-8")
     before = own.read_bytes()
 

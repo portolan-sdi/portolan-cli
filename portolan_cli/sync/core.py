@@ -183,16 +183,16 @@ def _step_check(
     from portolan_cli.convert import ConversionStatus
     from portolan_cli.report import reporting
     from portolan_cli.validation.fixers import repair_written_items
-    from portolan_cli.version_ops import owned_run
+    from portolan_cli.version_ops import commit_run
+    from portolan_core.run_state import RunState
 
     report("info", "Checking cloud-native status...")
     try:
         # The conversion reports its notices through this scope. A library
         # caller that passes no report gets them in the log.
-        with (
-            reporting(None if report is silent else _message_callback(report)),
-            owned_run(catalog_root) as state,  # one version for a conversion and its repair
-        ):
+        with reporting(None if report is silent else _message_callback(report)):
+            # One run makes one version from a conversion and its repair.
+            state = RunState.open(catalog_root)
             check_result = check_directory(
                 catalog_root,
                 fix=fix,
@@ -216,6 +216,10 @@ def _step_check(
                     if not repair.success:
                         report("error", f"{repair.file_path}: {repair.message}")
                 report("success", f"Converted {len(written)} file(s) to cloud-native format")
+
+            # A commit with nothing staged would rewrite the root versions.json.
+            if state.staged():
+                commit_run(state)
 
         if check_result.convertible_count > 0:
             if fix and dry_run:

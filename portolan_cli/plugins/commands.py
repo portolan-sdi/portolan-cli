@@ -115,8 +115,9 @@ class PluginGroup(click.Group):
             return super().invoke(ctx)
         except PortolanError as error:
             as_json = (ctx.find_root().obj or {}).get("format") == "json" or "--json" in arguments
+            path = [*_group_path(ctx).split("."), ctx.invoked_subcommand or ""]
             emit_error(
-                ctx.invoked_subcommand or "",
+                " ".join(filter(None, path)),
                 type(error).__name__,
                 str(error),
                 use_json=as_json,

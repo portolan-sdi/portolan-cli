@@ -170,6 +170,21 @@ def test_preview_refuses_a_changed_raster_that_converts_to_a_new_file(
     run_cli(*command, "--catalog", str(fault_catalog))
 
 
+def test_dry_run_leaves_a_stale_root_index(
+    fault_catalog: Path, bucket: Bucket, run_cli: RunCli
+) -> None:
+    index = fault_catalog / "versions.json"
+    clean = index.read_bytes()
+    data = json.loads(clean)
+    data["collections"]["imagery"]["current_version"] = "0.9.0"
+    index.write_text(json.dumps(data), encoding="utf-8")
+    before = index.read_bytes()
+    command = ("sync", bucket.url, "--fix", "--collection", "imagery", "--dry-run")
+    run_cli(*command, "--catalog", str(fault_catalog))
+    assert index.read_bytes() == before
+    index.write_bytes(clean)
+
+
 def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
     fault_catalog: Path, bucket: Bucket, run_cli: RunCli
 ) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from importlib.metadata import EntryPoint
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from click.testing import CliRunner
 
 from portolan_cli.plugins import manager
 from portolan_cli.plugins.commands import PluginGroup
+from portolan_core.errors import CatalogNotFoundError
 
 pytestmark = pytest.mark.unit
 
@@ -47,6 +49,25 @@ def _root() -> click.Group:
         """List versions."""
 
     return root
+
+
+@pytest.mark.parametrize("path", [["fail"], ["version", "fail"]])
+def test_portolan_error_becomes_an_envelope_with_the_full_command_name(path: list[str]) -> None:
+    root = _root()
+    group = root if len(path) == 1 else cast("click.Group", root.commands["version"])
+
+    @group.command()
+    @click.option("--json", "as_json", is_flag=True)
+    def fail(as_json: bool) -> None:
+        raise CatalogNotFoundError("nowhere")
+
+    result = CliRunner().invoke(root, [*path, "--json"])
+    assert result.exit_code == 1
+    envelope = json.loads(result.stdout)
+    assert envelope["command"] == " ".join(path)
+    assert envelope["errors"][0]["type"] == "CatalogNotFoundError"
+    text = CliRunner().invoke(root, path)
+    assert (text.exit_code, "nowhere" in text.output) == (1, True)
 
 
 def test_help_lists_plugin_command_without_importing_it(
