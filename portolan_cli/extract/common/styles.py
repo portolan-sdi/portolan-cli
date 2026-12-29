@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
-import re
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlparse, urlunparse
 
@@ -21,7 +22,7 @@ from portolan_cli.extract.common.urls import (
     merge_query,
     redact_credentials,
 )
-from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
+from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS, mask_credentials
 from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
@@ -29,16 +30,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-# A login, or the value of a credential parameter, in a URL anywhere in an XML file.
-# The ampersand is raw in CDATA and comments, and an entity in other text.
-_XML_CREDENTIAL = re.compile(
-    r"(?P<login>://)[^/?#\s\"'<>]*@"
-    r"|(?P<name>(?:\?|&(?:amp;|#0*38;|#x0*26;)*)(?:"
-    + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS))
-    + r")=)(?:(?!\]\]>|-->)[^&\s\"'<>])+",
-    re.IGNORECASE,
-)
 
 
 class StyleExtractionError(Exception):
@@ -214,20 +205,19 @@ def _write_style_file(
     return style_path
 
 
-def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> None:
-    """Keep the publisher's SLD beside the converted style, with no credential in its URLs."""
+def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> bytes:
+    """Keep the publisher's SLD beside the converted style, and return it without credentials."""
     sld_path = collection_path / "styles" / f"{name}.sld"
     sld_path.parent.mkdir(parents=True, exist_ok=True)
     # Latin-1 maps each byte to one character, so every other byte stays as it was.
     encoding = "utf-16" if sld_xml.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "latin-1"
-    text = _XML_CREDENTIAL.sub(
-        lambda found: found["login"] or f"{found['name']}***", sld_xml.decode(encoding)
-    )
-    sld_path.write_bytes(text.encode(encoding))
+    kept = mask_credentials(sld_xml.decode(encoding)).encode(encoding)
+    sld_path.write_bytes(kept)
+    return kept
 
 
-def _column_types(collection_path: Path) -> dict[str, type]:
-    """Return the type of each column of the extracted data, or nothing without a data file."""
+def _read_schema(collection_path: Path) -> tuple[dict[str, type], set[str]]:
+    """Return the column types and the kinds of geometry of the extracted data, when known."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -235,7 +225,7 @@ def _column_types(collection_path: Path) -> dict[str, type]:
 
     data_file = next(iter(sorted(collection_path.glob("*.parquet"))), None)
     if data_file is None:
-        return {}
+        return {}, set()
     count("parquet.opens")
 
     def python_type(kind: pa.DataType) -> type:
@@ -247,9 +237,20 @@ def _column_types(collection_path: Path) -> dict[str, type]:
             return int
         if pa.types.is_floating(kind) or pa.types.is_decimal(kind):
             return float
+        if pa.types.is_timestamp(kind):
+            return datetime
+        if pa.types.is_date(kind):
+            return date
         return bool if pa.types.is_boolean(kind) else object
 
-    return {field.name: python_type(field.type) for field in pq.read_schema(data_file)}
+    schema = pq.read_schema(data_file)
+    geo = json.loads((schema.metadata or {}).get(b"geo", b"{}"))
+    column = geo.get("columns", {}).get(geo.get("primary_column"), {})
+    # Such as ``MultiPolygon Z``. A tile splits a GeometryCollection into the other kinds.
+    kinds = {kind.split()[0].removeprefix("Multi") for kind in column.get("geometry_types", [])}
+    if "GeometryCollection" in kinds:
+        kinds = set()
+    return {field.name: python_type(field.type) for field in schema}, kinds
 
 
 def extract_wms_style(
@@ -280,10 +281,12 @@ def extract_wms_style(
         logger.warning("Could not fetch WMS style for %s: %s", layer_name, e)
         return None
 
-    _write_source_sld(sld_xml, collection_path, style_name)
+    # The style and its warnings quote the SLD, so they come from the copy without credentials.
+    sld_xml = _write_source_sld(sld_xml, collection_path, style_name)
+    columns, geometries = _read_schema(collection_path)
     try:
         style, warnings = convert_sld(
-            sld_xml, source_layer, columns=_column_types(collection_path), return_warnings=True
+            sld_xml, source_layer, columns=columns, geometries=geometries, return_warnings=True
         )
     except SLDConverterError as e:
         logger.warning("Could not convert SLD for %s: %s", layer_name, e)

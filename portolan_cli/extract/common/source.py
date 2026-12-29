@@ -526,6 +526,13 @@ class _Run:
         if staged.path is None or result.output_path is None:
             return result
         collection = (self.output_dir / result.output_path).parent
+        # A person can have written the older style, so it stays, and the report says so.
+        result.warnings += [
+            f"styles/{sld.stem}.json is from before this run, and the new SLD is not converted"
+            for sld in sorted((staged.path.parent / "styles").glob("*.sld"))
+            if not sld.with_suffix(".json").exists()
+            and (collection / "styles" / f"{sld.stem}.json").exists()
+        ]
         for path in sorted(staged.path.parent.rglob("*")):
             if path.is_file():
                 target = collection / path.relative_to(staged.path.parent)

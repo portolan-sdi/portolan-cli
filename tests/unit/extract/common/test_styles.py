@@ -27,7 +27,7 @@ from portolan_cli.extract.common.styles import (
     extract_wms_style,
 )
 
-from .converters.sld_builders import document, equal, line, rule
+from .converters.sld_builders import both, document, equal, line, rule
 
 pytestmark = pytest.mark.unit
 
@@ -385,6 +385,53 @@ class TestSourceSLD:
             kept = (Path(folder) / "styles" / "default.sld").read_bytes()
 
         assert kept == sld("", "***")
+
+    def test_the_style_and_its_warnings_hold_no_credential(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A warning quotes the title of a rule, and the style file lists the warning."""
+        title = "<Title>https://u:SECRET@h.example/x?a=1&amp;token=SECRET</Title>"
+        sld = document(rule(title + "<RasterSymbolizer/>" + line("#ff0000")))
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        assert result.path is not None
+        assert len(result.warnings) == 1
+        assert "https://h.example/x" in result.warnings[0]
+        assert "SECRET" not in result.path.read_text() + str(result.warnings) + caplog.text
+
+    @pytest.mark.parametrize(
+        ("kinds", "lossy"),
+        [(["Point"], False), (["Point Z", "MultiPolygon"], True), ([], False)],
+    )
+    def test_a_mark_on_polygons_in_the_data_is_reported(
+        self, kinds: list[str], lossy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        geo = {"primary_column": "geometry", "columns": {"geometry": {"geometry_types": kinds}}}
+        table = pa.table({"geometry": pa.array([b""])})
+        table = table.replace_schema_metadata({"geo": json.dumps(geo)})
+        pq.write_table(table, tmp_path / "roads.parquet")
+        mark = "<Mark><WellKnownName>circle</WellKnownName></Mark>"
+        sld = document(rule(f"<PointSymbolizer><Graphic>{mark}</Graphic></PointSymbolizer>"))
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        loss = "PointSymbolizer draws on point features only, and not on lines or polygons"
+        assert result.warnings == [loss] * lossy
+
+    def test_a_filter_on_a_timestamp_in_the_data_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        table = pa.table({"t": pa.array([0], pa.timestamp("ms")), "d": pa.array([0], pa.date32())})
+        pq.write_table(table, tmp_path / "roads.parquet")
+        test = both(equal("t", "2020-01-01T00:00:00Z"), equal("d", "2020-01-01"))
+
+        result = self._extract(
+            tmp_path, document(rule(line("#ff0000"), test)).encode(), monkeypatch
+        )
+
+        loss = "rule '1': the filter compares the time in column 't' as text, and can miss"
+        assert result.warnings == [loss]
 
     def test_labels_follow_the_types_of_the_extracted_data(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
