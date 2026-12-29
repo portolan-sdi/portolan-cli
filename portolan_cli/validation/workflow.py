@@ -86,10 +86,12 @@ def run_check_workflow(
     if fix:
         from portolan_cli.scan.check import resolve_catalog_root_for_check
         from portolan_cli.version_ops import owned_run
+        from portolan_core.run_state import RunState
 
         # One run state for the check, the fix, and the re-check; the block commits once before the re-check.
-        # An exception in the block commits nothing.
-        with owned_run(resolve_catalog_root_for_check(path) or path) as state:
+        # An exception in the block commits nothing, and neither does a dry run.
+        root = resolve_catalog_root_for_check(path) or path
+        with owned_run(root, RunState.open(root) if dry_run else None) as state:
             with span("check.pre"):
                 pre_outcome = run_check(
                     path, live=False, geo_assets=False, state=state, **check_kwargs

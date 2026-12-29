@@ -53,6 +53,12 @@ def _unrecorded(root: Path) -> list[str]:
     return wrong
 
 
+def _changed(before: dict[str, bytes], root: Path) -> set[str]:
+    """The files that differ from the earlier tree, with each new and each deleted one."""
+    after = _tree(root)
+    return {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+
+
 def _check(run: CliHarness, root: Path) -> set[str]:
     # Local scope: the bucket of the partitioned base does not exist.
     args = ("check", str(root), "--json", "--data-scope", "local")
@@ -107,6 +113,20 @@ def test_the_rule_fires(rule_id: str, base: Base, data: st.DataObject) -> None:
 
 
 @pytest.mark.parametrize("rule_id", sorted(BREAKERS))
+@settings(max_examples=max(1, EXAMPLES // 2))
+@given(data=st.data())
+def test_a_dry_run_writes_nothing(rule_id: str, base: Base, data: st.DataObject) -> None:
+    with _broken(rule_id, base, data) as (run, root):
+        index = json.loads((root / "versions.json").read_text())
+        for entry in index["collections"].values():
+            entry["total_size_bytes"] = 1
+        (root / "versions.json").write_text(json.dumps(index))
+        before = _tree(root)
+        run("check", str(root), "--fix", "--dry-run", "--data-scope", "local", expect=None)
+        assert _changed(before, root) == set()
+
+
+@pytest.mark.parametrize("rule_id", sorted(BREAKERS))
 @settings(max_examples=EXAMPLES)
 @given(data=st.data())
 def test_fix_repairs_the_rule_and_a_second_fix_is_a_no_op(
@@ -120,5 +140,4 @@ def test_fix_repairs_the_rule_and_a_second_fix_is_a_no_op(
 
         before = _tree(root)
         run("check", str(root), "--fix", "--data-scope", "local", expect=None)
-        after = _tree(root)
-        assert {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)} == set()
+        assert _changed(before, root) == set()
