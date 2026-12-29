@@ -1071,14 +1071,15 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
         return False
     after = prepared.stac_item.to_dict(include_self_link=False, transform_hrefs=False)
     # A file that no add has seen is in no version, so the item does not list it yet.
-    keys = ItemFile(item_path, before).keys
+    listed = ItemFile(item_path, before)
     assets = dict(before["assets"])
     described = {}
     for key, asset in after["assets"].items():
-        for old in keys.get(PurePosixPath(asset["href"]).name, ()):
+        for old in listed.keys_of(item_path.parent / asset["href"]):
             stated_asset = assets.pop(old, {})
             # The last version has the same file record. An add updates both after a change.
-            described[key] = {**asset, **stated_asset, "roles": asset.get("roles", [])}
+            new = key if key == "data" else old
+            described[new] = {**asset, **stated_asset, "roles": asset.get("roles", [])}
     stated = before.get("properties") or {}
     document = {
         **before,

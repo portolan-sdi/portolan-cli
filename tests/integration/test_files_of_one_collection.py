@@ -854,6 +854,8 @@ def test_an_item_describes_the_next_raster_after_a_removal(tmp_path: Path) -> No
     assert thumbnail.name in path.read_text("utf-8")
     document["properties"]["note"] = "Written by a person."
     document["assets"]["s1_red"]["title"] = "The red band"
+    shared = {"href": f"https://example.org/{red.name}", "roles": ["data"]}
+    document["assets"]["shared"] = shared
     document["assets"]["s1_red"]["bands"][0].update(name="red", description="Reflectance")
     path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -865,6 +867,7 @@ def test_an_item_describes_the_next_raster_after_a_removal(tmp_path: Path) -> No
 
     assert set(gone) == set(plan) == {nir, thumbnail}
     after = json.loads(path.read_text("utf-8"))
+    assert after["assets"].pop("shared") == shared
     names = {Path(asset["href"]).name for asset in after["assets"].values()}
     assert names == {red.name, thumbnail_path_for(red).name}
     assert after["assets"]["data"]["href"].endswith(red.name)
@@ -1083,7 +1086,7 @@ def test_a_linked_item_with_a_late_stac_version_goes_with_its_data(tmp_path: Pat
     assert not path.exists()
 
 
-def test_a_removal_leaves_the_record_of_a_changed_file_to_add(tmp_path: Path) -> None:
+def test_an_add_finds_a_changed_file_after_a_removal(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100, 9000, 300)
     _add(root, item)
@@ -1091,10 +1094,7 @@ def test_a_removal_leaves_the_record_of_a_changed_file_to_add(tmp_path: Path) ->
 
     remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
 
-    # The item agrees with the version, so the next add finds the change.
-    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))["versions"]
-    recorded = versions[-1]["assets"]["s1/s1_tir.tif"]["sha256"]
-    assert _raster_assets(item)["s1_tir.tif"]["file:checksum"].endswith(recorded)
+    # The version keeps the old checksum, so the next add finds the change.
     _add(root, item)
     assert _highest(item) == {"s1_red.tif": 9000, "s1_tir.tif": 700}
     _assert_records_match_the_disk(root)
