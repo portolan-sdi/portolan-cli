@@ -23,6 +23,8 @@ from rasterio.transform import from_origin
 from shapely.geometry import Point
 
 from portolan_cli.partitioning import tree_pattern
+from portolan_cli.preparation import _require_free
+from portolan_core.errors import ItemFileTakenError
 from tests.memory_remote import memory_remote, stored_json
 
 if TYPE_CHECKING:
@@ -703,6 +705,22 @@ def test_add_never_replaces_a_geojson_file(tmp_path: Path, run_cli: RunCli, name
     assert (scene / name).read_text(encoding="utf-8") == feature
     assert ("holds GeoJSON data" in result.output) is taken
     assert (scene / "scene.json").is_file()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '\ufeff{"type": "Feature", "properties": {}, "geometry": null}',
+        '{"type" : "Feature", "properties": {"stac_version": 1}, "geometry": null}',
+        json.dumps({"properties": {"n": "x" * 9000}, "geometry": None, "type": "Feature"}),
+    ],
+    ids=["byte order mark", "space before the colon", "type at the end"],
+)
+def test_an_item_file_that_holds_geojson_is_refused(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "scene.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ItemFileTakenError):
+        _require_free(path)
 
 
 def test_a_new_item_reports_no_kept_datetime(tmp_path: Path, run_cli: RunCli) -> None:

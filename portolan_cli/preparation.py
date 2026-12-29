@@ -103,7 +103,13 @@ from portolan_core.errors import (
     NoGeometryError,
     RewriteFidelityError,
 )
-from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR, is_geojson
+from portolan_core.format_families import (
+    GEOJSON_TYPES,
+    RASTER,
+    RASTER_EXTENSIONS,
+    VECTOR,
+    is_geojson,
+)
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile
 from portolan_core.trace import count, span
@@ -1184,11 +1190,18 @@ def _item_document(
 
 def _require_free(path: Path) -> None:
     """Refuse to write an item over a GeoJSON file of the user."""
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if not path.is_file():
         return
-    if isinstance(document, dict) and "stac_version" not in document and is_geojson(path):
+    try:
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+        taken = (
+            isinstance(document, dict)
+            and "stac_version" not in document
+            and document.get("type") in GEOJSON_TYPES
+        )
+    except (OSError, ValueError):
+        taken = is_geojson(path)
+    if taken:
         raise ItemFileTakenError(path.name)
 
 
