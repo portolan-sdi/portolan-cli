@@ -34,7 +34,7 @@ from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsErro
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
@@ -887,6 +887,17 @@ async def put_object_async(
 # S3 CopyObject refuses a source above 5 GiB. A larger object streams through
 # the client, in the multipart part size of an upload of the same size.
 COPY_SOURCE_LIMIT = 5 * 2**30
+CONDITIONAL_RESTORE_LIMIT = 64 * 2**20
+
+
+def require_conditional_restoration(store: ObjectStore, size: int | None) -> None:
+    """Reject stores without conditional updates and bound the non-multipart put."""
+    if isinstance(store, (LocalStore, HTTPStore)):
+        raise NotImplementedError("the store does not support conditional restoration")
+    if size is None or size > min(COPY_SOURCE_LIMIT, CONDITIONAL_RESTORE_LIMIT):
+        raise NotImplementedError(
+            "conditional restoration is unavailable for unknown or large sizes"
+        )
 
 
 async def copy_object_async(
@@ -896,14 +907,14 @@ async def copy_object_async(
     size: int | None,
     *,
     mode: PutMode | None = None,
-    required_digest: str | None = None,
+    check_digest: Callable[[], Awaitable[str | None]] | None = None,
 ) -> None:
-    """Copy an object, optionally requiring its bytes and a destination generation."""
+    """Copy an object, checking its ownership and generation just before a conditional put."""
     if mode is not None:
         source = await obs.get_async(store, src)
-        if source.meta["size"] > COPY_SOURCE_LIMIT:
-            raise NotImplementedError("conditional multipart restoration is unavailable")
+        require_conditional_restoration(store, source.meta["size"])
         content = bytes(await source.bytes_async())
+        required_digest = await check_digest() if check_digest is not None else None
         if required_digest is not None and hashlib.sha256(content).hexdigest() != required_digest:
             raise ValueError("backup does not match the newer manifest's digest")
         await obs.put_async(store, dst, content, attributes=source.attributes, mode=mode)

@@ -29,6 +29,7 @@ from portolan_cli.sync.core import sync
 from portolan_cli.sync.pull import pull_all_collections_async, pull_async
 from portolan_cli.sync.push import push_all_collections_async, push_async
 from portolan_cli.sync.remote_record import RemoteRecord, document_digest, open_conflicts
+from tests.memory_remote import record_puts
 from tests.unit.test_push_staleness import write_catalog, write_json, write_versions
 
 if TYPE_CHECKING:
@@ -1894,7 +1895,7 @@ def test_failed_shared_owner_push_preserves_old_snapshot(
     assert {c: world.manifest(c) for c in manifests} == manifests
 
 
-@pytest.mark.parametrize("newer_manifest", [None, "first", "second", "third"])
+@pytest.mark.parametrize("newer_manifest", [None, "first", "second", "third", "missing"])
 def test_failed_shared_owner_pull_preserves_old_snapshot(
     requests: list[World],
     tmp_path: Path,
@@ -1906,6 +1907,9 @@ def test_failed_shared_owner_pull_preserves_old_snapshot(
     manifests = {c: (other / c / "versions.json").read_bytes() for c in ("roads", "roads/sub")}
     original_document = (other / COLLECTION).read_bytes()
     updated_document = {**json.loads(original_document), "description": "shared update"}
+    style = "roads/sub/style.json"
+    write_json(root / style, {"version": 8})
+    updated_document["links"].append({"rel": "style", "href": "sub/style.json"})
     write_json(root / COLLECTION, updated_document)
     _record_shared_snapshot(root, b"second")
     assert asyncio.run(push_all_collections_async(root, URL)).success
@@ -1921,7 +1925,9 @@ def test_failed_shared_owner_pull_preserves_old_snapshot(
                 path = other / "roads/versions.json"
                 newer = _newer_manifest(
                     json.loads(
-                        manifests["roads"] if newer_manifest == "first" else path.read_bytes()
+                        manifests["roads"]
+                        if newer_manifest in {"first", "missing"}
+                        else path.read_bytes()
                     ),
                     shared_content=b"third" if newer_manifest == "third" else None,
                 )
@@ -1929,6 +1935,9 @@ def test_failed_shared_owner_pull_preserves_old_snapshot(
                 replacement = path.with_suffix(".tmp")
                 write_json(replacement, newer)
                 replacement.replace(path)
+                if newer_manifest == "missing":
+                    updated_document["links"].append({"rel": "item", "href": "missing.json"})
+                    write_json(other / COLLECTION, updated_document)
             raise OSError("injected manifest download failure")
         return await real_get(store, key, **kwargs)
 
@@ -1936,12 +1945,14 @@ def test_failed_shared_owner_pull_preserves_old_snapshot(
     result = asyncio.run(pull_all_collections_async(URL, other, concurrency=1))
     assert not result.success
     assert (other / "shared.txt").read_bytes() == (
-        b"second" if newer_manifest in {"second", "third"} else b"first"
+        b"second" if newer_manifest in {"second", "third", "missing"} else b"first"
     )
     if newer_manifest:
         assert json.loads((other / COLLECTION).read_bytes()) == updated_document
+        assert json.loads((other / style).read_bytes()) == {"version": 8}
     else:
         assert (other / COLLECTION).read_bytes() == original_document
+        assert not (other / style).exists()
     assert (other / "roads/sub/versions.json").read_bytes() == manifests["roads/sub"]
     if newer_manifest:
         assert (
@@ -1949,7 +1960,7 @@ def test_failed_shared_owner_pull_preserves_old_snapshot(
         )
         if newer_manifest == "second":
             assert "newer manifest references" in " ".join(result.collection_errors["roads"])
-        if newer_manifest == "third":
+        if newer_manifest in {"third", "missing"}:
             assert "ownership conflicts" in " ".join(result.collection_errors["roads"])
             assert any(
                 path.read_bytes() == b"first"
@@ -2265,7 +2276,12 @@ def test_successful_pull_refreshes_retired_collection_readme(
     assert asyncio.run(push_async(root, "roads", URL, force=True)).success
     result = asyncio.run(pull_async(URL, other, "roads"))
     assert result.success
-    assert (other / rel).read_bytes() == (b"local edit" if edited else b"000")
+    assert (other / rel).read_bytes() == b"000"
+    if edited:
+        assert any(
+            p.read_bytes() == b"local edit"
+            for p in (other / ".portolan/replaced").rglob("README.md")
+        )
 
 
 def test_shared_push_drains_failed_owners_other_uploads(
@@ -2352,8 +2368,9 @@ def test_no_list_protects_nonancestor_manifest_asset(
     assert world.remote(rel) == "000"
 
 
+@pytest.mark.parametrize("unreadable", ["unrelated", "roads/sub"])
 def test_shared_pull_refuses_unknown_local_ownership_before_writes(
-    requests: list[World], tmp_path: Path
+    requests: list[World], tmp_path: Path, unreadable: str
 ) -> None:
     world = _start_shared_world(requests, tmp_path)
     root, other = world.roots["a"], world.roots["b"]
@@ -2370,8 +2387,8 @@ def test_shared_pull_refuses_unknown_local_ownership_before_writes(
     document = root / independent / "collection.json"
     write_json(document, {"type": "Collection", "id": independent, "description": "new"})
     assert asyncio.run(push_async(root, independent, URL)).success
-    malformed = other / "unrelated/versions.json"
-    malformed.parent.mkdir()
+    malformed = other / unreadable / "versions.json"
+    malformed.parent.mkdir(exist_ok=True)
     malformed.write_text("{}")
     before = {c: (other / c / "versions.json").read_bytes() for c in ("roads", "roads/sub")}
     _record_shared_snapshot(root, b"second")
@@ -2380,7 +2397,7 @@ def test_shared_pull_refuses_unknown_local_ownership_before_writes(
     assert not result.success
     assert (other / "shared.txt").read_bytes() == b"first"
     assert {c: (other / c / "versions.json").read_bytes() for c in before} == before
-    assert "unrelated" in str(result.collection_errors)
+    assert unreadable in str(result.collection_errors)
     assert independent not in result.collection_errors
     assert (other / independent / "collection.json").read_bytes() == document.read_bytes()
 
@@ -2408,13 +2425,15 @@ def test_pull_enriches_assets_after_null_placeholder(
     assert json.loads((other / COLLECTION).read_bytes())["assets"]["valid"]["file:size"] == 42
 
 
+@pytest.mark.parametrize("race_key", ["roads/versions.json", "shared.txt", "backup"])
 def test_shared_push_rollback_is_conditional(
-    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race_key: str
 ) -> None:
     world = _start_shared_world(requests, tmp_path, pull=False)
     root = world.roots["a"]
     _record_shared_snapshot(root, b"second")
-    real_put, real_head = obstore.put_async, obstore.head_async
+    adopted = json.loads((root / "roads/versions.json").read_bytes())
+    real_put, real_head, real_get = obstore.put_async, obstore.head_async, obstore.get_async
     failed = False
     won = False
 
@@ -2428,11 +2447,26 @@ def test_shared_push_rollback_is_conditional(
     async def head(store: Any, key: str, **kwargs: Any) -> Any:
         nonlocal won
         meta = await real_head(store, key, **kwargs)
-        if failed and not won and key == "catalog/roads/versions.json":
-            world.put_manifest(_newer_manifest(world.manifest()))
+        if failed and not won and key == f"catalog/{race_key}":
+            world.put_manifest(_newer_manifest(adopted))
             won = True
         return meta
 
+    async def get(store: Any, key: str, **kwargs: Any) -> Any:
+        nonlocal won
+        result = await real_get(store, key, **kwargs)
+        if (
+            failed
+            and not won
+            and race_key == "backup"
+            and key.endswith("/catalog/shared.txt")
+            and ".portolan/push-backup/" in key
+        ):
+            world.put_manifest(_newer_manifest(adopted))
+            won = True
+        return result
+
+    monkeypatch.setattr(obstore, "get_async", get)
     monkeypatch.setattr(obstore, "put_async", put)
     monkeypatch.setattr(obstore, "head_async", head)
     result = asyncio.run(push_all_collections_async(root, URL, concurrency=1))
@@ -2440,6 +2474,7 @@ def test_shared_push_rollback_is_conditional(
     assert won
     assert world.manifest()["current_version"] == "3.0.0"
     assert world.remote("shared.txt") == "second"
+    assert "newer manifest references" in " ".join(result.collection_errors["roads"])
 
 
 @pytest.mark.parametrize(("existing", "competing"), [(False, True), (True, True), (False, False)])
@@ -2490,3 +2525,156 @@ def test_shared_push_keeps_documents_when_manifest_survives(
                 for page in REAL["list"](world.server)
                 for meta in page
             )
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("operation", ["record", "repair"])
+def test_no_list_protects_changed_asset_bytes(
+    requests: list[World],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    force: bool,
+    operation: str,
+) -> None:
+    from obstore.exceptions import PermissionDeniedError
+
+    from portolan_cli.sync.push import PushConflictError
+
+    world = _start_shared_world(requests, tmp_path)
+    root = world.roots["a"]
+    shutil.rmtree(root / "roads/sub")
+    index = json.loads(world.remote("versions.json"))
+    index["collections"].pop("roads/sub", None)
+    REAL["put"](world.server, "catalog/versions.json", json.dumps(index).encode())
+    if operation == "record":
+        (root / "shared.txt").write_bytes(b"second")
+        world.record_version("a", {"shared.txt": b"second"})
+    else:
+        REAL["put"](world.server, "catalog/shared.txt", b"wrong bytes")
+    before = world.remote("shared.txt")
+
+    def denied(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionDeniedError("listing denied")
+
+    monkeypatch.setattr(obstore, "list", denied)
+    with pytest.raises(PushConflictError, match="ownership discovery is incomplete"):
+        asyncio.run(push_async(root, "roads", URL, force=force, verify=operation == "repair"))
+    assert world.remote("shared.txt") == before
+
+
+def test_pull_preserves_retired_asset_edited_to_stale_document_digest(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root, other = world.roots["a"], world.roots["b"]
+    rel = "roads/README.md"
+    (root / rel).write_bytes(b"tracked")
+    world.record_version("a", {rel: b"tracked"})
+    assert asyncio.run(push_async(root, "roads", URL, force=True)).success
+    assert asyncio.run(pull_async(URL, other, "roads", force=True)).success
+    (other / rel).write_bytes(b"000")
+    (root / rel).write_bytes(b"retired")
+    world.record_version("a", {})
+    assert asyncio.run(push_async(root, "roads", URL, force=True)).success
+    assert asyncio.run(pull_async(URL, other, "roads")).success
+    assert (other / rel).read_bytes() == b"retired"
+    assert any(p.read_bytes() == b"000" for p in (other / ".portolan/replaced").rglob("README.md"))
+
+
+@pytest.mark.parametrize("link", ["sub/item.json", "missing.json"])
+def test_shared_push_rollback_walks_surviving_collection_links(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str
+) -> None:
+    world = _start_shared_world(requests, tmp_path, pull=False)
+    root = world.roots["a"]
+    rel = "roads/sub/item.json"
+    style = "roads/sub/style.json"
+    sub = root / "roads/sub/collection.json"
+    write_json(sub, {"type": "Collection", "links": [{"rel": "item", "href": "item.json"}]})
+    item = {"type": "Feature", "id": "old", "assets": {"style": {"href": "style.json"}}}
+    write_json(root / rel, item)
+    write_json(root / style, {"version": 8, "name": "old"})
+    assert asyncio.run(push_async(root, "roads/sub", URL)).success
+    _record_shared_snapshot(root, b"second")
+    write_json(root / rel, {**item, "id": "new"})
+    write_json(root / style, {"version": 8, "name": "new"})
+
+    async def fail(key: str) -> None:
+        if key == "catalog/roads/sub/versions.json":
+            doc = json.loads((root / COLLECTION).read_bytes())
+            doc["links"].append({"rel": "item", "href": link})
+            REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(doc).encode())
+            world.put_manifest(_newer_manifest(world.manifest()))
+            raise OSError("injected competing publication")
+
+    record_puts(monkeypatch, before=fail)
+    result = asyncio.run(push_all_collections_async(root, URL, concurrency=1))
+    assert not result.success
+    assert json.loads(world.remote(rel))["id"] == "new"
+    assert json.loads(world.remote(style))["name"] == "new"
+    assert any(
+        meta["path"].endswith(f"/catalog/{rel}")
+        for page in REAL["list"](world.server)
+        for meta in page
+        if ".portolan/push-backup/" in meta["path"]
+    )
+
+
+def test_failed_shared_push_restores_documents_with_independent_success(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _start_shared_world(requests, tmp_path, pull=False)
+    root = world.roots["a"]
+    independent = "lakes"
+    write_json(root / independent / "collection.json", {"type": "Collection", "id": independent})
+    write_json(
+        root / independent / "versions.json",
+        {"spec_version": "1.0.0", "current_version": None, "versions": []},
+    )
+    old = world.remote(COLLECTION)
+    world.edit("a", COLLECTION)
+    _record_shared_snapshot(root, b"second")
+
+    async def fail(key: str) -> None:
+        if key == "catalog/roads/sub/versions.json":
+            raise OSError("injected failure")
+
+    record_puts(monkeypatch, before=fail)
+    result = asyncio.run(push_all_collections_async(root, URL, concurrency=1))
+    assert not result.success
+    assert independent not in result.collection_errors
+    assert world.remote(COLLECTION) == old
+    assert world.remote("shared.txt") == "first"
+
+
+@pytest.mark.parametrize("constraint", ["size", "head-size", "etag"])
+def test_shared_push_refuses_unrestorable_backup_before_any_owner_uploads(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, constraint: str
+) -> None:
+    from portolan_cli.sync import upload
+    from portolan_cli.sync.push import PushConflictError
+
+    world = _start_shared_world(requests, tmp_path, pull=False)
+    root = world.roots["a"]
+    readme = root / "roads/sub/README.md"
+    readme.write_bytes(b"a" * (8192 if constraint == "size" else 8))
+    assert asyncio.run(push_async(root, "roads/sub", URL)).success
+    readme.write_bytes(b"new")
+    _record_shared_snapshot(root, b"second")
+    if constraint in {"size", "head-size"}:
+        monkeypatch.setattr(upload, "CONDITIONAL_RESTORE_LIMIT", 4096)
+    if constraint != "size":
+        real_head = obstore.head_async
+
+        async def head(store: Any, key: str, **kwargs: Any) -> Any:
+            meta = await real_head(store, key, **kwargs)
+            if key == "catalog/roads/sub/README.md":
+                return {**meta, "e_tag": None} if constraint == "etag" else {**meta, "size": 8192}
+            return meta
+
+        monkeypatch.setattr(obstore, "head_async", head)
+    before = world.count
+    with pytest.raises(PushConflictError, match="conditional restoration"):
+        asyncio.run(push_all_collections_async(root, URL, concurrency=1))
+    assert world.count == before
+    assert world.remote("shared.txt") == "first"

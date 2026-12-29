@@ -128,22 +128,26 @@ class PullPlan:
     def coordinate_replacements(self) -> None:
         if not self.coordinate:
             return
+        unreadable = {c for c, manifest in self.local.items() if isinstance(manifest, Exception)}
+        blocked: set[str] = set()
         for target, claims in self.assets.items():
             old = {c.collection: c.digest for c in claims if not c.incoming}
             new = {c.collection: c.digest for c in self._active_claims(target)}
-            participants = (old.keys() | new.keys()) & self.replacing
-            if new and len(participants) > 1 and set(old.values()) != set(new.values()):
-                self.coordinated.update(participants)
-        unreadable = sorted(
-            c for c, manifest in self.local.items() if isinstance(manifest, Exception)
-        )
-        if self.coordinated and unreadable:
-            for collection in self.coordinated:
+            owners = {c.collection for c in claims}
+            participants = owners & self.replacing
+            if new and set(old.values()) != set(new.values()):
+                if owners & unreadable:
+                    blocked.update(participants)
+                if len(participants) > 1:
+                    self.coordinated.update(participants)
+        if unreadable:
+            blocked.update(self.coordinated)
+            for collection in blocked:
                 self.blocked[collection] = [
-                    f"Could not establish shared asset ownership: {', '.join(unreadable)}"
+                    f"Could not establish shared asset ownership: {', '.join(sorted(unreadable))}"
                 ]
-            self.replacing.difference_update(self.coordinated)
-            self.coordinated.clear()
+            self.replacing.difference_update(blocked)
+            self.coordinated.difference_update(blocked)
 
     def capture(self, target: Path) -> None:
         """Keep the original inode until every shared owner has installed its snapshot."""
@@ -207,18 +211,18 @@ class PullPlan:
     def _current_claims(self, report: Report) -> dict[Path, set[str | None]]:
         """Find claims of manifests that could not be restored or changed concurrently."""
         protected: dict[Path, set[str | None]] = defaultdict(set)
+        documents: set[Path] = set()
+        named: set[Path] = set()
         try:
             for collection in sorted(set(versioned_collections(self.root)) | self.local.keys()):
-                try:
-                    current = read_versions(
-                        destination_path(self.root, f"{collection}/versions.json", "versions")
-                    )
-                except FileNotFoundError:
-                    continue
+                current = read_versions(
+                    destination_path(self.root, f"{collection}/versions.json", "versions")
+                )
                 if current == self.local.get(collection):
                     continue
-                for target in self._current_documents(collection):
-                    protected[target].add(None)
+                structural, dependencies = self._current_documents(collection)
+                documents.update(structural)
+                named.update(dependencies)
                 if current.current_snapshot is not None:
                     for asset in current.current_snapshot.assets.values():
                         with suppress(UnpublishedPathError):
@@ -230,30 +234,36 @@ class PullPlan:
                 "error", f"Could not recheck current manifest ownership during rollback: {error}"
             )
             return {target: {None} for target in self.written}
+        for target in named:
+            protected.setdefault(target, {None})
+        for target in documents:
+            protected[target].add(None)
         return protected
 
-    def _current_documents(self, collection: str) -> set[Path]:
-        """Keep documents of a surviving publication, including its linked items."""
-        documents = {
-            safe_path(self.root, (parent / "catalog.json").as_posix())
-            for parent in Path(collection).parents
-        }
-        pending = [(f"{collection}/collection.json", "Collection")]
+    def _current_documents(self, collection: str) -> tuple[set[Path], set[Path]]:
+        """Walk the documents of a surviving publication and the files they name."""
+        documents: set[Path] = set()
+        named: set[Path] = set()
+        pending = [(f"{collection}/collection.json", "Collection", True)]
+        for parent in Path(collection).parents:
+            rel = (parent / "catalog.json").as_posix()
+            if (self.root / rel).is_file():
+                pending.append((rel, "Catalog", False))
         while pending:
-            rel, kind = pending.pop()
+            rel, kind, inside = pending.pop()
             with suppress(UnpublishedPathError):
                 target = destination_path(self.root, rel, kind)
                 if target in documents:
                     continue
                 documents.add(target)
-                if target.is_file():
-                    try:
-                        document = validate_stac_document(json.loads(target.read_bytes()), kind)
-                        _, below = published_files_with_types(document, rel, in_collection=True)
-                    except (OSError, ValueError, RecursionError):
-                        return documents | self.structural.keys()
-                    pending.extend(below.items())
-        return documents
+                document = validate_stac_document(json.loads(target.read_bytes()), kind)
+                files, below = published_files_with_types(document, rel, in_collection=inside)
+                pending.extend((name, role, inside) for name, role in below.items())
+                for name in files:
+                    if "*" not in name:
+                        with suppress(UnpublishedPathError):
+                            named.add(safe_path(self.root, name))
+        return documents, named
 
     def read_local(self) -> None:
         for collection in sorted(set(self.collections) | set(versioned_collections(self.root))):
@@ -458,13 +468,17 @@ class PullPlan:
         self.deferred_named.difference_update(ready)
         return ready
 
-    def matches_retired_asset(self, target: Path, digest: str) -> bool:
-        return any(
-            normalized_sha256(claim.digest) == digest
-            and not claim.incoming
-            and claim.collection in self.installed
+    def retired_asset_digest(self, target: Path) -> str | None:
+        if self._named_claims(target):
+            return None
+        digests = {
+            normalized_sha256(claim.digest)
             for claim in self.assets.get(target, ())
-        ) and not self._named_claims(target)
+            if not claim.incoming and claim.collection in self.installed
+        }
+        if len(digests) > 1 or None in digests:
+            raise ValueError(f"Could not establish retired asset checksum: {target}")
+        return next(iter(digests), None)
 
     def validate_collection(self, collection: str, roots: list[str], report: Report) -> bool:
         """Check every selected asset and structural or named destination before writes."""

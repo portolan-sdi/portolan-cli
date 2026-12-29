@@ -464,6 +464,9 @@ class _PullWriter:
         return target
 
     def knows(self, rel: str, target: Path, digest: str) -> bool:
+        retired = self.plan.retired_asset_digest(target) if self.plan is not None else None
+        if retired is not None:
+            return retired == digest
         if self.known.get(target) == digest:
             return True
         for name in {rel, target.relative_to(self.root.resolve()).as_posix()}:
@@ -1527,8 +1530,8 @@ class _DocumentRefresh:
         content = _published_bytes(self.writer.root.resolve(), self.writer.remote_url, target)
         local = document_digest(rel, content)
         seen = self.writer.record.get(rel, remote)
-        if self.writer.plan is not None and self.writer.plan.matches_retired_asset(target, local):
-            seen = local
+        if self.writer.plan is not None:
+            seen = self.writer.plan.retired_asset_digest(target) or seen
         return changed_side(local, remote, seen)
 
     async def _holds_the_newer(self, rel: str, key: str, target: Path) -> bool:

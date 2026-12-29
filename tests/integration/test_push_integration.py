@@ -1770,7 +1770,9 @@ class TestPushAgainstMoto:
         assert push_all_collections(root, f"s3://{name}/cat", report=print_report).success
         keys_after_first_push = _keys(client, name)
         for coll in ("a", "b"):
-            _write_collection(root, coll, "1.0.1", {f"{coll}.parquet": b"x", "new.parquet": b"n"})
+            _write_collection(
+                root, coll, "1.0.1", {f"{coll}.parquet": coll.encode(), "new.parquet": b"n"}
+            )
         real_head_async = obstore.head_async
 
         async def head_without_list(store: Any, key: str) -> Any:

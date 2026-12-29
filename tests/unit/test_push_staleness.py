@@ -1087,16 +1087,17 @@ def test_push_reports_asset_drift_before_invalid_asset_shape(
 
 
 @PUSHES
+@pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize(
     "manifest", [{}, {"spec_version": 1, "current_version": None, "versions": []}]
 )
 def test_first_push_rejects_malformed_empty_manifest(
-    catalog: Path, push: Any, manifest: dict[str, Any]
+    catalog: Path, push: Any, manifest: dict[str, Any], dry_run: bool
 ) -> None:
     write_json(catalog / "roads/versions.json", manifest)
     with memory_remote() as store:
         with pytest.raises((ValueError, PushConflictError), match=r"versions\.json"):
-            push(catalog)
+            push(catalog, dry_run=dry_run)
         assert not stored_keys(store)
 
 
@@ -1131,3 +1132,65 @@ def test_no_list_allows_creation_and_unchanged_objects(
         assert push(catalog, force=force).success
         assert stored(store, "roads/README.md") == b"roads old"
         assert push(catalog, force=force).success
+
+
+@pytest.mark.parametrize("scenario", ["missing", "equal", "race", "forbidden_head"])
+def test_no_list_asset_creation_uses_condition_and_skips_equal_bytes(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from obstore.exceptions import PermissionDeniedError
+
+    with memory_remote() as store:
+        key = "catalog/roads/north/north.parquet"
+        if scenario == "equal":
+            obs.put(store, key, DATA)
+        real_put, real_get = obs.put_async, obs.get_async
+        written = []
+
+        def denied(*args: Any, **kwargs: Any) -> Any:
+            raise PermissionDeniedError("listing denied")
+
+        async def put(store: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+            if path == key:
+                written.append(kwargs.get("mode"))
+                if scenario == "race":
+                    obs.put(store, key, b"other writer")
+            return await real_put(store, path, *args, **kwargs)
+
+        async def get(store: Any, path: str, **kwargs: Any) -> Any:
+            if (
+                scenario == "forbidden_head"
+                and path == key
+                and kwargs.get("options", {}).get("head")
+            ):
+                raise PermissionDeniedError("missing key without list permission")
+            return await real_get(store, path, **kwargs)
+
+        monkeypatch.setattr(obs, "list", denied)
+        monkeypatch.setattr(obs, "put_async", put)
+        monkeypatch.setattr(obs, "get_async", get)
+        result = push_one(catalog, force=True)
+        assert result.success == (scenario != "race")
+        assert stored(store, "roads/north/north.parquet") == (
+            b"other writer" if scenario == "race" else DATA
+        )
+        assert written == ([] if scenario == "equal" else ["create"])
+
+
+@pytest.mark.parametrize("collection", [None, "roads"])
+def test_cli_dry_run_refuses_malformed_empty_manifest(
+    catalog: Path, collection: str | None
+) -> None:
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    write_json(catalog / "roads/versions.json", {})
+    args = ["push", REMOTE, "--catalog", str(catalog), "--dry-run"]
+    if collection is not None:
+        args.extend(["-c", collection])
+    with memory_remote() as store:
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 1, result.output
+        assert "versions.json" in result.output
+        assert not stored_keys(store)

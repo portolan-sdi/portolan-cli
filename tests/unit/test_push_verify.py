@@ -639,7 +639,9 @@ def _invoke_push(tmp_path: Path, args: list[str]) -> Result:
         (path / ".portolan").mkdir(parents=True, exist_ok=True)
         (path / ".portolan" / "config.yaml").write_text("version: '1.0'\n")
         (path / "col1").mkdir()
-        (path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        (path / "col1" / "versions.json").write_text(
+            json.dumps({"spec_version": "1.0.0", "current_version": None, "versions": []})
+        )
         with patch.dict(os.environ, {"PORTOLAN_REMOTE": "s3://test/catalog"}):
             return runner.invoke(cli, ["push", "--catalog", ".", "--json", *args])
 
