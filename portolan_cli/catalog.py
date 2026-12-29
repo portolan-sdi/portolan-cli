@@ -418,6 +418,8 @@ def init_catalog(
     """Initialize a new Portolan catalog with the v2 file structure."""
     import pystac
 
+    from portolan_cli.stac_io import current_extraction_io
+
     # Resolve first: pystac normalize_hrefs drops the trailing slash of a relative root.
     path = Path(path).resolve()
 
@@ -469,7 +471,9 @@ def init_catalog(
     catalog_file = path / "catalog.json"
     catalog.normalize_hrefs(href_root(path))
     try:
-        catalog.save(catalog_type=pystac.CatalogType.SELF_CONTAINED)
+        catalog.save(
+            catalog_type=pystac.CatalogType.SELF_CONTAINED, stac_io=current_extraction_io()
+        )
     except OSError as e:
         raise CatalogInitError(f"Cannot write catalog.json: {e}") from e
 

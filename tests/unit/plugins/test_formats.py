@@ -431,12 +431,8 @@ def test_scan_plugin_sidecar_error_preserves_physical_inventory(
         add_files(paths=[roads / "roads.dbf"], catalog_root=tmp_path)
 
 
-def test_scan_fallback_reports_hidden_linked_sidecar_handler_error(
-    register_plugin: Callable[..., None], tmp_path: Path
-) -> None:
+def _hidden_linked_sidecar_catalog(tmp_path: Path) -> tuple[Path, Path]:
     from portolan_cli.catalog import init_catalog
-    from portolan_cli.scan.classify import SkippedFile
-    from portolan_cli.scan.core import IssueType, scan_directory
 
     init_catalog(tmp_path, license_id="CC0-1.0")
     roads = tmp_path / "roads"
@@ -448,6 +444,16 @@ def test_scan_fallback_reports_hidden_linked_sidecar_handler_error(
     _touch(roads, "roads.shp")
     _touch(roads, "roads.shx")
     (roads / "sub/data.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    return roads, dbf
+
+
+def test_scan_fallback_reports_hidden_linked_sidecar_handler_error(
+    register_plugin: Callable[..., None], tmp_path: Path
+) -> None:
+    from portolan_cli.scan.classify import SkippedFile
+    from portolan_cli.scan.core import IssueType, scan_directory
+
+    roads, dbf = _hidden_linked_sidecar_catalog(tmp_path)
     handler = _BrokenSidecarOutput()
     register_plugin(_Plugin(handler), "broken-plugin")
 
@@ -468,3 +474,32 @@ def test_scan_fallback_reports_hidden_linked_sidecar_handler_error(
         and "'roads'" in issue.message
         for issue in result.issues
     )
+
+
+@pytest.mark.parametrize("with_pmtiles", [False, True])
+def test_scan_fallback_reuses_hidden_sidecar_output_plan(
+    register_plugin: Callable[..., None], tmp_path: Path, with_pmtiles: bool
+) -> None:
+    from portolan_cli.scan.core import IssueType, scan_directory
+
+    class SinglePlan(StubHandler):
+        def __init__(self) -> None:
+            super().__init__("single-plan", frozenset({".dbf"}))
+            self.calls: list[Path] = []
+
+        def output_path(self, source: Path, output_dir: Path) -> Path:
+            self.calls.append(source)
+            if len(self.calls) > 1:
+                raise RuntimeError("output already planned")
+            return output_dir / f"{source.stem}.parquet"
+
+    roads, dbf = _hidden_linked_sidecar_catalog(tmp_path)
+    if with_pmtiles:
+        _touch(roads, "roads.pmtiles")
+    handler = SinglePlan()
+    register_plugin(_Plugin(handler), "single-plan-plugin")
+
+    result = scan_directory(tmp_path)
+    assert handler.calls == [dbf]
+    assert not any(issue.issue_type == IssueType.FORMAT_HANDLER for issue in result.issues)
+    assert any(issue.issue_type == IssueType.NESTED_COLLECTION for issue in result.issues)

@@ -480,29 +480,29 @@ SKIP_LONE_PMTILES = (
 SKIPS_THAT_TRACK = frozenset({SKIP_UNCHANGED, SKIP_COMPANION, SKIP_ITEM_MIRROR})
 
 
-def _ignore_reason(
+def _plan_add_input(
     file_path: Path, catalog_root: Path, patterns: list[str], state: RunState | None = None
-) -> str | None:
-    """Return why ``ignored_files`` excludes ``file_path`` from the add, or None."""
+) -> tuple[str | None, Path | None]:
+    """Return the ignore reason and the handler's planned output, if any."""
     pattern = ignored_by(file_path, patterns)
     if pattern is not None:
-        return f"it matches ignored_files pattern {pattern!r}"
+        return f"it matches ignored_files pattern {pattern!r}", None
     handler = handler_for(file_path, catalog_root, state=state)
     if handler is None:
-        return None
+        return None, None
     output = handler.output_path(file_path, file_path.parent)
     pattern = ignored_by(output, patterns)
     if pattern is None:
-        return None
-    return f"its output {output.name} matches ignored_files pattern {pattern!r}"
+        return None, output
+    return f"its output {output.name} matches ignored_files pattern {pattern!r}", output
 
 
-def _checked_ignore_reason(
+def _checked_add_plan(
     file_path: Path, catalog_root: Path, patterns: list[str], state: RunState | None = None
-) -> str | None:
+) -> tuple[str | None, Path | None]:
     """Translate a handler's output-planning exception for per-file scan diagnostics."""
     try:
-        return _ignore_reason(file_path, catalog_root, patterns, state)
+        return _plan_add_input(file_path, catalog_root, patterns, state)
     except ConversionError:
         raise
     except Exception as error:
@@ -542,6 +542,7 @@ def _collect_files_for_add(
     """Collect and filter files for add (Phase 1), with optional per-file handler diagnostics."""
     processed_paths: set[Path] = set()
     files_to_process: list[tuple[Path, str]] = []
+    outputs: dict[Path, Path | None] = {}
     reasons = skip_reasons if skip_reasons is not None else {}
 
     def skip(file_path: Path, reason: str) -> None:
@@ -550,7 +551,7 @@ def _collect_files_for_add(
 
     geo_extensions = GEOSPATIAL_EXTENSIONS | plugin_extensions()
     ignored_patterns = get_ignored_files(catalog_root, state=state)
-    ignore_reason_for = _ignore_reason if on_handler_error is None else _checked_ignore_reason
+    plan_input = _plan_add_input if on_handler_error is None else _checked_add_plan
 
     for path in paths:
         files = iter_files_with_sidecars(path) if path.is_dir() else [path, *get_sidecars(path)]
@@ -569,7 +570,7 @@ def _collect_files_for_add(
 
             try:
                 # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
-                ignore_reason = ignore_reason_for(file_path, catalog_root, ignored_patterns, state)
+                ignore_reason, output = plan_input(file_path, catalog_root, ignored_patterns, state)
                 if ignore_reason is not None:
                     skip(file_path, ignore_reason)
                     continue
@@ -604,33 +605,33 @@ def _collect_files_for_add(
                         continue
 
                 files_to_process.append((file_path, coll_id))
+                outputs[file_path] = output
             except ConversionError as error:
                 if on_handler_error is None:
                     raise
                 on_handler_error(file_path, error)
 
-    return _without_lone_pmtiles(files_to_process, catalog_root, skip, state)
+    return _without_lone_pmtiles(files_to_process, outputs, skip)
 
 
 def _without_lone_pmtiles(
     files: list[tuple[Path, str]],
-    catalog_root: Path,
+    outputs: dict[Path, Path | None],
     skip: Callable[[Path, str], None],
-    state: RunState | None = None,
 ) -> list[tuple[Path, str]]:
     """Skip each PMTiles that renders no GeoParquet."""
 
     def gives_geoparquet(path: Path) -> bool:
         if path.suffix.lower() == ".parquet":
             return is_geoparquet(path)
-        handler = handler_for(path, catalog_root, state=state)
-        return (
-            handler is not None
-            and handler.output_path(path, path.parent).suffix.lower() == ".parquet"
-        )
+        output = outputs.get(path)
+        return output is not None and output.suffix.lower() == ".parquet"
 
     def is_tiles(path: Path) -> bool:
         return path.suffix.lower() == PMTILES_SUFFIX
+
+    if not any(is_tiles(path) for path, _ in files):
+        return files
 
     rendered = {(p.parent, p.stem) for p, _ in files if not is_tiles(p) and gives_geoparquet(p)}
     kept: list[tuple[Path, str]] = []

@@ -49,7 +49,6 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
 )
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_tile_grid
 from portolan_cli.extract.common.orchestrator_base import (
-    _relative_write_path,
     validate_extraction_catalog,
     validate_extraction_destinations,
     validate_extraction_json_candidates,
@@ -59,7 +58,7 @@ from portolan_cli.extract.common.progress import emit_message
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, permanent_status
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.extract.redacted_logging import redacted_logs
-from portolan_cli.input_hardening import validate_collection_id
+from portolan_cli.input_hardening import relative_write_path, validate_collection_id
 from portolan_cli.metadata_seeding import seed_metadata_yaml
 from portolan_core.licensing import (
     ResolvedLicense,
@@ -752,7 +751,7 @@ def _validate_tile_preparation(
     from portolan_cli.viz.thumbnail import thumbnail_path_for
 
     def validate(path: Path) -> None:
-        validate_extraction_destinations(root, [_relative_write_path(root, path)])
+        validate_extraction_destinations(root, [relative_write_path(root, path)])
 
     validate(data)
     for sidecar in get_sidecars(data):
@@ -1073,8 +1072,10 @@ def _auto_init_catalog(
     on_message: MessageCallback | None = None,
 ) -> bool:
     """Initialize a Portolan catalog and add extracted COG files."""
+    from portolan_cli.add import SKIPS_THAT_TRACK
     from portolan_cli.catalog import CatalogState, detect_state, init_catalog
     from portolan_cli.extract.common.orchestrator_base import add_extracted_files
+    from portolan_cli.stac_io import extraction_stac_io
 
     # Get list of extracted COG files (nested in item directories)
     output_dir = output_dir.resolve()
@@ -1093,9 +1094,10 @@ def _auto_init_catalog(
     if detect_state(output_dir) is not CatalogState.MANAGED:
         # license_id=None, because metadata.yaml is already seeded from --license or licenseInfo.
         # Print what init_catalog had to guess, the way `init` does.
-        _, init_warnings = init_catalog(
-            output_dir, catalog_id=catalog_id, title=service_name, license_id=None
-        )
+        with extraction_stac_io(output_dir):
+            _, init_warnings = init_catalog(
+                output_dir, catalog_id=catalog_id, title=service_name, license_id=None
+            )
         for message in init_warnings:
             emit_message(on_message, "warn", message)
     elif catalog_id is not None:
@@ -1109,9 +1111,10 @@ def _auto_init_catalog(
         )
 
     # Add all COG files - this creates items per raster
-    add_extracted_files(cog_files, output_dir)
-
-    return True
+    reasons: dict[Path, str] = {}
+    added = add_extracted_files(cog_files, output_dir, skip_reasons=reasons)
+    tracked = {Path(path) for item in added for path in item.asset_paths}
+    return any(path in tracked or reasons.get(path) in SKIPS_THAT_TRACK for path in cog_files)
 
 
 async def _extract_all_tiles(  # noqa: PLR0917 - one ordered sequence over every ImageServer option
@@ -1654,7 +1657,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
         if catalog_initialized:
             emit_message(on_message, "success", "Catalog initialized with STAC metadata")
         else:
-            emit_message(on_message, "warn", "No COG files found to add to catalog")
+            emit_message(on_message, "warn", "No COG files were tracked in the catalog")
 
     return ExtractionResult(
         output_dir=output_dir,

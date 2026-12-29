@@ -79,6 +79,7 @@ from portolan_cli.stac import (
     projjson_of,
     stem_rank,
 )
+from portolan_cli.stac_io import current_extraction_io
 from portolan_cli.stac_parquet import (
     PARQUET_FILENAME,
     declare_extensions_in_use,
@@ -806,7 +807,7 @@ def _create_and_save_item(
 
     item.set_self_href(str(item_json_path))
     earlier_data = _data_file_of(item_json_path)
-    item.save_object()
+    item.save_object(stac_io=current_extraction_io())
 
     return item, earlier_data
 

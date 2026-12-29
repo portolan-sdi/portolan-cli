@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 
 import pystac
 from pystac.layout import AsIsLayoutStrategy
-from pystac.stac_io import DefaultStacIO
 
 from portolan_cli.hookspecs import EnrichContext
 from portolan_cli.humanize import humanize_slug
@@ -43,7 +42,8 @@ from portolan_cli.stac import (
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
-from portolan_cli.utils import LOCAL_STAC_LINK_RELS, href_root, local_stac_href, relative_href
+from portolan_cli.stac_io import LocalStacIO, current_extraction_io
+from portolan_cli.utils import href_root, relative_href
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
@@ -198,23 +198,12 @@ def _update_catalog_links(catalog_root: Path, collection_id: str) -> None:
     update_catalog_links_for_nested(catalog_root, collection_id)
 
 
-class _LocalStacIO(DefaultStacIO):
-    """Read local STAC files with each encoded structural href as the path that it names."""
-
-    def read_json(self, source: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        document = super().read_json(source, *args, **kwargs)
-        base = Path(str(source)).parent
-        for link, href, path in iter_links(document, base, LOCAL_STAC_LINK_RELS):
-            link["href"] = local_stac_href(base, href, path)
-        return document
-
-
 def _load_collection(path: Path) -> pystac.Collection:
     """Read a ``collection.json`` whose links PySTAC can follow."""
-    return pystac.Collection.from_file(str(path), stac_io=_LocalStacIO())
+    return pystac.Collection.from_file(str(path), stac_io=LocalStacIO())
 
 
-class _HoldCollectionIO(DefaultStacIO):
+class _HoldCollectionIO(LocalStacIO):
     """Write each item that PySTAC saves, and hold the collection dict."""
 
     def __init__(self, collection_json_path: Path) -> None:
@@ -224,11 +213,12 @@ class _HoldCollectionIO(DefaultStacIO):
 
     def save_json(self, dest: Any, json_dict: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         href = dest.get_absolute_href() if isinstance(dest, pystac.Link) else str(dest)
-        if href is not None and Path(href).resolve() == self._target:
+        path = self.local_path(href) if href is not None else None
+        if path is not None and path.resolve() == self._target:
             self.held = json_dict
             return
-        if href is not None:
-            _encode_tree_links(json_dict, Path(href).parent)
+        if path is not None:
+            _encode_tree_links(json_dict, path.parent)
         super().save_json(dest, json_dict, *args, **kwargs)
 
 
@@ -267,6 +257,8 @@ def _save_collection_with_links(
 ) -> None:
     """Write ``collection.json`` once, with its links and conformance links."""
     collection_json_path = collection_dir / "collection.json"
+    if collection._stac_io is None and (io := current_extraction_io()) is not None:
+        collection._stac_io = io
     _deduplicate_collection_item_links(collection)
     collection.set_self_href(str(collection_json_path))
     collection.normalize_hrefs(href_root(collection_dir), strategy=AsIsLayoutStrategy())
@@ -468,12 +460,14 @@ def _get_or_create_collection(
 
     # New collection: derive a human-readable title from the id.
     title = humanize_slug(collection_id)
-    return create_collection(
+    collection = create_collection(
         collection_id=collection_id,
         description=title,
         title=title,
         bbox=initial_bbox,
     )
+    collection._stac_io = current_extraction_io()
+    return collection
 
 
 def apply_human_metadata(

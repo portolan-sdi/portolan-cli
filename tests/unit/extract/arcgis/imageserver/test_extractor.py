@@ -560,12 +560,15 @@ class TestJsonErrorParsing:
 
 
 @pytest.mark.unit
-def _recording_add(events: list[str]) -> Callable[..., tuple[list[Path], list[Path], list[Path]]]:
+def _recording_add(events: list[str]) -> Callable[..., tuple[list[Any], list[Path], list[Path]]]:
     """Return a stand-in for ``add_files`` that records each call in ``events``."""
+    from portolan_core.query import ItemInfo
 
-    def fake_add(**_kwargs: object) -> tuple[list[Path], list[Path], list[Path]]:
+    def fake_add(
+        *, paths: list[Path], **_kwargs: object
+    ) -> tuple[list[Any], list[Path], list[Path]]:
         events.append("add")
-        return [], [], []
+        return [ItemInfo("tile", "tiles", "raster", [], [str(path) for path in paths])], [], []
 
     return fake_add
 
@@ -2595,3 +2598,214 @@ def test_catalog_link_title_handles_unrelated_target(
     monkeypatch.setattr(DefaultStacIO, "read_text_from_href", guarded_stac_read)
     assert _auto_init_catalog(tmp_path)
     assert (directory / "tile_0_0.json").is_file()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("decoded_exists", [True, False])
+def test_file_uri_child_uses_same_encoded_item_as_preflight(
+    tmp_path: Path, valid_rgb_cog: Path, decoded_exists: bool
+) -> None:
+    import json
+
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection, create_item
+
+    out, _ = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    child_dir = out / "old"
+    child_dir.mkdir()
+    original = json.dumps(create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict())
+    operator = tmp_path / "operator.json"
+    operator.write_text(original)
+    (child_dir / "old%20item.json").hardlink_to(operator)
+    decoded = child_dir / "old item.json"
+    if decoded_exists:
+        decoded.write_text(original)
+    child = create_collection(collection_id="old", description="Old").to_dict()
+    child["links"].append({"rel": "item", "href": "old%20item.json"})
+    child_path = child_dir / "child.json"
+    child_path.write_text(json.dumps(child))
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["links"].append({"rel": "child", "href": child_path.as_uri()})
+    (out / "tiles/collection.json").write_text(json.dumps(collection))
+
+    if decoded_exists:
+        assert _auto_init_catalog(out)
+        assert operator.read_text() == original
+        assert any(link["rel"] == "parent" for link in json.loads(decoded.read_text())["links"])
+    else:
+        with pytest.raises(InputValidationError, match="hard link"):
+            _auto_init_catalog(out)
+    assert operator.read_text() == original
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["remote", "self", "two-node"])
+async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    small_extent_metadata: ImageServerMetadata,
+    kind: str,
+) -> None:
+    import json
+
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection
+
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    href = {
+        "remote": "https://example.com/child.json",
+        "self": "collection.json",
+        "two-node": "child.json",
+    }[kind]
+    collection["links"].append({"rel": "child", "href": href})
+    (tiles / "collection.json").write_text(json.dumps(collection))
+    if kind == "two-node":
+        child = create_collection(collection_id="child", description="Child").to_dict()
+        child["links"].append({"rel": "child", "href": "collection.json"})
+        (tiles / "child.json").write_text(json.dumps(child))
+    fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
+    with pytest.raises(InputValidationError, match=r"remote|cycle"):
+        await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
+    fetch.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_catalog_preflight_accepts_shared_children_and_backlinks(tmp_path: Path) -> None:
+    import json
+
+    from portolan_cli.extract.common.orchestrator_base import validate_extraction_catalog
+    from portolan_cli.stac import create_collection
+
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    for name, targets in (
+        ("collection", ["left", "right"]),
+        ("left", ["shared"]),
+        ("right", ["shared"]),
+        ("shared", []),
+    ):
+        document = create_collection(collection_id=name, description=name).to_dict()
+        document["links"].extend({"rel": "child", "href": f"{target}.json"} for target in targets)
+        if name != "collection":
+            document["links"].append({"rel": "parent", "href": "collection.json"})
+        else:
+            document["links"].append({"rel": "root", "href": "https://example.com/catalog.json"})
+        (tiles / f"{name}.json").write_text(json.dumps(document))
+    validate_extraction_catalog(tmp_path, [Path("tiles")])
+
+
+@pytest.mark.integration
+def test_extraction_io_refuses_nonregular_version_link(
+    tmp_path: Path, valid_rgb_cog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import json
+    import os
+
+    import pystac
+
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("Named pipes require POSIX")
+    out, _ = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    pipe = out / "blocked.json"
+    os.mkfifo(pipe)
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["stac_extensions"] = ["https://stac-extensions.github.io/version/v1.2.0/schema.json"]
+    collection["links"].append({"rel": "latest-version", "href": "../blocked.json"})
+    (out / "tiles/collection.json").write_text(json.dumps(collection))
+    original_open = builtins.open
+
+    def reject_fifo(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, (str, Path)) and Path(file).resolve() == pipe:
+            raise AssertionError("PySTAC tried to open a named pipe")
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", reject_fifo)
+    with pytest.raises((InputValidationError, pystac.STACError)) as caught:
+        _auto_init_catalog(out)
+    assert isinstance(caught.value, InputValidationError) or isinstance(
+        caught.value.__cause__, InputValidationError
+    ), caught.value
+
+
+@pytest.mark.integration
+def test_catalog_init_reports_only_tracked_tiles(tmp_path: Path, valid_rgb_cog: Path) -> None:
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+
+    out, raster = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    config = out / ".portolan/config.yaml"
+    original = config.read_text()
+    config.write_text(original + "\nignored_files: ['*.tif']\n")
+    assert not _auto_init_catalog(out)
+    assert not (out / "tiles/collection.json").exists()
+    assert raster.is_file()
+
+    config.write_text(original)
+    assert _auto_init_catalog(out)
+    assert (out / "tiles/collection.json").is_file()
+    assert _auto_init_catalog(out)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["file-uri", "hardlink"])
+def test_extraction_stac_writer_rechecks_actual_destination(
+    tmp_path: Path, valid_rgb_cog: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    import pystac
+
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+
+    out, raster = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    operator = tmp_path / "operator.json"
+    original = b'{"operator":"keep"}'
+    operator.write_bytes(original)
+    normalize = pystac.Collection.normalize_hrefs
+
+    def redirect_item(collection: pystac.Collection, *args: Any, **kwargs: Any) -> None:
+        normalize(collection, *args, **kwargs)
+        item = next(collection.get_items())
+        if kind == "file-uri":
+            item.set_self_href(operator.as_uri())
+        else:
+            destination = raster.with_suffix(".json")
+            destination.unlink()
+            destination.hardlink_to(operator)
+
+    monkeypatch.setattr(pystac.Collection, "normalize_hrefs", redirect_item)
+    with pytest.raises(InputValidationError, match=r"outside|hard link"):
+        _auto_init_catalog(out)
+    assert operator.read_bytes() == original
+
+
+@pytest.mark.integration
+def test_extraction_preparation_uses_guarded_stac_writer(
+    tmp_path: Path, valid_rgb_cog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pystac
+
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+
+    out, raster = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    operator = tmp_path / "operator.json"
+    original = b'{"operator":"keep"}'
+    operator.write_bytes(original)
+    set_href = pystac.Item.set_self_href
+
+    def redirect_item(item: pystac.Item, href: str | None) -> None:
+        if href == str(raster.with_suffix(".json")):
+            href = operator.as_uri()
+        set_href(item, href)
+
+    monkeypatch.setattr(pystac.Item, "set_self_href", redirect_item)
+    assert not _auto_init_catalog(out)
+    assert operator.read_bytes() == original
+    assert not (out / "tiles/collection.json").exists()

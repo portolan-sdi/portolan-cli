@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
-import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from portolan_cli.input_hardening import InputValidationError, validate_safe_path
+from portolan_cli.input_hardening import (
+    InputValidationError,
+    relative_write_path,
+    validate_stac_path,
+    validate_write_path,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -24,62 +28,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _validate_write_path(
-    root: Path, relative: Path, *, directory: bool, private: bool = False
-) -> None:
-    """Reject linked components and incompatible filesystem entries below the output root."""
-    if relative.is_absolute() or ".." in relative.parts:
-        raise InputValidationError(f"Extraction destination '{relative}' is outside {root}")
-    if relative == Path() and not directory:
-        raise InputValidationError(f"Extraction destination '{root}' must be a regular file")
-    if not private and ".portolan" in relative.parts:
-        raise InputValidationError(
-            f"Extraction destination '{relative}' uses the reserved .portolan directory"
-        )
-    for component in (*reversed(relative.parents), relative):
-        if component == Path():
-            continue
-        path = root / component
-        target = validate_safe_path(component, root)
-        try:
-            entry = path.lstat()
-        except FileNotFoundError:
-            entry = None
-        if target != path or (
-            entry is not None
-            and (
-                stat.S_ISLNK(entry.st_mode)
-                or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            )
-        ):
-            if not private and ".portolan" in target.relative_to(root).parts:
-                raise InputValidationError(
-                    f"Extraction destination '{relative}' uses the reserved .portolan directory"
-                )
-            raise InputValidationError(
-                f"Extraction destination '{relative}' aliases '{target}' via '{component}'"
-            )
-        if entry is None:
-            continue
-        if component != relative or directory:
-            if not stat.S_ISDIR(entry.st_mode):
-                raise InputValidationError(
-                    f"Extraction destination '{component}' must be a directory"
-                )
-        elif not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
-            raise InputValidationError(
-                f"Extraction destination '{relative}' must be a regular file without hard links"
-            )
-
-
-def _validate_stac_path(path: Path) -> None:
-    """Require the literal local path to survive PySTAC's URL parsing."""
-    from pystac.utils import make_posix_style, safe_urlparse
-
-    if Path(safe_urlparse(make_posix_style(path)).path) != path:
-        raise InputValidationError(f"STAC destination '{path}' changes during URL parsing")
-
-
 def validate_extraction_destinations(
     output_dir: Path,
     relatives: Iterable[Path],
@@ -93,10 +41,10 @@ def validate_extraction_destinations(
     root = output_dir.resolve()
     destinations: dict[Path, bool] = {}
     for relative in relatives:
-        _validate_write_path(root, relative, directory=directory)
+        validate_write_path(root, relative, directory=directory)
         if stac:
-            _validate_stac_path(output_dir.absolute() / relative)
-            _validate_stac_path(root / relative)
+            validate_stac_path(output_dir.absolute() / relative)
+            validate_stac_path(root / relative)
         for path in (*relative.parents, relative):
             is_directory = path != relative or directory
             previous = destinations.get(path, known.get(path) if known is not None else None)
@@ -118,11 +66,11 @@ def validate_extraction_state(
     """Require private state to belong to its root or collection, without aliases."""
     root = output_dir.resolve()
     state = Path(".portolan")
-    _validate_write_path(root, state, directory=True, private=True)
+    validate_write_path(root, state, directory=True, private=True)
     for name in names:
-        _validate_write_path(root, state / name, directory=False, private=True)
+        validate_write_path(root, state / name, directory=False, private=True)
     for name in directories:
-        _validate_write_path(root, state / name, directory=True, private=True)
+        validate_write_path(root, state / name, directory=True, private=True)
 
 
 def validate_extraction_catalog(
@@ -165,48 +113,10 @@ def validate_extraction_catalog(
 def validate_extraction_json_candidates(output_dir: Path, directory: Path) -> None:
     """Check JSON candidates before item discovery can stat or read them."""
     root = output_dir.resolve()
-    _validate_write_path(root, directory, directory=True)
+    validate_write_path(root, directory, directory=True)
     validate_extraction_destinations(
         root, (path.relative_to(root) for path in (root / directory).glob("*.json"))
     )
-
-
-def _relative_write_path(output_dir: Path, path: Path) -> Path:
-    """Relativize an actual local path while checking any components canceled by '..'."""
-    root = output_dir.resolve()
-    absolute = path.absolute()
-    for base in (output_dir.absolute(), root):
-        if absolute.is_relative_to(base):
-            relative = Path()
-            for part in absolute.relative_to(base).parts:
-                if part == "..":
-                    if relative == Path():
-                        break
-                    _validate_write_path(root, relative, directory=True)
-                    relative = relative.parent
-                else:
-                    relative /= part
-            else:
-                return relative
-    raise InputValidationError(f"Extraction destination '{path}' is outside {root}")
-
-
-def _local_stac_target(output_dir: Path, node: Path, href: str, decoded: Path) -> Path | None:
-    """Use the local path PySTAC finalization will resolve, including existing encoded hrefs."""
-    from pystac.utils import make_absolute_href, safe_urlparse
-
-    from portolan_cli.utils import local_stac_href
-
-    href = local_stac_href(node.parent, href, decoded)
-    parsed = safe_urlparse(href)
-    if parsed.scheme not in ("", "file"):
-        return None
-    if parsed.scheme == "":
-        _validate_stac_path(Path(href))
-    elif "#" in href or "?" in href or parsed.params:
-        raise InputValidationError(f"STAC link '{href}' contains a URL delimiter")
-    target = Path(safe_urlparse(make_absolute_href(href, str(node))).path)
-    return _relative_write_path(output_dir, target)
 
 
 def _validate_linked_documents(
@@ -216,17 +126,27 @@ def _validate_linked_documents(
     known: dict[Path, bool] | None,
 ) -> None:
     """Check local documents that finalization saves or scaffolding reads."""
+    from portolan_cli.stac_io import LocalStacIO
     from portolan_cli.utils import LOCAL_STAC_LINK_RELS
     from portolan_core.stac_links import iter_links
 
     root = output_dir.resolve()
-    pending = sorted(starting_docs)
+    io = LocalStacIO(root)
+    pending = [(path, False) for path in sorted(starting_docs)]
+    active: set[Path] = set()
     visited: set[Path] = set()
     while pending:
-        relative = pending.pop()
+        relative, leaving = pending.pop()
+        if leaving:
+            active.remove(relative)
+            visited.add(relative)
+            continue
+        if relative in active:
+            raise InputValidationError(f"STAC child cycle through '{relative}'")
         if relative in visited:
             continue
-        visited.add(relative)
+        active.add(relative)
+        pending.append((relative, True))
         if relative not in validated:
             validate_extraction_destinations(output_dir, [relative], known=known, stac=True)
             validated.add(relative)
@@ -234,17 +154,21 @@ def _validate_linked_documents(
         if not node.exists():
             continue
         try:
-            data = json.loads(node.read_text(encoding="utf-8"))
+            data: object = io.read_json(str(node))
+        except InputValidationError:
+            raise
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
             continue
-        for link, href, decoded in iter_links(data, node.parent, LOCAL_STAC_LINK_RELS):
-            target = _local_stac_target(output_dir, node, href, decoded)
-            if target is None:
+        # The reader returns validated absolute paths for local structural links.
+        for link, href, _ in iter_links(data, node.parent, LOCAL_STAC_LINK_RELS):
+            path = io.local_path(href)
+            if path is None:
                 continue
+            target = path.relative_to(root)
             if link["rel"] in ("item", "child"):
-                pending.append(target)
+                pending.append((target, False))
             elif target not in validated:
                 # Backlinks name documents PySTAC reads without walking their children.
                 validate_extraction_destinations(output_dir, [target], known=known, stac=True)
@@ -253,7 +177,7 @@ def _validate_linked_documents(
 
 def validate_extraction_thumbnail(output_dir: Path, path: Path) -> None:
     """Validate the actual thumbnail chosen for rendering, including its containing path."""
-    validate_extraction_destinations(output_dir, [_relative_write_path(output_dir, path)])
+    validate_extraction_destinations(output_dir, [relative_write_path(output_dir, path)])
 
 
 def collect_successful_parquet_files(
@@ -295,6 +219,7 @@ def init_extracted_catalog(
     from portolan_cli.catalog import CatalogState, detect_state, init_catalog
     from portolan_cli.extract.common.progress import emit_message
     from portolan_cli.formats import run_scope
+    from portolan_cli.stac_io import extraction_stac_io
 
     output_dir = output_dir.resolve()
     parquet_files = collect_successful_parquet_files(output_dir, report)
@@ -312,13 +237,14 @@ def init_extracted_catalog(
     if fresh:
         # license_id=None: a template would make the seeder's O_EXCL create a no-op.
         # Print what init_catalog had to guess, the way `init` does.
-        _, init_warnings = init_catalog(
-            output_dir,
-            catalog_id=catalog_id,
-            title=title,
-            description=description,
-            license_id=None,
-        )
+        with extraction_stac_io(output_dir):
+            _, init_warnings = init_catalog(
+                output_dir,
+                catalog_id=catalog_id,
+                title=title,
+                description=description,
+                license_id=None,
+            )
         for message in init_warnings:
             emit_message(on_message, "warn", message)
 
@@ -346,15 +272,21 @@ def init_extracted_catalog(
 
 
 def add_extracted_files(
-    paths: list[Path], catalog_root: Path, *, state: RunState | None = None
+    paths: list[Path],
+    catalog_root: Path,
+    *,
+    state: RunState | None = None,
+    skip_reasons: dict[Path, str] | None = None,
 ) -> list[ItemInfo]:
     """Run ``add_files`` and log each file that it leaves out of the catalog."""
     from portolan_cli.add import SKIPS_THAT_TRACK, add_files
+    from portolan_cli.stac_io import extraction_stac_io
 
-    reasons: dict[Path, str] = {}
-    added, _skipped, failures = add_files(
-        paths=paths, catalog_root=catalog_root, skip_reasons=reasons, state=state
-    )
+    reasons = skip_reasons if skip_reasons is not None else {}
+    with extraction_stac_io(catalog_root):
+        added, _skipped, failures = add_files(
+            paths=paths, catalog_root=catalog_root, skip_reasons=reasons, state=state
+        )
     for path, reason in reasons.items():
         if reason not in SKIPS_THAT_TRACK:
             logger.warning("Skipping %s: %s", path.name, reason)
