@@ -833,11 +833,16 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
                 bands = bands or _read_bands(file, catalog_root, collection_dir, state)
                 if bands:
                     asset.extra_fields["bands"] = bands
-        sources = {
-            output: source
-            for prepared, _item in ([lead] if lead else []) + group
-            for output, source in prepared.source_paths.items()
-        }
+        tracked = state.tracked_assets(collection_dir)
+        sources = {} if lead is None else dict(lead[0].source_paths)
+        for file, _checksum, _size in first.asset_files.values():
+            key = versions_asset_key(file, collection_dir)
+            source = tracked[key].source_path if key in tracked else None
+            # Its own key means "added as is", which says less than the lead does.
+            if source and (source != key or file not in sources):
+                sources[file] = source
+        for prepared, _item in group:
+            sources.update(prepared.source_paths)
         for prepared, _item in group:
             prepared.stac_item = item
             # Every copy lists all files, so every copy needs their sources.

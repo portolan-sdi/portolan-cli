@@ -200,7 +200,7 @@ def _batch_sibling_names(sources: list[Path]) -> frozenset[str]:
     names: set[str] = set()
     for src in sources:
         names.add(src.name)
-        names.add(f"{src.stem}.parquet")
+        names.update((f"{src.stem}.parquet", f"{src.stem}.tif"))
         try:
             layers = list_layers(src)
         except Exception:
@@ -877,15 +877,19 @@ def _record_prepared(
             )
 
 
-def _files_for_one_worker(files: list[tuple[Path, str]]) -> list[list[tuple[Path, str]]]:
-    """Keep the rasters of a directory together, because they are one item.
+def _files_for_one_worker(
+    files: list[tuple[Path, str]], opts: _PrepareOptions
+) -> list[list[tuple[Path, str]]]:
+    """Keep the rasters of one item together.
 
     Each one reads the others, and Windows cannot replace a file that another thread reads.
     """
     groups: dict[Path, list[tuple[Path, str]]] = {}
     for path, collection_id in files:
-        is_raster = path.suffix.lower() in RASTER_EXTENSIONS
-        groups.setdefault(path.parent if is_raster else path, []).append((path, collection_id))
+        # A raster in the collection directory is an item of its own.
+        own_item = opts.item_id is None and path.parent == opts.catalog_root / collection_id
+        together = path.suffix.lower() in RASTER_EXTENSIONS and not own_item
+        groups.setdefault(path.parent if together else path, []).append((path, collection_id))
     return list(groups.values())
 
 
@@ -932,7 +936,7 @@ def _phase_process(
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_file = {
             submit(executor, _prepare_files, files, opts): files
-            for files in _files_for_one_worker(files_to_process)
+            for files in _files_for_one_worker(files_to_process, opts)
         }
         # Process results as they complete (main thread)
         for future in as_completed(future_to_file):

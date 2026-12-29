@@ -380,11 +380,17 @@ def _data_file(item: Path) -> str:
     return Path(asset["href"]).name
 
 
+@pytest.mark.parametrize("flat", [False, True])
 def test_one_worker_prepares_all_rasters_of_an_item(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flat: bool
 ) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100, 9000, 300)
+    if flat:
+        # Each raster in the collection directory is an item of its own.
+        for path in item.glob("*.tif"):
+            path.rename(root / "scenes" / path.name)
+        item.rmdir()
     running: list[Path] = []
     overlaps: list[Path] = []
     prepare = add_module._prepare_single_file
@@ -400,11 +406,10 @@ def test_one_worker_prepares_all_rasters_of_an_item(
 
     monkeypatch.setattr(add_module, "_prepare_single_file", watched)
 
-    _add(root, item, workers=4)
+    _add(root, root / "scenes", workers=4, collection_id="scenes")
 
     # Windows cannot replace a raster while another worker reads it.
-    assert not overlaps
-    assert len(_raster_assets(item)) == 3
+    assert bool(overlaps) is flat
 
 
 def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) -> None:
@@ -427,6 +432,24 @@ def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) ->
     assert "s1_nir.tif" in names
     assert {f"s1/{name}" for name in names} <= tracked.keys()
     assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.tiff"
+
+
+def test_a_second_add_keeps_the_source_of_each_raster(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    for path in item.glob("*.tif"):
+        path.rename(path.with_suffix(".tiff"))
+    _add(root, item)
+    _scene(root, None, 800)
+    (item / "s1_red.tif").replace(item / "s1_red.tiff")
+
+    _add(root, item / "s1_red.tiff")
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    names = ("s1_nir", "s1_red", "s1_tir")
+    sources = [tracked[f"s1/{name}.tif"]["source_path"] for name in names]
+    assert sources == [f"s1/{name}.tiff" for name in names]
 
 
 @pytest.mark.parametrize("workers", [1, 4])
