@@ -52,8 +52,11 @@ portolan extract wfs https://example.com/wfs ./output \
   --layers roads --allow-incomplete
 ```
 
-The run first uses its `--retries`, because a retry can fix a page that was lost
-or a count that changed. Then the layer succeeds with a warning that gives both numbers. The report records
+When the count changes during the download, the run uses its `--retries` first. A
+WFS layer with too few rows gets one more attempt, because a page can be lost.
+More attempts do not help, because the server sends the same rows again.
+
+Then the layer succeeds with a warning that gives both numbers. The report records
 `short` or `changed`, never `verified`. The output may miss rows.
 
 With `--json`, the layer has the same `warnings` and `completeness`.
