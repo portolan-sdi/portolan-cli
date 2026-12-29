@@ -34,33 +34,48 @@ def changed_side(local: str, remote: str, seen: str | None) -> Side:
 class RemoteRecord:
     """The digest of each document as this checkout last read it from, or wrote it to, a remote."""
 
-    def __init__(self, catalog_root: Path, remote_url: str) -> None:
-        name = hashlib.sha256(remote_url.rstrip("/").encode()).hexdigest()[:16]
+    def __init__(self, catalog_root: Path, remote_url: str, server: str = "") -> None:
+        """Open the record of a URL on ``server``. Two servers can hold the same bucket name."""
+        self._remote = " ".join(filter(None, [remote_url.rstrip("/"), server]))
+        name = hashlib.sha256(self._remote.encode()).hexdigest()[:16]
         self._path = catalog_root / RECORD_DIR / f"{name}.json"
-        self._url = remote_url.rstrip("/")
-        self._documents = self._read()
+        self._documents, self._sent = self._read()
 
-    def _read(self) -> dict[str, str]:
+    def _read(self) -> tuple[dict[str, str], dict[str, list[str]]]:
         try:
-            documents = json.loads(self._path.read_text(encoding="utf-8"))["documents"]
-            return {str(rel): str(digest) for rel, digest in documents.items()}
+            held = json.loads(self._path.read_text(encoding="utf-8"))
+            documents = {str(rel): str(digest) for rel, digest in held["documents"].items()}
+            sent = {str(rel): [str(d) for d in some] for rel, some in held.get("sent", {}).items()}
+            return documents, sent
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # Without a record, push and pull cannot tell the sides apart, and they say so.
-            return {}
+            return {}, {}
 
-    def get(self, rel: str) -> str | None:
-        """Return the recorded digest of a document, or None."""
-        return self._documents.get(rel)
+    def get(self, rel: str, remote: str | None = None) -> str | None:
+        """Return the recorded digest. ``remote`` counts too when a stopped push sent it."""
+        return remote if remote in self._sent.get(rel, []) else self._documents.get(rel)
+
+    def begin(self, digests: Mapping[str, str]) -> None:
+        """Note the documents that a push is about to send, in case it stops before the end."""
+        documents, sent = self._read()
+        for rel, digest in digests.items():
+            sent[rel] = sorted({*sent.get(rel, []), digest})
+        self._write(documents, sent)
 
     def save(self, digests: Mapping[str, str]) -> None:
         """Add ``digests`` to the record. Another collection of the same push can write it too."""
-        merged = {**self._read(), **digests}
-        if merged == self._documents and self._path.exists():
+        documents, sent = self._read()
+        documents.update(digests)
+        self._write(documents, {rel: some for rel, some in sent.items() if rel not in digests})
+
+    def _write(self, documents: dict[str, str], sent: dict[str, list[str]]) -> None:
+        if (documents, sent) == self._read() and self._path.exists():
             return
-        self._documents = merged
+        self._documents, self._sent = documents, sent
         self._path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(self._path.parent / ".gitignore", "*\n")
-        write_json_atomic(self._path, {"remote": self._url, "documents": merged})
+        content = {"remote": self._remote, "documents": documents, "sent": sent}
+        write_json_atomic(self._path, content)
 
 
 def document_digest(rel: str, content: bytes) -> str:
@@ -108,6 +123,22 @@ def merge_root_catalog(local: bytes, remote: bytes, seen: str | None) -> bytes:
     if changed_side(*sides, seen) == "remote":
         return add_child_links(remote, local)
     return add_child_links(local, remote)
+
+
+def without_dead_links(local: bytes, remote: bytes, collection: str) -> bytes:
+    """Drop the child links that a push of one ``collection`` must not add to the remote."""
+
+    def child(link: dict[str, Any]) -> str | None:
+        return posixpath.normpath(str(link.get("href"))) if link.get("rel") == "child" else None
+
+    data = json.loads(local)
+    links = data.get("links", [])
+    held = {None, *(child(link) for link in json.loads(remote).get("links", []))}
+    top = collection.split("/", maxsplit=1)[0]
+    data["links"] = [
+        link for link in links if (href := child(link)) in held or str(href).split("/")[0] == top
+    ]
+    return local if data["links"] == links else json.dumps(data, indent=2).encode("utf-8")
 
 
 def merge_root_index(local: bytes, remote: bytes) -> bytes:

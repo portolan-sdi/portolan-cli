@@ -427,7 +427,7 @@ def test_push_one_collection_landed_then_failed_its_cleanup(
         [DESTINATION, "--collection", "points"],
         lambda root: run_push(root, DESTINATION, collection="points", report=silent),
     )
-    assert envelope["data"] == {"landed": True, "files_uploaded": 4, "versions_pushed": 1}
+    assert envelope["data"] == {"landed": True, "files_uploaded": 3, "versions_pushed": 1}
     assert any("injected delete failure" in e["message"] for e in envelope["errors"])
     for remote in remotes.runs:
         assert _remote_current_version(remote, "points") == _local_current_version(root, "points")

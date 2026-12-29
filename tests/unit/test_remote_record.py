@@ -73,6 +73,7 @@ def test_record_keeps_the_entries_of_another_collection(tmp_path: Path) -> None:
     after = RemoteRecord(tmp_path, "s3://bucket/cat/")
     assert (after.get("a/README.md"), after.get("b/README.md")) == ("1", "2")
     assert RemoteRecord(tmp_path, "s3://other/cat").get("a/README.md") is None
+    assert RemoteRecord(tmp_path, "s3://bucket/cat", "http://staging").get("a/README.md") is None
 
 
 @pytest.mark.parametrize("content", ["", "{", "[]", '{"documents": null}', '{"documents": [1]}'])
@@ -132,3 +133,17 @@ def test_root_index_keeps_the_newer_entry_of_each_collection(
     # A second push of either side has nothing to add.
     assert merge_root_index(merged, merged) == merged
     assert merge_root_index(remote, merged) == merged
+
+
+def test_record_counts_what_a_stopped_push_sent_until_the_next_save(tmp_path: Path) -> None:
+    RemoteRecord(tmp_path, "s3://b/c").save({"README.md": "old"})
+    for digest in ("first", "second"):
+        RemoteRecord(tmp_path, "s3://b/c").begin({"README.md": digest})
+    record = RemoteRecord(tmp_path, "s3://b/c")
+    assert [record.get("README.md", d) for d in ("first", "second", "other")] == [
+        "first",
+        "second",
+        "old",
+    ]
+    record.save({"README.md": "second"})
+    assert record.get("README.md", "first") == "second"

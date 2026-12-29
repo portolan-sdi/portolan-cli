@@ -162,17 +162,15 @@ def test_correction_leaves_a_locked_object(bucket: Bucket, lock: dict[str, Any])
 
 
 @pytest.mark.parametrize(
-    ("retention", "hold", "copied"),
+    ("configuration", "copied"),
     [
-        ("NoSuchObjectLockConfiguration", "InvalidRequest", True),
-        ("AccessDenied", "NoSuchObjectLockConfiguration", False),
-        ("NoSuchObjectLockConfiguration", "AccessDenied", False),
-        ("NoSuchObjectLockConfiguration", {"LegalHold": {"Status": "ON"}}, False),
-        ({"Retention": {"Mode": "COMPLIANCE"}}, "NoSuchObjectLockConfiguration", False),
+        ("ObjectLockConfigurationNotFoundError", True),
+        ("AccessDenied", False),
+        ({"ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"}}, False),
     ],
 )
-def test_versioned_object_is_corrected_only_when_s3_says_that_it_has_no_lock(
-    monkeypatch: pytest.MonkeyPatch, retention: Any, hold: Any, copied: bool
+def test_versioned_object_is_corrected_only_when_the_bucket_has_no_object_lock(
+    monkeypatch: pytest.MonkeyPatch, configuration: Any, copied: bool
 ) -> None:
     """The HEAD shows no lock, because the caller may not read one."""
     from unittest.mock import Mock
@@ -182,16 +180,13 @@ def test_versioned_object_is_corrected_only_when_s3_says_that_it_has_no_lock(
 
     from portolan_cli.sync.upload import ObjectStat, content_type_writer
 
-    def answer(given: Any) -> Mock:
-        if isinstance(given, dict):
-            return Mock(return_value=given)
-        return Mock(side_effect=ClientError({"Error": {"Code": given}}, "GetObjectRetention"))
-
+    read = Mock(return_value=configuration)
+    if isinstance(configuration, str):
+        read.side_effect = ClientError({"Error": {"Code": configuration}}, "Get")
     client = Mock(
         get_object_acl=Mock(return_value={}),
         head_object=Mock(return_value={"VersionId": "v1"}),
-        get_object_retention=answer(retention),
-        get_object_legal_hold=answer(hold),
+        get_object_lock_configuration=read,
     )
     monkeypatch.setattr("portolan_cli.sync.upload._s3_client", lambda _store: client)
     write = content_type_writer(S3Store("b", region="us-east-1"))

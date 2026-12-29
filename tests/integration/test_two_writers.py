@@ -161,7 +161,7 @@ def test_checkout_without_a_record_uploads_and_lists_what_it_replaces(
     shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
 
     output = push(second)
-    assert "Replaced 1" in output
+    assert "Replacing 1" in output
     assert "imagery/README.md" in output
     assert "First edit" not in text(bucket, "imagery/README.md")
 
@@ -300,7 +300,7 @@ def test_document_that_cannot_be_compared_stops_the_push(
     before = text(bucket, "imagery/README.md")
     output = push(second, *flags, expect=0 if flags else 1)
     assert "imagery/README.md" in output
-    assert ("Replaced 1" if flags else "503 Slow Down") in output
+    assert ("Replacing 1" if flags else "503 Slow Down") in output
     assert (text(bucket, "imagery/README.md") == before) is not bool(flags)
 
 
@@ -324,7 +324,7 @@ def test_checkout_without_a_record_lists_a_file_that_it_could_not_compare(
     shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
     monkeypatch.setattr("portolan_cli.sync.push.stat_object_async", stat)
     output = push(second)
-    assert ("Replaced 1" in output and "imagery/README.md" in output) is (status == 503)
+    assert ("Replacing 1" in output and "imagery/README.md" in output) is (status == 503)
 
 
 @pytest.mark.parametrize(
@@ -344,7 +344,7 @@ def test_forced_push_after_a_conflict_names_every_newer_remote_file(
     assert f"The remote also has a newer copy of {other}" in refusal
     assert "--force replaces" in refusal
     forced = push(second, "--force")
-    assert "Replaced 2" in forced
+    assert "Replacing 2" in forced
     assert other in forced
     assert "Another writer changed them" in forced
 
@@ -356,28 +356,51 @@ def test_forced_push_without_a_record_lists_the_files_that_differed(
     push(first)
     shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
     output = push(second, "--force")
-    assert "Replaced 1 remote file(s): imagery/README.md" in output
+    assert "Replacing 1 remote file(s): imagery/README.md" in output
     assert "Another writer changed them" not in output
 
 
-def test_conflict_in_a_checkout_with_an_unpushed_version_has_a_way_out(
+def test_conflict_in_a_checkout_with_an_unpushed_version_ends_without_force(
+    pull: Callable[..., str],
+    push: Callable[..., str],
+    change_scenes: Callable[[Path], None],
+    bucket: Bucket,
     first: Path,
     second: Path,
-    bucket: Bucket,
-    change_scenes: Callable[[Path], None],
-    push: Callable[..., str],
 ) -> None:
-    """Pull refuses while a version is unpushed, so the advice is to copy the edit by hand."""
-    edit(first, "imagery/collection.json", "First edit")
+    rel = "imagery/collection.json"
+    edit(first, rel, "First edit")
     push(first)
     change_scenes(second)
-    edit(second, "imagery/collection.json", "Second edit")
+    edit(second, rel, "Second edit")
+    assert "portolan pull" in push(second, expect=1)
 
-    assert "unpushed version" in push(second, expect=1)
-    edit(second, "imagery/collection.json", "Both edits")
-    push(second, "--force")
-    assert "Both edits" in text(bucket, "imagery/collection.json")
+    output = pull(second)
+
+    (copy,) = (second / ".portolan" / "incoming").glob(f"*/{rel}")
+    assert copy.relative_to(second).as_posix() in output
+    assert "First edit" in copy.read_text(encoding="utf-8")
+    edit(second, rel, "Both edits")
     push(second)
+    assert "Both edits" in text(bucket, rel)
+
+
+def test_push_of_one_collection_adds_no_link_to_another_one(
+    first: Path, bucket: Bucket, push: Callable[..., str]
+) -> None:
+    """Another writer removed the other collections from the remote."""
+    document = json.loads(text(bucket, "catalog.json"))
+    kept = [x for x in document["links"] if x["rel"] != "child" or "imagery" in x["href"]]
+    assert len(kept) < len(document["links"])
+    bucket.second_writer(
+        bucket.key("catalog.json"), json.dumps({**document, "links": kept}).encode()
+    )
+
+    push(first, "--collection", "imagery")
+    assert json.loads(text(bucket, "catalog.json"))["links"] == kept
+
+    push(first)
+    assert len(json.loads(text(bucket, "catalog.json"))["links"]) == len(document["links"])
 
 
 @pytest.mark.parametrize("rel", ["imagery/README.md", "imagery/collection.json"])
@@ -485,3 +508,65 @@ def test_conditional_write_sends_the_version_of_the_object(
     for key in map(bucket.key, EDITED):
         assert modes[key]["e_tag"]
         assert modes[key]["version"], key
+
+
+def test_conflict_in_one_collection_stops_the_push_of_each_collection(
+    first: Path, second: Path, bucket: Bucket, push: Callable[..., str]
+) -> None:
+    others = [path.parent.name for path in second.glob("*/collection.json")]
+    others.remove("imagery")
+    edit(first, "imagery/collection.json", "First edit")
+    push(first)
+    for name in ("imagery", *others):
+        edit(second, f"{name}/collection.json", "Second edit")
+    objects = {rel: text(bucket, f"{rel}/collection.json") for rel in others}
+    assert objects
+
+    push(second, "--workers", "1", expect=1)
+
+    assert {rel: text(bucket, f"{rel}/collection.json") for rel in others} == objects
+
+
+@pytest.mark.parametrize("rel", ["catalog.json", "README.md"])
+def test_write_of_another_writer_to_a_root_document_during_the_push_stays(
+    first: Path, bucket: Bucket, push: Callable[..., str], fault_store: PutFaults, rel: str
+) -> None:
+    edit(first, rel, "First edit")
+    key = bucket.key(rel)
+    other = "# Second edit"
+    if rel == "catalog.json":
+        other = json.dumps({**json.loads(text(bucket, rel)), "description": "Second edit"})
+
+    def write() -> None:
+        bucket.second_writer(key, other.encode())
+
+    fault_store.arm(1, lambda k: k == key, write)
+
+    output = push(first, "--collection", "imagery", expect=1)
+
+    assert "Another writer changed" in output
+    assert text(bucket, rel) == other
+
+
+def test_pull_keeps_the_local_copy_of_a_style_that_two_items_name(
+    first: Path, second: Path, push: Callable[..., str], pull: Callable[..., str]
+) -> None:
+    items = sorted((first / "imagery").glob("*/*.json"))
+    assert len(items) > 1
+    for root in (first, second):
+        (root / "imagery" / "shared.txt").write_text("old", encoding="utf-8")
+    for item in items:
+        document = json.loads(item.read_text(encoding="utf-8"))
+        document["links"].append({"rel": "about", "href": "../shared.txt"})
+        item.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    push(first)
+    pull(second)
+    (first / "imagery" / "shared.txt").write_text("remote", encoding="utf-8")
+    push(first)
+    (second / "imagery" / "shared.txt").write_text("mine", encoding="utf-8")
+
+    pull(second)
+
+    assert (second / "imagery" / "shared.txt").read_text(encoding="utf-8") == "remote"
+    (kept,) = (second / ".portolan" / "replaced").rglob("shared.txt")
+    assert kept.read_text(encoding="utf-8") == "mine"

@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import configparser
 import hashlib
+import json
 import mimetypes
 import os
 import re
@@ -693,6 +694,15 @@ def _is_style_key(path: PurePosixPath) -> bool:
     )
 
 
+def _is_stac(data: bytes | Path) -> bool:
+    """Report whether a JSON document is STAC. An item can have the ID ``style``."""
+    try:
+        document = json.loads(data if isinstance(data, bytes) else data.read_bytes())
+    except ValueError:
+        return False
+    return isinstance(document, dict) and "stac_version" in document
+
+
 def _is_utf8(data: bytes | Path) -> bool:
     """Report whether all bytes decode as UTF-8, in 1 MiB chunks."""
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -709,7 +719,7 @@ def _is_utf8(data: bytes | Path) -> bool:
 def content_type_for(key: str, data: bytes | Path) -> str:
     """Return the Content-Type of an object. A text type states UTF-8 when the bytes are UTF-8."""
     path = PurePosixPath(key)
-    if _is_style_key(path):
+    if _is_style_key(path) and not _is_stac(data):
         return _STYLE_CONTENT_TYPE
     guessed = _CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(key)[0]
     if guessed is not None and guessed.startswith("text/") and _is_utf8(data):
@@ -919,6 +929,15 @@ def _s3_client(store: S3Store) -> Any:
     )
 
 
+def server_of(store: ObjectStore) -> str:
+    """Return the endpoint or the account of a store, which its URL does not give."""
+    config: dict[str, Any] = dict(getattr(store, "config", {}))
+    endpoint = config.get("endpoint")
+    if type(store).__name__ == "S3Store":
+        endpoint = endpoint or os.environ.get("AWS_ENDPOINT_URL")
+    return str(endpoint or config.get("account_name") or "").rstrip("/")
+
+
 def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], None] | None:
     """Return ``write(key, content_type, stat)``, or None when no copy can change the type.
 
@@ -941,10 +960,9 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
         if _has_custom_acl(client, bucket, key):
             raise ValueError("the copy would drop the ACL of the object")
         head = client.head_object(Bucket=bucket, Key=key, IfMatch=stat.etag)
-        shown = head.get("ObjectLockMode") or head.get("ObjectLockLegalHoldStatus") == "ON"
-        # The HEAD omits a lock that the caller may not read. Object Lock needs versioning.
-        if shown or (head.get("VersionId") and _is_locked(client, bucket, key)):
-            raise ValueError("the copy would drop the Object Lock of the object")
+        # The HEAD omits a lock that the caller may not read, so the bucket decides.
+        if head.get("VersionId") and _bucket_has_locks(client, bucket):
+            raise ValueError("the bucket has Object Lock, and the copy would drop a lock")
         client.copy_object(
             **{name: head[name] for name in _KEPT_FIELDS if head.get(name)},
             Bucket=bucket,
@@ -958,31 +976,17 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
     return write
 
 
-#: The error codes of an object, a bucket, or a store without Object Lock.
-_NO_LOCK = {
-    "InvalidRequest",
-    "MethodNotAllowed",
-    "NoSuchObjectLockConfiguration",
-    "NotImplemented",
-    "ObjectLockConfigurationNotFoundError",
-    "501",
-}
-
-
-def _is_locked(client: Any, bucket: str, key: str) -> bool:
-    """Report whether an object has a retention period or a legal hold."""
+def _bucket_has_locks(client: Any, bucket: str) -> bool:
     from botocore.exceptions import ClientError
 
-    for read in (client.get_object_retention, client.get_object_legal_hold):
-        try:
-            answer = read(Bucket=bucket, Key=key)
-        except ClientError as error:
-            if error.response["Error"]["Code"] in _NO_LOCK:
-                continue
-            raise
-        if answer.get("Retention") or answer.get("LegalHold", {}).get("Status") == "ON":
-            return True
-    return False
+    try:
+        client.get_object_lock_configuration(Bucket=bucket)
+    except ClientError as error:
+        absent = {"ObjectLockConfigurationNotFoundError", "NotImplemented", "MethodNotAllowed"}
+        if error.response["Error"]["Code"] in absent:
+            return False
+        raise
+    return True
 
 
 def _has_custom_acl(client: Any, bucket: str, key: str) -> bool:

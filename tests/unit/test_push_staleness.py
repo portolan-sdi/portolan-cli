@@ -259,6 +259,50 @@ def test_metadata_only_push_sends_documents_before_what_names_them(
     ]
 
 
+def add_group(root: Path) -> None:
+    """Put a catalog with one item between the collection and the item."""
+    roads = root / "roads"
+    write_json(roads / "group" / "one" / "one.json", {"type": "Feature", "id": "one"})
+    links = [{"rel": "item", "href": "./one/one.json"}]
+    write_json(roads / "group" / "catalog.json", {"type": "Catalog", "id": "g", "links": links})
+    links = [
+        {"rel": "item", "href": "./north/north.json"},
+        {"rel": "child", "href": "./group/catalog.json"},
+    ]
+    edit_json(roads / "collection.json", links=links)
+
+
+@pytest.mark.parametrize("new_version", [False, True])
+def test_catalog_that_groups_items_goes_live_before_the_collection(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch, new_version: bool
+) -> None:
+    async def fail_group(key: str) -> None:
+        if fail and key.endswith("group/catalog.json"):
+            raise OSError("injected")
+
+    with memory_remote() as store:
+        push_one(catalog)
+        add_group(catalog)
+        if new_version:
+            data = {"roads/north/north.parquet": DATA}
+            write_versions(catalog, data, data)
+        fail = True
+        puts = record_puts(monkeypatch, before=fail_group)
+        assert push_one(catalog).success is False
+        assert "group" not in stored(store, "roads/collection.json").decode()
+
+        fail = False
+        puts.clear()
+        assert push_one(catalog).success is True
+    order = [
+        puts.index(f"catalog/roads/{name}")
+        for name in ("group/one/one.json", "group/catalog.json", "collection.json")
+        if f"catalog/roads/{name}" in puts
+    ]
+    assert order == sorted(order)
+    assert "catalog/roads/group/catalog.json" in puts
+
+
 def test_failed_item_upload_fails_the_push_and_keeps_the_old_collection(
     catalog: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

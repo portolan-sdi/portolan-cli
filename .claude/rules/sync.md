@@ -92,7 +92,7 @@ bytes than push would write, or is served with another Content-Type. Push upload
 new version, without one, and with `--force`.
 
 A stale file is not always ours to send. `remote_record.py` keeps the SHA-256 of
-each document as this checkout last saw it on one remote, in
+each document as this checkout last saw it on one remote (a URL and an endpoint), in
 `.portolan/remotes/`. Push, pull, and clone write it. It is local: git ignores
 it and push never uploads it. `changed_side` compares the local file, the remote
 object, and that record:
@@ -102,11 +102,18 @@ object, and that record:
 | only here | uploads it | keeps it |
 | only on the remote | leaves it, and says to run `pull` | takes it |
 | on both sides | `PushConflictError` before any upload | takes it, and keeps the old file in `.portolan/replaced/` |
-| no record, for example in CI | uploads it, and lists what it replaced | keeps it, and warns |
+| on both sides, with an unpushed version | the same | keeps it, and puts the remote copy in `.portolan/incoming/` |
+| no record, for example in CI | uploads it, and lists what it replaces | keeps it, and warns |
 
 `--force` takes the side of the command. The child links of the root
 `catalog.json` and the entries of the root `versions.json` never conflict, because
-push merges them.
+push merges them. A push of one collection adds only the child link of that collection.
+
+`RemoteRecord.begin` notes the digests before the first upload. When a push stops midway, the
+next one then knows its own files on the remote. A push of the whole catalog compares the
+edited documents of every collection before the first upload (`_compare_root_files`).
+
+A checkout that takes a commit with `git pull` has an old record. Run `portolan pull` after it.
 
 - The comparison uses the published bytes. `collection.json` gets its
   `partition:glob`, and the root `catalog.json` gets the child links of other
@@ -121,7 +128,7 @@ push merges them.
   comparison HEAD gives them for a document. A replaced asset takes one more
   HEAD. obstore reads no other header, tag, or ACL, so push loses those.
 - The put of a compared document carries the ETag of the comparison. A write of
-  another writer in between fails the push.
+  another writer in between fails the push. GCS needs the version beside the ETag (`ETag.version`).
 - `--verify` writes nothing before the document comparison passes. It corrects
   each `Content-Type` last, after a push that worked.
 - An asset that links outside the catalog raises `LinkOutsideCatalogError`. The
@@ -206,7 +213,7 @@ that field is missing or names no entry, push uses the last entry.
   (`upload.content_type_writer`). obstore has no copy that replaces metadata, so this uses
   boto3 and works on S3 only. One CopyObject request under the ETag is the only
   form that cannot overwrite another writer, so an object above 5 GiB stays as
-  it is. So does an object with its own ACL or an Object Lock, which a copy resets. Push names
+  it is. So does an object with its own ACL, or in a bucket with Object Lock. Push names
   each object that it leaves and goes on. It never uploads data again for a
   header.
 
@@ -262,7 +269,8 @@ The dry-run summary counts must match the files it lists, no "Would push N" then
   they name. It does so without a new version too, because documents change
   without one. The table above decides each file. A replaced local edit goes to
   `.portolan/replaced/<time of the pull>/`, and a later pull never touches it.
-  `versions.json` moves last, so a failed pull repeats.
+  `versions.json` moves last, so a failed pull repeats. A JSON document must parse before it
+  replaces the local one.
 - One version number with other data on the two sides is a divergence
   (`_holds_other_data`). Push and pull both stop on it without `--force`.
 - Download to a **temp file** and `os.replace()` only on success. Never `unlink`

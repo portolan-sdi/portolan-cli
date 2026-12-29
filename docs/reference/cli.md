@@ -1220,7 +1220,9 @@ is omitted, pulls all collections in the catalog.
 Pull also brings the STAC files, README, AGENTS.md, and styles, with or
 without a new version. It keeps a file that only you changed. When both
 sides changed a file, pull takes the remote one, names it, and keeps your
-file in a directory of this pull below .portolan/replaced/.
+file in a directory of this pull below .portolan/replaced/. When you have
+a version that you did not push, pull keeps your file and puts the remote
+one below .portolan/incoming/. Copy what you need from it, and push.
 
 ```text
 Examples:
@@ -1284,9 +1286,15 @@ Content-Type, with or without a new version.
 Push remembers what it last saw on the remote. When another writer
 changed one of these files and you did not, push leaves it and tells you
 to run `portolan pull`. When both of you changed the same file, push
-uploads nothing and names it. --force uploads your copy. A checkout that
-never read the remote, such as a new CI checkout, has no such memory:
-push uploads its files and lists the ones that it replaced.
+uploads nothing and names it, also when it pushes all collections. Run
+`portolan pull`, which keeps both copies and prints their paths. Merge
+them, and push again. --force uploads your copy without a merge. A
+checkout that never read the remote, such as a new CI checkout, has no
+such memory: push uploads its files and lists the ones that it replaces.
+
+When you keep the catalog in git, run `portolan pull` after each
+`git pull`. Git does not carry this memory, and without the pull, push
+can report a conflict with a change that you already have.
 
 Push stores the SHA-256 of each uploaded file in the object metadata
 (x-amz-meta-sha256 on S3). When push replaces an object, it keeps the
@@ -1325,8 +1333,8 @@ many objects that covers.
 --verify also corrects a wrong Content-Type of a skipped asset. On S3 it
 copies the object onto itself, which uploads no data. That needs the
 `portolan-cli[aws]` extra. Push names the object and leaves it as it is
-on another store, above 5 GiB, when the object has its own ACL or an
-Object Lock, or when S3 refuses the copy.
+on another store, above 5 GiB, when the object has its own ACL, when
+its bucket uses Object Lock, or when S3 refuses the copy.
 
 On Source Cooperative, use the repository as the bucket and put the
 account in the endpoint. With the account as the bucket, push cannot

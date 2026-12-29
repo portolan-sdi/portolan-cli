@@ -42,6 +42,7 @@ from portolan_cli.sync.report import Report, silent
 from portolan_cli.sync.upload import (
     _setup_store_and_kwargs,
     parse_object_store_url,
+    server_of,
     stat_object_async,
 )
 from portolan_core.checksums import compute_checksum
@@ -956,13 +957,15 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
         collection,
         diff,
         documents=documents,
-        new_version=not versions_match,
+        new_version=not versions_match and not diff.is_local_ahead,
         force=force,
         profile=profile,
         concurrency=concurrency,
         report=report,
     )
-    if versions_match and not files_to_restore:
+    # An unpushed version is no reason to refuse the documents. --force discards it.
+    unpushed = diff.is_local_ahead and not diff.is_diverged and not force
+    if (versions_match or unpushed) and not files_to_restore:
         return _document_result(*await refresh(), diff, report)
 
     # Merge restore files into download list
@@ -1009,14 +1012,15 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
             files_restored=min(downloaded, restore_count),
         )
 
+    changed = 0
     replaces_version = not versions_match and bool(diff.remote_version)
     if replaces_version or versions_match:
-        current, _changed = await refresh()
+        current, changed = await refresh()
         if not current:
             # The versions.json stays old, so the next pull does this work again.
             return PullResult(
                 success=False,
-                files_downloaded=downloaded,
+                files_downloaded=downloaded + changed,
                 files_skipped=0,
                 local_version=diff.local_version,
                 remote_version=diff.remote_version,
@@ -1043,7 +1047,7 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
 
     return PullResult(
         success=True,
-        files_downloaded=downloaded,
+        files_downloaded=downloaded + changed,
         files_skipped=len(all_files_to_download) - downloaded,
         local_version=diff.local_version,
         remote_version=diff.remote_version,
@@ -1130,6 +1134,8 @@ _CLONE_ATTEMPTS = 3
 
 #: Where a pull keeps each local document that a remote one replaced, in a directory per pull.
 REPLACED_DIR = Path(".portolan") / "replaced"
+#: Where it puts the remote copy when the local document stays.
+INCOMING_DIR = Path(".portolan") / "incoming"
 
 
 @dataclass
@@ -1140,14 +1146,16 @@ class _DocumentRefresh:
     remote_url: str
     local_root: Path
     new_version: bool
+    #: An unpushed version describes the local documents, so they stay.
+    unpushed: bool
     force: bool
     record: RemoteRecord
     #: Each pull has its own directory, so a later pull cannot overwrite a kept file.
-    kept_dir: Path = field(
-        default_factory=lambda: REPLACED_DIR / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    )
+    pull_id: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))
     seen: dict[str, str] = field(default_factory=dict)
     replaced: list[str] = field(default_factory=list)
+    beside: list[str] = field(default_factory=list)
+    returned: list[str] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     changed: int = 0
 
@@ -1156,36 +1164,54 @@ class _DocumentRefresh:
         target = _validate_safe_path(self.local_root, rel)
         _, prefix = parse_object_store_url(self.remote_url)
         key = f"{prefix}/{rel}".lstrip("/")
-        if target.exists():
-            await self._compare(rel, key, target)
+        if target.exists() and await self._holds_the_newer(rel, key, target):
             return
-        await _download_file_async(self.store, key, target)
-        self.seen[rel] = document_digest(rel, target.read_bytes())
-        self.changed += 1
-
-    async def _compare(self, rel: str, key: str, target: Path) -> None:
-        from portolan_cli.sync.push import _published_bytes
-
-        content = _published_bytes(self.local_root.resolve(), self.remote_url, target)
-        local, seen = document_digest(rel, content), self.record.get(rel)
-        if rel != "catalog.json":
-            # The digest of the root catalog.json covers its child links, so it cannot decide.
-            remote = (await stat_object_async(self.store, key)).sha256
-            if remote is not None and self._keeps_local(changed_side(local, remote, seen)):
-                self._note_kept(rel, remote, changed_side(local, remote, seen))
-                return
         incoming = target.with_name(f".{target.name}.{uuid4().hex}.remote")
         try:
             await _download_file_async(self.store, key, incoming)
-            remote = document_digest(rel, incoming.read_bytes())
-            side = changed_side(local, remote, seen)
-            if self._keeps_local(side):
-                self._note_kept(rel, remote, side)
-            else:
-                self._replace(rel, target, incoming, keep=side != "remote")
-                self.seen[rel] = remote
+            if target.suffix.lower() == ".json":
+                # A damaged document must not replace a good one.
+                json.loads(incoming.read_bytes())
+            self._take(rel, target, incoming)
         finally:
             incoming.unlink(missing_ok=True)
+
+    def _side(self, rel: str, target: Path, remote: str) -> Side:
+        from portolan_cli.sync.push import _published_bytes
+
+        content = _published_bytes(self.local_root.resolve(), self.remote_url, target)
+        return changed_side(document_digest(rel, content), remote, self.record.get(rel, remote))
+
+    async def _holds_the_newer(self, rel: str, key: str, target: Path) -> bool:
+        """Report whether the SHA-256 of the object shows that the local document stays."""
+        if rel == "catalog.json":
+            # The digest of the root catalog.json covers its child links, so it cannot decide.
+            return False
+        remote = (await stat_object_async(self.store, key)).sha256
+        if remote is None or not self._keeps_local(side := self._side(rel, target, remote)):
+            return False
+        self._note_kept(rel, remote, side)
+        return True
+
+    def _take(self, rel: str, target: Path, incoming: Path) -> None:
+        """Put the downloaded document in place, or beside a local one that stays."""
+        remote = document_digest(rel, incoming.read_bytes())
+        if not target.exists():
+            if self.record.get(rel) is not None:
+                self.returned.append(rel)
+            incoming.replace(target)
+            self.changed += 1
+        elif self._keeps_local(side := self._side(rel, target, remote)):
+            self._note_kept(rel, remote, side)
+            return
+        elif side == "both" and self.unpushed:
+            copy = self.local_root / INCOMING_DIR / self.pull_id / rel
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            incoming.replace(copy)
+            self.beside.append(rel)
+        else:
+            self._replace(rel, target, incoming, keep=side != "remote")
+        self.seen[rel] = remote
 
     def _keeps_local(self, side: Side) -> bool:
         if side == "same" or self.force:
@@ -1200,7 +1226,7 @@ class _DocumentRefresh:
 
     def _replace(self, rel: str, target: Path, incoming: Path, *, keep: bool) -> None:
         if keep:
-            kept = self.local_root / self.kept_dir / rel
+            kept = self.local_root / REPLACED_DIR / self.pull_id / rel
             kept.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, kept)
             self.replaced.append(rel)
@@ -1218,7 +1244,20 @@ class _DocumentRefresh:
                 "warn",
                 f"Replaced {len(self.replaced)} local document(s) with the remote ones: "
                 f"{', '.join(sorted(self.replaced))}. "
-                f"The old files are in {self.kept_dir.as_posix()}/",
+                f"The old files are in {(REPLACED_DIR / self.pull_id).as_posix()}/",
+            )
+        for rel in sorted(self.beside):
+            report(
+                "warn",
+                f"{rel} changed here and on the remote, and the local file belongs to an unpushed "
+                f"version. The remote copy is {(INCOMING_DIR / self.pull_id / rel).as_posix()}. "
+                f"Copy what you need into {rel}, because the next push replaces the remote file",
+            )
+        if self.returned:
+            report(
+                "warn",
+                f"Downloaded {len(self.returned)} document(s) again that this checkout no longer "
+                f"had: {', '.join(sorted(self.returned))}",
             )
         if self.unknown:
             report(
@@ -1240,6 +1279,7 @@ async def _refresh_documents(
     force: bool,
     concurrency: int,
     report: Report,
+    unpushed: bool = False,
 ) -> tuple[bool, int]:
     """Bring ``documents`` and the files that they name to the remote state.
 
@@ -1247,7 +1287,13 @@ async def _refresh_documents(
     """
     semaphore = asyncio.Semaphore(concurrency)
     refresh = _DocumentRefresh(
-        store, remote_url, local_root, new_version, force, RemoteRecord(local_root, remote_url)
+        store,
+        remote_url,
+        local_root,
+        new_version,
+        unpushed,
+        force,
+        RemoteRecord(local_root, remote_url, server_of(store)),
     )
     failed = False
 
@@ -1299,6 +1345,7 @@ async def _refresh_collection(
             documents,
             assets={str(asset["href"]) for asset in diff.remote_assets.values()},
             new_version=new_version,
+            unpushed=diff.is_local_ahead,
             force=force,
             concurrency=concurrency,
             report=report,
@@ -1313,6 +1360,9 @@ def _document_result(ok: bool, changed: int, diff: VersionDiff, report: Report) 
     if ok:
         message = f"Updated {changed} document(s)" if changed else "Already up to date"
         report("success" if changed else "info", message)
+    if diff.is_local_ahead:
+        names = ", ".join(diff.local_only_versions)
+        report("info", f"Local has unpushed version(s): {names}. Run 'portolan push'")
     return PullResult(
         success=ok,
         files_downloaded=changed,
@@ -1342,17 +1392,24 @@ async def _walk_documents(
 ) -> None:
     """Fetch each STAC document, the files it names that are ``wanted``, and its items."""
     walked: set[str] = set()
+    fetches: dict[str, asyncio.Future[bool]] = {}
+
+    def once(rel: str) -> asyncio.Future[bool]:
+        """Two items can name one style, and a second fetch would replace the kept local copy."""
+        if rel not in fetches:
+            fetches[rel] = asyncio.ensure_future(fetch(rel))
+        return fetches[rel]
 
     async def walk(document_rel: str, in_collection: bool) -> None:
         if document_rel in walked:
             return
         walked.add(document_rel)
-        if not await fetch(document_rel):
+        if not await once(document_rel):
             return
         document = json.loads((local_root / document_rel).read_text(encoding="utf-8"))
         files, below = published_files(document, document_rel, in_collection=in_collection)
         await asyncio.gather(
-            *(fetch(rel) for rel in sorted(wanted(files))),
+            *(once(rel) for rel in sorted(wanted(files))),
             *(walk(rel, in_collection) for rel in sorted(below)),
         )
 
@@ -1417,7 +1474,7 @@ async def _download_stac_tree(
         fetch(f"{collection}/versions.json"),
         _walk_documents(local_root, [*documents, f"{collection}/collection.json"], fetch, wanted),
     )
-    RemoteRecord(local_root, remote_url).save(seen)
+    RemoteRecord(local_root, remote_url, server_of(store)).save(seen)
     return counts["written"], counts["failed"], False
 
 

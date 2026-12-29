@@ -568,7 +568,7 @@ def test_root_readme_keeps_the_bytes_of_another_writer(
 
     remote = bucket.client.get_object(Bucket=bucket.name, Key=readme_key)["Body"].read()
     assert remote == other_bytes
-    assert "These files changed here and on the remote: README.md" in second.output
+    assert f"Another writer changed {readme_key} during the push" in second.output
 
 
 # S3 refuses a CopyObject source above 5 GB and moto does not, so

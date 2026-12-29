@@ -1797,6 +1797,14 @@ class TestPutObject:
         assert _stored_content_type(store, key) == expected
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("key", ["roads/style/style.json", "roads/styles/a.json"])
+    def test_item_with_the_name_of_a_style_is_json(self, key: str) -> None:
+        from portolan_cli.sync.upload import content_type_for
+
+        assert content_type_for(key, b'{"stac_version": "1.1.0"}') == "application/json"
+        assert content_type_for(key, b'{"version": 8}') == "application/vnd.mapbox.style+json"
+
+    @pytest.mark.unit
     def test_xml_type_does_not_come_from_the_platform_registry(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
