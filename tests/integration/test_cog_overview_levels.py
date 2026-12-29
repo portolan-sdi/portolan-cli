@@ -85,6 +85,27 @@ def test_added_half_degree_grid_passes_the_overview_rule(tmp_path: Path, run_cli
     assert "PTL-DAT-011" not in result.stdout
 
 
+def test_add_keeps_a_lossy_cog_one_tile_wide(tmp_path: Path) -> None:
+    """A second JPEG generation loses pixels, so the file stays byte for byte."""
+    from rasterio.shutil import copy
+
+    from portolan_cli.preparation import convert_raster
+
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text(
+        "conversion:\n  cog:\n    compression: JPEG\n"
+    )
+    source = _raster(tmp_path / "src" / "a.tif", 512, 2000)
+    cog = tmp_path / "grid" / "a.tif"
+    cog.parent.mkdir()
+    copy(str(source), str(cog), driver="COG", compress="JPEG", blocksize=512, overviews="NONE")
+    before = cog.read_bytes()
+
+    convert_raster(cog, cog.parent, tmp_path)
+
+    assert cog.read_bytes() == before
+
+
 @given(
     width=st.integers(1, 200_000),
     height=st.integers(1, 200_000),

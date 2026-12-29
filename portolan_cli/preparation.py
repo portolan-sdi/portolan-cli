@@ -1415,11 +1415,10 @@ def _is_large_striped(src: Any) -> bool:
 
     rio-cogeo accepts such a file as a COG when its shorter side is 512 pixels or less.
     """
-    return (
-        max(src.width, src.height) > CogSettings.tile_size
-        and not src.profile.get("tiled", False)
-        and not src.overviews(1)
-    )
+    block_height, block_width = src.block_shapes[0]
+    # rasterio reports a raster one tile wide as striped, but its blocks are square.
+    striped = block_width == src.width and block_height != block_width
+    return striped and max(src.width, src.height) > CogSettings.tile_size and not src.overviews(1)
 
 
 def _embed_statistics(src: Any, source: Path, output: Path) -> Path | None:
