@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import geopandas
 import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
 from shapely.geometry import Point
 
 if TYPE_CHECKING:
@@ -91,6 +93,10 @@ def _tree(root: Path) -> dict[str, bytes]:
     files = (path for path in root.rglob("*") if path.is_file())
     published = (path for path in files if ".portolan" not in path.parts)
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in published}
+
+
+def _tree_dirs(blocks: Path) -> set[str]:
+    return {path.name for path in blocks.iterdir() if path.is_dir()}
 
 
 @pytest.fixture(params=["directory name", "file stem"])
@@ -302,6 +308,45 @@ def test_metadata_repair_passes_with_no_remote(plain: Path, run_cli: RunCli) -> 
     (finding,) = [f for f in envelope["data"]["findings"] if f["rule_id"] == "PTL-PRT-001"]
     assert finding["remediation"] == "instruct"
     assert "PORTOLAN_REMOTE" in finding["requirement"]
+
+
+# A partition value that a URL must encode. PySTAC cuts a path at "#", "?" and ";".
+_VALUES = st.text(alphabet="a1 ñ日%+&'=,@!~.", min_size=1, max_size=8).filter(
+    lambda value: value.strip(" .") == value
+)
+
+
+@given(values=st.sets(_VALUES, min_size=1, max_size=3))
+@example(values={"a b", "c"})
+@example(values={"São Paulo"})
+@example(values={"50%", "50%25"})
+@settings(
+    max_examples=6, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+def test_any_partition_value_survives_repair_and_a_forced_add(
+    values: set[str], tmp_path_factory: pytest.TempPathFactory, cli_harness: type[Any]
+) -> None:
+    base = tmp_path_factory.mktemp("names")
+    run = cli_harness(base)
+    root = base / "catalog"
+    run("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    blocks = root / "blocks"
+    for index, value in enumerate(sorted(values)):
+        _write_partition(blocks / f"name={value}" / "part.parquet", index)
+    add = ("add", "--portolan-dir", str(root), "--datetime", DATETIME, str(blocks))
+    run(*add)
+    links = _item_links(blocks)
+    extent = _load(blocks / "collection.json")["extent"]
+
+    run("check", str(root), "--fix", "--no-data", expect=None)
+    assert _item_links(blocks) == links
+    run(*add, "--force")
+
+    assert _item_links(blocks) == links
+    assert _load(blocks / "collection.json")["extent"] == extent
+    assert set(_items(blocks)) == {f"name={value}/name={value}.json" for value in values}
+    assert _tree_dirs(blocks) == {f"name={value}" for value in values}
+    run.verify()
 
 
 class TestPushPreflight:

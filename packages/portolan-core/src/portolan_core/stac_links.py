@@ -6,7 +6,7 @@ import json
 import posixpath
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
@@ -150,6 +150,11 @@ def resolve_href(base_dir: Path, href: str) -> Path:
     if href.startswith("../"):
         return (base_dir / href).resolve()
     return base_dir / href
+
+
+def file_href(path: str) -> str:
+    """The href of a file path: every character that a URL path cannot hold, percent-encoded."""
+    return quote(path, safe="/!$&'()*+,;=:@")
 
 
 def contained_link_target(catalog_root: Path, base_dir: Path, href: str) -> Path | None:

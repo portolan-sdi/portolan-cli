@@ -12,7 +12,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import yaml
 
@@ -182,10 +182,12 @@ def _has_scheme(href: str) -> bool:
 
 
 def _local(node: _Node, href: str) -> Path | None:
-    """Resolve a relative href against the JSON file's directory."""
+    """Resolve a relative href, percent-encoded or not, against the JSON file's directory."""
     if _has_scheme(href) or LOCAL_PATH.match(href):
         return None
-    return (node.path.parent / href.split("#", maxsplit=1)[0].split("?", maxsplit=1)[0]).resolve()
+    path = href.split("#", maxsplit=1)[0].split("?", maxsplit=1)[0]
+    literal = (node.path.parent / path).resolve()
+    return literal if literal.exists() else (node.path.parent / unquote(path)).resolve()
 
 
 def _assets(node: _Node) -> dict[str, dict[str, Any]]:

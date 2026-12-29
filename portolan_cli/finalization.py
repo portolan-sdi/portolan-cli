@@ -45,7 +45,13 @@ from portolan_cli.utils import href_root, relative_href
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
-from portolan_core.stac_links import contained_link_target, in_link_order, is_glob_href, iter_links
+from portolan_core.stac_links import (
+    contained_link_target,
+    file_href,
+    in_link_order,
+    is_glob_href,
+    iter_links,
+)
 from portolan_core.versions import (
     Asset,
     versions_asset_key,
@@ -122,6 +128,9 @@ def _set_collection_links(
     for link in collection_data.get("links", []):
         if link.get("rel") == "item":
             href = link.get("href", "")
+            # PySTAC writes the file path. An href holds its encoded form.
+            if "://" not in href and (collection_dir / href).is_file():
+                link["href"] = href = file_href(href)
             if href in seen_item_hrefs:
                 continue
             seen_item_hrefs.add(href)
@@ -179,6 +188,23 @@ def _update_catalog_links(catalog_root: Path, collection_id: str) -> None:
     from portolan_cli.catalog import update_catalog_links_for_nested
 
     update_catalog_links_for_nested(catalog_root, collection_id)
+
+
+class _LocalStacIO(DefaultStacIO):
+    """Read local STAC files with each encoded item or child href as the path that it names."""
+
+    def read_json(self, source: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        document = super().read_json(source, *args, **kwargs)
+        base = Path(str(source)).parent
+        for link, href, path in iter_links(document, base, ("item", "child")):
+            if "%" in href and "://" not in href and path.exists():
+                link["href"] = relative_href(base, path)
+        return document
+
+
+def _load_collection(path: Path) -> pystac.Collection:
+    """Read a ``collection.json`` whose links PySTAC can follow."""
+    return pystac.Collection.from_file(str(path), stac_io=_LocalStacIO())
 
 
 class _HoldCollectionIO(DefaultStacIO):
@@ -384,7 +410,7 @@ def refresh_collection_fields(
     if not path.is_file():
         return False
     try:
-        collection = pystac.Collection.from_file(str(path))
+        collection = _load_collection(path)
     except (pystac.STACError, pystac.STACTypeError, ValueError, OSError):
         # Not a collection pystac can read: nothing to derive, and check
         # reports the file itself.
@@ -428,7 +454,7 @@ def _get_or_create_collection(
     collection_path = catalog_root / Path(*collection_id.split("/")) / "collection.json"
 
     if collection_path.exists():
-        return pystac.Collection.from_file(str(collection_path))
+        return _load_collection(collection_path)
 
     # New collection: derive a human-readable title from the id.
     title = humanize_slug(collection_id)
@@ -792,7 +818,7 @@ def stage_deferred_post_add(
         state.catalog_root,
         state,
         collection_id,
-        pystac.Collection.from_file(str(directory / "collection.json")),
+        _load_collection(directory / "collection.json"),
         [
             PostAddItemContext(
                 item_id=item_ids.get(parent, next(iter(files.values()))[0].stem),
