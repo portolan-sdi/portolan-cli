@@ -361,6 +361,7 @@ class TestSourceSLD:
             ("?apikey=SECRET&#224;&#xE0;&#x3C;b", "?apikey=***&#x3C;b"),
             ("?api&#107;ey&#61;SECRET", "?api&#107;ey&#61;***"),
             ("?apikey=SECRET&#93;&#93;>", "?apikey=***&#93;&#93;>"),
+            ("?apikey=SEC&#160;RET&#32;b", "?apikey=***&#32;b"),
             ("?size=&#50;&amp;a=b", "?size=&#50;&amp;a=b"),
         ],
     )
@@ -377,7 +378,14 @@ class TestSourceSLD:
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
     @pytest.mark.parametrize(
-        "login", ["u:SEC&#82;ET@", "u:SECR&#224;ET@", "u:SEC&#39;RE&#x26;T@", "u&#58;SECRET&#64;"]
+        "login",
+        [
+            "u:SEC&#82;ET@",
+            "u:SECR&#224;ET@",
+            "u:SEC&#39;RE&#x26;T@",
+            "u:SEC&#160;R&#60;ET@",
+            "u&#58;SECRET&#64;",
+        ],
     )
     def test_drops_a_login_with_a_character_reference(self, login: str, tmp_path: Path) -> None:
         kept = _write_source_sld(f"<a>https://{login}h.example/x</a>".encode(), tmp_path, "default")

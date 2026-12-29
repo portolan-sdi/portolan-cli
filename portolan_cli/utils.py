@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import posixpath
 import re
-import sys
 from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -112,21 +111,23 @@ _XML_CHARACTER = re.compile(r"&#(?:\d{1,9}|x[0-9a-f]{1,9});|.", re.IGNORECASE | 
 def mask_credentials(text: str) -> str:
     """Remove each credential in place, so an XML text or a CDATA section stays well-formed."""
     characters = _XML_CHARACTER.findall(text)
-    for pattern, mask in ((_USERINFO, ""), (_CREDENTIAL_VALUE, "***")):
+    # A bracket ends the value of a parameter, but not a login.
+    for pattern, mask, inner in ((_USERINFO, "", "<>"), (_CREDENTIAL_VALUE, "***", "")):
         # One character for each entry, so a position in ``plain`` is a position in the list.
-        plain = "".join(map(_read_reference, characters))
+        plain = "".join(_read_reference(character, inner) for character in characters)
         for match in reversed(list(pattern.finditer(plain))):
             characters[match.end(1) : match.end()] = mask
     return "".join(characters)
 
 
-def _read_reference(character: str) -> str:
-    """Return the character that a numeric XML reference stands for."""
+def _read_reference(character: str, inner: str) -> str:
+    """Return the character of a numeric XML reference, or U+FFFD for one that ends no credential."""
     if len(character) == 1:
         return character
     digits = character[2:-1].lower()
     code = int(digits[1:], 16) if digits.startswith("x") else int(digits)
-    return chr(code) if code <= sys.maxunicode else "\N{REPLACEMENT CHARACTER}"
+    ends = code <= ord("~") and chr(code) not in inner
+    return chr(code) if ends else "\N{REPLACEMENT CHARACTER}"
 
 
 def _drop_userinfo(match: re.Match[str]) -> str:
