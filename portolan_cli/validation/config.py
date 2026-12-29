@@ -53,8 +53,6 @@ def load_rules_config(root: Path, *, state: ConfigSource | None = None) -> Rules
 
 def load_public_url(root: Path, *, state: ConfigSource | None = None) -> str | None:
     """Return the URL the catalog is published under, when configured."""
-    publish = _load(root, state).get("publish")
-    if not isinstance(publish, dict):
-        return None
-    url = publish.get("public_url")
-    return url if isinstance(url, str) and url.strip() else None
+    from portolan_core.config import load_publish_url
+
+    return load_publish_url(root, "public_url", state=state)

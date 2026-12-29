@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pystac
 import pytest
+from pyproj import CRS
 
 from portolan_cli.metadata.geoparquet import GeoParquetMetadata
 from portolan_cli.metadata.pmtiles import PMTilesMetadata
@@ -11,10 +12,11 @@ from portolan_cli.stac import (
     EXTENSION_URLS,
     add_collection_properties_from_metadata,
     create_collection,
+    proj_code,
 )
 
 
-def _geoparquet(crs: str) -> GeoParquetMetadata:
+def _geoparquet(crs: str | None) -> GeoParquetMetadata:
     return GeoParquetMetadata(
         bbox=None,
         crs=crs,
@@ -137,3 +139,20 @@ class TestCollectionProjCode:
 
         assert collection.assets["data"].extra_fields["proj:code"] == "EPSG:4269"
         assert "proj:code" not in collection.assets["tiles"].extra_fields
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("crs", "code"),
+    [
+        ("IGNF:ATIGBONNE.BOURD", "IGNF:ATIGBONNE.BOURD"),
+        ("IAU_2015:39900", "IAU_2015:39900"),
+        ("OGC:CRS84", "OGC:CRS84"),
+        (CRS("ESRI:102003").to_wkt(), "ESRI:102003"),
+        ("urn:ogc:def:crs:OGC:1.3:CRS84", "OGC:CRS84"),
+        (CRS("+proj=laea +lat_0=41 +lon_0=-99").to_wkt(), None),
+        (None, None),
+    ],
+)
+def test_the_code_of_a_crs_from_any_authority(crs: str | None, code: str | None) -> None:
+    assert proj_code(_geoparquet(crs)) == code

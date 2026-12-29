@@ -4,96 +4,57 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import posixpath
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from portolan_core.agents_md import markdown_link_gap
+from portolan_core.bbox import to_2d_bbox
+from portolan_core.collection_facts import (
+    AssetFile,
+    Site,
+    asset_files,
+    data_files,
+    extent_bbox,
+    format_size,
+    load_collection_stac,
+    quick_start_lines,
+    quick_start_window,
+    read_object,
+    schema_lines,
+    spatial_lines,
+)
 from portolan_core.config import load_merged_metadata
+from portolan_core.constants import ROLE_COLLECTION_MIRROR
 from portolan_core.errors import ConfigInvalidStructureError
+from portolan_core.extension_registry import field_map
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import owned_item_hrefs
+from portolan_core.markdown import ABSENT, is_url, summarize, table, table_cell, tidy
+from portolan_core.markdown import link as markdown_link
+from portolan_core.stac_links import iter_links
 from portolan_core.stac_links import visible_stac_files as _visible_stac_files
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from portolan_core.config import ConfigSource
-from portolan_core.bbox import BBOX_2D_LEN
 
-_KIB = 1024
 _INTERVAL_LEN = 2
 _MAX_CODE_LEN = 8
 _MAX_DESCRIPTION_LEN = 200
 
-# A junk-dominated keyword list is a machine dump and is suppressed; a curated one is truncated.
-MAX_KEYWORD_BADGES = 12  # cap on rendered badges (curated lists are truncated)
+# A collection with more items than this gets one Files row per item asset key.
+MAX_ITEMS_LISTED = 20
+
+NOT_STATED = "not stated"
+
+# A junk-dominated keyword list is a machine dump and is suppressed.
 TECHNICAL_KEYWORD_RATIO = 0.6  # >60% technical entries -> non-curated dump -> omit
-
-
-def _format_size(size_bytes: int) -> str:
-    """Format file size in human-readable format."""
-    if size_bytes < _KIB:
-        return f"{size_bytes} B"
-    if size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    if size_bytes < 1024 * 1024 * 1024:
-        return f"{size_bytes / (1024 * 1024):.1f} MB"
-    return f"{size_bytes / (1024 * 1024 * 1024):.1f} GB"
-
-
-def _detect_format(assets: dict[str, Any]) -> str | None:
-    """Detect primary data format from assets."""
-    for asset in assets.values():
-        media_type = asset.get("type", "")
-        href = asset.get("href", "")
-
-        if "parquet" in media_type or href.endswith(".parquet"):
-            return "geoparquet"
-        if "geotiff" in media_type or "cloud-optimized" in media_type or href.endswith(".tif"):
-            return "cog"
-        if "geojson" in media_type or href.endswith(".geojson"):
-            return "geojson"
-        if "geopackage" in media_type or href.endswith(".gpkg"):
-            return "geopackage"
-
-    return None
-
-
-def _generate_code_example(data_format: str | None, sample_href: str = "data.parquet") -> str:
-    """Generate code example based on data format."""
-    if data_format == "geoparquet":
-        return f"""```python
-import geopandas as gpd
-
-gdf = gpd.read_parquet("{sample_href}")
-print(gdf.head())
-```"""
-    if data_format == "cog":
-        return """```python
-import rasterio
-
-with rasterio.open("image.tif") as src:
-    data = src.read(1)
-    print(f"Shape: {data.shape}, CRS: {src.crs}")
-```"""
-    if data_format == "geojson":
-        return """```python
-import geopandas as gpd
-
-gdf = gpd.read_file("data.geojson")
-print(gdf.head())
-```"""
-    if data_format == "geopackage":
-        return """```python
-import geopandas as gpd
-
-gdf = gpd.read_file("data.gpkg")
-print(gdf.head())
-```"""
-    return ""
 
 
 def _metadata_override(metadata: dict[str, Any], field: str) -> str | None:
@@ -136,85 +97,50 @@ def _add_title_section(
 
 
 def _add_spatial_section(sections: list[str], stac: dict[str, Any]) -> None:
-    """Add spatial coverage from STAC extent."""
-    extent = stac.get("extent", {})
-    spatial = extent.get("spatial", {})
-    bbox_list = spatial.get("bbox", [])
+    """Add the spatial coverage and the CRS facts."""
+    _add_section(sections, "Spatial coverage", spatial_lines(stac))
 
-    if not bbox_list:
-        return
 
-    bbox = bbox_list[0]
-    if len(bbox) < BBOX_2D_LEN:
-        return
+def _add_section(sections: list[str], heading: str, lines: Sequence[str]) -> None:
+    """Add a level-two section, unless it has no lines."""
+    if lines:
+        sections.extend([f"## {heading}", "", *lines, ""])
 
-    from portolan_core.bbox import to_2d_bbox
 
-    # Reduce to 2D so a 6-element extent shows [west, south, east, north].
-    west, south, east, north = to_2d_bbox(bbox)
+def _interval(stac: dict[str, Any]) -> tuple[str | None, str | None] | None:
+    """The first temporal interval of a collection, or None when it has none."""
+    extent = stac.get("extent")
+    temporal = extent.get("temporal") if isinstance(extent, dict) else None
+    intervals = temporal.get("interval") if isinstance(temporal, dict) else None
+    first = intervals[0] if isinstance(intervals, list) and intervals else None
+    if not isinstance(first, list) or len(first) < _INTERVAL_LEN:
+        return None
+    return first[0] or None, first[1] or None
 
-    sections.append("## Spatial Coverage")
-    sections.append("")
-    sections.append(f"- **Bounding Box**: [{west}, {south}, {east}, {north}]")
 
-    # Add CRS if available
-    proj_code = stac.get("summaries", {}).get("proj:code")
-    if proj_code:
-        if isinstance(proj_code, list):
-            proj_code = proj_code[0]
-        sections.append(f"- **CRS**: {proj_code}")
-    sections.append("")
+def _temporal_lines(start: str | None, end: str | None) -> list[str]:
+    """Both bounds. STAC gives an unknown end and an open one the same null."""
+    return [f"- **Start**: {start or NOT_STATED}", f"- **End**: {end or NOT_STATED}"]
 
 
 def _add_temporal_section(sections: list[str], stac: dict[str, Any]) -> None:
     """Add temporal coverage from STAC extent."""
-    extent = stac.get("extent", {})
-    temporal = extent.get("temporal", {})
-    interval_list = temporal.get("interval", [])
-
-    if not interval_list:
-        return
-
-    interval = interval_list[0]
-    if len(interval) < _INTERVAL_LEN:
-        return
-
-    start = interval[0] or "open"
-    end = interval[1] or "ongoing"
-    sections.append("## Temporal Coverage")
-    sections.append("")
-    sections.append(f"- **Start**: {start}")
-    sections.append(f"- **End**: {end}")
-    sections.append("")
+    interval = _interval(stac)
+    if interval is not None:
+        _add_section(sections, "Temporal coverage", _temporal_lines(*interval))
 
 
 def _add_schema_section(sections: list[str], stac: dict[str, Any]) -> None:
-    """Add schema/columns from table:columns extension."""
-    # Primary location: Collection extra_fields (per Table extension spec)
-    columns = stac.get("table:columns", [])
-    # Fallback: legacy summaries location
-    if not columns:
-        summaries = stac.get("summaries", {})
-        columns = summaries.get("table:columns", [])
-
-    if not columns:
-        return
-
-    sections.append("## Schema")
-    sections.append("")
-    sections.append("| Column | Type | Description |")
-    sections.append("|--------|------|-------------|")
-    for col in columns:
-        name = col.get("name", "")
-        col_type = col.get("type", "")
-        desc = col.get("description", "")
-        sections.append(f"| {name} | {col_type} | {desc} |")
-    sections.append("")
+    """Add the columns of the table extension."""
+    _add_section(sections, "Schema", schema_lines(stac))
 
 
 # Statistic keys live inside a band's `statistics` object (STAC v1.1.0
 # Statistics Object), not on the band itself.
 _BAND_STAT_KEYS = frozenset({"minimum", "maximum", "mean", "stddev", "valid_percent"})
+
+# The statistics of many files that combine exactly.
+_BAND_RANGE: dict[str, Callable[[list[Any]], Any]] = {"minimum": min, "maximum": max}
 
 # Bands table columns as (header, band key). A column with no values is dropped.
 _BAND_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -243,96 +169,222 @@ def _band_field(band: dict[str, Any], key: str) -> Any:
     return band.get(key)
 
 
-def _find_bands(assets: dict[str, Any], stac: dict[str, Any]) -> list[dict[str, Any]]:
-    """Find the unified bands array, preferring the primary data asset."""
-    banded = [
-        asset
-        for asset in assets.values()
-        if isinstance(asset, dict) and isinstance(asset.get("bands"), list) and asset["bands"]
-    ]
-    preferred = next((a for a in banded if "data" in (a.get("roles") or [])), None)
-    if preferred is None and banded:
-        preferred = banded[0]
-    if preferred is not None:
-        bands: list[Any] = preferred["bands"]
-    else:
-        summaries = stac.get("summaries", {})
-        bands = summaries.get("eo:bands", []) or summaries.get("raster:bands", [])
-    return [band for band in bands if isinstance(band, dict)]
+def _bands_of(asset: dict[str, Any]) -> list[dict[str, Any]]:
+    """The band objects of one asset."""
+    bands = asset.get("bands")
+    return [band for band in bands if isinstance(band, dict)] if isinstance(bands, list) else []
 
 
-def _add_bands_section(sections: list[str], assets: dict[str, Any], stac: dict[str, Any]) -> None:
-    """Add the bands table from the unified bands array on the data asset."""
-    bands = _find_bands(assets, stac)
+def _merge_bands(per_file: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Describe the bands of many files: shared fields, and the range that covers all of them."""
+    if len({len(bands) for bands in per_file}) != 1:
+        return []
+    merged = []
+    for band in zip(*per_file, strict=True):
+        fields: dict[str, Any] = {}
+        for _, key in _BAND_COLUMNS:
+            values = [_band_field(one, key) for one in band]
+            if key not in _BAND_STAT_KEYS:
+                # A nodata of NaN is not equal to itself, so compare the text too.
+                same = all(value == values[0] or str(value) == str(values[0]) for value in values)
+                fields[key] = values[0] if same else "varies"
+            elif len(band) == 1:
+                fields.setdefault("statistics", {})[key] = values[0]
+            elif key in _BAND_RANGE and all(isinstance(value, int | float) for value in values):
+                fields.setdefault("statistics", {})[key] = _BAND_RANGE[key](values)
+        merged.append(fields)
+    return merged
+
+
+def _find_bands(stac: dict[str, Any], site: Site) -> tuple[list[dict[str, Any]], str | None]:
+    """The bands of the collection, and the files they describe when other files differ."""
+    files = asset_files(stac)
+    banded = [f for f in data_files(stac, site) if _bands_of(f.asset)]
+    banded = banded or [f for f in files if _bands_of(f.asset) and "thumbnail" not in f.roles]
+    summaries = stac.get("summaries")
+    declared: list[dict[str, Any]] = []
+    for key in ("bands", "raster:bands", "eo:bands"):
+        declared = declared or _bands_of(
+            {"bands": summaries.get(key) if isinstance(summaries, dict) else None}
+        )
+    if not banded:
+        return declared, None
+    first = banded[0]
+    if first.item is not None and len(banded) > 1 and any(b.get("statistics") for b in declared):
+        return declared, None
+    peers = [f for f in files if (f.item is None, f.kind) == (first.item is None, first.kind)]
+    count = 1 if first.item is None else len(stac.get("items", []))
+    if len(peers) < count and len({id(f.item) for f in banded}) == len(banded) == count:
+        # Each item has one raster, under a key of its own.
+        peers = banded
+    bands = _merge_bands([_bands_of(file.asset) for file in peers])
+    if len(peers) < count:
+        bands = [{**band, "statistics": None} for band in bands]
     if not bands:
-        return
+        return declared, None
+    # A file without bands counts too.
+    rasters = {f.href for f in data_files(stac, site) if f.family == first.family}
+    others = rasters - {file.href for file in peers}
+    shown = peers[0].path if len(peers) == 1 else _href_pattern(peers)
+    return bands, shown if others else None
 
+
+def _add_bands_section(sections: list[str], stac: dict[str, Any], site: Site) -> None:
+    """Add the bands table of the collection."""
+    bands, described = _find_bands(stac, site)
     columns = [
         (header, key)
         for header, key in _BAND_COLUMNS
         if any(_band_field(band, key) is not None for band in bands)
     ]
-    headers = ["Band", *(header for header, _ in columns)]
-
-    sections.append("## Bands")
-    sections.append("")
-    sections.append(f"| {' | '.join(headers)} |")
-    sections.append(f"|{'|'.join('-' * max(len(h) + 2, 6) for h in headers)}|")
-    for index, band in enumerate(bands, start=1):
-        values = [str(index)]
-        for _, key in columns:
-            value = _band_field(band, key)
-            values.append("-" if value is None else str(value))
-        sections.append(f"| {' | '.join(values)} |")
-    sections.append("")
+    rows = [
+        [str(index), *(table_cell(_band_field(band, key)) for _, key in columns)]
+        for index, band in enumerate(bands, start=1)
+    ]
+    if rows:
+        note = f"This table describes `{described}`. The collection has other data files too."
+        lines = [note, ""] if described else []
+        lines += table(["Band", *(name for name, _ in columns)], rows)
+        _add_section(sections, "Bands", lines)
 
 
-def _add_files_section(sections: list[str], assets: dict[str, Any]) -> None:
-    """Add files table from STAC assets."""
-    if not assets:
-        return
+# ---- Files ----
 
-    sections.append("## Files")
-    sections.append("")
-    sections.append("| File | Size | Checksum |")
-    sections.append("|------|------|----------|")
-    for key, asset in assets.items():
-        href = asset.get("href", key)
-        size = asset.get("file:size")
-        checksum = asset.get("file:checksum", "")
-        size_str = _format_size(size) if size else "-"
-        checksum_str = checksum.split(":")[-1][:12] + "..." if checksum else "-"
-        sections.append(f"| {href} | {size_str} | {checksum_str} |")
-    sections.append("")
+# The Files table lists the purposes in this order, and any other role after them.
+_ROLE_ORDER = ("data", "visual", "style", "legend", "thumbnail", "metadata", ROLE_COLLECTION_MIRROR)
+_FILE_HEADERS = ("File", "Role", "Format", "Size", "Checksum prefix")
+_CHECKSUM_PREFIX_LEN = 12
+_FORMAT_NAMES = {"parquet": "Parquet", "cog": "COG"}
 
 
-def _add_code_example_section(sections: list[str], assets: dict[str, Any]) -> None:
-    """Add code example based on detected format."""
-    data_format = _detect_format(assets)
-    if not data_format:
-        return
+def _role_rank(files: Sequence[AssetFile]) -> int:
+    """The position of the first known role of a file or of a group of files."""
+    roles = {role for file in files for role in file.roles}
+    ranks = [rank for rank, role in enumerate(_ROLE_ORDER) if role in roles]
+    return min(ranks, default=len(_ROLE_ORDER))
 
-    sections.append("## Quick Start")
-    sections.append("")
-    first_href = next((a.get("href", "data") for a in assets.values()), "data.parquet")
-    sections.append(_generate_code_example(data_format, first_href))
-    sections.append("")
+
+def _format_name(file: AssetFile) -> str:
+    """The name of the file format, for a reader."""
+    media = str(file.asset.get("type") or "")
+    suffix = file.suffix
+    if file.family == "cog" and "cloud-optimized" not in media:
+        return "GeoTIFF"
+    name = _FORMAT_NAMES.get(file.family or "") or field_map("display_name").get(suffix)
+    return name or suffix.removeprefix(".").upper() or media or ABSENT
+
+
+def _joined(values: Iterable[str]) -> str:
+    """Join the distinct values in order, or show that there is none."""
+    return ", ".join(dict.fromkeys(values)) or ABSENT
+
+
+def _file_row(file: AssetFile, site: Site) -> list[str]:
+    """One row for one file."""
+    checksum = str(file.asset.get("file:checksum") or "")
+    prefix = f"{checksum[:_CHECKSUM_PREFIX_LEN]}..." if checksum else "not recorded"
+    if checksum and file.document is not None:
+        prefix = markdown_link(prefix, site.data_href(file.document))
+    # No file has the name of a pattern, so a pattern gets no link.
+    shown = (
+        f"`{file.path}`"
+        if "*" in file.path
+        else markdown_link(file.path, site.data_href(file.href))
+    )
+    return [
+        table_cell(shown),
+        table_cell(_joined(file.roles)),
+        table_cell(_format_name(file)),
+        ABSENT if file.size is None else format_size(file.size),
+        prefix,
+    ]
+
+
+def _href_pattern(files: Sequence[AssetFile]) -> str:
+    """The path that all files of a group share, with ``{item}`` for the item ID."""
+    patterns = {file.pattern for file in files}
+    if len(patterns) == 1:
+        return patterns.pop()
+    # Cut the shared end at a separator, so it starts at a directory or a file suffix.
+    backwards = os.path.commonprefix([pattern[::-1] for pattern in patterns])[::-1]
+    cut = re.search(r"[/._-]", backwards)
+    return f"*{backwards[cut.start() :]}" if cut else "*"
+
+
+def _group_row(kind: str, files: list[AssetFile], index: str) -> list[str]:
+    """One row for the files that the items hold under one asset key."""
+    keys = f"asset `{kind}`" if kind else "each under its own asset key"
+    sizes = [file.size for file in files if file.size is not None]
+    size = f"{format_size(sum(sizes))} total" if sizes else ABSENT
+    if sizes and len(sizes) < len(files):
+        size += f" ({len(files) - len(sizes):,} without a size)"
+    missing = sum(not file.asset.get("file:checksum") for file in files)
+    checksum = f"in {index}"
+    if missing:
+        checksum = "not recorded" if missing == len(files) else f"{checksum}, {missing:,} missing"
+    return [
+        table_cell(f"`{_href_pattern(files)}` ({len(files):,} files, {keys})"),
+        table_cell(_joined(role for file in files for role in file.roles)),
+        table_cell(_joined(_format_name(file) for file in files)),
+        size,
+        checksum,
+    ]
+
+
+def _file_rows(files: list[AssetFile], site: Site, index: str, *, grouped: bool) -> list[list[str]]:
+    """The rows for ``files``, by purpose. ``grouped`` joins the item files of one kind."""
+    kinds = Counter((file.kind, file.family) for file in files if file.item is not None)
+    # Too many one-off keys would give a row per item, so they share one row per format.
+    crowded = list(kinds.values()).count(1) > MAX_ITEMS_LISTED
+    groups: dict[tuple[str | None, str | None], list[AssetFile]] = {}
+    for file in files:
+        group: tuple[str | None, str | None] = (None, file.href)
+        if grouped and file.item is not None:
+            alone = crowded and kinds[file.kind, file.family] == 1
+            group = ("", _format_name(file)) if alone else (file.kind, file.family)
+        groups.setdefault(group, []).append(file)
+    ordered = sorted(groups.items(), key=lambda pair: _role_rank(pair[1]))
+    return [
+        _file_row(members[0], site) if kind is None else _group_row(kind, members, index)
+        for (kind, _), members in ordered
+    ]
+
+
+def _add_files_section(sections: list[str], stac: dict[str, Any], site: Site) -> None:
+    """Add the published files, then the files on other hosts that STAC names."""
+    files = asset_files(stac)
+    mirror = next((f for f in files if ROLE_COLLECTION_MIRROR in f.roles), None)
+    index = (
+        "each item" if mirror is None else markdown_link(mirror.path, site.data_href(mirror.href))
+    )
+    grouped = len(stac.get("items", [])) > MAX_ITEMS_LISTED
+    published = [file for file in files if not site.is_upstream(file.href)]
+    upstream = [file for file in files if site.is_upstream(file.href)]
+    lines: list[str] = []
+    if published:
+        lines += table(_FILE_HEADERS, _file_rows(published, site, index, grouped=grouped))
+        if grouped and mirror is not None:
+            lines += ["", f"{index} lists each item file."]
+    if upstream:
+        lines += [""] if lines else []
+        note = "STAC gives these files a URL that is not below this catalog's published URL."
+        lines += ["### Files at other URLs", "", note, ""]
+        lines += table(_FILE_HEADERS, _file_rows(upstream, site, index, grouped=grouped))
+    if lines and grouped and mirror is None:
+        collection = markdown_link("collection.json", site.data_href("collection.json"))
+        lines += ["", f"The links in {collection} lead to each item, which lists its files."]
+    _add_section(sections, "Files", lines)
 
 
 def _add_stac_links_section(sections: list[str], stac: dict[str, Any]) -> None:
     """Add STAC metadata links."""
-    links = stac.get("links", [])
-    if not links:
-        return
-
-    sections.append("## STAC Metadata")
-    sections.append("")
-    for link in links:
-        rel = link.get("rel", "")
-        href = link.get("href", "")
-        if rel in ("self", "root", "parent", "collection", "items"):
-            sections.append(f"- **{rel}**: `{href}`")
-    sections.append("")
+    lines = [
+        f"- **{entry['rel']}**: `{entry.get('href', '')}`"
+        for entry in stac.get("links", [])
+        if isinstance(entry, dict)
+        and entry.get("rel") in ("self", "root", "parent", "collection", "items")
+    ]
+    _add_section(sections, "STAC metadata", lines)
 
 
 def _add_source_section(sections: list[str], metadata: dict[str, Any]) -> None:
@@ -341,10 +393,7 @@ def _add_source_section(sections: list[str], metadata: dict[str, Any]) -> None:
     if not source_url or not str(source_url).strip():
         return
 
-    sections.append("## Source")
-    sections.append("")
-    sections.append(f"[{source_url}]({source_url})")
-    sections.append("")
+    _add_section(sections, "Source", [markdown_link(source_url, str(source_url).strip())])
 
 
 def _add_processing_section(sections: list[str], metadata: dict[str, Any]) -> None:
@@ -353,10 +402,7 @@ def _add_processing_section(sections: list[str], metadata: dict[str, Any]) -> No
     if not notes or not str(notes).strip():
         return
 
-    sections.append("## Processing Notes")
-    sections.append("")
-    sections.append(str(notes))
-    sections.append("")
+    _add_section(sections, "Processing notes", [tidy(notes)])
 
 
 def _add_authors_section(sections: list[str], metadata: dict[str, Any]) -> None:
@@ -387,23 +433,31 @@ def _add_authors_section(sections: list[str], metadata: dict[str, Any]) -> None:
     sections.append("")
 
 
-def _add_version_section(sections: list[str], metadata: dict[str, Any]) -> None:
-    """Add upstream version section."""
+def _copy_updated_on(stac: dict[str, Any]) -> str | None:
+    """The ``updated`` day of a collection with an upstream link."""
+    links = stac.get("links")
+    has_source = any(
+        isinstance(entry, dict) and entry.get("rel") == "via"
+        for entry in (links if isinstance(links, list) else [])
+    )
+    updated = stac.get("updated")
+    return updated[:10] if has_source and isinstance(updated, str) and updated else None
+
+
+def _add_version_section(
+    sections: list[str], metadata: dict[str, Any], copy_updated: str | None = None
+) -> None:
+    """Add the version of the source and, as a separate fact, the date of this catalog's copy."""
     version = metadata.get("upstream_version")
-    if not version:
-        return
-
     version_url = metadata.get("upstream_version_url")
-
-    sections.append("## Version")
-    sections.append("")
-
-    if version_url:
-        sections.append(f"**Upstream Version**: [{version}]({version_url})")
-    else:
-        sections.append(f"**Upstream Version**: {version}")
-
-    sections.append("")
+    lines = []
+    if version:
+        shown = markdown_link(version, str(version_url)) if version_url else version
+        lines.append(f"**Upstream Version**: {shown}")
+    if copy_updated:
+        lines += [""] if lines else []
+        lines.append(f"**Last updated in this catalog**: {copy_updated}")
+    _add_section(sections, "Version", lines)
 
 
 def _is_meaningful_keyword(keyword: str) -> bool:
@@ -442,7 +496,7 @@ def _add_keywords_section(sections: list[str], metadata: dict[str, Any]) -> None
         return
 
     badges = []
-    for keyword_str in meaningful[:MAX_KEYWORD_BADGES]:
+    for keyword_str in meaningful:
         # Shields.io needs spaces as underscores, hyphens doubled, other specials URL-encoded.
         safe_keyword = keyword_str.replace("-", "--")
         # Then URL-encode the rest (safe='' encodes everything except alphanumerics)
@@ -543,10 +597,7 @@ def _add_known_issues_section(sections: list[str], metadata: dict[str, Any]) -> 
     if not known_issues:
         return
 
-    sections.append("## Known Issues")
-    sections.append("")
-    sections.append(str(known_issues))
-    sections.append("")
+    _add_section(sections, "Known issues", [tidy(known_issues)])
 
 
 def _add_footer_section(sections: list[str]) -> None:
@@ -563,22 +614,13 @@ def _add_footer_section(sections: list[str]) -> None:
 def generate_readme(
     stac: dict[str, Any],
     metadata: dict[str, Any],
+    *,
+    site: Site | None = None,
+    children: Sequence[Child] = (),
 ) -> str:
     """Generate README markdown from STAC and metadata.yaml."""
     sections: list[str] = []
-
-    # Aggregate assets from collection and items
-    # Collection-level assets (vector data)
-    assets = dict(stac.get("assets", {}))
-    # Item-level assets (raster/temporal data)
-    for item in stac.get("items", []):
-        item_id = item.get("id", "")
-        for asset_key, asset_value in item.get("assets", {}).items():
-            # Namespace item assets to avoid collisions: "item_id/asset_key"
-            namespaced_key = f"{item_id}/{asset_key}" if item_id else asset_key
-            # Only add if not already present (collection-level takes precedence)
-            if namespaced_key not in assets and asset_key not in assets:
-                assets[namespaced_key] = asset_value
+    site = site or Site()
 
     # STAC-sourced sections
     _add_title_section(sections, stac, metadata)
@@ -586,15 +628,18 @@ def generate_readme(
     _add_spatial_section(sections, stac)
     _add_temporal_section(sections, stac)
     _add_schema_section(sections, stac)
-    _add_bands_section(sections, assets, stac)
-    _add_files_section(sections, assets)
-    _add_code_example_section(sections, assets)
+    _add_bands_section(sections, stac, site)
+    _add_children_sections(sections, children)
+    _add_files_section(sections, stac, site)
+    _add_section(
+        sections, "Quick start", quick_start_lines(stac, site, quick_start_window(metadata))
+    )
     _add_stac_links_section(sections, stac)
 
     # Metadata-sourced sections (human enrichment)
     _add_source_section(sections, metadata)
     _add_processing_section(sections, metadata)
-    _add_version_section(sections, metadata)
+    _add_version_section(sections, metadata, _copy_updated_on(stac))
     _add_authors_section(sections, metadata)
     _add_citation_section(sections, metadata)
     _add_attribution_section(sections, metadata)
@@ -623,59 +668,6 @@ def check_readme_freshness(
     return expected == actual
 
 
-def _collection_relative_href(href: str, item_dir: str) -> str:
-    """Rebase an item-relative asset href onto the collection directory."""
-    if not href or "://" in href or href.startswith("/"):
-        return href
-    cleaned = href.removeprefix("./")
-    if not item_dir or item_dir == ".":
-        return cleaned
-    return f"{item_dir}/{cleaned}"
-
-
-def _read_item(item_path: Path) -> dict[str, Any] | None:
-    """Parse an item JSON, returning None when it is missing or unreadable."""
-    try:
-        data = json.loads(item_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _rebase_item_assets(item: dict[str, Any], item_dir: str) -> dict[str, Any]:
-    """Copy an item with its asset hrefs rewritten relative to the collection."""
-    assets = item.get("assets")
-    if not isinstance(assets, dict):
-        return item
-
-    rebased: dict[str, Any] = {}
-    for key, asset in assets.items():
-        if isinstance(asset, dict) and isinstance(asset.get("href"), str):
-            rebased[key] = {**asset, "href": _collection_relative_href(asset["href"], item_dir)}
-        else:
-            rebased[key] = asset
-    return {**item, "assets": rebased}
-
-
-def load_collection_stac(collection_path: Path) -> dict[str, Any]:
-    """Load ``collection.json`` with the collection's items attached."""
-    collection_json_path = collection_path / "collection.json"
-    if not collection_json_path.exists():
-        return {}
-
-    stac: dict[str, Any] = json.loads(collection_json_path.read_text(encoding="utf-8"))
-
-    items: list[dict[str, Any]] = []
-    for href, item_path in owned_item_hrefs(collection_json_path):
-        item = _read_item(item_path)
-        if item is not None:
-            items.append(_rebase_item_assets(item, str(PurePosixPath(href).parent)))
-    if items:
-        stac["items"] = items
-
-    return stac
-
-
 def _merged_metadata(directory: Path, root: Path, state: ConfigSource | None) -> dict[str, Any]:
     """The merged metadata.yaml of ``directory`` below ``root``."""
     if state is not None and root.resolve() == state.catalog_root.resolve():
@@ -695,78 +687,88 @@ def generate_readme_for_collection(
     # Load merged metadata from hierarchy
     metadata = _merged_metadata(collection_path, catalog_root, state)
 
-    return generate_readme(stac=stac, metadata=metadata)
+    site = Site.of(catalog_root, collection_path, state)
+    children = _child_objects(collection_path, stac, catalog_root, site, state)
+    return generate_readme(stac=stac, metadata=metadata, site=site, children=children)
 
 
-def _extract_collection_extent(
+@dataclass(frozen=True)
+class Child:
+    """A catalog or a collection that a ``child`` link names."""
+
+    is_collection: bool
+    title: str
+    description: str
+    license: str | None
+    href: str
+
+
+def _child_objects(
+    directory: Path,
     data: dict[str, Any],
-) -> tuple[list[float] | None, str | None, str | None]:
-    """Extract bbox and temporal extent from a collection dict."""
-    extent = data.get("extent", {})
+    catalog_root: Path,
+    site: Site,
+    state: ConfigSource | None,
+) -> list[Child]:
+    """The children that ``data`` links, by title, each with a link to its own README."""
+    children: dict[str, Child] = {}
+    for entry, href, path in iter_links(data, directory, ("child",)):
+        if is_url(href):
+            stac, metadata, target = {}, {}, href
+        else:
+            stac = read_object(path) or {}
+            # A malformed metadata.yaml must not abort the parent README; fall back to STAC.
+            try:
+                metadata = _merged_metadata(path.parent, catalog_root, state)
+            except (ConfigInvalidStructureError, OSError):
+                metadata = {}
+            readme = posixpath.join(posixpath.dirname(href), README_FILENAME)
+            target = site.page_href(posixpath.normpath(readme))
+        named = {**stac, "title": stac.get("title") or entry.get("title")}
+        named["id"] = stac.get("id") or unquote(PurePosixPath(href).parent.name)
+        title, description = _resolve_title_description(named, metadata)
+        license_id = stac.get("license")
+        children.setdefault(
+            target,
+            Child(
+                is_collection=PurePosixPath(href).name != "catalog.json",
+                title=title,
+                description=summarize(description, _MAX_DESCRIPTION_LEN),
+                license=license_id if isinstance(license_id, str) else None,
+                href=target,
+            ),
+        )
+    return sorted(children.values(), key=lambda child: (child.title.casefold(), child.href))
 
-    # Extract spatial
-    spatial = extent.get("spatial", {})
-    bbox_list = spatial.get("bbox", [])
-    bbox = bbox_list[0] if bbox_list and len(bbox_list[0]) >= BBOX_2D_LEN else None
 
-    # Extract temporal
-    temporal = extent.get("temporal", {})
-    intervals = temporal.get("interval", [])
-    start, end = None, None
-    if intervals and len(intervals) > 0 and len(intervals[0]) >= _INTERVAL_LEN:
-        start = intervals[0][0] or None
-        end = intervals[0][1] or None
-
-    return bbox, start, end
-
-
-def _compute_bbox_envelope(bboxes: list[list[float]]) -> list[float] | None:
-    """Compute bounding box envelope (union) from multiple bboxes."""
-    from portolan_core.bbox import compute_bbox_union
-
-    if not bboxes:
-        return None
-
-    result = compute_bbox_union(bboxes)
-    return result.bbox  # None if all invalid
+def _descendant_collections(stac_json: Path, active: frozenset[Path]) -> Iterator[dict[str, Any]]:
+    """Yield each collection below a catalog, along its ``child`` links."""
+    key = stac_json.resolve()
+    if key in active:
+        return
+    data = read_object(stac_json) or {}
+    if data.get("type") == "Collection":
+        yield data
+        return
+    for _, href, path in iter_links(data, stac_json.parent, ("child",)):
+        if not is_url(href):
+            yield from _descendant_collections(path, active | {key})
 
 
 def aggregate_catalog_extent(catalog_path: Path) -> dict[str, Any]:
-    """Aggregate extent information from all collections in a catalog."""
-    collections: list[str] = []
-    bboxes: list[list[float]] = []
-    temporal_starts: list[str] = []
-    temporal_ends: list[str] = []
+    """The bbox and the stated dates that cover every collection the catalog links."""
+    from portolan_core.bbox import compute_bbox_union
 
-    # Find all collection.json files in immediate subdirectories
-    for subdir in catalog_path.iterdir():
-        if not subdir.is_dir() or subdir.name.startswith("."):
-            continue
-
-        collection_json = subdir / "collection.json"
-        if not collection_json.exists():
-            continue
-
-        try:
-            data = json.loads(collection_json.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
-
-        collections.append(data.get("id", subdir.name))
-        bbox, start, end = _extract_collection_extent(data)
-
-        if bbox:
-            bboxes.append(bbox)
-        if start:
-            temporal_starts.append(start)
-        if end:
-            temporal_ends.append(end)
-
+    collections = list(_descendant_collections(catalog_path / "catalog.json", frozenset()))
+    bboxes = [bbox for data in collections if (bbox := extent_bbox(data)) is not None]
+    intervals = [interval for data in collections if (interval := _interval(data)) is not None]
+    # One child with a single stated bound leaves the other bound of the catalog unknown.
+    dated = [(start, end) for start, end in intervals if start or end]
+    starts, ends = [start or "" for start, _ in dated], [end or "" for _, end in dated]
     return {
-        "bbox": _compute_bbox_envelope(bboxes),
-        "temporal_start": min(temporal_starts) if temporal_starts else None,
-        "temporal_end": max(temporal_ends) if temporal_ends else None,
-        "collections": collections,
+        "bbox": compute_bbox_union(bboxes).bbox if bboxes else None,
+        "temporal_start": min(starts) if all(starts) and starts else None,
+        "temporal_end": max(ends) if all(ends) and ends else None,
     }
 
 
@@ -774,59 +776,19 @@ def aggregate_catalog_extent(catalog_path: Path) -> dict[str, Any]:
 COLLAPSIBLE_COLLECTIONS_THRESHOLD = 10
 
 
-def _add_collections_section(
-    sections: list[str],
-    catalog_path: Path,
-    aggregation: dict[str, Any],
-    state: ConfigSource | None = None,
-) -> None:
-    """Add collections listing section for catalog README."""
-    collections = aggregation.get("collections", [])
-    if not collections:
-        return
-
-    collection_count = len(collections)
-    use_collapsible = collection_count >= COLLAPSIBLE_COLLECTIONS_THRESHOLD
-
-    sections.append("## Collections")
-    sections.append("")
-
-    if use_collapsible:
-        sections.append("<details>")
-        sections.append(f"<summary>📁 {collection_count} collections (click to expand)</summary>")
-        sections.append("")
-
-    for coll_id in sorted(collections):
-        coll_dir = catalog_path / coll_id
-        coll_json = coll_dir / "collection.json"
-        stac: dict[str, Any] = {"id": coll_id}
-
-        if coll_json.exists():
-            try:
-                stac = json.loads(coll_json.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                stac = {"id": coll_id}
-
-        # A malformed metadata.yaml must not abort the catalog README; fall back to STAC.
-        try:
-            coll_metadata = _merged_metadata(coll_dir, catalog_path, state)
-        except (ConfigInvalidStructureError, OSError):
-            coll_metadata = {}
-        title, description = _resolve_title_description(stac, coll_metadata)
-
-        # Prefix the catalog directory name: hosts serve the README without a trailing slash.
-        sections.append(f"### [{title}]({catalog_path.name}/{coll_id}/)")
-        sections.append("")
-        if description:
-            # Truncate long descriptions
-            if len(description) > _MAX_DESCRIPTION_LEN:
-                description = description[: _MAX_DESCRIPTION_LEN - 3] + "..."
-            sections.append(description)
-            sections.append("")
-
-    if use_collapsible:
-        sections.append("</details>")
-        sections.append("")
+def _add_children_sections(sections: list[str], children: Sequence[Child]) -> None:
+    """Add one list of the linked catalogs and one of the linked collections."""
+    for heading, wanted in (("Catalogs", False), ("Collections", True)):
+        listed = [child for child in children if child.is_collection is wanted]
+        lines: list[str] = []
+        for child in listed:
+            lines += [f"### {markdown_link(child.title, child.href)}", ""]
+            lines += [child.description, ""] if child.description else []
+            lines += [f"License: {child.license}", ""] if child.license else []
+        if len(listed) >= COLLAPSIBLE_COLLECTIONS_THRESHOLD:
+            summary = f"📁 {len(listed)} {heading.lower()} (click to expand)"
+            lines = ["<details>", f"<summary>{summary}</summary>", "", *lines, "</details>", ""]
+        _add_section(sections, heading, lines[:-1])
 
 
 def _add_aggregated_extent_section(
@@ -834,38 +796,26 @@ def _add_aggregated_extent_section(
     aggregation: dict[str, Any],
 ) -> None:
     """Add aggregated spatial/temporal extent section for catalog README."""
-    bbox = aggregation.get("bbox")
-    temporal_start = aggregation.get("temporal_start")
-    temporal_end = aggregation.get("temporal_end")
-
-    if not bbox and not temporal_start and not temporal_end:
-        return
-
-    sections.append("## Coverage")
-    sections.append("")
-
+    bbox = aggregation["bbox"]
+    start, end = aggregation["temporal_start"], aggregation["temporal_end"]
+    lines: list[str] = []
     if bbox:
-        from portolan_core.bbox import to_2d_bbox
-
         # Reduce to 2D so east/north come from the right indices.
         west, south, east, north = to_2d_bbox(bbox)
-        sections.append("**Spatial Extent**")
-        sections.append("")
-        sections.append(
-            f"- West: {west:.4f}, South: {south:.4f}, East: {east:.4f}, North: {north:.4f}"
-        )
-        sections.append("")
-
-    if temporal_start or temporal_end:
-        sections.append("**Temporal Extent**")
-        sections.append("")
-        start_str = temporal_start[:10] if temporal_start else "open"
-        end_str = temporal_end[:10] if temporal_end else "open"
-        sections.append(f"- {start_str} to {end_str}")
-        sections.append("")
+        box = f"West: {west:.4f}, South: {south:.4f}, East: {east:.4f}, North: {north:.4f}"
+        lines += ["**Spatial extent**", "", f"- {box}", ""]
+    if start or end:
+        dates = _temporal_lines(start and start[:10], end and end[:10])
+        lines += ["**Temporal extent**", "", *dates, ""]
+    _add_section(sections, "Coverage", lines[:-1])
 
 
-def generate_catalog_readme(catalog_path: Path, *, state: ConfigSource | None = None) -> str:
+def generate_catalog_readme(
+    catalog_path: Path,
+    *,
+    catalog_root: Path | None = None,
+    state: ConfigSource | None = None,
+) -> str:
     """Generate README for a catalog with aggregated collection info."""
     sections: list[str] = []
 
@@ -900,8 +850,12 @@ def generate_catalog_readme(catalog_path: Path, *, state: ConfigSource | None = 
     # Aggregate from collections
     aggregation = aggregate_catalog_extent(catalog_path)
 
-    # Collections listing
-    _add_collections_section(sections, catalog_path, aggregation, state)
+    # Child catalogs and collections
+    root = catalog_root or catalog_path
+    children = _child_objects(
+        catalog_path, catalog, root, Site.of(root, catalog_path, state), state
+    )
+    _add_children_sections(sections, children)
 
     # Aggregated extent
     _add_aggregated_extent_section(sections, aggregation)
@@ -987,7 +941,7 @@ def write_readme(readme_path: Path, content: str) -> None:
     """Write a README and re-stamp the collection that holds it."""
     from portolan_cli.stac_parquet import restamp_collection_assets
 
-    readme_path.write_text(content, encoding="utf-8")
+    readme_path.write_text(content, encoding="utf-8", newline="\n")
     restamp_collection_assets(readme_path.parent, only={readme_path})
 
 
@@ -1010,10 +964,10 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
             content = (
                 generate_readme_for_collection(directory, catalog_root, state=state)
                 if stac_file.name == "collection.json"
-                else generate_catalog_readme(directory, state=state)
+                else generate_catalog_readme(directory, catalog_root=catalog_root, state=state)
             )
             # A README that did not exist backs no asset, so nothing to re-stamp.
-            readme_path.write_text(content, encoding="utf-8")
+            readme_path.write_text(content, encoding="utf-8", newline="\n")
             changed_any = True
 
         if _ensure_readme_link(directory, data):
@@ -1084,7 +1038,7 @@ def _readme_for_dir(directory: Path, catalog_root: Path, say: Callable[[str], No
     if (directory / ".portolan" / "metadata.yaml").exists():
         say(f"Reading metadata.yaml from {rel}.portolan/")
     if is_catalog:
-        return generate_catalog_readme(directory)
+        return generate_catalog_readme(directory, catalog_root=catalog_root)
     return generate_readme_for_collection(directory, catalog_root)
 
 
