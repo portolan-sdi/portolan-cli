@@ -29,7 +29,7 @@ from obstore.store import (
 )
 
 from portolan_cli.sync.report import Report, tell
-from portolan_core.checksums import compute_checksum
+from portolan_core.checksums import compute_checksum, normalized_sha256
 from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsError
 from portolan_core.trace import submit
 
@@ -748,7 +748,6 @@ def multipart_chunk_size(size: int) -> int:
 # The object metadata name for the SHA-256 of all bytes, such as x-amz-meta-sha256 on S3.
 # Azure takes C# identifiers only, so the name has no hyphen.
 SHA256_ATTRIBUTE = "sha256"
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class ETag(str):
@@ -793,13 +792,13 @@ async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
     # obs.head returns no attributes. A get with this option sends a HEAD and returns them.
     result = await obs.get_async(store, key, options={"head": True})
     attributes = result.attributes
-    recorded = attributes.get(SHA256_ATTRIBUTE, "").lower()
+    recorded = normalized_sha256(attributes.get(SHA256_ATTRIBUTE))
     return ObjectStat(
         size=result.meta["size"],
         etag=etag_of(result.meta),
         content_type=attributes.get("Content-Type"),
         # A composite multipart checksum ("<value>-<parts>") does not match, so it is no digest.
-        sha256=recorded if _SHA256_HEX.fullmatch(recorded) else None,
+        sha256=recorded,
         kept=kept_attributes(attributes),
     )
 

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from portolan_core.checksums import compute_checksum
+from portolan_core.checksums import compute_checksum, normalized_sha256
 from portolan_core.json_io import write_json_atomic
 from portolan_core.trace import count
 
@@ -65,6 +65,10 @@ class Asset:
     schema_fingerprint: str | None = None
     source_fingerprint: str | None = None
 
+    def __post_init__(self) -> None:
+        if (digest := normalized_sha256(self.sha256)) is not None:
+            object.__setattr__(self, "sha256", digest)
+
 
 @dataclass(frozen=True)
 class Version:
@@ -106,7 +110,7 @@ class VersionsFile:
         )
 
 
-def read_versions(path: Path) -> VersionsFile:
+def read_versions(path: Path, *, strict_checksums: bool = False) -> VersionsFile:
     """Read and parse a versions.json file; raise ``FileNotFoundError`` or ``ValueError``."""
     if not path.exists():
         raise FileNotFoundError(f"versions.json not found: {path}")
@@ -114,13 +118,13 @@ def read_versions(path: Path) -> VersionsFile:
     count("versions_json.reads")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, RecursionError) as e:
         raise ValueError(f"Invalid JSON in versions.json: {e}") from e
 
-    return _parse_versions_file(data)
+    return _parse_versions_file(data, strict_checksums=strict_checksums)
 
 
-def _parse_versions_file(data: dict[str, Any]) -> VersionsFile:
+def _parse_versions_file(data: dict[str, Any], *, strict_checksums: bool = False) -> VersionsFile:
     """Parse a dictionary into a VersionsFile; raise ``ValueError`` on a missing or bad field."""
     if not isinstance(data, dict):
         raise ValueError("Invalid versions.json schema: the document is not an object")
@@ -131,27 +135,42 @@ def _parse_versions_file(data: dict[str, Any]) -> VersionsFile:
     except KeyError as e:
         raise ValueError(f"Invalid versions.json schema: missing field {e}") from e
 
+    if (
+        not isinstance(spec_version, str)
+        or not isinstance(current_version, (str, type(None)))
+        or not isinstance(versions_data, list)
+    ):
+        raise ValueError("Invalid versions.json schema: invalid version fields")
+
     versions = []
     for v in versions_data:
         try:
+            if (
+                not isinstance(v, dict)
+                or not isinstance(v.get("version"), str)
+                or not isinstance(v.get("created"), str)
+                or not isinstance(v.get("breaking"), bool)
+                or not isinstance(v.get("assets"), dict)
+            ):
+                raise ValueError("Invalid versions.json schema: invalid version entry")
+            if not isinstance(v.get("changes"), list) or any(
+                not isinstance(change, str) for change in v["changes"]
+            ):
+                raise ValueError("Invalid versions.json schema: invalid changes")
             assets = {
-                name: Asset(
-                    sha256=asset_data["sha256"],
-                    size_bytes=asset_data["size_bytes"],
-                    href=asset_data["href"],
-                    source_path=asset_data.get("source_path"),
-                    source_mtime=asset_data.get("source_mtime"),
-                    mtime=asset_data.get("mtime"),
-                    feature_count=asset_data.get("feature_count"),
-                    schema_fingerprint=asset_data.get("schema_fingerprint"),
-                    source_fingerprint=asset_data.get("source_fingerprint"),
-                )
+                name: _parse_asset(asset_data, strict_checksums=strict_checksums)
                 for name, asset_data in v["assets"].items()
             }
 
             schema_data = v.get("schema")
             schema = None
             if schema_data is not None:
+                if (
+                    not isinstance(schema_data, dict)
+                    or not isinstance(schema_data.get("type"), str)
+                    or not isinstance(schema_data.get("fingerprint"), dict)
+                ):
+                    raise ValueError("Invalid versions.json schema: invalid schema fingerprint")
                 schema = SchemaInfo(
                     type=schema_data["type"],
                     fingerprint=schema_data["fingerprint"],
@@ -174,6 +193,39 @@ def _parse_versions_file(data: dict[str, Any]) -> VersionsFile:
         spec_version=spec_version,
         current_version=current_version,
         versions=versions,
+    )
+
+
+def _parse_asset(asset_data: object, *, strict_checksums: bool) -> Asset:
+    if (
+        not isinstance(asset_data, dict)
+        or not isinstance(asset_data.get("sha256"), str)
+        or not isinstance(asset_data.get("href"), str)
+        or not asset_data["href"]
+        or type(asset_data.get("size_bytes")) is not int
+    ):
+        raise ValueError("Invalid versions.json schema: invalid asset entry")
+    if (
+        asset_data["size_bytes"] < 0
+        or (strict_checksums and normalized_sha256(asset_data["sha256"]) is None)
+        or any(
+            field in asset_data
+            and asset_data[field] is not None
+            and not isinstance(asset_data[field], (int, float))
+            for field in ("mtime", "source_mtime")
+        )
+    ):
+        raise ValueError("Invalid versions.json schema: invalid asset entry")
+    return Asset(
+        sha256=asset_data["sha256"],
+        size_bytes=asset_data["size_bytes"],
+        href=asset_data["href"],
+        source_path=asset_data.get("source_path"),
+        source_mtime=asset_data.get("source_mtime"),
+        mtime=asset_data.get("mtime"),
+        feature_count=asset_data.get("feature_count"),
+        schema_fingerprint=asset_data.get("schema_fingerprint"),
+        source_fingerprint=asset_data.get("source_fingerprint"),
     )
 
 

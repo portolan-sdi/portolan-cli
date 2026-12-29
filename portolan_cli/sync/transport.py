@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from portolan_cli.catalog import init_catalog, intermediate_catalog_ids
 from portolan_cli.sync.download import download_file
@@ -17,14 +17,23 @@ from portolan_cli.sync.pull import (
     PullResult,
     UnpublishedPathError,
     _PullWriter,
-    _validate_safe_path,
+    _update_root_index,
     _warn_refused,
     pull,
 )
-from portolan_cli.sync.remote_record import RemoteRecord, safe_remote_url
+from portolan_cli.sync.pull_plan import PullPlan
+from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
+from portolan_cli.sync.remote_record import (
+    RemoteRecord,
+    safe_remote_logs,
+    safe_remote_message,
+    safe_remote_report,
+    safe_remote_url,
+)
 from portolan_cli.sync.report import Report, silent
 from portolan_core.json_io import json_bytes
 from portolan_core.stac_links import validate_stac_document
+from portolan_core.versions import read_versions
 
 _MIN_URL_PARTS = 3
 
@@ -33,8 +42,11 @@ _MIN_URL_PARTS = 3
 
 def infer_local_path_from_url(remote_url: str) -> Path:
     """Infer local directory name from a remote catalog URL."""
-    # Strip trailing slashes
-    url = remote_url.rstrip("/")
+    url = safe_remote_url(remote_url)
+    if remote_url.casefold().startswith(("http://", "https://")):
+        parsed = urlsplit(url)
+        url = urlunsplit(parsed._replace(query="", fragment=""))
+    url = url.rstrip("/")
 
     # Split by '/' and get last non-empty component
     parts = url.split("/")
@@ -45,7 +57,7 @@ def infer_local_path_from_url(remote_url: str) -> Path:
     # Need at least scheme://bucket/catalog, such as ['s3:', '', 'bucket', 'catalog'].
     if len(parts) < _MIN_URL_PARTS:
         raise ValueError(
-            f"Cannot infer local path from URL: {remote_url}. "
+            f"Cannot infer local path from URL: {url}. "
             "URL must include a catalog name (e.g., s3://bucket/catalog-name)."
         )
 
@@ -54,7 +66,7 @@ def infer_local_path_from_url(remote_url: str) -> Path:
     # The last part should not be empty or just the bucket
     if not catalog_name or catalog_name.endswith(":"):
         raise ValueError(
-            f"Cannot infer local path from URL: {remote_url}. "
+            f"Cannot infer local path from URL: {url}. "
             "URL must include a catalog name (e.g., s3://bucket/catalog-name)."
         )
 
@@ -71,6 +83,7 @@ def _fetch_remote_catalog_json(
     report: Report = silent,
 ) -> dict[str, Any]:
     """Fetch and parse catalog.json from a remote catalog."""
+    report = safe_remote_report(remote_url, report)
     # Build remote catalog.json path
     catalog_url = f"{remote_url.rstrip('/')}/catalog.json"
 
@@ -79,12 +92,13 @@ def _fetch_remote_catalog_json(
         tmp_path = Path(tmp.name)
 
     try:
-        result = download_file(
-            source=catalog_url,
-            destination=tmp_path,
-            profile=profile,
-            report=report,
-        )
+        with safe_remote_logs(remote_url):
+            result = download_file(
+                source=catalog_url,
+                destination=tmp_path,
+                profile=profile,
+                report=report,
+            )
 
         if not result.success:
             error_msgs = (
@@ -92,15 +106,21 @@ def _fetch_remote_catalog_json(
                 if result.errors
                 else "Unknown error"
             )
-            raise CloneError(f"Failed to fetch remote catalog.json: {error_msgs}")
+            raise CloneError(
+                f"Failed to fetch remote catalog.json: {safe_remote_message(remote_url, error_msgs)}"
+            )
 
         # Parse the downloaded file
         with Path(tmp_path).open(encoding="utf-8") as f:
             return validate_stac_document(json.load(f), "Catalog")
 
     except (ValueError, RecursionError) as e:
-        raise CloneError(f"Failed to parse {catalog_url}: {e}") from e
+        raise CloneError(
+            f"Failed to parse {safe_remote_url(catalog_url)}: {safe_remote_message(remote_url, str(e))}"
+        ) from None
 
+    except Exception as error:
+        raise CloneError(safe_remote_message(remote_url, str(error))) from None
     finally:
         # Clean up temp file
         if tmp_path.exists():
@@ -173,6 +193,16 @@ def _extract_catalog_url_from_href(base_url: str, href: str) -> str:
     return full_url
 
 
+def _collection_href_name(remote_url: str, href: str) -> str:
+    """Use URL paths for HTTP names, keeping literal object-store hrefs intact."""
+    if href.casefold().startswith(("http://", "https://")):
+        parts = urlsplit(safe_remote_url(href))
+        return urlunsplit(parts._replace(query="", fragment=""))
+    if remote_url.casefold().startswith(("http://", "https://")) and "://" not in href:
+        return urlsplit(href).path
+    return href
+
+
 def _list_remote_collections_recursive(
     remote_url: str,
     *,
@@ -195,7 +225,9 @@ def _list_remote_collections_recursive(
 
     # Check depth limit
     if current_depth >= max_depth:
-        report("warn", f"Maximum catalog depth ({max_depth}) reached at {remote_url}")
+        report(
+            "warn", f"Maximum catalog depth ({max_depth}) reached at {safe_remote_url(remote_url)}"
+        )
         return []
 
     # Mark as visited
@@ -215,24 +247,25 @@ def _list_remote_collections_recursive(
         href = link.get("href", "")
         if not href:
             continue
-        if local_root is not None and "://" not in href:
-            rel = posixpath.normpath(posixpath.join(path_prefix, unquote(href)))
+        name_href = _collection_href_name(remote_url, href)
+        if local_root is not None and "://" not in name_href:
+            rel = posixpath.normpath(posixpath.join(path_prefix, unquote(name_href)))
             try:
                 _validate_safe_path(local_root, rel)
             except UnpublishedPathError:
                 refused.add(rel)
                 continue
             except ValueError as e:
-                raise CloneError(f"Invalid child link {href}: {e}") from e
+                raise CloneError(f"Invalid child link {name_href}: {e}") from e
 
         # Determine if this is a subcatalog or a collection
-        if href.endswith("catalog.json"):
+        if name_href.endswith("catalog.json"):
             # This is a subcatalog - recurse into it
             subcatalog_url = _extract_catalog_url_from_href(remote_url, href)
 
             # Extract the subcatalog directory name to build the path prefix
             # e.g., "./climate/catalog.json" -> "climate"
-            subcatalog_dir = _extract_subcatalog_dir_from_href(href)
+            subcatalog_dir = _extract_subcatalog_dir_from_href(name_href)
             new_prefix = f"{path_prefix}{subcatalog_dir}/" if subcatalog_dir else path_prefix
 
             nested_collections = _list_remote_collections_recursive(
@@ -248,9 +281,9 @@ def _list_remote_collections_recursive(
             )
             collections.extend(nested_collections)
 
-        elif href.endswith("collection.json"):
+        elif name_href.endswith("collection.json"):
             # This is an actual collection - extract the name with full path
-            collection_name = _extract_collection_name_from_href(href)
+            collection_name = _extract_collection_name_from_href(name_href)
             if collection_name:
                 # Prepend path prefix for nested collections
                 full_path = f"{path_prefix}{collection_name}" if path_prefix else collection_name
@@ -259,7 +292,7 @@ def _list_remote_collections_recursive(
         else:
             # Unknown link type - could be a collection without .json suffix
             # Try to extract a name anyway (backwards compatibility)
-            collection_name = _extract_collection_name_from_href(href)
+            collection_name = _extract_collection_name_from_href(name_href)
             if collection_name:
                 full_path = f"{path_prefix}{collection_name}" if path_prefix else collection_name
                 collections.append(full_path)
@@ -386,6 +419,27 @@ def _safe_collections(
     return allowed
 
 
+def _finish_clone(
+    local_path: Path,
+    remote_url: str,
+    plan: PullPlan,
+    collections: list[str],
+    accepted: list[str],
+    report: Report,
+) -> None:
+    writer = _PullWriter(
+        local_path, remote_url, RemoteRecord(local_path, remote_url), report, plan=plan
+    )
+    try:
+        _drop_missing_child_links(writer, collections)
+        for collection in accepted:
+            manifest = local_path / collection / "versions.json"
+            if manifest.is_file():
+                _update_root_index(writer, collection, read_versions(manifest))
+    finally:
+        writer.finish()
+
+
 def clone(  # noqa: PLR0915 - one ordered clone sequence
     remote_url: str,
     local_path: Path,
@@ -396,23 +450,22 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
     show_progress: bool = False,
 ) -> CloneResult:
     """Clone a remote catalog to a local directory."""
+    report = safe_remote_report(remote_url, report)
+
     errors: list[str] = []
     collections_cloned: list[str] = []
     total_files: int = 0
     refused: set[str] = set()
 
-    # Check if target already exists
-    if local_path.exists():
-        contents = list(local_path.iterdir())
-        if contents:
-            error_msg = f"Target directory is not empty: {local_path}"
-            report("error", error_msg)
-            return CloneResult(
-                success=False,
-                pull_result=None,
-                local_path=local_path,
-                errors=[error_msg],
-            )
+    if local_path.exists() and (not local_path.is_dir() or any(local_path.iterdir())):
+        error_msg = f"Target directory is not empty: {local_path}"
+        report("error", error_msg)
+        return CloneResult(
+            success=False,
+            pull_result=None,
+            local_path=local_path,
+            errors=[error_msg],
+        )
 
     # Determine which collections to clone
     if collection is None:
@@ -435,7 +488,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
 
         if not collections_to_clone:
             _warn_refused(refused, report)
-            error_msg = f"Remote catalog has no collections to clone: {remote_url}"
+            error_msg = f"Remote catalog has no collections to clone: {safe_remote_url(remote_url)}"
             report("error", error_msg)
             return CloneResult(
                 success=False,
@@ -476,7 +529,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
         )
     except Exception as e:
         _warn_refused(refused, report)
-        error_msg = f"Failed to initialize catalog: {e}"
+        error_msg = safe_remote_message(remote_url, f"Failed to initialize catalog: {e}")
         errors.append(error_msg)
         report("error", error_msg)
         return CloneResult(
@@ -489,8 +542,9 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
     # Pull each collection
     last_pull_result: PullResult | None = None
 
+    plan = PullPlan(local_path, collections_to_clone, refused)
     for coll in collections_to_clone:
-        report("info", f"Pulling collection '{coll}' from {remote_url}...")
+        report("info", f"Pulling collection '{coll}' from {safe_remote_url(remote_url)}...")
         try:
             pull_result = pull(
                 remote_url=remote_url,
@@ -501,6 +555,7 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
                 profile=profile,
                 stac_tree=True,
                 refused=refused,
+                plan=plan,
                 report=report,
                 show_progress=show_progress,
             )
@@ -508,7 +563,9 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             if not pull_result.success:
                 # Check if remote doesn't exist
                 if pull_result.remote_version is None:
-                    error_msg = f"Remote collection '{coll}' not found at {remote_url}"
+                    error_msg = (
+                        f"Remote collection '{coll}' not found at {safe_remote_url(remote_url)}"
+                    )
                 else:
                     error_msg = f"Pull failed for collection '{coll}'"
                 errors.append(error_msg)
@@ -521,18 +578,24 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             last_pull_result = pull_result
             report("detail", f"Cloned {pull_result.files_downloaded} file(s) from '{coll}'")
 
-        except PullError as e:
-            error_msg = f"Clone failed for collection '{coll}': {e}"
+        except (PullError, ValueError, OSError) as e:
+            error_msg = (
+                f"Clone failed for collection '{coll}': {safe_remote_message(remote_url, str(e))}"
+            )
             errors.append(error_msg)
             report("error", error_msg)
             # Continue with other collections
             continue
 
     _warn_refused(refused, report)
-    _drop_missing_child_links(
-        _PullWriter(local_path, remote_url, RemoteRecord(local_path, remote_url), report),
-        collections_to_clone,
-    )
+    try:
+        _finish_clone(
+            local_path, remote_url, plan, collections_to_clone, collections_cloned, report
+        )
+    except (ValueError, OSError) as error:
+        message = safe_remote_message(remote_url, str(error))
+        errors.append(message)
+        report("error", message)
 
     # Determine overall success
     if not collections_cloned:

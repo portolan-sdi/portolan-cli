@@ -1230,7 +1230,7 @@ class TestValidateSafePathEdgeCases:
     @pytest.mark.unit
     def test_validate_safe_path_windows_absolute_drive(self, tmp_path: Path) -> None:
         """_validate_safe_path should reject Windows absolute paths."""
-        from portolan_cli.sync.pull import _validate_safe_path
+        from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
 
         with pytest.raises(ValueError, match=r"[Aa]bsolute|escapes"):
             _validate_safe_path(tmp_path, "C:\\Windows\\System32")
@@ -1238,7 +1238,7 @@ class TestValidateSafePathEdgeCases:
     @pytest.mark.unit
     def test_validate_safe_path_normalized_traversal(self, tmp_path: Path) -> None:
         """_validate_safe_path should reject normalized traversal attempts."""
-        from portolan_cli.sync.pull import _validate_safe_path
+        from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
 
         # Try to escape using multiple traversal sequences
         with pytest.raises(ValueError, match=r"path traversal|escapes"):
@@ -1250,7 +1250,8 @@ class TestValidateSafePathEdgeCases:
         self, tmp_path: Path, href: str
     ) -> None:
         """A disk that ignores case opens .ENV as .env."""
-        from portolan_cli.sync.pull import UnpublishedPathError, _validate_safe_path
+        from portolan_cli.sync.pull import UnpublishedPathError
+        from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
 
         with pytest.raises(UnpublishedPathError):
             _validate_safe_path(tmp_path, href)

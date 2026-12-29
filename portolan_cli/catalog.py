@@ -31,7 +31,7 @@ from portolan_core.trace import count
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from portolan_core.run_state import RunState
     from portolan_core.versions import Version
@@ -842,7 +842,8 @@ def collection_summaries(state: RunState) -> dict[str, CollectionSummary]:
 
 def update_catalog_index(
     catalog_root: Path,
-    summaries: dict[str, CollectionSummary] | Callable[[], dict[str, CollectionSummary]],
+    summaries: Mapping[str, CollectionSummary | None]
+    | Callable[[], Mapping[str, CollectionSummary | None]],
     *,
     write: Callable[[Path, Any], None] | None = None,
 ) -> bool:
@@ -867,6 +868,11 @@ def update_catalog_index(
             now = datetime.now(UTC).isoformat()
             changed = False
             for collection_id, summary in sorted(summaries.items()):
+                if summary is None:
+                    if collection_id in collections:
+                        del collections[collection_id]
+                        changed = True
+                    continue
                 entry = collections.get(collection_id)
                 if isinstance(entry, dict) and summary == (
                     entry.get("current_version"),

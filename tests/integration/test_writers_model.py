@@ -117,6 +117,15 @@ class World:
     def remote(self, rel: str) -> str:
         return text_of(rel, bytes(REAL["get"](self.server, f"catalog/{rel}").bytes()))
 
+    def manifest(self, collection: str = "roads") -> dict[str, Any]:
+        manifest: dict[str, Any] = json.loads(self.remote(f"{collection}/versions.json"))
+        return manifest
+
+    def put_manifest(self, manifest: dict[str, Any], collection: str = "roads") -> None:
+        REAL["put"](
+            self.server, f"catalog/{collection}/versions.json", json.dumps(manifest).encode()
+        )
+
     def accept(self, new: str, old: str) -> None:
         self.replaces[new] |= {old} | self.replaces[old]
 
@@ -891,7 +900,10 @@ def test_failed_restore_counts_only_successful_restorations(
     if failure_at == "asset":
         REAL["delete"](world.server, f"catalog/{UNTRACKED}")
     else:
-        REAL["put"](world.server, f"catalog/{COLLECTION}", b"[]")
+        document = json.loads(bytes(REAL["get"](world.server, f"catalog/{COLLECTION}").bytes()))
+        document["assets"] = {"style": {"href": "styles/default.json"}}
+        REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(document).encode())
+        REAL["put"](world.server, "catalog/roads/styles/default.json", b"not JSON")
     restored = tmp_path / "a" / UNTRACKED
     restored.unlink()
     result = asyncio.run(pull_async(URL, tmp_path / "a", "roads", restore=True))
@@ -1014,14 +1026,19 @@ def test_pull_keeps_a_valid_style_when_remote_json_is_malformed(
     assert style.read_bytes() == before
 
 
+def _new_remote_version(requests: list[World], tmp_path: Path) -> World:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    return world
+
+
 def test_pull_retry_repairs_index_after_manifest_publication(
     requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from portolan_cli.sync import pull as pull_module
 
-    world = start(requests, tmp_path)
-    world.add("b")
-    world.push("b")
+    world = _new_remote_version(requests, tmp_path)
     root = world.roots["a"]
     with monkeypatch.context() as failing:
 
@@ -1125,8 +1142,22 @@ def test_clone_generated_files_and_backups_have_no_http_credentials(
         "parse_object_store_url",
         lambda url: parse_object_store_url(url.replace(remote, URL)),
     )
-    target = tmp_path / "clone"
-    assert clone(remote, target, collection="roads").success
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "catalog"
+    invocation = CliRunner().invoke(cli, ["clone", remote, "-c", "roads"], catch_exceptions=False)
+    assert invocation.exit_code == 0, invocation.output
+    lines = [invocation.output]
+    missing = clone(
+        remote, tmp_path / "missing", collection="absent", report=lambda _, line: lines.append(line)
+    )
+    assert not missing.success
+    for secret in ("my-password", "my-user", "my-token"):
+        assert secret not in str(target)
+        assert secret not in "\n".join([*lines, *missing.errors])
     assert (target / ".portolan/replaced").exists()
     for path in target.rglob("*"):
         if path.is_file():
@@ -1191,11 +1222,467 @@ def test_failed_final_version_check_reports_the_preserved_local_document(
 
     monkeypatch.setattr(pull_module, "_fetch_remote_versions_async", fail_final_check)
     lines: list[str] = []
-    with pytest.raises(pull_module.PullError, match="final fetch failed"):
-        asyncio.run(pull_async(URL, root, "roads", report=lambda _, line: lines.append(line)))
+    result = asyncio.run(pull_async(URL, root, "roads", report=lambda _, line: lines.append(line)))
+    assert not result.success
+    assert "final fetch failed" in lines
     (backup,) = (root / ".portolan/replaced").glob(f"*/{COLLECTION}")
     assert backup.read_bytes() == before
     assert any(
         COLLECTION in line and backup.parent.parent.relative_to(root).as_posix() in line
         for line in lines
     )
+
+
+def test_named_file_alias_cannot_replace_manifest_asset(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    asset = root / "roads/north/north.parquet"
+    before = asset.read_bytes()
+    readme = root / "roads/README.md"
+    readme.unlink()
+    readme.symlink_to(asset)
+    REAL["put"](world.server, "catalog/roads/README.md", b"new readme")
+
+    result = asyncio.run(pull_async(URL, root, "roads", force=True))
+
+    assert not result.success
+    assert asset.read_bytes() == before
+
+
+def test_conflicting_manifest_destinations_fail_before_any_asset_write(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    rel = "roads/north/north.parquet"
+    before = (root / rel).read_bytes()
+    alias = "roads/alias.parquet"
+    (root / alias).symlink_to(root / rel)
+    world.record_version("b", {rel: b"new bytes", alias: before})
+    other = world.roots["b"]
+    (other / rel).write_bytes(b"new bytes")
+    (other / alias).write_bytes(before)
+    assert not world.push("b").startswith("failed")
+
+    result = asyncio.run(pull_async(URL, root, "roads"))
+
+    assert not result.success
+    assert (root / rel).read_bytes() == before
+
+
+@pytest.mark.parametrize("every", [False, True])
+def test_item_alias_cannot_replace_another_collections_asset(
+    requests: list[World], tmp_path: Path, every: bool
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    target = root / "roads/sub/sub.parquet"
+    alias = "roads/alias.json"
+    (root / alias).symlink_to(target)
+    document = json.loads(content(COLLECTION, "999"))
+    document["links"].append({"rel": "item", "href": "alias.json"})
+    REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(document).encode())
+    REAL["put"](world.server, f"catalog/{alias}", b'{"type":"Feature","id":"alias"}')
+
+    if every:
+        success = asyncio.run(pull_all_collections_async(URL, root, force=True)).success
+    else:
+        success = asyncio.run(pull_async(URL, root, "roads", force=True)).success
+
+    assert not success
+    assert target.read_bytes() == b"sub"
+
+
+def test_pull_rechecks_same_version_snapshot(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.sync import pull as pull_module
+
+    world = _new_remote_version(requests, tmp_path)
+    root = world.roots["a"]
+    key = "catalog/roads/versions.json"
+    real_download = pull_module._download_assets_async
+
+    async def publish_during_download(*args: Any, **kwargs: Any) -> Any:
+        result = await real_download(*args, **kwargs)
+        manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+        asset = manifest["versions"][-1]["assets"]["north/north.parquet"]
+        asset["sha256"] = hashlib.sha256(b"forced").hexdigest()
+        REAL["put"](world.server, "catalog/" + asset["href"], b"forced")
+        REAL["put"](world.server, key, json.dumps(manifest).encode())
+        return result
+
+    monkeypatch.setattr(pull_module, "_download_assets_async", publish_during_download)
+    before = (root / "roads/versions.json").read_bytes()
+    assert not asyncio.run(pull_async(URL, root, "roads")).success
+    assert (root / "roads/versions.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("cloning", [False, True])
+def test_incoming_item_role_protects_a_missing_noncanonical_item(
+    requests: list[World], tmp_path: Path, cloning: bool
+) -> None:
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    rel = "roads/north/other.json"
+    document = json.loads(content(COLLECTION, "999"))
+    document["links"].append({"rel": "item", "href": "north/other.json"})
+    REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(document).encode())
+    _publish_bad_item_asset(world, rel)
+    root = tmp_path / "clone" if cloning else world.roots["a"]
+
+    result = (
+        clone(URL, root, collection="roads")
+        if cloning
+        else asyncio.run(pull_async(URL, root, "roads"))
+    )
+
+    assert not result.success
+    assert not (root / rel).exists()
+    if cloning:
+        assert not (root / "roads/versions.json").exists()
+
+
+def test_clone_refreshes_named_files_on_retry(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.sync import pull as pull_module
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    key = "catalog/roads/versions.json"
+    style = "catalog/roads/styles/default.json"
+    document = json.loads(content(COLLECTION, "999"))
+    document["assets"] = {"style": {"href": "styles/default.json"}}
+    REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(document).encode())
+    REAL["put"](world.server, style, b'{"version":8,"name":"old"}')
+    real_download = pull_module._download_bytes
+    landed = False
+
+    async def publish_after_style(store: Any, remote_key: str) -> bytes:
+        nonlocal landed
+        body = await real_download(store, remote_key)
+        if remote_key == style and not landed:
+            landed = True
+            manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+            version = {**manifest["versions"][-1], "version": "1.0.1"}
+            manifest["versions"].append(version)
+            manifest["current_version"] = version["version"]
+            REAL["put"](world.server, key, json.dumps(manifest).encode())
+            REAL["put"](world.server, style, b'{"version":8,"name":"new"}')
+        return body
+
+    monkeypatch.setattr(pull_module, "_download_bytes", publish_after_style)
+    root = tmp_path / "clone"
+    assert clone(URL, root, collection="roads").success
+    assert landed
+    assert json.loads((root / "roads/styles/default.json").read_bytes())["name"] == "new"
+
+
+def test_clone_reconciles_a_stale_remote_root_index(requests: list[World], tmp_path: Path) -> None:
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    stale_index = bytes(REAL["get"](world.server, "catalog/versions.json").bytes())
+    world.add("b")
+    world.push("b")
+    assert bytes(REAL["get"](world.server, "catalog/versions.json").bytes()) == stale_index
+
+    root = tmp_path / "clone"
+    assert clone(URL, root, collection="roads").success
+    index = json.loads((root / "versions.json").read_bytes())
+    assert index["collections"]["roads"]["current_version"] == "1.0.1"
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_clone_fails_when_the_final_manifest_is_missing(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: bool
+) -> None:
+    from portolan_cli.sync import pull as pull_module
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    key = "catalog/roads/versions.json"
+    if empty:
+        manifest = world.manifest()
+        manifest.update(current_version=None, versions=[])
+        world.put_manifest(manifest)
+    real_download = pull_module._download_bytes
+
+    async def disappear(store: Any, remote_key: str) -> bytes:
+        if remote_key == key:
+            REAL["delete"](world.server, key)
+        return await real_download(store, remote_key)
+
+    monkeypatch.setattr(pull_module, "_download_bytes", disappear)
+    assert not clone(URL, tmp_path / "clone", collection="roads").success
+
+
+@pytest.mark.parametrize("rel", ["roads/roads.json", "roads/north/legend/legend.json"])
+def test_clone_accepts_versioned_json_assets(
+    requests: list[World], tmp_path: Path, rel: str
+) -> None:
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    root = world.roots["b"]
+    body = b'{"type":"Feature","properties":{"legend":true},"geometry":null}'
+    asset = root / rel
+    asset.parent.mkdir(parents=True, exist_ok=True)
+    asset.write_bytes(body)
+    world.record_version(
+        "b",
+        {"roads/north/north.parquet": (root / "roads/north/north.parquet").read_bytes(), rel: body},
+    )
+    assert not world.push("b").startswith("failed")
+
+    target = tmp_path / "clone"
+    assert clone(URL, target, collection="roads").success
+    assert (target / rel).read_bytes() == body
+
+
+def test_clone_accepts_uppercase_manifest_digests(requests: list[World], tmp_path: Path) -> None:
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    manifest = world.manifest()
+    for asset in manifest["versions"][-1]["assets"].values():
+        asset["sha256"] = asset["sha256"].upper()
+    world.put_manifest(manifest)
+    target = tmp_path / "clone"
+    assert clone(URL, target, collection="roads").success
+    assert (target / "roads/north/north.parquet").read_bytes() == (
+        world.roots["a"] / "roads/north/north.parquet"
+    ).read_bytes()
+
+
+def test_bad_local_manifest_keeps_other_collection_results(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    path = root / "roads/sub/versions.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["versions"][-1]["assets"] = []
+    write_json(path, manifest)
+
+    result = asyncio.run(pull_all_collections_async(URL, root))
+
+    assert not result.success
+    assert result.successful_collections == 1
+    assert result.failed_collections == 1
+    assert set(result.collection_errors) == {"roads/sub"}
+
+
+def test_pull_accepts_a_new_versioned_non_item_json_in_an_existing_directory(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    rel = "roads/styles/styles.json"
+    old = world.roots["a"] / rel
+    old.write_bytes(b'{"name":"old"}')
+    new = world.roots["b"] / rel
+    new.write_bytes(b'{"name":"new"}')
+    world.record_version(
+        "b",
+        {
+            "roads/north/north.parquet": (
+                world.roots["b"] / "roads/north/north.parquet"
+            ).read_bytes(),
+            rel: new.read_bytes(),
+        },
+    )
+    assert not world.push("b").startswith("failed")
+
+    result = asyncio.run(pull_async(URL, world.roots["a"], "roads"))
+
+    assert result.success
+    assert old.read_bytes() == new.read_bytes()
+
+
+def test_clone_retry_refreshes_a_named_file_removed_from_the_manifest(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.sync import pull as pull_module
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    rel = "roads/styles/default.json"
+    key = "catalog/roads/versions.json"
+    old = b'{"version":8,"name":"old"}'
+    new = b'{"version":8,"name":"new"}'
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    manifest["versions"][-1]["assets"]["style"] = {
+        "href": rel,
+        "sha256": hashlib.sha256(old).hexdigest(),
+        "size_bytes": len(old),
+    }
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    REAL["put"](world.server, f"catalog/{rel}", old)
+    document = json.loads(content(COLLECTION, "999"))
+    document["assets"] = {"style": {"href": "styles/default.json"}}
+    REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(document).encode())
+    real_tree = pull_module._download_stac_tree
+    landed = False
+
+    async def publish_before_tree(*args: Any, **kwargs: Any) -> Any:
+        nonlocal landed
+        if not landed:
+            landed = True
+            version = {**manifest["versions"][-1], "version": "1.0.1"}
+            version["assets"] = {
+                name: asset for name, asset in version["assets"].items() if name != "style"
+            }
+            manifest["versions"].append(version)
+            manifest["current_version"] = version["version"]
+            REAL["put"](world.server, key, json.dumps(manifest).encode())
+            REAL["put"](world.server, f"catalog/{rel}", new)
+        return await real_tree(*args, **kwargs)
+
+    monkeypatch.setattr(pull_module, "_download_stac_tree", publish_before_tree)
+    target = tmp_path / "clone"
+    assert clone(URL, target, collection="roads").success
+    assert landed
+    assert (target / rel).read_bytes() == new
+
+
+def test_pull_rejects_an_invalid_digest_even_when_versions_match(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    manifest["versions"][-1]["assets"]["north/north.parquet"]["sha256"] = "invalid"
+    write_json(root / "roads/versions.json", manifest)
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    result = asyncio.run(pull_async(URL, root, "roads"))
+    assert not result.success
+
+
+def test_pull_publishes_the_fallback_current_snapshot(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    root = world.roots["a"]
+    key = "catalog/roads/versions.json"
+    remote = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    remote["current_version"] = None
+    REAL["put"](world.server, key, json.dumps(remote).encode())
+    assert asyncio.run(pull_async(URL, root, "roads")).success
+    from portolan_core.versions import read_versions
+
+    current = read_versions(root / "roads/versions.json").current_snapshot
+    assert current is not None
+    assert current.version == "1.0.1"
+    index = json.loads((root / "versions.json").read_bytes())
+    assert index["collections"]["roads"]["current_version"] == "1.0.1"
+
+
+def test_clone_empty_collection_removes_its_stale_root_summary(
+    requests: list[World], tmp_path: Path
+) -> None:
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    manifest = world.manifest()
+    manifest.update(current_version=None, versions=[])
+    world.put_manifest(manifest)
+    root = tmp_path / "clone"
+    assert clone(URL, root, collection="roads").success
+    assert "roads" not in json.loads((root / "versions.json").read_bytes())["collections"]
+
+
+def test_direct_http_pull_reports_no_credentials_from_document_errors(
+    requests: list[World],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from portolan_cli.sync import pull as pull_module
+    from portolan_cli.sync.upload import parse_object_store_url
+
+    world = start(requests, tmp_path)
+    remote = "https://reader:my-password@example.org/catalog?user=my-user&token=my-token"
+    monkeypatch.setattr(
+        pull_module,
+        "parse_object_store_url",
+        lambda url: parse_object_store_url(url.replace(remote, URL)),
+    )
+    real_download = pull_module._download_bytes
+
+    async def fail(store: Any, remote_key: str) -> bytes:
+        if remote_key.endswith("collection.json"):
+            logging.getLogger("test.remote").warning("Fetching %s", remote)
+            raise OSError(f"Could not fetch {remote}")
+        return await real_download(store, remote_key)
+
+    monkeypatch.setattr(pull_module, "_download_bytes", fail)
+    lines: list[str] = []
+    result = asyncio.run(
+        pull_async(remote, world.roots["a"], "roads", report=lambda _, line: lines.append(line))
+    )
+    assert not result.success
+    for secret in ("my-password", "my-user", "my-token"):
+        assert secret not in "\n".join(lines)
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_standalone_push_cannot_publish_another_collections_asset_as_metadata(
+    requests: list[World], tmp_path: Path, retired: bool
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    rel = "roads/sub/sub.parquet"
+    if retired:
+        local = root / "roads/sub/versions.json"
+        manifest = json.loads(local.read_bytes())
+        version = {**manifest["versions"][-1], "version": "1.0.1", "assets": {}, "changes": []}
+        manifest["versions"].append(version)
+        manifest["current_version"] = version["version"]
+        write_json(local, manifest)
+    (root / rel).write_bytes(b"uncommitted nested asset")
+    document = json.loads((root / COLLECTION).read_bytes())
+    document["assets"] = {"reference": {"href": "sub/sub.parquet"}}
+    write_json(root / COLLECTION, document)
+
+    assert not world.push("a").startswith("failed")
+    assert bytes(REAL["get"](world.server, f"catalog/{rel}").bytes()) == b"sub"
+
+
+def test_forced_pull_publishes_an_empty_snapshot(requests: list[World], tmp_path: Path) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    manifest = world.manifest()
+    manifest.update(current_version=None, versions=[])
+    world.put_manifest(manifest)
+
+    assert asyncio.run(pull_async(URL, root, "roads", force=True)).success
+    assert json.loads((root / "roads/versions.json").read_bytes()) == manifest
+    assert "roads" not in json.loads((root / "versions.json").read_bytes())["collections"]
+
+
+def test_push_refuses_an_item_link_to_another_collections_manifest(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    rel = "roads/sub/versions.json"
+    before = bytes(REAL["get"](world.server, f"catalog/{rel}").bytes())
+    document = json.loads((root / COLLECTION).read_bytes())
+    document["links"].append({"rel": "item", "href": "sub/versions.json"})
+    write_json(root / COLLECTION, document)
+    result = world.run("a", lambda report: push_async(root, "roads", URL, report=report))
+    assert result.startswith("failed")
+    assert rel in result
+    assert bytes(REAL["get"](world.server, f"catalog/{rel}").bytes()) == before

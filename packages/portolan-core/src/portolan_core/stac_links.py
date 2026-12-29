@@ -68,6 +68,11 @@ def carry_link_fields(
 
 # The links that walk the catalog tree. Every other relative link of a STAC
 # object names a file beside it, such as a style or a logo.
+STRUCTURAL_FILE_TYPES = {
+    "versions.json": "versions",
+    "catalog.json": "Catalog",
+    "collection.json": "Collection",
+}
 TREE_RELS = frozenset({"child", "item", "self", "root", "parent"})
 # A catalog or a collection carries these files with or without a link.
 SIDE_FILES = ("README.md", "AGENTS.md")
@@ -153,15 +158,31 @@ def published_files_with_types(
     }
 
 
-def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:
-    """Return the files that local STAC objects, and the items below them, publish."""
-    pending = [(rel, posixpath.basename(rel) == "collection.json") for rel in documents]
+def published_tree(
+    catalog_root: Path,
+    documents: Iterable[str],
+    *,
+    visit_document: Callable[[Path, str], None] | None = None,
+) -> set[str]:
+    """Return the files named by the local STAC tree, including its structural documents."""
+    pending = [
+        (
+            rel,
+            "Collection" if posixpath.basename(rel) == "collection.json" else "Catalog",
+            posixpath.basename(rel) == "collection.json",
+        )
+        for rel in documents
+    ]
     files: set[str] = set()
     read: set[str] = set()
     while pending:
-        rel, in_collection = pending.pop()
+        rel, kind, in_collection = pending.pop()
         path = catalog_root / rel
-        if rel in read or not path.is_file():
+        if rel in read:
+            continue
+        if visit_document is not None:
+            visit_document(path, kind)
+        if not path.is_file():
             continue
         read.add(rel)
         try:
@@ -170,9 +191,9 @@ def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:
             continue
         if not isinstance(document, dict):
             continue
-        named, below = published_files(document, rel, in_collection=in_collection)
+        named, below = published_files_with_types(document, rel, in_collection=in_collection)
         files |= named
-        pending += [(child, in_collection) for child in sorted(below)]
+        pending += [(child, below[child], in_collection) for child in sorted(below)]
     return files | read
 
 

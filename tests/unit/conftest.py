@@ -61,4 +61,8 @@ def no_document_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     async def refreshed(*_args: object, **_kwargs: object) -> tuple[bool, int]:
         return True, 0
 
+    async def prepared(*_args: object, **_kwargs: object) -> None:
+        return None
+
     monkeypatch.setattr("portolan_cli.sync.pull._refresh_documents", refreshed)
+    monkeypatch.setattr("portolan_cli.sync.pull._prepare_remote_documents", prepared)

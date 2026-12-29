@@ -121,6 +121,11 @@ def _hidden(credentials: frozenset[str]) -> Iterator[None]:
                 _installed = None
 
 
+def redact_for_url(text: str, url: str, *credentials: str | None) -> str:
+    """Mask the known credentials of one URL in a diagnostic."""
+    return _mask(text, frozenset(_credentials(url) | {item for item in credentials if item}))
+
+
 @contextmanager
 def redacted_logs(url: str, *credentials: str | None) -> Iterator[None]:
     """Mask ``credentials`` and those in ``url`` in each log record while the block runs.

@@ -15,6 +15,7 @@ from portolan_cli.scan.check import CheckReport, check_directory
 from portolan_cli.scan.core import ScanResult, scan_directory
 from portolan_cli.sync.pull import PullError, PullResult, pull
 from portolan_cli.sync.push import PushConflictError, PushResult, push_async
+from portolan_cli.sync.remote_record import safe_remote_url
 from portolan_cli.sync.report import Level, Report, silent
 from portolan_core.errors import PushDriftError
 from portolan_core.trace import span
@@ -77,7 +78,7 @@ def _step_pull(
     show_progress: bool = False,
 ) -> tuple[PullResult | None, str | None]:
     """Execute pull step. Returns (pull_result, error_msg)."""
-    report("info", f"Pulling from {destination}...")
+    report("info", f"Pulling from {safe_remote_url(destination)}...")
     try:
         pull_result = pull(
             remote_url=destination,
@@ -257,7 +258,7 @@ def _step_push(  # noqa: PLR0917 - each push option is an argument
 
     ``to_convert`` holds the hrefs that a dry run did not convert and record.
     """
-    report("info", f"Pushing to {destination}...")
+    report("info", f"Pushing to {safe_remote_url(destination)}...")
     try:
         push_result = asyncio.run(
             push_async(

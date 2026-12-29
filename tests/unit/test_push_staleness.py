@@ -720,3 +720,48 @@ def test_required_collection_document_cannot_resolve_to_control_file(
         with pytest.raises(PushConflictError, match=r"roads/collection\.json"):
             push(catalog)
         assert not stored_keys(store)
+
+
+@PUSHES
+@pytest.mark.parametrize("canonical", [True, False])
+def test_required_item_document_cannot_resolve_to_control_file(
+    catalog: Path, push: Callable[[Path], object], canonical: bool
+) -> None:
+    item = catalog / "roads/north/north.json"
+    if not canonical:
+        rel = "north/other.json"
+        edit_json(catalog / "roads/collection.json", links=[{"rel": "item", "href": rel}])
+        item.rename(catalog / "roads" / rel)
+        item = catalog / "roads" / rel
+    private = catalog / ".portolan/item.json"
+    item.rename(private)
+    item.symlink_to(private)
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match=item.name):
+            push(catalog)
+        assert not stored_keys(store)
+
+
+def test_catalog_push_uploads_a_versioned_root_readme_once(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel = "README.md"
+    readme = (catalog / rel).read_bytes()
+    write_versions(catalog, {"roads/north/north.parquet": DATA, rel: readme})
+    with memory_remote() as store:
+        puts = record_puts(monkeypatch)
+        assert push_all(catalog).success
+        assert stored(store, rel) == readme
+        assert puts.count(f"catalog/{rel}") == 1
+
+
+def test_push_refuses_an_item_source_alias_to_a_manifest_asset(catalog: Path) -> None:
+    alias = catalog / "roads/north/alias.json"
+    alias.symlink_to("north.parquet")
+    edit_json(
+        catalog / "roads/collection.json", links=[{"rel": "item", "href": "north/alias.json"}]
+    )
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match=r"alias\.json"):
+            push_one(catalog)
+        assert not stored_keys(store)

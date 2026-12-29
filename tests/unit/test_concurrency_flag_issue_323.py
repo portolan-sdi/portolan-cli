@@ -124,6 +124,7 @@ def no_document_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     """The mocked pulls take no document, so the refresh after them must send no request."""
     refresh = AsyncMock(return_value=(True, 0))
     monkeypatch.setattr("portolan_cli.sync.pull._refresh_documents", refresh)
+    monkeypatch.setattr("portolan_cli.sync.pull._prepare_pull_plan", AsyncMock())
 
 
 # Tests for pull_all_collections file_concurrency parameter

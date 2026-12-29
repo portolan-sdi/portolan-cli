@@ -5,16 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
 
+from portolan_cli.extract.redacted_logging import redact_for_url, redacted_logs
 from portolan_cli.sync.upload import _redact_endpoint
 from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
 from portolan_core.json_io import write_json_atomic, write_text_atomic
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+    from contextlib import AbstractContextManager
+
+    from portolan_cli.sync.report import Report
 
 Side = Literal["same", "local", "remote", "both", "unknown"]
 
@@ -65,7 +71,10 @@ def changed_side(local: str, remote: str, seen: str | None) -> Side:
 def safe_remote_url(remote_url: str) -> str:
     """Remove HTTP credentials while retaining literal object-store paths."""
     if remote_url.casefold().startswith(("http://", "https://")):
-        parts = urlsplit(remote_url)
+        try:
+            parts = urlsplit(remote_url)
+        except ValueError:
+            return "(invalid HTTP URL)"
         query = "&".join(
             part
             for part in parts.query.split("&")
@@ -81,6 +90,51 @@ def safe_remote_url(remote_url: str) -> str:
             )
         )
     return remote_url.rstrip("/")
+
+
+_HTTP_URL = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+
+
+def _extra_credentials(remote_url: str) -> tuple[str | None, ...]:
+    try:
+        parts = urlsplit(remote_url)
+        username = unquote(parts.username) if parts.username is not None else None
+        values = [
+            value
+            for name, value in parse_qsl(parts.query)
+            if name.casefold() in {"user", "username"}
+        ]
+        values += [
+            value
+            for name, value in parse_qsl(parts.fragment)
+            if name.casefold() in CREDENTIAL_QUERY_PARAMS | {"user", "username"}
+        ]
+    except ValueError:
+        return ()
+    return (username, *values)
+
+
+def safe_remote_message(remote_url: str, message: str) -> str:
+    """Format HTTP URLs embedded in diagnostics without changing object-store keys."""
+    if remote_url.casefold().startswith(("http://", "https://")):
+        message = message.replace(remote_url, safe_remote_url(remote_url))
+        message = _HTTP_URL.sub(lambda match: safe_remote_url(match.group()), message)
+        return redact_for_url(message, remote_url, *_extra_credentials(remote_url))
+    return message
+
+
+def safe_remote_report(remote_url: str, report: Report) -> Report:
+    """Keep HTTP credentials out of a library caller's progress callback."""
+    if not remote_url.casefold().startswith(("http://", "https://")):
+        return report
+    return lambda level, message: report(level, safe_remote_message(remote_url, message))
+
+
+def safe_remote_logs(remote_url: str) -> AbstractContextManager[None]:
+    """Keep HTTP credentials out of SDK and transport logs during a request."""
+    if remote_url.casefold().startswith(("http://", "https://")):
+        return redacted_logs(remote_url, *_extra_credentials(remote_url))
+    return nullcontext()
 
 
 class RemoteRecord:

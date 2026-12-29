@@ -756,6 +756,7 @@ class TestCloneFunction:
     @pytest.mark.unit
     def test_clone_calls_pull_with_correct_args(self, tmp_path: Path) -> None:
         """Clone should call pull with the correct arguments."""
+        from portolan_cli.sync.pull_plan import PullPlan
         from portolan_cli.sync.report import silent
         from portolan_cli.sync.transport import clone
 
@@ -787,6 +788,7 @@ class TestCloneFunction:
             profile="my-profile",
             stac_tree=True,
             refused=set(),
+            plan=PullPlan(target, ["demographics"], set()),
             report=silent,
             show_progress=False,
         )

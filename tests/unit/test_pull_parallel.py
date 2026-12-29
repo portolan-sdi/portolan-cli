@@ -17,9 +17,6 @@ from tests.unit.conftest import no_document_refresh
 if TYPE_CHECKING:
     from pathlib import Path
 
-# Mark all tests in this module as unit tests
-pytestmark = [pytest.mark.unit, pytest.mark.usefixtures(no_document_refresh.__name__)]
-
 
 def _setup_valid_catalog(catalog_root: Path) -> None:
     """Helper to create a valid catalog with .portolan/config.yaml."""
@@ -33,6 +30,17 @@ def _create_collection(catalog_root: Path, name: str) -> None:
     collection_dir = catalog_root / name
     collection_dir.mkdir()
     (collection_dir / "versions.json").write_text(json.dumps({"versions": []}))
+
+
+@pytest.fixture
+def no_plan_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("portolan_cli.sync.pull._prepare_pull_plan", AsyncMock())
+
+
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.usefixtures(no_document_refresh.__name__, no_plan_preflight.__name__),
+]
 
 
 # Tests for parallel pull_all_collections

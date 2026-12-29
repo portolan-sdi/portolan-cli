@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import posixpath
 import shutil
 import tempfile
 from contextlib import suppress
@@ -28,11 +27,12 @@ from portolan_cli.catalog import (
     intermediate_catalog_ids,
     update_catalog_index,
 )
-from portolan_cli.input_hardening import validate_safe_path
 from portolan_cli.sync.download import (
     download_file,
     get_remote_file_size_async,
 )
+from portolan_cli.sync.pull_plan import PullPlan, destination_path
+from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
 from portolan_cli.sync.remote_record import (
     INCOMING_DIR,
     REPLACED_DIR,
@@ -43,6 +43,10 @@ from portolan_cli.sync.remote_record import (
     list_conflicts,
     make_local_dir,
     open_conflicts,
+    safe_remote_logs,
+    safe_remote_message,
+    safe_remote_report,
+    safe_remote_url,
     with_child_links_of,
 )
 from portolan_cli.sync.report import Report, silent
@@ -55,11 +59,10 @@ from portolan_cli.sync.upload import (
     server_of,
     stat_object_async,
 )
-from portolan_core.checksums import compute_checksum
+from portolan_core.checksums import compute_checksum, normalized_sha256
 from portolan_core.json_io import json_bytes, write_bytes_atomic
 from portolan_core.run_state import stat_matches
 from portolan_core.stac_links import (
-    SIDE_FILES,
     published_files_with_types,
     validate_stac_document,
 )
@@ -288,8 +291,10 @@ def diff_versions(
     remote_versions: VersionsFile,
 ) -> VersionDiff:
     """Diff local and remote versions to determine what needs downloading."""
-    local_version = local_versions.current_version
-    remote_version = remote_versions.current_version
+    local = local_versions.current_snapshot
+    remote = remote_versions.current_snapshot
+    local_version = local.version if local is not None else local_versions.current_version
+    remote_version = remote.version if remote is not None else remote_versions.current_version
 
     # Build version sets for comparison
     local_version_strs = {v.version for v in local_versions.versions}
@@ -318,8 +323,8 @@ def diff_versions(
     # Download new files and files whose checksum or destination differs.
     files_to_download = []
     for name, remote_asset in remote_assets.items():
-        local = local_assets.get(name)
-        if local is None or (local.sha256, local.href) != (
+        local_asset = local_assets.get(name)
+        if local_asset is None or (local_asset.sha256, local_asset.href) != (
             remote_asset["sha256"],
             remote_asset["href"],
         ):
@@ -349,6 +354,8 @@ def fetch_remote_versions(
     report: Report | None = None,
 ) -> VersionsFile:
     """Fetch remote versions.json."""
+    if report is not None:
+        report = safe_remote_report(remote_url, report)
     # Build remote versions.json path
     remote_versions_url = f"{remote_url.rstrip('/')}/{collection}/versions.json"
 
@@ -357,40 +364,28 @@ def fetch_remote_versions(
         tmp_path = Path(tmp.name)
 
     try:
-        result = download_file(
-            source=remote_versions_url,
-            destination=tmp_path,
-            profile=profile,
-            report=report,
-        )
+        with safe_remote_logs(remote_url):
+            result = download_file(
+                source=remote_versions_url,
+                destination=tmp_path,
+                profile=profile,
+                report=report,
+            )
 
         if not result.success:
-            raise PullError(f"Failed to fetch remote versions.json: {result.errors}")
+            raise PullError(
+                safe_remote_message(
+                    remote_url, f"Failed to fetch remote versions.json: {result.errors}"
+                )
+            )
 
         # Parse the downloaded file
-        return read_versions(tmp_path)
+        return read_versions(tmp_path, strict_checksums=True)
 
     finally:
         # Clean up temp file
         if tmp_path.exists():
             tmp_path.unlink()
-
-
-def _validate_safe_path(local_root: Path, href: str) -> Path:
-    """Validate that href resolves to a path within local_root."""
-    from portolan_cli.sync.push import _security_excluded
-
-    path = Path(href)
-    if path.is_absolute() or (len(href) > 1 and href[1] == ":") or "\\" in href:
-        raise ValueError(f"Absolute href not allowed: {href}")
-    if ".." in path.parts:
-        raise ValueError(f"Invalid href with path traversal: {href}")
-    if _security_excluded(path):
-        raise UnpublishedPathError(href)
-    resolved = validate_safe_path(path, local_root)
-    if _security_excluded(resolved.relative_to(local_root.resolve())):
-        raise UnpublishedPathError(href)
-    return resolved
 
 
 def _warn_refused(paths: set[str] | None, report: Report) -> None:
@@ -406,47 +401,6 @@ def _known_paths(root: Path, versions: VersionsFile) -> dict[Path, str]:
     return known
 
 
-def _local_item_paths(root: Path, collection: str) -> set[Path]:
-    """Find linked items even when a sibling grouping catalog cannot be read."""
-    pending = [f"{collection}/collection.json"]
-    visited: set[Path] = set()
-    items: set[Path] = set()
-    while pending:
-        rel = pending.pop()
-        with suppress(OSError, ValueError, TypeError, AttributeError, RuntimeError):
-            path = _validate_safe_path(root, rel)
-            if path in visited:
-                continue
-            visited.add(path)
-            document = json.loads(path.read_bytes())
-            _, below = published_files_with_types(
-                {"links": document.get("links", [])}, rel, in_collection=True
-            )
-            for name, kind in below.items():
-                with suppress(ValueError):
-                    if kind == "Feature":
-                        items.add(_validate_safe_path(root, name))
-                    else:
-                        pending.append(name)
-    return items
-
-
-def _is_stac_document(path: Path) -> bool:
-    with suppress(ValueError, OSError), path.open("rb") as stream:
-        while chunk := stream.read(4096):
-            if prefix := chunk.lstrip():
-                if not prefix.startswith((b"{", b"\xef\xbb\xbf")):
-                    return False
-                stream.seek(0)
-                document = json.load(stream)
-                return (
-                    isinstance(document, dict)
-                    and document.get("type") in ("Catalog", "Collection", "Feature")
-                    and ("assets" in document or "links" in document or "stac_version" in document)
-                )
-    return False
-
-
 @dataclass
 class _PullWriter:
     """The only writer of downloaded catalog files, with the bytes already known here."""
@@ -457,34 +411,24 @@ class _PullWriter:
     report: Report = silent
     refused: set[str] = field(default_factory=set)
     known: dict[Path, str] = field(default_factory=dict)
-    asset_paths: set[Path] = field(default_factory=set)
-    item_paths: set[Path] = field(default_factory=set)
+    plan: PullPlan | None = None
+    collection: str | None = None
+    replacing: bool = False
+    documents_seen: dict[str, str] = field(default_factory=dict)
     pull_id: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))
     replaced: list[str] = field(default_factory=list)
 
     def destination(self, rel: str, kind: str | None = None) -> Path:
-        target = _validate_safe_path(self.root, rel)
-        reserved = {
-            "versions.json": "versions",
-            "catalog.json": "Catalog",
-            "collection.json": "Collection",
-        }
-        resolved = target.relative_to(self.root.resolve())
-        for path in (Path(rel), resolved):
-            expected = reserved.get(path.name.casefold())
-            if expected is not None and (kind != expected or Path(rel) != resolved):
-                raise ValueError(f"Refused structural document {rel}: expected {expected}")
-            if (
-                kind == "asset"
-                and path.suffix.casefold() == ".json"
-                and path.stem.casefold() == path.parent.name.casefold()
-            ):
-                raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
-        if kind in (None, "asset") and target in self.item_paths:
-            raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
-        if kind in ("Catalog", "Collection", "Feature") and target in self.asset_paths:
-            raise ValueError(f"Refused STAC document overwrite of manifest asset: {rel}")
-        return target
+        if self.plan is not None:
+            return self.plan.destination(rel, kind, self.collection, replacing=self.replacing)
+        return destination_path(self.root, rel, kind)
+
+    def wanted(self, files: set[str]) -> set[str]:
+        return (
+            self.plan.wanted(files, self.collection, replacing=self.replacing)
+            if self.plan is not None
+            else files
+        )
 
     def validate(self, rel: str, content: bytes, kind: str | None) -> Path:
         target = self.destination(rel, kind)
@@ -536,7 +480,7 @@ class _PullWriter:
         if merge_root and target.exists():
             content = with_child_links_of(content, target.read_bytes())
         digest = hashlib.sha256(content).hexdigest()
-        if expected_checksum is not None and digest != expected_checksum:
+        if expected_checksum is not None and digest != normalized_sha256(expected_checksum):
             raise ValueError(
                 f"Checksum mismatch for {rel}: expected {expected_checksum}, got {digest}"
             )
@@ -544,8 +488,6 @@ class _PullWriter:
             local = compute_checksum(target)
             if local == digest:
                 return
-            if kind in (None, "asset") and _is_stac_document(target):
-                raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
             if not self.knows(rel, target, local):
                 make_local_dir(self.root / REPLACED_DIR)
                 kept = self.root / REPLACED_DIR / self.pull_id / rel
@@ -679,6 +621,7 @@ def _report_pull_plan(
     report: Report = silent,
 ) -> None:
     """Report what will be downloaded during a pull operation."""
+    remote_url = safe_remote_url(remote_url)
     update_count = len(update_files)
     restore_count = len(restore_files)
     all_files = update_files + restore_files
@@ -728,34 +671,70 @@ async def _fetch_remote_versions_async(
     report: Report = silent,
 ) -> VersionsFile:
     """Fetch remote versions.json asynchronously."""
-    # Build remote versions.json path
-    import json
-
-    remote_versions_url = f"{remote_url.rstrip('/')}/{collection}/versions.json"
-    bucket_url, prefix = parse_object_store_url(remote_versions_url)
-
-    # Setup store (chunk_concurrency=4 matches download.py default)
-    store, _kwargs = _setup_store_and_kwargs(
-        bucket_url, profile, chunk_concurrency=4, report=report
-    )
-
     try:
-        # Fetch using async get
+        url = f"{remote_url.rstrip('/')}/{collection}/versions.json"
+        bucket_url, prefix = parse_object_store_url(url)
+        store, _kwargs = _setup_store_and_kwargs(
+            bucket_url, profile, chunk_concurrency=4, report=report
+        )
         response = await obs.get_async(store, prefix)
-        content = await response.bytes_async()
-
-        # Parse JSON content using canonical parser for validation
-        # content is obstore.Bytes, convert to bytes then decode
         count("versions_json.reads")
-        data = json.loads(bytes(content).decode("utf-8"))
-
-        # Use canonical parser (validates schema and required fields)
-        return _parse_versions_file(data)
+        data = json.loads(bytes(await response.bytes_async()))
+        return _parse_versions_file(data, strict_checksums=True)
     except ValueError as e:
         # Re-raise validation errors from parser with better context
-        raise PullError(f"Invalid remote versions.json: {e}") from e
+        raise PullError(
+            f"Invalid remote versions.json: {safe_remote_message(remote_url, str(e))}"
+        ) from None
     except Exception as e:
-        raise PullError(f"Failed to fetch remote versions.json: {e}") from e
+        raise PullError(
+            f"Failed to fetch remote versions.json: {safe_remote_message(remote_url, str(e))}"
+        ) from None
+
+
+async def _prepare_remote_documents(
+    plan: PullPlan, store: ObjectStore, remote_url: str, concurrency: int
+) -> None:
+    _, prefix = parse_object_store_url(remote_url)
+    roots = [
+        *_catalogs_above(plan.collections),
+        *(f"{c}/collection.json" for c in plan.collections),
+    ]
+
+    async def fetch(rel: str) -> bytes:
+        return await _download_bytes(store, f"{prefix}/{rel}".lstrip("/"))
+
+    await plan.read_remote_documents(roots, fetch, concurrency)
+
+
+async def _prepare_pull_plan(
+    plan: PullPlan,
+    store: ObjectStore,
+    remote_url: str,
+    profile: str | None,
+    concurrency: int,
+    report: Report,
+) -> None:
+    """Read the selected snapshots and structural paths before any collection writes."""
+    if plan.remote:
+        return
+    plan.read_local()
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def fetch(collection: str) -> None:
+        async with semaphore:
+            try:
+                versions = await _fetch_remote_versions_async(
+                    remote_url, collection, profile, report=report
+                )
+            except Exception as error:
+                plan.remote[collection] = error
+            else:
+                plan.remote[collection] = versions
+                plan.add_snapshot(collection, versions, incoming=True)
+
+    await asyncio.gather(*(fetch(collection) for collection in plan.collections))
+    await _prepare_remote_documents(plan, store, remote_url, concurrency)
 
 
 async def _download_assets_async(  # noqa: PLR0915 - one ordered transport sequence
@@ -839,7 +818,7 @@ async def _download_assets_async(  # noqa: PLR0915 - one ordered transport seque
                     except ValueError as e:
                         return filename, False, str(e), 0
                     except Exception as e:
-                        error_str = str(e)
+                        error_str = safe_remote_message(writer.remote_url, str(e))
                         if "429" in error_str and attempt < max_retries - 1:
                             # Rate limited - wait and retry
                             await asyncio.sleep(retry_delay * (attempt + 1))
@@ -859,7 +838,7 @@ async def _download_assets_async(  # noqa: PLR0915 - one ordered transport seque
         for result in results:
             if isinstance(result, BaseException):
                 failed += 1
-                report("error", f"Download error: {result}")
+                report("error", safe_remote_message(writer.remote_url, f"Download error: {result}"))
                 progress.advance(0)
             elif result is not None:
                 filename, success_flag, err_msg, bytes_downloaded = result
@@ -917,7 +896,18 @@ async def _populate_missing_file_sizes(
     populated = 0
     writer = writer or _PullWriter(local_root, remote_url, RemoteRecord(local_root, remote_url))
 
-    for path in collection_dir.rglob("*.json"):
+    paths = (
+        sorted(
+            writer.root / rel
+            for rel, kind in writer.documents_seen.items()
+            if kind in ("Collection", "Feature")
+            and Path(rel).is_relative_to(collection)
+            and (kind != "Collection" or rel == f"{collection}/collection.json")
+        )
+        if writer.plan is not None
+        else collection_dir.rglob("*.json")
+    )
+    for path in paths:
         if path != collection_json and path.name in ("collection.json", "versions.json"):
             continue
         try:
@@ -936,8 +926,12 @@ async def _enrich_file_sizes_safe(writer: _PullWriter, collection: str) -> None:
             writer.root, collection, writer.remote_url, writer
         )
         logger.debug("Populated file:size for %d asset(s)", populated)
-    except Exception:
-        logger.debug("Could not populate file:size for %s", collection, exc_info=True)
+    except Exception as error:
+        logger.debug(
+            "Could not populate file:size for %s: %s",
+            collection,
+            safe_remote_message(writer.remote_url, str(error)),
+        )
 
 
 async def _process_stac_file_sizes(
@@ -985,7 +979,7 @@ async def _process_stac_file_sizes(
 # Async Pull Function
 
 
-async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport sequence
+async def pull_async(  # noqa: PLR0913 - command options
     remote_url: str,
     local_root: Path,
     collection: str,
@@ -998,6 +992,7 @@ async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport
     store: ObjectStore | None = None,
     documents: list[str] | None = None,
     refused: set[str] | None = None,
+    plan: PullPlan | None = None,
     report: Report = silent,
     show_progress: bool = False,
 ) -> PullResult:
@@ -1005,188 +1000,233 @@ async def pull_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport
 
     ``documents`` lists the STAC files to refresh. None takes the collection and all above it.
     """
-    # Validate URL and parse components
-    try:
-        bucket_url, base_prefix = parse_object_store_url(remote_url)
-    except ValueError as e:
-        raise ValueError(f"Invalid remote URL: {e}") from e
+    report = safe_remote_report(remote_url, report)
+    with safe_remote_logs(remote_url):
+        # Validate URL and parse components
+        try:
+            bucket_url, base_prefix = parse_object_store_url(remote_url)
+        except ValueError as e:
+            raise ValueError(
+                f"Invalid remote URL: {safe_remote_message(remote_url, str(e))}"
+            ) from None
 
-    # Create store if not provided (connection pooling support)
-    if store is None:
-        store, _kwargs = _setup_store_and_kwargs(
-            bucket_url, profile, chunk_concurrency=4, report=report
+        # Create store if not provided (connection pooling support)
+        if store is None:
+            try:
+                store, _kwargs = _setup_store_and_kwargs(
+                    bucket_url, profile, chunk_concurrency=4, report=report
+                )
+            except Exception as error:
+                raise ValueError(safe_remote_message(remote_url, str(error))) from None
+
+        refused_paths = set() if refused is None else refused
+        plan = plan or PullPlan(local_root, [collection], refused_paths)
+        writer = _PullWriter(
+            local_root,
+            remote_url,
+            RemoteRecord(local_root, remote_url, server_of(store)),
+            report,
+            refused_paths,
+            plan=plan,
+            collection=collection,
         )
+        versions_path = writer.destination(f"{collection}/versions.json", "versions")
 
-    refused_paths = set() if refused is None else refused
-    writer = _PullWriter(
-        local_root,
-        remote_url,
-        RemoteRecord(local_root, remote_url, server_of(store)),
-        report,
-        refused_paths,
-    )
-    versions_path = writer.destination(f"{collection}/versions.json", "versions")
-
-    # Load local versions (may not exist yet)
-    try:
-        local_versions = read_versions(versions_path)
-    except FileNotFoundError:
-        local_versions = VersionsFile(
-            spec_version="1.0.0",
-            current_version=None,
-            versions=[],
-        )
-
-    # dry-run must not make any network calls.
-    if dry_run:
-        report("info", f"[DRY RUN] Would pull from {remote_url}/{collection}")
-        report("info", f"[DRY RUN] Local version: {local_versions.current_version or '(none)'}")
-        report("warn", "[DRY RUN] Remote conflict detection skipped (requires network)")
-        return PullResult(
-            success=True,
-            files_downloaded=0,
-            files_skipped=0,
-            local_version=local_versions.current_version,
-            remote_version=None,
-            dry_run=True,
-        )
-
-    # Fetch remote versions asynchronously
-    try:
-        with span("pull.fetch_remote", collection=collection):
-            remote_versions = await _fetch_remote_versions_async(
-                remote_url, collection, profile, report=report
+        # Load local versions (may not exist yet)
+        try:
+            local_versions = read_versions(versions_path)
+        except FileNotFoundError:
+            local_versions = VersionsFile(
+                spec_version="1.0.0",
+                current_version=None,
+                versions=[],
             )
-    except PullError as e:
-        report("error", f"Failed to fetch remote: {e}")
-        return PullResult(
-            success=False,
-            files_downloaded=0,
-            files_skipped=0,
-            local_version=local_versions.current_version,
-            remote_version=None,
-        )
 
-    # Diff versions
-    diff = diff_versions(local_versions, remote_versions)
-    writer.known = _known_paths(local_root, local_versions)
-    writer.asset_paths = set(writer.known) | set(_known_paths(local_root, remote_versions))
-    writer.item_paths = _local_item_paths(local_root, collection)
+        # dry-run must not make any network calls.
+        if dry_run:
+            report("info", f"[DRY RUN] Would pull from {safe_remote_url(remote_url)}/{collection}")
+            report("info", f"[DRY RUN] Local version: {local_versions.current_version or '(none)'}")
+            report("warn", "[DRY RUN] Remote conflict detection skipped (requires network)")
+            return PullResult(
+                success=True,
+                files_downloaded=0,
+                files_skipped=0,
+                local_version=local_versions.current_version,
+                remote_version=None,
+                dry_run=True,
+            )
 
-    try:
-        files_to_restore = _plan_downloads(writer, diff, restore)
-
-        # Check if up to date (considering restore mode)
-        versions_match = diff.local_version == diff.remote_version and not (
-            diff.is_behind or diff.is_local_ahead or diff.is_diverged
-        )
-
-        refresh = partial(
-            _refresh_collection,
-            store,
-            writer,
-            collection,
-            diff,
-            documents=documents,
-            new_version=not versions_match and not diff.is_local_ahead,
-            force=force,
-            concurrency=concurrency,
-            profile=profile,
-        )
-
-        # An unpushed version is no reason to refuse the documents. --force discards it.
-        unpushed = diff.is_local_ahead and not diff.is_diverged and not force
-        if (versions_match or unpushed) and not files_to_restore:
-            ok, changed = await refresh()
-            if ok and versions_match:
-                _update_root_index(writer, collection, remote_versions)
-            conflicts = _report_conflicts(local_root, collection, documents, report)
-            return _document_result(ok, changed, diff, conflicts, report)
-
-        # Merge restore files into download list
-        all_files_to_download = diff.files_to_download + files_to_restore
-
-        # Data loss prevention checks
-        sync_conflict = _check_sync_state_conflicts(diff, force, report)
-        if sync_conflict is not None:
-            return sync_conflict
-
-        uncommitted_conflict = _check_uncommitted_conflicts(
-            local_root, collection, diff, force, report
-        )
-        if uncommitted_conflict is not None:
-            return uncommitted_conflict
-
-        # Report what will be downloaded
-        _report_pull_plan(remote_url, diff.files_to_download, files_to_restore, concurrency, report)
-
-        # Download assets concurrently (reuses store connection)
-        with span(
-            "pull.download_assets", collection=collection, files=len(all_files_to_download)
-        ) as stage:
-            downloaded, failed = await _download_assets_async(
-                store=store,
-                prefix=base_prefix,
-                writer=writer,
-                files_to_download=all_files_to_download,
-                remote_assets=diff.remote_assets,
+        with span("pull.fetch_remote", collection=collection):
+            await _prepare_pull_plan(plan, store, remote_url, profile, concurrency, report)
+        remote_versions = plan.remote[collection]
+        if isinstance(remote_versions, Exception):
+            report(
+                "error",
+                f"Failed to fetch remote: {safe_remote_message(remote_url, str(remote_versions))}",
+            )
+            return PullResult(False, 0, 0, local_versions.current_version, None)
+        try:
+            return await _apply_pull(
+                writer,
+                store,
+                base_prefix,
+                collection,
+                local_versions,
+                remote_versions,
+                plan=plan,
+                force=force,
+                restore=restore,
                 concurrency=concurrency,
+                documents=documents,
+                profile=profile,
                 show_progress=show_progress,
             )
-            restored = len(downloaded.intersection(files_to_restore))
-            stage.set(downloaded=len(downloaded), failed=failed)
+        finally:
+            writer.finish()
+            _warn_refused(refused_paths if refused is None else None, report)
 
-        # Handle failures
-        if failed > 0:
-            report("error", f"Failed to download {failed} file(s)")
+
+async def _apply_pull(  # noqa: PLR0913 - command options
+    writer: _PullWriter,
+    store: ObjectStore,
+    base_prefix: str,
+    collection: str,
+    local_versions: VersionsFile,
+    remote_versions: VersionsFile,
+    *,
+    plan: PullPlan,
+    force: bool,
+    restore: bool,
+    concurrency: int,
+    documents: list[str] | None,
+    profile: str | None,
+    show_progress: bool,
+) -> PullResult:
+    report = writer.report
+    diff = diff_versions(local_versions, remote_versions)
+    writer.known = _known_paths(writer.root, local_versions)
+    selected = documents or [*_catalogs_above([collection]), f"{collection}/collection.json"]
+    versions_match = diff.local_version == diff.remote_version and not (
+        diff.is_behind or diff.is_local_ahead or diff.is_diverged
+    )
+    unpushed = diff.is_local_ahead and not diff.is_diverged and not force
+    writer.replacing = (not versions_match or collection not in plan.local) and not unpushed
+
+    if not plan.validate_collection(collection, selected, report, replacing=writer.replacing):
+        return PullResult(False, 0, 0, diff.local_version, diff.remote_version)
+    files_to_restore = _plan_downloads(writer, diff, restore)
+
+    refresh = partial(
+        _refresh_collection,
+        store,
+        writer,
+        collection,
+        diff,
+        expected=remote_versions,
+        documents=documents,
+        new_version=not versions_match and not diff.is_local_ahead,
+        force=force,
+        concurrency=concurrency,
+        profile=profile,
+    )
+
+    # An unpushed version is no reason to refuse the documents. --force discards it.
+    if (versions_match or unpushed) and not files_to_restore and not writer.replacing:
+        ok, changed = await refresh()
+        if ok and versions_match:
+            _update_root_index(writer, collection, remote_versions)
+        conflicts = _report_conflicts(writer.root, collection, documents, report)
+        return _document_result(ok, changed, diff, conflicts, report)
+
+    # Merge restore files into download list
+    all_files_to_download = diff.files_to_download + files_to_restore
+
+    # Data loss prevention checks
+    sync_conflict = _check_sync_state_conflicts(diff, force, report)
+    if sync_conflict is not None:
+        return sync_conflict
+
+    uncommitted_conflict = _check_uncommitted_conflicts(
+        writer.root, collection, diff, force, report
+    )
+    if uncommitted_conflict is not None:
+        return uncommitted_conflict
+
+    # Report what will be downloaded
+    _report_pull_plan(
+        writer.remote_url, diff.files_to_download, files_to_restore, concurrency, report
+    )
+
+    # Download assets concurrently (reuses store connection)
+    with span(
+        "pull.download_assets", collection=collection, files=len(all_files_to_download)
+    ) as stage:
+        downloaded, failed = await _download_assets_async(
+            store=store,
+            prefix=base_prefix,
+            writer=writer,
+            files_to_download=all_files_to_download,
+            remote_assets=diff.remote_assets,
+            concurrency=concurrency,
+            show_progress=show_progress,
+        )
+        restored = len(downloaded.intersection(files_to_restore))
+        stage.set(downloaded=len(downloaded), failed=failed)
+
+    # Handle failures
+    if failed > 0:
+        report("error", f"Failed to download {failed} file(s)")
+        return PullResult(
+            success=False,
+            files_downloaded=len(downloaded),
+            files_skipped=0,
+            local_version=diff.local_version,
+            remote_version=diff.remote_version,
+            files_restored=restored,
+        )
+
+    changed = 0
+    replaces_version = writer.replacing
+    if replaces_version or versions_match:
+        current, changed = await refresh()
+        if not current:
+            # The versions.json stays old, so the next pull does this work again.
             return PullResult(
                 success=False,
-                files_downloaded=len(downloaded),
+                files_downloaded=len(downloaded) + changed,
                 files_skipped=0,
                 local_version=diff.local_version,
                 remote_version=diff.remote_version,
                 files_restored=restored,
             )
 
-        changed = 0
-        replaces_version = not versions_match and bool(diff.remote_version)
-        if replaces_version or versions_match:
-            current, changed = await refresh()
-            if not current:
-                # The versions.json stays old, so the next pull does this work again.
-                return PullResult(
-                    success=False,
-                    files_downloaded=len(downloaded) + changed,
-                    files_skipped=0,
-                    local_version=diff.local_version,
-                    remote_version=diff.remote_version,
-                    files_restored=restored,
-                )
-
-        # Populate missing file:size values via HTTP HEAD
-        with span("pull.populate_sizes", collection=collection):
+    # Populate missing file:size values via HTTP HEAD
+    with span("pull.populate_sizes", collection=collection):
+        if documents != []:
             await _enrich_file_sizes_safe(writer, collection)
 
-        # Update local versions.json (only if version actually changed)
-        if replaces_version:
-            _publish_manifest(writer, collection, remote_versions)
-            report("success", f"Updated to version {diff.remote_version}")
-        elif restored > 0:
-            _update_root_index(writer, collection, remote_versions)
-            report("success", f"Restored {restored} missing file(s)")
-
-        return PullResult(
-            success=True,
-            files_downloaded=len(downloaded) + changed,
-            files_skipped=len(all_files_to_download) - len(downloaded),
-            local_version=diff.local_version,
-            remote_version=diff.remote_version,
-            files_restored=restored,
-            conflicts=_report_conflicts(local_root, collection, documents, report),
+    # Update local versions.json (only if version actually changed)
+    if replaces_version:
+        _publish_manifest(writer, collection, remote_versions)
+        report(
+            "success",
+            f"Updated to version {diff.remote_version}"
+            if diff.remote_version
+            else "Updated to an empty snapshot",
         )
-    finally:
-        writer.finish()
-        _warn_refused(refused_paths if refused is None else None, report)
+    elif restored > 0:
+        _update_root_index(writer, collection, remote_versions)
+        report("success", f"Restored {restored} missing file(s)")
+
+    return PullResult(
+        success=True,
+        files_downloaded=len(downloaded) + changed,
+        files_skipped=len(all_files_to_download) - len(downloaded),
+        local_version=diff.local_version,
+        remote_version=diff.remote_version,
+        files_restored=restored,
+        conflicts=_report_conflicts(writer.root, collection, documents, report),
+    )
 
 
 def _publish_manifest(writer: _PullWriter, collection: str, versions: VersionsFile) -> None:
@@ -1195,25 +1235,27 @@ def _publish_manifest(writer: _PullWriter, collection: str, versions: VersionsFi
     content = json_bytes(_serialize_versions_file(versions))
     writer.write(rel, content, "versions")
     writer.record.save({rel: document_digest(rel, content)})
+    if writer.plan is not None:
+        writer.plan.published.add(collection)
     _update_root_index(writer, collection, versions)
 
 
 def _update_root_index(writer: _PullWriter, collection: str, versions: VersionsFile) -> None:
-    if (current := versions.current_snapshot) is not None:
-        writer.destination("versions.json", "versions")
-        update_catalog_index(
-            writer.root,
-            {collection: CollectionSummary.of(current)},
-            write=lambda path, data: writer.write(
-                path.relative_to(writer.root).as_posix(), json_bytes(data), "versions"
-            ),
-        )
+    current = versions.current_snapshot
+    writer.destination("versions.json", "versions")
+    update_catalog_index(
+        writer.root,
+        {collection: CollectionSummary.of(current) if current is not None else None},
+        write=lambda path, data: writer.write(
+            path.relative_to(writer.root).as_posix(), json_bytes(data), "versions"
+        ),
+    )
 
 
 # Main Pull Function (Sync Wrapper)
 
 
-def pull(
+def pull(  # noqa: PLR0913 - command options
     remote_url: str,
     local_root: Path,
     collection: str,
@@ -1225,6 +1267,7 @@ def pull(
     concurrency: int = DEFAULT_CONCURRENCY,
     stac_tree: bool = False,
     refused: set[str] | None = None,
+    plan: PullPlan | None = None,
     report: Report = silent,
     show_progress: bool = False,
 ) -> PullResult:
@@ -1234,6 +1277,7 @@ def pull(
     attempt = 1
     written = failed = 0
     refused_paths = set() if refused is None else refused
+    plan = plan or PullPlan(local_root, [collection], refused_paths)
     while True:
         result = asyncio.run(
             pull_async(
@@ -1248,24 +1292,27 @@ def pull(
                 # The tree download below takes each document of a clone.
                 documents=[] if stac_tree else None,
                 refused=refused_paths,
+                plan=plan,
                 report=report,
                 show_progress=show_progress,
             )
         )
         if not stac_tree or not result.success:
             break
-        written, failed, changed = asyncio.run(
-            _download_stac_tree(
-                remote_url,
-                local_root,
-                collection,
-                profile,
-                concurrency,
-                expected_version=result.remote_version,
-                refused=refused_paths,
-                report=report,
+        with safe_remote_logs(remote_url):
+            written, failed, changed = asyncio.run(
+                _download_stac_tree(
+                    remote_url,
+                    local_root,
+                    collection,
+                    profile,
+                    concurrency,
+                    expected_version=result.remote_version,
+                    plan=plan,
+                    refused=refused_paths,
+                    report=report,
+                )
             )
-        )
         if not changed:
             break
         report(
@@ -1281,6 +1328,7 @@ def pull(
             )
             break
         attempt += 1
+        plan.reset()
     if stac_tree and result.success:
         result.files_downloaded += written
         if failed:
@@ -1312,9 +1360,15 @@ class _DocumentRefresh:
         target = self.writer.destination(rel, kind)
         _, prefix = parse_object_store_url(self.writer.remote_url)
         key = f"{prefix}/{rel}".lstrip("/")
-        if target.exists() and await self._holds_the_newer(rel, key, target):
-            return
-        content = await _download_bytes(self.store, key)
+        plan = self.writer.plan
+        if plan is not None and kind is not None and rel in plan.documents:
+            content = plan.documents[rel]
+            if content is None:
+                raise FileNotFoundError(rel)
+        else:
+            if target.exists() and await self._holds_the_newer(rel, key, target):
+                return
+            content = await _download_bytes(self.store, key)
         remote = document_digest(rel, content)
         if not target.exists():
             if self.writer.record.get(rel) is not None:
@@ -1386,7 +1440,6 @@ async def _refresh_documents(
     writer: _PullWriter,
     documents: list[str],
     *,
-    assets: set[str],
     new_version: bool,
     force: bool,
     concurrency: int,
@@ -1413,7 +1466,7 @@ async def _refresh_documents(
                 return False
         return True
 
-    ok = await _walk_documents(writer, documents, fetch, lambda files: files - assets)
+    ok = await _walk_documents(writer, documents, fetch, writer.wanted)
     refresh.finish()
     return ok and not failed, refresh.changed
 
@@ -1424,6 +1477,7 @@ async def _refresh_collection(
     collection: str,
     diff: VersionDiff,
     *,
+    expected: VersionsFile,
     documents: list[str] | None,
     new_version: bool,
     force: bool,
@@ -1442,15 +1496,14 @@ async def _refresh_collection(
             store,
             writer,
             selected,
-            assets={str(a["href"]) for a in diff.remote_assets.values()},
             new_version=new_version,
             force=force,
             concurrency=concurrency,
             unpushed=diff.is_local_ahead and not force,
         )
-        if ok and changed:
+        if ok:
             ok = await _still_current(
-                writer.remote_url, collection, profile, diff.remote_version, writer.report
+                writer.remote_url, collection, profile, expected, writer.report
             )
     return ok, changed
 
@@ -1494,14 +1547,27 @@ def _document_result(
     )
 
 
+def _same_snapshot(expected: VersionsFile, actual: VersionsFile) -> bool:
+    if actual.current_version != expected.current_version:
+        return False
+    local, remote = expected.current_snapshot, actual.current_snapshot
+    if local is None or remote is None:
+        return local is remote
+    return local.version == remote.version and not _holds_other_data(local, remote)
+
+
 async def _still_current(
-    remote_url: str, collection: str, profile: str | None, version: str | None, report: Report
+    remote_url: str, collection: str, profile: str | None, expected: VersionsFile, report: Report
 ) -> bool:
-    """Report whether ``version`` is still the current one, so documents and data agree."""
-    remote = await _fetch_remote_versions_async(remote_url, collection, profile, report=report)
-    if remote.current_version == version:
+    """Check the current manifest's version, destinations and checksums."""
+    try:
+        remote = await _fetch_remote_versions_async(remote_url, collection, profile, report=report)
+    except PullError as error:
+        report("error", str(error))
+        return False
+    if _same_snapshot(expected, remote):
         return True
-    report("error", f"The remote published a new version of '{collection}'. Run pull again.")
+    report("error", f"The remote published a new snapshot of '{collection}'. Run pull again.")
     return False
 
 
@@ -1531,6 +1597,7 @@ async def _walk_documents(
             writer.report("error", f"Failed to read {document_rel}: {e}")
             failed = True
             return
+        writer.documents_seen[document_rel] = stac_type
         files, below = published_files_with_types(
             document, document_rel, in_collection=in_collection
         )
@@ -1548,7 +1615,7 @@ async def _walk_documents(
             for rel in documents
         )
     )
-    files = named - walked
+    files = wanted(named - walked)
     for rel in sorted(files):
         try:
             writer.destination(rel)
@@ -1559,7 +1626,7 @@ async def _walk_documents(
             writer.report("error", f"Failed to download {rel}: {e}")
             files.remove(rel)
             failed = True
-    await asyncio.gather(*(fetch(rel, None) for rel in sorted(wanted(files))))
+    await asyncio.gather(*(fetch(rel, None) for rel in sorted(files)))
     return not failed
 
 
@@ -1567,6 +1634,30 @@ def _catalogs_above(collections: list[str]) -> list[str]:
     """Return the root catalog.json and each catalog.json between it and ``collections``."""
     between = {c for collection in collections for c in intermediate_catalog_ids(collection)}
     return ["catalog.json", *(f"{c}/catalog.json" for c in sorted(between))]
+
+
+async def _finish_clone_manifest(
+    store: ObjectStore,
+    prefix: str,
+    writer: _PullWriter,
+    collection: str,
+    expected: VersionsFile,
+    seen: dict[str, str],
+) -> tuple[bool, bool]:
+    """Accept the actual manifest bytes, or report a changed/missing snapshot."""
+    rel = f"{collection}/versions.json"
+    try:
+        writer.destination(rel, "versions")
+        content = await _download_bytes(store, f"{prefix}/{rel}".lstrip("/"))
+        manifest = _parse_versions_file(json.loads(content), strict_checksums=True)
+        if not _same_snapshot(expected, manifest):
+            return False, True
+        writer.write(rel, content, "versions")
+        seen[rel] = document_digest(rel, content)
+        return True, False
+    except Exception as error:
+        writer.report("error", f"Failed to download required manifest {rel}: {error}")
+        return False, False
 
 
 async def _download_stac_tree(
@@ -1577,13 +1668,17 @@ async def _download_stac_tree(
     concurrency: int,
     *,
     expected_version: str | None = None,
+    plan: PullPlan,
     refused: set[str],
     report: Report = silent,
 ) -> tuple[int, int, bool]:
     """Download the STAC tree of ``collection`` and the objects it names."""
+    expected = plan.remote[collection]
+    if not isinstance(expected, VersionsFile):
+        return 0, 1, False
     if expected_version is not None:
         remote = await _fetch_remote_versions_async(remote_url, collection, profile, report=report)
-        if remote.current_version != expected_version:
+        if not _same_snapshot(expected, remote):
             return 0, 0, True
     bucket_url, prefix = parse_object_store_url(remote_url)
     store, _ = _setup_store_and_kwargs(bucket_url, profile, chunk_concurrency=4, report=report)
@@ -1593,38 +1688,25 @@ async def _download_stac_tree(
         RemoteRecord(local_root, remote_url, server_of(store)),
         report,
         refused,
+        plan=plan,
+        collection=collection,
+        replacing=True,
     )
-    manifest_rel = f"{collection}/versions.json"
-    local_snapshot = None
-    with suppress(FileNotFoundError):
-        local_versions = read_versions(writer.destination(manifest_rel, "versions"))
-        local_snapshot = local_versions.current_snapshot
-        writer.asset_paths = set(_known_paths(local_root, local_versions))
-    writer.item_paths = _local_item_paths(local_root, collection)
+    local = plan.local.get(collection)
+    if isinstance(local, VersionsFile):
+        writer.known = _known_paths(local_root, local)
     semaphore = asyncio.Semaphore(concurrency)
     counts = {"written": 0, "failed": 0}
     seen: dict[str, str] = {}
-    changed = False
 
     async def fetch(rel: str, kind: str | None = None) -> bool:
         """Download one object. A missing object is skipped."""
-        nonlocal changed
         async with semaphore:
             try:
                 key = f"{prefix}/{rel}".lstrip("/")
-                if rel == manifest_rel:
-                    writer.destination(rel, kind)
-                    content = await _download_bytes(store, key)
-                    manifest = _parse_versions_file(json.loads(content))
-                    if manifest.current_version != expected_version or (
-                        expected_version is not None
-                        and (
-                            local_snapshot is None
-                            or (remote_snapshot := manifest.current_snapshot) is None
-                            or _holds_other_data(local_snapshot, remote_snapshot)
-                        )
-                    ):
-                        changed = True
+                if kind is not None and rel in plan.documents:
+                    content = plan.documents[rel]
+                    if content is None:
                         return False
                     writer.write(rel, content, kind)
                 else:
@@ -1642,15 +1724,6 @@ async def _download_stac_tree(
         counts["written"] += 1
         return True
 
-    def wanted(files: set[str]) -> set[str]:
-        # pull already wrote the assets that versions.json names. clone wrote
-        # its own README.md and AGENTS.md, which the remote ones replace.
-        return {
-            rel
-            for rel in files
-            if posixpath.basename(rel) in SIDE_FILES or not (local_root / rel).exists()
-        }
-
     try:
         _, ok = await asyncio.gather(
             fetch("versions.json", "versions"),
@@ -1658,10 +1731,14 @@ async def _download_stac_tree(
                 writer,
                 [*_catalogs_above([collection]), f"{collection}/collection.json"],
                 fetch,
-                wanted,
+                writer.wanted,
             ),
         )
-        await fetch(manifest_rel, "versions")
+        accepted, changed = await _finish_clone_manifest(
+            store, prefix, writer, collection, expected, seen
+        )
+        counts["written"] += int(accepted)
+        counts["failed"] += int(not accepted and not changed)
         writer.record.save(seen)
         return counts["written"], counts["failed"] + int(not ok), changed
     finally:
@@ -1719,6 +1796,26 @@ def _report_one_pull_result(
     return None
 
 
+async def _refresh_root_documents(
+    store: ObjectStore,
+    writer: _PullWriter,
+    collections: list[str],
+    *,
+    force: bool,
+    concurrency: int,
+) -> tuple[bool, int]:
+    roots = _catalogs_above(collections)
+    try:
+        if writer.plan is not None and not writer.plan.validate_tree(roots, writer.report):
+            return False, 0
+        with safe_remote_logs(writer.remote_url):
+            return await _refresh_documents(
+                store, writer, roots, new_version=False, force=force, concurrency=concurrency
+            )
+    finally:
+        writer.finish()
+
+
 async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     remote_url: str,
     local_root: Path,
@@ -1733,6 +1830,7 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
     show_progress: bool = False,
 ) -> PullAllResult:
     """Pull all collections in a catalog from cloud storage asynchronously."""
+    report = safe_remote_report(remote_url, report)
     # Import here to avoid circular dependency
     from portolan_cli.sync.push import discover_collections
     from portolan_cli.version_ops import try_backend_pull
@@ -1743,7 +1841,7 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
     try:
         bucket_url, _prefix = parse_object_store_url(remote_url)
     except ValueError as e:
-        raise ValueError(f"Invalid remote URL: {e}") from e
+        raise ValueError(f"Invalid remote URL: {safe_remote_message(remote_url, str(e))}") from None
 
     shared_store: ObjectStore | None = None
 
@@ -1788,6 +1886,22 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
 
     report("info", f"Using concurrency: {max_concurrent}")
 
+    file_collections = [c for c in collections if state.backend(state.collection_dir(c)) == "file"]
+    plan = PullPlan(local_root, file_collections, refused)
+    if not dry_run and file_collections:
+        with safe_remote_logs(remote_url):
+            shared_store, _kwargs = _setup_store_and_kwargs(
+                bucket_url, profile, chunk_concurrency=4, report=report
+            )
+            await _prepare_pull_plan(
+                plan,
+                shared_store,
+                remote_url,
+                profile,
+                min(max_concurrent, file_concurrency or DEFAULT_CONCURRENCY),
+                report,
+            )
+
     # Semaphore for collection-level concurrency control
     semaphore = asyncio.Semaphore(max_concurrent)
 
@@ -1822,6 +1936,7 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
                     # One refresh after all collections takes the shared documents.
                     "documents": [f"{collection}/collection.json"],
                     "refused": refused,
+                    "plan": plan if collection in file_collections else None,
                 }
                 if file_concurrency is not None:
                     pull_kwargs["concurrency"] = file_concurrency
@@ -1829,7 +1944,11 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
                 result = await pull_async(**pull_kwargs)
                 return (collection, result, None)
             except Exception as e:
-                return (collection, None, f"{type(e).__name__}: {e}")
+                return (
+                    collection,
+                    None,
+                    safe_remote_message(remote_url, f"{type(e).__name__}: {e}"),
+                )
 
     # Run all collection pulls concurrently
     tasks = [pull_one(coll) for coll in collections]
@@ -1850,26 +1969,15 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
             RemoteRecord(local_root, remote_url, server_of(shared_store)),
             report,
             refused,
+            plan=plan,
         )
-        for collection in collections:
-            with suppress(FileNotFoundError, ValueError):
-                local_versions = read_versions(
-                    writer.destination(f"{collection}/versions.json", "versions")
-                )
-                writer.asset_paths.update(_known_paths(local_root, local_versions))
-            writer.item_paths.update(_local_item_paths(local_root, collection))
-        try:
-            ok, changed = await _refresh_documents(
-                shared_store,
-                writer,
-                _catalogs_above(collections),
-                assets=set(),
-                new_version=False,
-                force=force,
-                concurrency=file_concurrency or DEFAULT_CONCURRENCY,
-            )
-        finally:
-            writer.finish()
+        ok, changed = await _refresh_root_documents(
+            shared_store,
+            writer,
+            collections,
+            force=force,
+            concurrency=file_concurrency or DEFAULT_CONCURRENCY,
+        )
         total_files += changed
         if not ok:
             collection_errors["root_files"] = ["Failed to download the catalog documents"]
