@@ -41,6 +41,7 @@ class StoredMetadata:
     feature_count: int | None
     schema_fingerprint: str | None
     size_bytes: int | None = None
+    item_path: Path | None = None
 
 
 def current_assets(versions_file: VersionsFile) -> dict[str, dict[str, Any]]:
@@ -159,6 +160,7 @@ def get_stored_metadata(
         feature_count=feature_count,
         schema_fingerprint=schema_fingerprint,
         size_bytes=size_bytes,
+        item_path=registered[0],
     )
 
 
@@ -411,6 +413,7 @@ def check_file_metadata(
             message="Schema has breaking changes",
             changes=changes,
             fix_hint="Run 'portolan fix --breaking' to handle schema changes",
+            item_path=stored.item_path,
         )
 
     return MetadataCheckResult(
@@ -419,6 +422,7 @@ def check_file_metadata(
         message=f"Metadata is stale: {', '.join(changes)}",
         changes=changes,
         fix_hint="Run 'portolan fix' to update STAC metadata",
+        item_path=stored.item_path,
     )
 
 

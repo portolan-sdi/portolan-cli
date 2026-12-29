@@ -690,13 +690,12 @@ def _stored_times(item_json_path: Path) -> dict[str, Any]:
     try:
         stored = json.loads(item_json_path.read_text(encoding="utf-8"))["properties"]
         times = {key: stored[key] for key in _TIME_PROPERTIES if key in stored}
-        moment = times["datetime"]
         # A null datetime needs both ends of the range.
-        for key in _TIME_PROPERTIES[1:] if moment is None else [k for k in times if times[k]]:
-            pystac.utils.str_to_datetime(times[key])
-    except (OSError, ValueError, TypeError, KeyError):
+        required = _TIME_PROPERTIES[1:] if times["datetime"] is None else times
+        parsed = {key: pystac.utils.str_to_datetime(times[key]) for key in required}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return {}
-    return {**times, "datetime": moment and pystac.utils.str_to_datetime(moment)}
+    return {**times, "datetime": parsed.get("datetime")}
 
 
 def _create_and_save_item(

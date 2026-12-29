@@ -169,8 +169,10 @@ def _scan_collection_child(
     if item_json_path.exists() and item_json_path not in item_paths:
         item_paths.append(item_json_path)
     if item_paths:
+        checked: set[Path] = set()
         for path in item_paths:
-            _scan_item(path, items, collection_dir, registered, report, state)
+            _scan_item(path, items, collection_dir, checked, report, state)
+        registered |= checked
         _emit_orphans(child, registered, report)
         return
 
@@ -205,12 +207,11 @@ def _scan_item(
     item_json_path: Path,
     items: ItemIndex,
     collection_dir: Path,
-    registered: set[Path],
+    checked: set[Path],
     report: MetadataReport,
     state: RunState,
 ) -> None:
     item_dir = item_json_path.parent
-    registered.add(item_json_path.resolve())
     item = _safe_read_json(item_json_path)
     if item is None:
         return
@@ -224,10 +225,10 @@ def _scan_item(
             # application/x-iceberg) asset: not a local file on disk.
             continue
         asset_path = local_file(item_dir, href)
-        if asset_path.resolve() in registered:
-            # Another manifest named the file, so it has its result.
+        if asset_path.resolve() in checked:
+            # Another item of the directory named the file, so it has its result.
             continue
-        registered.add(asset_path.resolve())
+        checked.add(asset_path.resolve())
         if not asset_path.exists():
             report.results.append(
                 MetadataCheckResult(

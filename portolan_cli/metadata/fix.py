@@ -490,10 +490,11 @@ def _fix_single_file(
                     ),
                 )
 
-            registered = item_of(file_path)
-            if registered is None:
+            registered = item_of(file_path) if check_result.item_path is None else None
+            item_path = registered[0] if registered else check_result.item_path
+            if item_path is None:
                 raise FileNotFoundError(f"No STAC item registers {file_path}")
-            update_item_metadata(registered[0], file_path, state=state)
+            update_item_metadata(item_path, file_path, state=state)
 
             versions_path = collection_dir / "versions.json"
             if versions_path.exists():

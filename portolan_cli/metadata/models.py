@@ -128,6 +128,8 @@ class MetadataCheckResult:
     message: str
     changes: list[str] = field(default_factory=list)
     fix_hint: str | None = None
+    # The item that a STALE or BREAKING file belongs to, for the repair.
+    item_path: Path | None = None
 
     @property
     def is_ok(self) -> bool:

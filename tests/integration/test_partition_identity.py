@@ -196,28 +196,33 @@ SENTINEL_RANGE = ("1900-01-01T00:00:00Z", "9999-12-31T23:59:59Z")
 
 
 @pytest.mark.parametrize(
-    ("stored", "expected"),
+    ("moment", "stored", "expected"),
     [
-        (("2020-01-01T00:00:00Z", "2020-12-31T00:00:00Z"),) * 2,
-        (("2020-13-01", "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
-        ((None, "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
+        (None, ("2020-01-01T00:00:00Z", "2020-12-31T00:00:00Z"), None),
+        (None, ("2020-13-01", "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
+        (None, (None, "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
+        ("", ("2020-01-01T00:00:00Z", "2020-12-31T00:00:00Z"), SENTINEL_RANGE),
     ],
-    ids=["valid", "not a date", "null"],
+    ids=["valid", "not a date", "null", "empty datetime"],
 )
 def test_a_new_version_of_an_item_keeps_a_valid_time_range(
-    plain: Path, run_cli: RunCli, stored: tuple[str | None, str], expected: tuple[str, str]
+    plain: Path,
+    run_cli: RunCli,
+    moment: str | None,
+    stored: tuple[str | None, str],
+    expected: tuple[str, str] | None,
 ) -> None:
     path = plain / "state_fips=01" / "state_fips=01.json"
     item = _load(path)
     start, end = stored
-    item["properties"].update(datetime=None, start_datetime=start, end_datetime=end)
+    item["properties"].update(datetime=moment, start_datetime=start, end_datetime=end)
     _dump(path, item)
 
     run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(path.parent))
 
     properties = _load(path)["properties"]
     assert properties["datetime"] is None
-    assert (properties["start_datetime"], properties["end_datetime"]) == expected
+    assert (properties["start_datetime"], properties["end_datetime"]) == (expected or stored)
 
 
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
@@ -339,6 +344,40 @@ def test_an_encoded_asset_href_names_its_file(tmp_path: Path, run_cli: RunCli) -
     run_cli("check", str(root), "--fix", "--no-data", expect=None)
     assert set(_items(blocks)) == {"n=1/n=1.json"}
     assert _workflow(blocks, run_cli) == {}
+
+
+def test_a_changed_file_updates_the_item_that_check_matched(tmp_path: Path) -> None:
+    """The collection also names the file, and the file sits below the directory of its item."""
+    from portolan_cli.metadata.fix import fix_metadata
+    from portolan_cli.metadata.scan import scan_catalog_metadata
+
+    blocks = tmp_path / "blocks"
+    _write_partition(blocks / "s=1" / "files" / "1.parquet", 7)
+    _dump(tmp_path / "catalog.json", {"type": "Catalog", "id": "root", "links": []})
+    asset = {"href": "./s=1/files/1.parquet", "roles": ["data"]}
+    _dump(blocks / "collection.json", {"id": "blocks", "links": [], "assets": {"one": asset}})
+    item = {
+        "type": "Feature",
+        "stac_version": "1.1.0",
+        "id": "s=1",
+        "collection": "blocks",
+        "geometry": None,
+        "bbox": [0, 0, 1, 1],
+        "properties": {"datetime": None},
+        "links": [],
+        "assets": {"data": {"href": "./files/1.parquet", "roles": ["data"]}},
+    }
+    _dump(blocks / "s=1" / "s=1.json", item)
+
+    report = scan_catalog_metadata(tmp_path)
+    assert [(found.status.value, found.file_path.name) for found in report.results] == [
+        ("stale", "1.parquet")
+    ]
+    fixed = fix_metadata(tmp_path, report)
+
+    assert fixed.failure_count == 0
+    assert _load(blocks / "s=1" / "s=1.json")["bbox"] == [7.0, 7.0, 7.2, 7.0]
+    assert set(_items(blocks)) == {"s=1/s=1.json"}
 
 
 def test_two_items_of_one_directory_each_register_a_file(plain: Path, run_cli: RunCli) -> None:
