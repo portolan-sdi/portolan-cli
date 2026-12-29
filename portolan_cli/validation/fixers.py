@@ -12,6 +12,7 @@ from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import unquote, urlsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -82,22 +83,20 @@ class _Graph(CatalogGraph):
 
     def parent_of(self, node: Node) -> Node | None:
         parent = super().parent_of(node)
-        if node.kind == "collection" or parent is None or parent.kind != "catalog":
+        if node.kind == "collection" or (node.kind == "catalog" and not self._organizes(node)):
             return parent
-        if node.kind == "catalog" and not self._organizes_items(node):
-            return parent
-        return self.nodes.get(parent.path.with_name("collection.json"), parent)
-
-    def enclosing_collection_of(self, node: Node) -> Node | None:
-        current = self.parent_of(node)
-        while current is not None:
-            beside = self.nodes.get(current.path.with_name("collection.json"))
-            if beside is not None and beside.kind == "collection" and beside is not node:
+        above = parent
+        while above is not None and above.kind == "catalog":
+            beside = self.nodes.get(above.path.with_name("collection.json"))
+            if beside is not None:
                 return beside
-            current = self.parent_of(current)
-        return None
+            if self._organizes(above):
+                return parent
+            # This catalog also holds a collection, so no link of the collection above leads here.
+            above = super().parent_of(above)
+        return parent
 
-    def _organizes_items(self, catalog: Node) -> bool:
+    def _organizes(self, catalog: Node) -> bool:
         """Whether a catalog holds items and no collection, so that it is part of a collection."""
         above_items, above_collections = self._holders
         directory = catalog.path.parent
@@ -166,7 +165,8 @@ def _local_asset_path(node: Node, asset: dict[str, Any]) -> Path | None:
 # --- links: PTL-LNK-001..006 ---
 
 
-_CONTAINED = ("child", "item")
+#: The links that a container has to what it holds, with the media type of each.
+_CONTAINED = {"child": "application/json", "item": "application/geo+json"}
 
 
 def _rebuilt_rels() -> frozenset[str]:
@@ -176,7 +176,6 @@ def _rebuilt_rels() -> frozenset[str]:
 
 def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
     """The link block ``node`` should carry: structural first, everything else after."""
-    existing = links_of(node)
     made: list[dict[str, Any]] = []
     for expected in expected_links(graph, node):
         rel, target = expected.rel, expected.target
@@ -189,10 +188,41 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
             if isinstance(title, str) and title:
                 link["title"] = title
         made.append(link)
+    existing = _with_own_hrefs(made, links_of(node), node, graph)
     made = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
     rebuilt = _in_the_old_order(made, existing, node, graph)
     rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
     return rebuilt
+
+
+def _with_own_hrefs(
+    made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
+) -> list[dict[str, Any]]:
+    """Point each absolute link that ends in the path of an unlinked own object at that object."""
+    linked = {
+        (link.get("rel"), _target(graph, node, href))
+        for link in existing
+        if isinstance(href := link.get("href"), str)
+    }
+    unlinked = {
+        (link["rel"], target.as_posix()): link["href"]
+        for link in made
+        if link["rel"] in _CONTAINED
+        and (target := _target(graph, node, link["href"])) is not None
+        and (link["rel"], target) not in linked
+    }
+    localized = []
+    for link in existing:
+        rel, href = link.get("rel"), link.get("href")
+        if isinstance(href, str) and not graph.resolve_structural_link(node, href)[0]:
+            parts = unquote(urlsplit(href).path).split("/")
+            keys = ((rel, "/".join(parts[start:])) for start in range(1, len(parts)))
+            own = next((key for key in keys if key in unlinked), None)
+            if own is not None:
+                localized.append({**link, "href": unlinked.pop(own)})
+                continue
+        localized.append(link)
+    return localized
 
 
 def _in_the_old_order(
@@ -210,7 +240,7 @@ def _in_the_old_order(
         if rel not in _CONTAINED or not isinstance(href, str):
             continue
         if not graph.resolve_structural_link(node, href)[0]:
-            ordered.append(link)
+            ordered.append({**link, "type": _CONTAINED[rel]})
         elif (known := contained.pop((rel, _target(graph, node, href)), None)) is not None:
             ordered.append(known)
     return [*ordered, *contained.values()]

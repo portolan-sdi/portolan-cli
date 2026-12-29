@@ -13,6 +13,8 @@ import rasterio
 from rasterio.transform import Affine
 from shapely.geometry import box
 
+from portolan_core.stac_links import owned_item_hrefs
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -84,7 +86,24 @@ def test_check_fix_keeps_the_order_and_an_external_item(group: Path, run_cli: Ru
 
     assert _all_hrefs(path, "parent") == ["../catalog.json"]
     assert _all_hrefs(path, "item") == ["./b/b.json", external["href"], "./a/a.json"]
-    assert external in _json(path)["links"]
+    assert external | {"type": "application/geo+json"} in _json(path)["links"]
+
+
+def test_an_absolute_link_to_an_own_item_gives_one_link(group: Path, run_cli: RunCli) -> None:
+    """The root has no self link, so nothing says that the host is the one of the catalog."""
+    path = group / "collection.json"
+    collection = _json(path)
+    for link in collection["links"]:
+        if link["href"] == "./b/b.json":
+            link.update(href="https://host.example/cat/g/b/b.json", title="Scene B")
+    collection["links"] = [link for link in collection["links"] if link["rel"] != "parent"]
+    collection["links"].reverse()
+    path.write_text(json.dumps(collection), encoding="utf-8")
+
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    assert _all_hrefs(path, "item") == ["./b/b.json", "./a/a.json"]
+    assert "Scene B" in [link.get("title") for link in _json(path)["links"]]
 
 
 @pytest.mark.parametrize("has_collection_below", [False, True])
@@ -103,9 +122,14 @@ def test_an_item_of_an_organizing_catalog_keeps_its_collection(
 
     item = group / "b" / "b.json"
     assert _all_hrefs(item, "collection") == ["../collection.json"]
-    assert _all_hrefs(item, "parent") == ["./catalog.json"]
-    assert _all_hrefs(group / "b" / "catalog.json", "item") == ["./b.json"]
-    if not has_collection_below:
+    owned = {item.name for _href, item in owned_item_hrefs(group / "collection.json")}
+    assert owned == {"a.json", "b.json"}
+    if has_collection_below:
+        assert _all_hrefs(item, "parent") == ["../collection.json"]
+        assert _all_hrefs(group / "b" / "catalog.json", "item") == []
+    else:
+        assert _all_hrefs(item, "parent") == ["./catalog.json"]
+        assert _all_hrefs(group / "b" / "catalog.json", "item") == ["./b.json"]
         assert _all_hrefs(group / "b" / "catalog.json", "parent") == ["../collection.json"]
         assert _all_hrefs(group / "collection.json", "child") == ["./b/catalog.json"]
 
