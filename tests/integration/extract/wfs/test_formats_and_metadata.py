@@ -62,6 +62,26 @@ def test_an_unreadable_format_lists_what_was_asked_and_offered(
     assert "Advertised formats: SHAPE-ZIP, csv." in error
 
 
+def test_a_response_that_is_not_utf_8_says_so(tmp_path: Path) -> None:
+    def latin_1(query: dict[str, str]) -> Answer | None:
+        if query.get("request") != "GetFeature" or query.get("resulttype") == "hits":
+            return None
+        rows = [{**moldova_rows(1)[0], "name": "Orhe@"}]
+        status, kind, body = FakeWFS([WFSType("a:places", rows)]).respond("", query)
+        return status, kind, body.replace("@", "\udce9")
+
+    server = FakeWFS([WFSType("a:places", moldova_rows(1))], fail=latin_1)
+    with server:
+        report = extract_wfs_catalog(
+            server.url, tmp_path, options=ExtractionOptions(raw=True, no_styles=True)
+        )
+
+    layer = report.layers[0]
+    assert (layer.status, layer.attempts) == ("failed", 1)
+    assert "The response for layer a:places is not valid UTF-8" in (layer.error or "")
+    assert "output format" not in (layer.error or "")
+
+
 def _build(tmp_path: Path, types: list[WFSType]) -> tuple[dict[str, Any], dict[str, Any], Path]:
     out = tmp_path / "south-tyrol"
     server = FakeWFS(

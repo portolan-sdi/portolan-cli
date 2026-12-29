@@ -1104,15 +1104,47 @@ def test_root_gives_each_colliding_service_its_own_directory(tmp_path: Path) -> 
     report, _, _ = _extract_root(tmp_path, services, found)
 
     paths = [layer.output_path or "" for layer in report.layers]
-    assert paths[-1] == "roads/roads.parquet"
-    assert len(set(paths)) == len(services)
-    assert [path.split("/")[0].rpartition("_")[0] for path in paths[:-1]] == [
-        "flood_risk",
-        "flood_risk",
-        "parks",
-        "parks",
+    # One published service has both types. The FeatureServer keeps the plain path.
+    assert paths[2:] == [
+        "parks/parks.parquet",
+        "parks_mapserver/parks_mapserver.parquet",
+        "roads/roads.parquet",
     ]
+    assert len(set(paths)) == len(services)
+    assert [path.split("/")[0].rpartition("_")[0] for path in paths[:2]] == ["flood_risk"] * 2
     assert all((tmp_path / path).is_file() for path in paths)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("no_extract_side_requests")
+@pytest.mark.parametrize("service_filter", [None, ["flood_risk"]])
+def test_a_collection_at_the_old_path_of_a_collision_is_named(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, service_filter: list[str] | None
+) -> None:
+    services = [
+        ServiceInfo("Flood Risk", "FeatureServer"),
+        ServiceInfo("flood_risk", "FeatureServer"),
+        ServiceInfo("Parks", "FeatureServer"),
+        ServiceInfo("Parks", "MapServer"),
+    ]
+    one_layer = ServiceDiscoveryResult(
+        layers=[LayerInfo(id=0, name="L", layer_type="Feature Layer")]
+    )
+    for name in ("flood_risk", "parks"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "collection.json").write_text("{}")
+
+    report, _, _ = _extract_root(tmp_path, services, one_layer, service_filter=service_filter)
+
+    named = [text for text in caplog.messages if "from an earlier run" in text]
+    assert len(named) == 1
+    assert named[0].startswith(f"{tmp_path / 'flood_risk'} holds")
+    new = {
+        (r.output_path or "").split("/")[0] for r in report.layers if "flood" in str(r.output_path)
+    }
+    assert new
+    assert all(path in named[0] for path in new)
+    assert (tmp_path / "flood_risk" / "collection.json").read_text() == "{}"
 
 
 @pytest.mark.unit

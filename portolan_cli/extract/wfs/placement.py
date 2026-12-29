@@ -150,13 +150,13 @@ def check_placement(
     requested: CRS | None,
     found: Placement,
     declared: Callable[[], str | None],
-) -> str:
+) -> tuple[str, str | None]:
     """Compare the published CRS and extent with the server's own. Raise when they disagree.
 
-    Without a match, the CRS must be the one that was requested or that the server ``declared``.
+    Return the outcome and a warning. Without a match, only a requested or ``declared`` CRS passes.
     """
     if found.bounds is None:
-        return "unverified"
+        return "unverified", None
     relabelled = requested is not None and not same_crs(requested, found.crs)
     asked = crs_label(requested) if requested else "no CRS"
     try:
@@ -167,11 +167,12 @@ def check_placement(
             f"The request asked for {asked}. {err}"
         ) from err
     witnesses = _witnesses(info)
-    straight = max((fit(data, box) for box in witnesses), default=0.0)
-    if straight >= _POOR_FIT:
-        return "verified"
     turned = (data[1], data[0], data[3], data[2])
-    if any(fit(turned, box) >= _CLEAR_FIT for box in witnesses):
+    fits = [box for box in witnesses if fit(data, box) >= _POOR_FIT]
+    # A box that also holds the swapped data, such as the whole world, proves nothing.
+    if any(fit(turned, box) < _CLEAR_FIT for box in fits):
+        return "verified", None
+    if any(fit(turned, box) >= _CLEAR_FIT for box in witnesses if box not in fits):
         raise MisplacedLayerError(
             f"Layer {info.name} came back with latitude and longitude swapped. Its extent is "
             f"{_text(data)}, and the server places the layer in {_text(witnesses[0])}. "
@@ -179,7 +180,7 @@ def check_placement(
         )
     stated = parse_crs(declared() or "") if relabelled else found.crs
     confirmed = stated is not None and same_crs(stated, found.crs)
-    if not confirmed and witnesses:
+    if not confirmed and witnesses and not fits:
         raise MisplacedLayerError(
             f"Layer {info.name} was requested in {asked} and came back in {found.label}, which "
             f"puts it at {_text(data)}, but the server places it in {_text(witnesses[0])}. "
@@ -189,10 +190,21 @@ def check_placement(
     if not confirmed:
         raise MisplacedLayerError(
             f"Layer {info.name} was requested in {asked}, and its coordinates look like "
-            f"{found.label}. The server declares no CRS and no extent to confirm it."
+            f"{found.label}. The server declares no CRS and no extent that confirms it."
         )
+    if fits:
+        return "unverified", (
+            f"The known extent {_text(fits[0])} of the layer also holds the data with "
+            f"latitude and longitude swapped, so the position {_text(data)} is not verified."
+        )
+    if info.bbox is None or info.bbox not in witnesses:
+        return "unverified", None
     # An advertised extent can be stale, so on its own it does not stop a layer.
-    return "outside_extent" if info.bbox in witnesses else "unverified"
+    return "outside_extent", (
+        f"Rows of the layer reach outside the extent that the server advertises. The data is in "
+        f"{_text(data)}, and the server advertises {_text(info.bbox)}. The server can have a "
+        "wrong extent or single misplaced rows."
+    )
 
 
 def rows_outside(path: Path, box: Box, margin: float) -> int:

@@ -22,7 +22,12 @@ from portolan_cli.extract.arcgis.discovery import (
 )
 from portolan_cli.extract.arcgis.metadata import extract_arcgis_metadata
 from portolan_cli.extract.arcgis.url_parser import ArcGISURLType, parse_arcgis_url
-from portolan_cli.extract.common.completeness import check_rows, has_column, repeated_rows
+from portolan_cli.extract.common.completeness import (
+    check_rows,
+    has_column,
+    repeated_rows,
+    shared_id_warnings,
+)
 from portolan_cli.extract.common.report import (
     FolderCoverage,
     MetadataExtracted,
@@ -149,12 +154,21 @@ def list_services(
     )
 
 
+def _plain_dir(service: ServiceInfo) -> str:
+    """Return the catalog directory of a service when no other service has its slug."""
+    return "/".join(slugify(part) for part in service.name.split("/") if part)
+
+
 def _service_dirs(services: list[ServiceInfo]) -> list[str]:
     """Return the catalog directory of each service, nested by folder and unique."""
+    # ArcGIS lists one published service as both types. The FeatureServer keeps the plain path.
+    features = {service.name for service in services if service.service_type == "FeatureServer"}
     return assign_paths(
         [
             (
-                "/".join(slugify(part) for part in service.name.split("/") if part),
+                f"{_plain_dir(service)}_mapserver"
+                if service.service_type == "MapServer" and service.name in features
+                else _plain_dir(service),
                 f"{service.name}/{service.service_type}",
             )
             for service in services
@@ -463,7 +477,7 @@ class ArcGISLayerSource:
         refs: list[LayerRef] = []
         layer_slugs = {slugify(info.name) for info in found.layers}
         for info, kind in extractable:
-            path = slugify(info.name)
+            path, plain = slugify(info.name), None
             if kind == "table" and path in layer_slugs:
                 # The layer keeps its path when a later run adds --include-tables.
                 path = f"{path}_table"
@@ -471,12 +485,16 @@ class ArcGISLayerSource:
                 # A single-layer service is one collection at the service directory.
                 # A multi-layer service is a subcatalog with one collection per layer.
                 single = len(extractable) == 1
+                # The plain path of the MapServer twin belongs to its FeatureServer.
+                if service is not None and service_dir != f"{_plain_dir(service)}_mapserver":
+                    plain = _plain_dir(service) if single else f"{_plain_dir(service)}/{path}"
                 path = service_dir if single else f"{service_dir}/{path}"
             refs.append(
                 LayerRef(
                     id=info.id,
                     name=info.name,
                     path=path,
+                    plain_path=plain,
                     data=ArcGISLayer(info, service_url),
                     kind="table" if kind == "table" else "layer",
                 )
@@ -574,8 +592,10 @@ class ArcGISLayerSource:
             before = _layer_count(url, self.options)
         rows = self._write(layer, dest)
         warnings: tuple[str, ...] = ()
+        options = "--exclude-layers leaves the layer out."
         if rows < before.rows:
-            # The pages held fewer rows than asked, and gpio skips by the size it asked for.
+            # gpio skips by the page size it asked for, not by the rows it got.
+            # https://github.com/geoparquet/geoparquet-io/issues/1536
             with _named_error(layer):
                 size = _page_rows(url, before.page_size, self.options)
             warnings = (
@@ -583,21 +603,31 @@ class ArcGISLayerSource:
                 f"again with {size:,} rows per page.",
             )
             rows = self._write(layer, dest, batch_size=size)
+            options = (
+                "If the server sends pages of different sizes, geoparquet-io skips rows, and no "
+                "option changes that (https://github.com/geoparquet/geoparquet-io/issues/1536). "
+                f"{options}"
+            )
         after = None
         with contextlib.suppress(Exception):  # the first count still checks the rows
             from geoparquet_io.core.arcgis import get_feature_count
 
             after = get_feature_count(url, token=self.options.token, timeout=self.options.timeout)
-        # Without an object id column, equal rows prove nothing.
-        proven = has_column(dest, before.oid_field)
+        # Only a row that comes back with its object id is proof of a repeated page.
+        oid = before.oid_field if has_column(dest, before.oid_field) else None
+        equal = repeated_rows(dest)
+        again = repeated_rows(dest, known=oid) if equal and oid else 0
         check = check_rows(
             layer.name,
             before=before.rows,
             after=after,
             returned=rows,
-            repeated=repeated_rows(dest, before.oid_field if proven else None),
-            proven=proven,
+            repeated=again or equal,
+            proven=again > 0,
+            options=options,
         )
+        if oid and not equal:
+            warnings += shared_id_warnings(dest, oid)
         return LayerFetch(rows, check, warnings=(*warnings, *check.warnings))
 
     def _write(self, layer: LayerRef, dest: Path, *, batch_size: int | None = None) -> int:

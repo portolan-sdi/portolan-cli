@@ -50,7 +50,7 @@ class _LoopbackServer:
             query = {k.lower(): v[0] for k, v in parse_qs(parsed.query).items()}
             outer.requests.append(query)
             status, kind, body = outer.fail(query) or outer.respond(parsed.path, query)
-            payload = body.encode()
+            payload = body.encode(errors="surrogateescape")
             handler.send_response(status)
             handler.send_header("Content-Type", kind)
             handler.send_header("Content-Length", str(len(payload)))

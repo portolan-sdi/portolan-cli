@@ -44,7 +44,7 @@ def _check(
     found: Placement,
     declared: str | None = None,
 ) -> str:
-    return check_placement(layer, requested, found, lambda: declared)
+    return check_placement(layer, requested, found, lambda: declared)[0]
 
 
 def _turned(box: Box) -> Box:
@@ -74,7 +74,9 @@ def test_data_inside_the_layer_is_verified_and_its_transpose_is_not(
     extents: tuple[Box, Box],
 ) -> None:
     box, data = extents
-    assert _check(_layer(box), WGS84, Placement(WGS84, data)) == "verified"
+    ambiguous = fit(_turned(data), box) >= 0.9
+    expected = "unverified" if ambiguous else "verified"
+    assert _check(_layer(box), WGS84, Placement(WGS84, data)) == expected
 
     assume(data[0] >= -90 and data[2] <= 90)
     assume(fit(_turned(data), box) < 0.5)
@@ -167,3 +169,42 @@ def test_a_single_point_in_a_projected_crs_has_a_place() -> None:
     point = Placement(mercator, (3116945.0, 5942074.0, 3116945.0, 5942074.0))
 
     assert _check(_layer((27.0, 46.0, 29.0, 48.0)), mercator, point) == "verified"
+
+
+WORLD = (-180.0, -90.0, 180.0, 90.0)
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_a_world_wide_extent_does_not_verify_the_axis_order(swapped: bool) -> None:
+    data = _turned(MOLDOVA) if swapped else MOLDOVA
+    outcome, warning = check_placement(_layer(WORLD), WGS84, Placement(WGS84, data), lambda: None)
+
+    assert outcome == "unverified"
+    assert "latitude and longitude swapped" in (warning or "")
+
+
+def test_a_regional_default_crs_catches_a_swap_that_a_world_wide_extent_hides() -> None:
+    layer = _layer(WORLD, ["EPSG:4026"])
+
+    assert _check(layer, WGS84, Placement(WGS84, MOLDOVA)) == "verified"
+    with pytest.raises(MisplacedLayerError, match="latitude and longitude swapped"):
+        _check(layer, WGS84, Placement(WGS84, _turned(MOLDOVA)))
+
+
+def test_world_wide_data_verifies_against_a_world_wide_extent() -> None:
+    assert (
+        _check(_layer(WORLD), WGS84, Placement(WGS84, (-179.0, -56.0, 179.0, 83.0))) == "verified"
+    )
+
+
+def test_one_misplaced_row_gives_both_boxes() -> None:
+    outcome, warning = check_placement(
+        _layer((27.0, 46.0, 29.0, 48.0)),
+        WGS84,
+        Placement(WGS84, (0.0, 0.0, 28.0, 47.0)),
+        lambda: None,
+    )
+
+    assert outcome == "outside_extent"
+    assert "The data is in (0, 0, 28, 47)" in (warning or "")
+    assert "the server advertises (27, 46, 29, 48)" in (warning or "")

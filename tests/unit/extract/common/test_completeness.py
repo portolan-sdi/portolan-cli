@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -15,6 +14,7 @@ from portolan_cli.extract.common.completeness import (
     IncompleteLayerError,
     check_rows,
     repeated_rows,
+    shared_id_warnings,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +35,7 @@ _counts = st.none() | st.integers(0, 4)
         (None, None, 5, 1, "repeated"),
         (None, 5, 4, 0, "short"),
         (5, None, 4, 0, "short"),
+        (5, 0, 4, 0, "short"),
     ],
 )
 def test_a_mismatch_fails_and_keeps_the_numbers(
@@ -45,7 +46,7 @@ def test_a_mismatch_fails_and_keeps_the_numbers(
 
     assert caught.value.check.to_dict() == {
         "outcome": outcome,
-        "matched": before if after is None else after,
+        "matched": after or before,
         "returned": returned,
         "repeated": repeated,
     }
@@ -56,8 +57,8 @@ def test_a_mismatch_fails_and_keeps_the_numbers(
 def test_verified_means_that_every_count_agrees(
     before: int | None, after: int | None, returned: int, repeated: int
 ) -> None:
-    agree = {before, after} - {None} == {returned} and not repeated
-    unknown = before is None and after is None and not repeated
+    agree = {before, after} - {None, 0} == {returned} and not repeated
+    unknown = not before and not after and not repeated
     try:
         check = check_rows(
             "roads", before=before, after=after, returned=returned, repeated=repeated
@@ -68,6 +69,32 @@ def test_verified_means_that_every_count_agrees(
     else:
         assert (check.outcome == "verified") == agree
         assert (check.outcome == "unverified") == unknown
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "retry_short", "retry"),
+    [(5, 6, False, True), (5, 5, False, False), (5, 5, True, True)],
+)
+def test_only_a_changed_count_or_a_first_short_read_is_worth_a_retry(
+    before: int, after: int, retry_short: bool, retry: bool
+) -> None:
+    with pytest.raises(IncompleteLayerError) as caught:
+        check_rows("roads", before=before, after=after, returned=4, retry_short=retry_short)
+
+    assert caught.value.retry is retry
+
+
+@pytest.mark.parametrize("count", [None, 10])
+def test_a_row_after_the_last_one_fails_the_layer(count: int | None) -> None:
+    with pytest.raises(IncompleteLayerError, match="it has more rows after the 10 rows"):
+        check_rows("roads", before=count, after=count, returned=10, more=True)
+
+
+def test_a_mismatch_states_both_numbers_and_the_options() -> None:
+    with pytest.raises(IncompleteLayerError) as caught:
+        check_rows("roads", before=41, after=41, returned=40, options="Pass --limit.")
+
+    assert "counts 41 rows, and the download has 40. Pass --limit." in str(caught.value)
 
 
 def test_a_limit_caps_the_expected_rows() -> None:
@@ -94,5 +121,10 @@ def test_repeated_rows_counts_each_copy_after_the_first(
     pq.write_table(table, path)
 
     assert repeated_rows(path) == len(rows) - len(set(rows))
-    known = Counter(i for i in ids if i is not None)
-    assert repeated_rows(path, "data") == sum(known.values()) - len(known)
+    known = [row for row in rows if row[0] is not None]
+    assert repeated_rows(path, known="data") == len(known) - len(set(known))
+    if len(set(rows)) == len(rows):
+        shared = len(known) - len({row[0] for row in known})
+        warnings = shared_id_warnings(path, "data")
+        assert bool(warnings) == bool(shared)
+        assert not shared or warnings[0].startswith(f"{shared} rows share their data")

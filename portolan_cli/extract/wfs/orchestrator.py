@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.common.completeness import check_rows
+from portolan_cli.extract.common.completeness import check_rows, has_column, shared_id_warnings
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
 from portolan_cli.extract.common.retry import PermanentError
@@ -56,6 +56,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_ROW_OPTIONS = (
+    "--sort-by sets the order of the pages, --page-size their size, and --limit the rows. "
+    "--bbox reads one area, and --exclude-layers leaves the layer out."
+)
 _FORMAT_ERRORS = ("outputformat", "failed to parse", "expected a feature collection")
 
 
@@ -111,6 +115,8 @@ class WFSLayerSource:
         self._page_sizes: dict[str, int] = {}
         # Layers that the server does not send in the output CRS that it offers.
         self._ignored_crs: set[str] = set()
+        # Layers with too few rows in an earlier attempt. A second one settles it.
+        self._short: set[str] = set()
 
     def discover(self, source: str, options: LayerSourceOptions) -> Discovery:  # noqa: ARG002 - LayerSource signature
         """Negotiate the version, list the layers, and read the service metadata."""
@@ -193,23 +199,20 @@ class WFSLayerSource:
         """Write the rows of one query, and compare them with the server's count."""
         wfs_layer: WFSLayer = layer.data
         before = query.count()
-        if query.bbox:
-            sent = query.bbox_parameter()
+        sent = query.bbox_parameter()
+        if sent:
             logger.info("Layer %s: sending bbox %s", layer.name, sent)
-            if before == 0:
-                raise EmptyLayerError(f"No feature of {layer.name} matches the bbox {sent}.")
         try:
             rows = self._convert(query, dest)
         except EmptyLayerError:
-            if not before:
-                raise
             rows = 0
         except Exception as err:
             if _is_timeout(err):
                 self._shrink_pages(query, before)
             raise
         if not rows and not before:
-            raise EmptyLayerError(f"No features returned for {layer.name}.")
+            where = f"matches the bbox {sent}" if sent else "came back"
+            raise EmptyLayerError(f"No feature of {layer.name} {where}.")
         after = query.count()
         repeated, proven = query.repeated(dest, rows) if rows else (0, True)
         check = check_rows(
@@ -220,23 +223,34 @@ class WFSLayerSource:
             repeated=repeated,
             proven=proven,
             limit=query.limit,
+            more=rows > 0 and query.has_more(dest, rows),
+            retry_short=self._first_short(layer.name, rows, before),
+            options=_ROW_OPTIONS,
         )
-        request = {"wfs_version": wfs_layer.version, **self._place(query, wfs_layer.info, dest)}
         warnings = list(check.warnings)
-        if request["placement"] == "outside_extent":
-            warnings.append(
-                f"Layer {layer.name} lies outside the extent that the server advertises. "
-                "The server can have a wrong extent, or data in another CRS."
-            )
+        if not repeated and has_column(dest, "gml_id"):
+            warnings += shared_id_warnings(dest, "gml_id")
+        placed, doubt = self._place(query, wfs_layer.info, dest)
+        warnings += [doubt] if doubt else []
+        request = {"wfs_version": wfs_layer.version, **placed}
         return LayerFetch(rows, check, request, tuple(warnings))
 
-    def _place(self, query: WFSQuery, info: LayerInfo, dest: Path) -> dict[str, str | None]:
-        """Check the CRS and the location of a download, and return them for the report."""
+    def _first_short(self, name: str, rows: int, count: int | None) -> bool:
+        """Tell if this is the first download of the layer with fewer rows than the count."""
+        first = name not in self._short
+        if count and rows < count:
+            self._short.add(name)
+        return first
+
+    def _place(
+        self, query: WFSQuery, info: LayerInfo, dest: Path
+    ) -> tuple[dict[str, str | None], str | None]:
+        """Check the CRS and the location. Return them for the report, with a warning or None."""
         output_crs = self.options.output_crs
         target = parse_crs(output_crs) if output_crs else None
         requested = parse_crs(query.crs)
         found = Placement.read(dest)
-        outcome = check_placement(info, requested, found, query.declared_crs)
+        outcome, doubt = check_placement(info, requested, found, query.declared_crs)
         if query.bbox and requested and found.bounds:
             self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
         returned = found.label
@@ -247,6 +261,8 @@ class WFSLayerSource:
                 output_crs,
                 found.label,
             )
+            # gpio ignores an output CRS that the layer does not offer.
+            # https://github.com/geoparquet/geoparquet-io/issues/1540
             reproject_file(dest, target)
             found = Placement.read(dest)
         facts: dict[str, str | None] = {
@@ -260,7 +276,7 @@ class WFSLayerSource:
             facts["bbox"] = query.bbox_parameter()
         if query.sort_by:
             facts["sort_by"] = query.sort_by
-        return facts
+        return facts, doubt
 
     @staticmethod
     def _check_bbox(query: WFSQuery, dest: Path, box: Box) -> None:
@@ -337,9 +353,15 @@ class WFSLayerSource:
             if "ignored srsName" in str(err) or str(err).startswith("Coordinate mismatch"):
                 raise IgnoredCrsError(str(err)) from err
             if "srsname" in str(err).lower():
+                # https://github.com/geoparquet/geoparquet-io/issues/1539
                 raise PermanentError(
                     f"{err} geoparquet-io sends srsName as a URN, and some servers accept only "
                     "the EPSG: form. Try --wfs-version 1.0.0, which sends no srsName."
+                ) from err
+            if "valid UTF-8" in str(err):
+                raise PermanentError(
+                    f"The response for layer {query.typename} is not valid UTF-8, and "
+                    f"geoparquet-io reads only UTF-8. {err}"
                 ) from err
             if _is_format_error(str(err)):
                 asked = query.requested_format() or "the server's default format"

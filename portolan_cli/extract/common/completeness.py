@@ -55,15 +55,20 @@ class IncompleteLayerError(PortolanError):
 
     code = "PRTLN-EXT004"
 
-    def __init__(self, message: str, check: RowCheck) -> None:
+    def __init__(self, message: str, check: RowCheck, *, retry: bool = False) -> None:
         super().__init__(message)
         self.check = check
+        self.retry = retry
 
 
 def _capped(count: int | None, limit: int | None) -> int | None:
-    return count if count is None or limit is None else min(count, limit)
+    if not count:  # A server that cannot count can answer 0 for a layer with rows.
+        return None
+    return count if limit is None else min(count, limit)
 
 
+# geoparquet-io accepts pages that are missing or repeated:
+# https://github.com/geoparquet/geoparquet-io/issues/1537
 def check_rows(
     layer: str,
     *,
@@ -73,24 +78,30 @@ def check_rows(
     repeated: int = 0,
     proven: bool = True,
     limit: int | None = None,
+    more: bool = False,
+    retry_short: bool = False,
+    options: str = "",
 ) -> RowCheck:
     """Compare a download with the source's count before and after it. Raise on a mismatch.
 
-    ``proven`` is False when the repeated rows can be equal rows of the source.
+    ``proven`` is False when equal rows can be source rows. ``more`` means a row after the last.
     """
     first, last = _capped(before, limit), _capped(after, limit)
     matched = first if last is None else last
 
-    def fail(outcome: Outcome, reason: str) -> IncompleteLayerError:
+    def fail(outcome: Outcome, reason: str, *, retry: bool = False) -> IncompleteLayerError:
         return IncompleteLayerError(
-            f"Layer {layer} is not complete: {reason}",
+            f"Layer {layer} is not complete: {reason} {options}".rstrip(),
             RowCheck(outcome, matched, returned, repeated),
+            retry=retry,
         )
 
     if first is not None and last is not None and first != last:
         raise fail(
             "changed",
-            f"the source counted {first:,} rows before the download and {last:,} after it.",
+            f"the source counted {first:,} rows before the download and {last:,} after it, and "
+            f"the download has {returned:,}. Run it again when nobody edits the source.",
+            retry=True,
         )
     if repeated and proven:
         raise fail(
@@ -98,9 +109,18 @@ def check_rows(
             f"{repeated:,} of the {returned:,} downloaded rows repeat another row. "
             "The server can ignore the page offset or change the row order between pages.",
         )
+    if more:
+        counts = "gives no count" if matched is None else f"counts {matched:,} rows"
+        raise fail(
+            "short",
+            f"the source {counts}, and it has more rows after the {returned:,} rows of the "
+            "download. It limits the rows of a request and of its count.",
+        )
     if matched is not None and returned < matched:
         raise fail(
-            "short", f"the source counts {matched:,} rows, and the download has {returned:,}."
+            "short",
+            f"the source counts {matched:,} rows, and the download has {returned:,}.",
+            retry=retry_short,
         )
     if matched is not None and returned > matched:
         raise fail(
@@ -117,21 +137,41 @@ def has_column(path: Path, name: str | None) -> bool:
     return name is not None and name in pq.read_schema(path).names
 
 
-def repeated_rows(path: Path, key: str | None = None, *, ignore: str | None = None) -> int:
-    """Count the rows that repeat another row, by ``key`` or by all columns but ``ignore``."""
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _one_number(path: Path, query: str) -> int:
     import duckdb
 
-    def quoted(name: str) -> str:
-        return '"' + name.replace('"', '""') + '"'
-
-    unique = quoted(key) if key else "hash(_portolan_row)"
-    columns = f"* EXCLUDE ({quoted(ignore)})" if ignore else "*"
     with duckdb.connect() as con:
         # The geometry stays WKB, so the read needs no spatial extension.
         con.execute("SET enable_geoparquet_conversion = false")
-        row = con.execute(
-            f"SELECT count({unique}) - count(DISTINCT {unique}) "  # noqa: S608 - quoted column names
-            f"FROM (SELECT {columns} FROM read_parquet(?)) AS _portolan_row",
-            [str(path)],
-        ).fetchone()
+        row = con.execute(query, [str(path)]).fetchone()
     return int(row[0]) if row else 0
+
+
+def repeated_rows(path: Path, *, ignore: str | None = None, known: str | None = None) -> int:
+    """Count the rows that repeat another row in all columns but ``ignore``.
+
+    With ``known``, a row counts only when it has a value in that column.
+    """
+    columns = f"* EXCLUDE ({_quoted(ignore)})" if ignore else "*"
+    some = f"WHERE {_quoted(known)} IS NOT NULL" if known else ""
+    return _one_number(
+        path,
+        "SELECT count(*) - count(DISTINCT hash(_portolan_row)) "  # noqa: S608 - quoted column names
+        f"FROM (SELECT {columns} FROM read_parquet(?) {some}) AS _portolan_row",
+    )
+
+
+def shared_id_warnings(path: Path, column: str) -> tuple[str, ...]:
+    """Warn when rows that differ share an id. Call it when no whole row repeats."""
+    name = _quoted(column)
+    shared = _one_number(
+        path,
+        f"SELECT count({name}) - count(DISTINCT {name}) FROM read_parquet(?)",  # noqa: S608 - quoted
+    )
+    if not shared:
+        return ()
+    return (f"{shared:,} rows share their {column} with another row that has other values.",)

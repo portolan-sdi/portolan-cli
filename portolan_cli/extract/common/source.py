@@ -19,6 +19,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from portolan_cli.extract.common.completeness import IncompleteLayerError, RowCheck
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_core.errors import PortolanError
 from portolan_core.trace import count, span, submit
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
 
     import click
 
-    from portolan_cli.extract.common.completeness import RowCheck
     from portolan_cli.extract.common.progress import (
         LayerProgressCallback,
         MessageCallback,
@@ -69,6 +69,7 @@ class LayerRef:
         id: Layer id as the source knows it. A numeric filter pattern matches it.
         name: Qualified layer name, such as ``workspace:layer``. Filters match it and its leaf.
         path: Collection directory in the catalog. None uses the name. A collision adds a hash.
+        plain_path: The path without the hash of a collision. The driver sets it.
         data: The source's own data for the layer. The driver does not read it.
         notes: Warnings that a dry run reports for the layer.
         skip_reason: Why the layer cannot be fetched, so it is ``skipped``. None fetches it.
@@ -84,6 +85,7 @@ class LayerRef:
     skip_reason: str | None = None
     kind: Literal["layer", "table", "raster"] = "layer"
     explicit: bool = False
+    plain_path: str | None = None
 
 
 @dataclass
@@ -259,12 +261,37 @@ def assign_paths(items: list[tuple[str, str]]) -> list[str]:
 def separate_layers(layers: list[LayerRef]) -> list[LayerRef]:
     """Give each layer that can be fetched its own path. Call it before any filter."""
     fetched = [layer for layer in layers if layer.skip_reason is None]
-    paths = iter(
-        assign_paths(
-            [(layer.path or slugify(layer.name), f"{layer.name}:{layer.id}") for layer in fetched]
-        )
+    plain = [layer.path or slugify(layer.name) for layer in fetched]
+    ids = [f"{layer.name}:{layer.id}" for layer in fetched]
+    placed = iter(
+        [
+            replace(layer, path=path, plain_path=layer.plain_path or old)
+            for layer, old, path in zip(
+                fetched, plain, assign_paths(list(zip(plain, ids, strict=True))), strict=True
+            )
+        ]
     )
-    return [layer if layer.skip_reason else replace(layer, path=next(paths)) for layer in layers]
+    return [layer if layer.skip_reason else next(placed) for layer in layers]
+
+
+def _warn_of_old_paths(layers: list[LayerRef], output_dir: Path) -> None:
+    """Name each collection that an earlier run wrote where layers with the same slug collide."""
+    moved: dict[str, list[str]] = {}
+    for layer in layers:
+        if layer.skip_reason is None and layer.plain_path and layer.path:
+            moved.setdefault(layer.plain_path, []).append(layer.path)
+    used = {layer.path for layer in layers}
+    for old, new in moved.items():
+        files = ("collection.json", f"{PurePath(old).name}.parquet")
+        if old not in used and any((output_dir / old / name).is_file() for name in files):
+            logger.warning(
+                "%s holds a collection from an earlier run. Several layers of the source have "
+                "that name, so their data now goes to %s. Nothing updates %s any more. Remove it "
+                "when you have checked the new collections.",
+                output_dir / old,
+                ", ".join(new),
+                old,
+            )
 
 
 def _layers_by_path(discovery: Discovery) -> dict[str, LayerRef]:
@@ -481,39 +508,46 @@ class _Run:
             )
             return staged
 
-    def _stage_layer(self, layer: LayerRef) -> _Staged:
-        """Fetch one layer with retry, and write its styles, into a staging tree."""
-        from portolan_cli.extract.common.completeness import IncompleteLayerError
+    def _fetch_once(self, layer: LayerRef, staged: Path) -> LayerFetch:
+        """Fetch one layer. A failure that a retry cannot change becomes a ``PermanentError``."""
         from portolan_cli.extract.common.retry import (
             PERMANENT_NOTE,
             PermanentError,
-            RetryConfig,
             permanent_status,
+        )
+
+        try:
+            fetched = self.source.fetch(self.discovery.source_url, layer, staged)
+        except IncompleteLayerError as err:
+            if err.retry:
+                raise
+            raise PermanentError(str(err)) from err
+        except Exception as err:
+            status = permanent_status(err)
+            if status is None:
+                raise
+            # HTTP 401, 403, 404, or a token error: a retry cannot change it.
+            raise PermanentError(f"{err} The server answered {status}. {PERMANENT_NOTE}") from err
+        return LayerFetch(fetched) if isinstance(fetched, int) else fetched
+
+    def _stage_layer(self, layer: LayerRef) -> _Staged:
+        """Fetch one layer with retry, and write its styles, into a staging tree."""
+        from portolan_cli.extract.common.retry import (
+            PermanentError,
+            RetryConfig,
             retry_with_backoff,
         )
 
         relative = layer_path(layer)
         root = self.output_dir / ".portolan" / "staging" / uuid.uuid4().hex
         staged = root / relative
-        source_url = self.discovery.source_url
 
         def attempt() -> tuple[LayerFetch, float]:
             if relative in self.abandoned:
                 raise TimeoutError(f"Layer {layer.name} timed out")
             staged.parent.mkdir(parents=True, exist_ok=True)
             start = time.monotonic()
-            try:
-                fetched = self.source.fetch(source_url, layer, staged)
-            except Exception as err:
-                status = permanent_status(err)
-                if status is None:
-                    raise
-                # HTTP 401, 403, 404, or a token error: a retry cannot change it.
-                raise PermanentError(
-                    f"{err} The server answered {status}. {PERMANENT_NOTE}"
-                ) from err
-            if isinstance(fetched, int):
-                fetched = LayerFetch(fetched)
+            fetched = self._fetch_once(layer, staged)
             if fetched.rows == 0:
                 # A source that writes 0 rows has no features, as one that raises.
                 raise EmptyLayerError(f"Layer {layer.name} has no features")
@@ -574,7 +608,9 @@ class _Run:
                 ),
                 None,
             )
-        check = outcome.error.check if isinstance(outcome.error, IncompleteLayerError) else None
+        # A settled download is the cause of a PermanentError.
+        causes = (outcome.error, outcome.error and outcome.error.__cause__)
+        check = next((e.check for e in causes if isinstance(e, IncompleteLayerError)), None)
         failed = _result(
             layer,
             "failed",
@@ -1030,6 +1066,7 @@ def run_layer_extraction(
         stage.set(layers=len(layers))
     if options.dry_run:
         return build_report(discovery, [_pending(layer) for layer in layers])
+    _warn_of_old_paths(discovery.layers, output_dir)
 
     resolved_license = _resolve_license(discovery, options)
     report_path = output_dir / ".portolan" / "extraction-report.json"

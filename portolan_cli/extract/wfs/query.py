@@ -59,7 +59,7 @@ class WFSQuery:
         return [query for query in others if query.bbox_parameter() != self.bbox_parameter()]
 
     def count(self) -> int | None:
-        """Return the server's row count, or None. WFS 2.0.0 first, as geoparquet-io does."""
+        """Return the server's row count. None when no version gives one above 0."""
         from geoparquet_io.core.wfs import _get_feature_count
 
         for version in dict.fromkeys(("2.0.0", self.version)):
@@ -74,7 +74,7 @@ class WFSQuery:
                 axis_order=self.axis_order,
                 warn_on_failure=False,
             )
-            if found is not None:
+            if found:  # Some servers answer 0 in place of "unknown".
                 return int(found)
         return None
 
@@ -84,7 +84,7 @@ class WFSQuery:
 
         if has_column(path, "gml_id"):
             if _stable(pq.read_table(path, columns=["gml_id"]).column("gml_id")):
-                return repeated_rows(path, "gml_id"), True
+                return repeated_rows(path), True
             equal = repeated_rows(path, ignore="gml_id")
             return equal, equal == 0
         equal = repeated_rows(path)
@@ -93,7 +93,8 @@ class WFSQuery:
         # GeoJSON output has no feature id. Two source rows can be equal, so read the ids.
         try:
             again = self._read(rows, ids=True)
-        except Exception as err:  # gpio cannot read features that have no id
+        except Exception as err:
+            # gpio cannot read features that have no id: https://github.com/geoparquet/geoparquet-io/issues/1538
             logger.debug("No feature ids for %s: %s", self.typename, redact_credentials(str(err)))
             return equal, False
         # GML with no gml:id at all gives no id column.
@@ -103,11 +104,48 @@ class WFSQuery:
         plain = path.with_name(f"{path.stem}.ids.parquet")
         try:
             pq.write_table(again, plain)
-            # A clean second read does not clear a first read with more equal rows.
+            # Equal rows that a clean second read does not have come from a repeated page.
             fewer = equal - repeated_rows(plain, ignore="_wfs_fid")
-            return repeated_rows(plain, "_wfs_fid") or max(fewer, 0), True
+            return repeated_rows(plain) or max(fewer, 0), True
         finally:
             plain.unlink(missing_ok=True)
+
+    def has_more(self, path: Path, rows: int) -> bool:
+        """Check for a row after the last one. A server can limit its rows and its count alike."""
+        import duckdb
+        from geoparquet_io.core.wfs import _build_wfs_url, _fetch_wfs_page
+
+        # A limit is a round number.
+        if rows % 10 or rows == self.limit or self.version == "1.0.0":
+            return False
+        output = self.requested_format()
+        url = _build_wfs_url(
+            self.source,
+            self.typename,
+            self.version,
+            max_features=1,
+            start_index=rows,
+            bbox=self.bbox,
+            crs=self.crs,
+            axis_order=self.axis_order,
+            sort_by=self.sort_by,
+            output_format=output,
+        )
+        try:
+            page = _fetch_wfs_page(url, max_retries=1, output_format=output)
+            shape = page.column("geometry")[0].as_py() if page.num_rows else None
+        except Exception as err:  # a server with no paging gives no answer
+            logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
+            return False
+        if shape is None:
+            return False
+        with duckdb.connect() as con:
+            con.execute("SET enable_geoparquet_conversion = false")
+            # A server that ignores startIndex sends a row that the download has.
+            known = con.execute(
+                "SELECT count(*) FROM read_parquet(?) WHERE geometry = ?", [str(path), shape]
+            ).fetchone()
+        return known is not None and known[0] == 0
 
     def declared_crs(self) -> str | None:
         """Read one feature, and return the CRS that the response declares."""
