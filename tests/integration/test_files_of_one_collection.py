@@ -512,8 +512,8 @@ def test_an_unchanged_copy_keeps_its_deleted_source(tmp_path: Path) -> None:
     item = _scene(root, 100)
     path = item / "s1_nir.tif"
     # A COG with statistics is copied, so the output has no provenance tag.
-    write_cog(path, item, target=item / "s1_nir.tiff")
-    path.unlink()
+    write_cog(path, item, target=path)
+    path.rename(item / "s1_nir.tiff")
     _add(root, item)
     (item / "s1_nir.tiff").unlink()
 
