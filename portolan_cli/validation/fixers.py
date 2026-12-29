@@ -472,6 +472,7 @@ def _cover_every_file(node: Node, first: COGMetadata, files: DataFiles) -> str |
         covering_bbox,
         is_about,
         is_box_of,
+        is_same_fact,
         lost_a_turn,
         raster_footprint,
     )
@@ -484,7 +485,10 @@ def _cover_every_file(node: Node, first: COGMetadata, files: DataFiles) -> str |
         return None
     # The stored bbox is the only record of a file that was not read.
     bbox = covering_bbox([*files.boxes.values(), *([stored] if files.unread else [])])
-    if bbox is None or is_about(bbox, stored):
+    if bbox is None or is_same_fact(bbox, stored):
+        return None
+    # Two releases can compute one raster a little differently. Another file can add a small part.
+    if is_about(stored, bbox) and is_same_fact(bbox, footprint):
         return None
     # A geometry that is not the box of the bbox is from a person.
     if not is_box_of(node.data.get("geometry"), stored):

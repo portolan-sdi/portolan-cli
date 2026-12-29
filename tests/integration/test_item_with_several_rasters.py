@@ -17,7 +17,8 @@ from shapely.geometry import box
 
 from portolan_cli.cli import cli
 from portolan_cli.metadata.update import update_item_metadata
-from portolan_cli.validation.fixers import FIXERS
+from portolan_cli.validation.fixers import FIXERS, repair_header_facts
+from portolan_core.bbox import bbox_geometry
 from portolan_core.errors import CRSMismatchError
 
 if TYPE_CHECKING:
@@ -434,6 +435,23 @@ def test_a_raster_with_a_wrong_crs_stays_in_the_bbox(scene: Path) -> None:
     update_item_metadata(scene / "scene.json", scene / "a.tif")
 
     assert _json(scene / "scene.json")["bbox"] == pytest.approx([-75, 39.7466637, -59.84, 45])
+
+
+def test_check_fix_widens_a_bbox_by_a_small_part(scene: Path) -> None:
+    """The second raster passes the first one by 0.5% of its width."""
+    _add(
+        scene,
+        ("EPSG:4326", Affine(0.1, 0, 0, 0, -0.1, 10), (100, 100)),
+        ("EPSG:4326", Affine(0.01, 0, 9.95, 0, -0.01, 5), (10, 10)),
+    )
+    whole = _json(scene / "scene.json")
+    assert whole["bbox"] == pytest.approx([0, 0, 10.05, 10])
+    old = whole | {"bbox": [0.0, 0.0, 10.0, 10.0], "geometry": bbox_geometry([0, 0, 10, 10])}
+    (scene / "scene.json").write_text(json.dumps(old), encoding="utf-8")
+
+    for _run in range(2):
+        repair_header_facts(scene.parents[1], False)
+        assert _json(scene / "scene.json")["bbox"] == pytest.approx([0, 0, 10.05, 10])
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:
