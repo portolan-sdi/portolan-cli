@@ -818,9 +818,7 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         if (len(group) > 1 or lead) and first.source_paths:
             files = _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
             for prepared, _item in group:
-                prepared.asset_files.update(
-                    {name: files[name] for name in prepared.asset_files.keys() & files.keys()}
-                )
+                prepared.asset_files.update(files)
         recorded = {
             asset.href: asset.extra_fields["bands"]
             for _prepared, other in group
@@ -835,8 +833,15 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
                 bands = bands or _read_bands(file, catalog_root, collection_dir, state)
                 if bands:
                     asset.extra_fields["bands"] = bands
+        sources = {
+            output: source
+            for prepared, _item in ([lead] if lead else []) + group
+            for output, source in prepared.source_paths.items()
+        }
         for prepared, _item in group:
             prepared.stac_item = item
+            # Every copy lists all files, so every copy needs their sources.
+            prepared.source_paths = sources
 
 
 def _earlier_lead(

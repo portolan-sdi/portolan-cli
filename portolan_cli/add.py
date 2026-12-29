@@ -157,7 +157,7 @@ from portolan_core.errors import (
     NoGeometryError,
     PartitionCollisionError,
 )
-from portolan_core.format_families import VECTOR
+from portolan_core.format_families import RASTER_EXTENSIONS, VECTOR
 from portolan_core.json_io import write_json_atomic
 from portolan_core.licensing import LICENSE_REL, license_gap, resolve_license
 from portolan_core.query import (  # noqa: F401 - reexport
@@ -877,6 +877,23 @@ def _record_prepared(
             )
 
 
+def _files_for_one_worker(files: list[tuple[Path, str]]) -> list[list[tuple[Path, str]]]:
+    """Keep the rasters of a directory together, because they are one item.
+
+    Each one reads the others, and Windows cannot replace a file that another thread reads.
+    """
+    groups: dict[Path, list[tuple[Path, str]]] = {}
+    for path, collection_id in files:
+        is_raster = path.suffix.lower() in RASTER_EXTENSIONS
+        groups.setdefault(path.parent if is_raster else path, []).append((path, collection_id))
+    return list(groups.values())
+
+
+def _prepare_files(files: list[tuple[Path, str]], opts: _PrepareOptions) -> list[_FileOutcome]:
+    """Prepare files one after the other."""
+    return [_prepare_single_file(path, collection_id, opts) for path, collection_id in files]
+
+
 def _phase_process(
     files_to_process: list[tuple[Path, str]],
     opts: _PrepareOptions,
@@ -914,17 +931,18 @@ def _phase_process(
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_file = {
-            submit(executor, _prepare_single_file, fp, cid, opts): (fp, cid)
-            for fp, cid in files_to_process
+            submit(executor, _prepare_files, files, opts): files
+            for files in _files_for_one_worker(files_to_process)
         }
         # Process results as they complete (main thread)
         for future in as_completed(future_to_file):
-            file_path, coll_id = future_to_file[future]
-            # Call progress callback from the main thread (thread-safe) so the
-            # CLI's AddProgressReporter works in parallel mode.
-            if on_progress is not None:
-                on_progress(file_path)
-            _fold_prepared(result, future.result(), file_path, coll_id, opts.catalog_root)
+            for (file_path, coll_id), outcome in zip(
+                future_to_file[future], future.result(), strict=True
+            ):
+                # The main thread calls this, so the CLI reporter needs no lock.
+                if on_progress is not None:
+                    on_progress(file_path)
+                _fold_prepared(result, outcome, file_path, coll_id, opts.catalog_root)
 
     return result
 

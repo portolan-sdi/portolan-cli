@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from hypothesis import strategies as st
 from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
+from portolan_cli import add as add_module
 from portolan_cli.add import add, add_files
 from portolan_cli.finalization import finalize_items
 from portolan_cli.metadata.fix import fix_metadata
@@ -376,6 +378,55 @@ def _highest(item: Path) -> dict[str, float]:
 def _data_file(item: Path) -> str:
     asset = json.loads((item / "s1.json").read_text("utf-8"))["assets"]["data"]
     return Path(asset["href"]).name
+
+
+def test_one_worker_prepares_all_rasters_of_an_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    running: list[Path] = []
+    overlaps: list[Path] = []
+    prepare = add_module._prepare_single_file
+
+    def watched(path: Path, *args: Any) -> Any:
+        overlaps.extend(running)
+        running.append(path)
+        time.sleep(0.05)
+        try:
+            return prepare(path, *args)
+        finally:
+            running.remove(path)
+
+    monkeypatch.setattr(add_module, "_prepare_single_file", watched)
+
+    _add(root, item, workers=4)
+
+    # Windows cannot replace a raster while another worker reads it.
+    assert not overlaps
+    assert len(_raster_assets(item)) == 3
+
+
+def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    # Another tool can write an item whose data asset has the .tiff suffix.
+    (item / "s1_nir.tif").rename(item / "s1_nir.tiff")
+    text = (item / "s1.json").read_text("utf-8")
+    (item / "s1.json").write_text(text.replace("s1_nir.tif", "s1_nir.tiff"), encoding="utf-8")
+    assert _data_file(item) == "s1_nir.tiff"
+    _scene(root, None, 800)
+
+    _add(root, item / "s1_red.tif")
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    stac = json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+    names = {Path(asset["href"]).name for asset in stac.values() if "data" in asset["roles"]}
+    assert "s1_nir.tif" in names
+    assert {f"s1/{name}" for name in names} <= tracked.keys()
+    assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.tiff"
 
 
 @pytest.mark.parametrize("workers", [1, 4])
