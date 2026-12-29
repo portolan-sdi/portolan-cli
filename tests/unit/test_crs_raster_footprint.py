@@ -93,6 +93,9 @@ def test_an_overshoot_past_the_tolerance_fails(cell: float, extra: float) -> Non
         ((-1e6, 8e6, 1e6, 8.5e6), "EPSG:8857", (-17.62, 75.3362, 17.62, 90)),
         # One corner of this MODIS tile is outside the domain.
         ((-18_903_158.5, 1_111_950.5, -17_791_208, 2_223_901), SINUSOIDAL, (-180, 10.0551, -162.2977, 20.1042)),
+        # Both poles are inside, and neither falls on a sample.
+        ((-12_752_000,) * 2 + (12_752_000,) * 2, "+proj=laea +lat_0=20 +datum=WGS84", (-180, -90, 180, 90)),
+        ((-20.1e6, -10.1e6, 19.5e6, 10.1e6), SINUSOIDAL, (-180, -90, 180, 90)),
         # Polar grids stay on the globe, so they take the edge path.
         ((-3e6, -3e6, 3e6, 3e6), "EPSG:3031", (-180, -90, 180, -52.3171)),
         ((1e5, 1e5, 3e6, 3e6), "EPSG:3031", (1.9092, -88.6985, 88.0908, -52.3171)),

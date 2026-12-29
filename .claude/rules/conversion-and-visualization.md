@@ -24,6 +24,9 @@ reimplement geometry or raster math.
 ## Delegate, never reimplement, and guard the known crashes
 
 - Conversion goes through `geoparquet-io` (vector) and `rio-cogeo` (raster).
+- `conversion_config.overview_levels` counts the COG overviews for every writer.
+  rio-cogeo and rasterio count from the shorter side, which fails PTL-DAT-011 on
+  a raster that is over one tile on one side.
 - `geoparquet-io` crashes on edge inputs: multilayer conversion **aborts on
   macOS**, malformed input **segfaults on Windows**. The tests that hit those
   paths are `skipif`-guarded by platform, do not remove the guards. The skip
@@ -116,6 +119,11 @@ drop layers (that is data loss).
 
 ## CRS: reproject explicitly, and the mismatch heuristic is projected-only
 
+- `transform_bbox_to_wgs84` takes the raster `cell_size`. A global grid in
+  degrees may pass ±180 or ±90 by 1.5 cells, and the bbox snaps to the globe.
+- A projected raster can hold cells outside the domain of its projection (a
+  global Mollweide grid). PROJ returns infinity or a wrapped longitude there, so
+  test each point with a round trip, not with `isfinite` alone.
 - The ArcGIS-style "coords look like lat/lon but the declared CRS is not WGS84"
   mismatch heuristic applies **only to projected CRSes**. Skip it entirely when
   `parsed_crs.is_geographic`, otherwise it false-positives on legitimate ETRS89

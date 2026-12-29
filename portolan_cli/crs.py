@@ -315,11 +315,15 @@ def _bbox_inside_domain(
 
     south, north = float(lat.min()), float(lat.max())
     has_longitude = np.ones(lon.shape[1], dtype=bool)
+    holds_a_pole = False
     for pole, x, y, spread in _pole_points(transformer):
         if minx + spread < x < maxx - spread and miny < y < maxy:
-            # Every meridian meets at a pole inside the bbox.
-            return (LON_MIN, min(south, pole), LON_MAX, max(north, pole))
+            holds_a_pole = True
+            south, north = min(south, pole), max(north, pole)
         has_longitude &= (np.abs(lat - pole) > WGS84_EDGE_TOLERANCE).all(axis=0)
+    if holds_a_pole:
+        # Every meridian meets at a pole.
+        return (LON_MIN, south, LON_MAX, north)
     west, east = _longitude_arc(*lon[:, has_longitude])
     return (west, south, east, north)
 
