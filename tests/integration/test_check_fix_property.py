@@ -41,7 +41,7 @@ GRIDS: dict[str, tuple[str | None, Affine, tuple[int, int]]] = {
     "no crs": (None, Affine(1, 0, 0, 0, -1, 60), (60, 80)),
 }
 #: Values that a person can write on an item. None of them is in a header above.
-PERSONAL = {
+HAND_WRITTEN = {
     "proj:code": "EPSG:2272",
     "proj:shape": [1, 1],
     "raster:spatial_resolution": 12.5,
@@ -128,7 +128,7 @@ def _facts(item: dict[str, Any]) -> dict[str, Any]:
     pictures=st.lists(st.sampled_from(sorted(GRIDS)), max_size=2),
     has_vector=st.booleans(),
     is_old=st.booleans(),
-    personal=st.sets(st.sampled_from([*PERSONAL, "bbox", "geometry", "asset code"])),
+    by_hand=st.sets(st.sampled_from([*HAND_WRITTEN, "bbox", "geometry", "asset code"])),
     extensions=st.sampled_from(["kept", "null", "missing"]),
 )
 def test_each_value_is_kept_or_is_what_add_writes(
@@ -136,7 +136,7 @@ def test_each_value_is_kept_or_is_what_add_writes(
     pictures: list[str],
     has_vector: bool,
     is_old: bool,
-    personal: set[str],
+    by_hand: set[str],
     extensions: str,
 ) -> None:
     with tempfile.TemporaryDirectory() as folder:
@@ -163,12 +163,12 @@ def test_each_value_is_kept_or_is_what_add_writes(
             }  # fmt: skip
             # The check registers a file that no version lists, with the bands that `add` writes.
             fresh[f"./p{index}.tif bands"] = extract_raster_bands(scene / f"p{index}.tif", None)
-        item["properties"] |= {name: PERSONAL[name] for name in personal & PERSONAL.keys()}
-        if "bbox" in personal:
+        item["properties"] |= {name: HAND_WRITTEN[name] for name in by_hand & HAND_WRITTEN.keys()}
+        if "bbox" in by_hand:
             item["bbox"] = MY_BBOX
-        if "geometry" in personal:
+        if "geometry" in by_hand:
             item["geometry"] = {"type": "Point", "coordinates": [1.0, 2.0]}
-        if "asset code" in personal:
+        if "asset code" in by_hand:
             next(iter(item["assets"].values()))["proj:code"] = "EPSG:2272"
         if extensions != "kept":
             item["stac_extensions"] = None
@@ -187,7 +187,7 @@ def test_each_value_is_kept_or_is_what_add_writes(
             is_new_file_fact = place.split(" ")[-1] in {"file:size", "file:checksum"}
             assert kept or written or is_new_file_fact, (place, value, before.get(place))
 
-        if is_old and not personal:
+        if is_old and not by_hand:
             wrong = {"proj:transform", "raster:spatial_resolution", "bands"}
             for place in (place for place in added if place.split(" ")[-1] in wrong):
                 assert _agrees(after[place], fresh[place]), place
