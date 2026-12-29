@@ -684,6 +684,27 @@ def test_a_second_raster_joins_the_item_and_keeps_its_times(
     assert {key: item["properties"].get(key) for key in times} == times
 
 
+@pytest.mark.parametrize("name", ["aoi.json", "scene.json"])
+def test_add_never_replaces_a_geojson_file(tmp_path: Path, run_cli: RunCli, name: str) -> None:
+    """A GeoJSON Feature has the type of an item, and ``scene.json`` has the name of the new one."""
+    root = tmp_path / "catalog"
+    run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    scene = root / "images" / "scene"
+    _write_raster(scene / "a.tif", 1)
+    geometry = {"type": "Point", "coordinates": [0.1, 0.2]}
+    feature = json.dumps({"type": "Feature", "properties": {"n": 1}, "geometry": geometry})
+    (scene / name).write_text(feature, encoding="utf-8")
+
+    taken = name == "scene.json"
+    result = run_cli(
+        "add", "--portolan-dir", str(root), str(scene / "a.tif"), expect=1 if taken else 0
+    )
+
+    assert (scene / name).read_text(encoding="utf-8") == feature
+    assert ("holds GeoJSON data" in result.output) is taken
+    assert (scene / "scene.json").is_file()
+
+
 def test_a_new_item_reports_no_kept_datetime(tmp_path: Path, run_cli: RunCli) -> None:
     root = tmp_path / "catalog"
     run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")

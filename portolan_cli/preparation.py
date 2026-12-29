@@ -99,10 +99,11 @@ from portolan_core.errors import (
     CRSMismatchError,
     CRSTransformError,
     InvalidBboxError,
+    ItemFileTakenError,
     NoGeometryError,
     RewriteFidelityError,
 )
-from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR
+from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR, is_geojson
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile
 from portolan_core.trace import count, span
@@ -266,13 +267,13 @@ def _distinct_stem(source: Path) -> str:
 
 
 def _items_in(directory: Path, state: RunState | None) -> list[ItemFile]:
-    """The items in ``directory``. A run reads each item file once."""
+    """The STAC items in ``directory``, without plain GeoJSON. A run reads each item file once."""
     paths = sorted(directory.glob("*.json"))
     if state is None:
         found = [ItemFile.read(path) for path in paths]
     else:
         found = [state.memo("stac.item", path, ItemFile.read) for path in paths]
-    return [item for item in found if item is not None]
+    return [item for item in found if item is not None and "stac_version" in item.item]
 
 
 def _primary_stems(items: list[ItemFile]) -> set[str]:
@@ -1166,11 +1167,12 @@ def _item_document(
     path = item_dir / f"{item_id}.json"
     if collection_level:
         return path, item_id
-    items = _items_in(item_dir, state)
     if reuse:
-        item = _item_for(data_file, item_id, items)
+        item = _item_for(data_file, item_id, _items_in(item_dir, state))
     else:
-        item = next((item for item in items if item.path == path), None)
+        item = state.memo("stac.item", path, ItemFile.read) if path.is_file() else None
+    if item is None or item.path == path:
+        _require_free(path)
     if item is None:
         return path, item_id
     found_id = str(item.item.get("id") or item_id) if reuse else item_id
@@ -1178,6 +1180,16 @@ def _item_document(
     if "://" in href:
         emit("info", f"Item '{found_id}' now names {data_file.name} on disk in place of {href}")
     return item.path, found_id
+
+
+def _require_free(path: Path) -> None:
+    """Refuse to write an item over a GeoJSON file of the user."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(document, dict) and "stac_version" not in document and is_geojson(path):
+        raise ItemFileTakenError(path.name)
 
 
 def _data_href(item: ItemFile) -> str:

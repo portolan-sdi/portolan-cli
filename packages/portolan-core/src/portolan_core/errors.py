@@ -249,6 +249,23 @@ class ItemAlreadyExistsError(ItemError):
         )
 
 
+class ItemFileTakenError(ItemError):
+    """Raised when the file name of a new item belongs to a GeoJSON file.
+
+    Error code: PRTLN-ITM003
+    """
+
+    code = "PRTLN-ITM003"
+    path: str
+
+    def __init__(self, path: str) -> None:
+        super().__init__(
+            f"'{path}' holds GeoJSON data, and the new item needs that file name. "
+            "Rename the file, or set another name with --item-id.",
+            path=path,
+        )
+
+
 # Version Errors (PRTLN-VER*)
 class VersionError(PortolanError):
     """Base class for version-related errors."""
