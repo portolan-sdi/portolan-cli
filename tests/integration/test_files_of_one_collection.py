@@ -509,7 +509,7 @@ def test_an_item_with_its_own_id_is_no_asset_of_the_next_item(tmp_path: Path) ->
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100, 9000)
     for name in ("nir", "red"):
-        _add(root, item / f"s1_{name}.tif", item_id=name)
+        _add(root, item / f"s1_{name}.tif", item_id=name, force=True)
 
     assets = json.loads((item / "red.json").read_text("utf-8"))["assets"].values()
     assert "nir.json" not in {Path(asset["href"]).name for asset in assets}

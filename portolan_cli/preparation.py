@@ -218,7 +218,7 @@ def is_item_document(path: Path, collection_dir: Path) -> bool:
 def _is_linked_item(path: Path, item: dict[str, Any]) -> bool:
     """Whether the collection that an item names links back to it, as with ``--item-id``."""
     return any(
-        linked.resolve() == path.resolve()
+        linked.name == path.name and linked.resolve() == path.resolve()
         for _link, _href, collection in iter_links(item, path.parent, ("collection",))
         for _item_link, _item_href, linked in iter_links(
             read_object(collection) or {}, collection.parent, ("item",)
