@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
 
@@ -243,6 +244,29 @@ def test_a_raster_example_reads_a_window_of_a_real_item() -> None:
     assert "-projwin_srs EPSG:4326" in text
     assert "-projwin 4.968 5.032 5.032 4.968" in text
     assert "one of 2 data files" in text
+
+
+def test_a_line_break_in_a_band_field_adds_no_code() -> None:
+    bands = [{"name": "red\rprint(1)", "nodata": "0\nprint(2)\u2028print(3)"}]
+    stac = {"items": [_tile("a", [0, 0, 10, 10], bands=bands)]}
+
+    text = "\n".join(quick_start_lines(stac, SITE))
+
+    assert "# Bands: red print(1)." in text
+    assert "# Nodata in STAC: 0 print(2) print(3). src.nodata is None" in text
+
+
+def test_the_window_of_a_tiny_raster_has_an_area() -> None:
+    stac = {"items": [_tile("a", [5, 5, 5.000001, 5.000001])]}
+
+    west, south, east, north = default_window([5, 5, 5.000001, 5.000001])
+
+    assert 5 < west < east < 5.000001
+    assert 5 < south < north < 5.000001
+    text = "\n".join(quick_start_lines(stac, SITE))
+    lon, lat = map(float, re.findall(r"gdallocationinfo -wgs84 '.*' (\S+) (\S+)", text)[0])
+    assert 5 < lon < 5.000001
+    assert 5 < lat < 5.000001
 
 
 def test_a_maintainer_window_selects_the_file_that_holds_it() -> None:

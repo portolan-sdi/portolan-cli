@@ -55,7 +55,12 @@ def test_cells_for_missing_and_zero_values() -> None:
     assert code_cell(None) == "-"
 
 
-@given(st.text(st.characters(exclude_categories=["Cs"]), max_size=30))
+@given(
+    st.text(st.characters(exclude_categories=["Cs"]), max_size=30).filter(
+        # These start a URL with a host, so they are not relative paths.
+        lambda name: "://" not in name and not name.startswith("//")
+    )
+)
 @example("données é 100%.parquet")
 @example("a b (1).tif")
 @example("les bâtiments #2 100%.parquet")
@@ -67,7 +72,7 @@ def test_a_relative_href_is_encoded_once_and_decodes_to_the_same_path(name: str)
     assert encoded.isascii()
     assert not set(encoded) & set(' ()<>|\\"')
     assert encode_href(encoded) == encoded
-    if not re.search(r"%[0-9A-Fa-f]{2}", name) and "://" not in name:
+    if not re.search(r"%[0-9A-Fa-f]{2}", name):
         # A reader that parses the link as a URL must still get the whole name.
         parsed = urlsplit(encoded)
         assert unquote(parsed.path) == name

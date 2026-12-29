@@ -510,11 +510,23 @@ class TestQuickStartWindow:
     @pytest.mark.parametrize(
         ("value", "message"),
         [
-            ("x", "must be a mapping"),
-            ({"bbox": [1, 2, 3]}, "four numbers"),
-            ({"bbox": [1, 2, "3", 4]}, "four numbers"),
-            ({"bbox": [3, 2, 1, 4]}, "WGS 84 degrees"),
-            ({"bbox": [500000, 2, 500001, 4]}, "WGS 84 degrees"),
+            ("x", "Field 'quick_start' must be a mapping"),
+            (
+                {"bbox": [1, 2, 3]},
+                "Field 'quick_start.bbox' must be four numbers: [west, south, east, north]",
+            ),
+            (
+                {"bbox": [1, 2, "3", 4]},
+                "Field 'quick_start.bbox' must be four numbers: [west, south, east, north]",
+            ),
+            (
+                {"bbox": [3, 2, 1, 4]},
+                "Field 'quick_start.bbox' must be [west, south, east, north] in WGS 84 degrees",
+            ),
+            (
+                {"bbox": [500000, 2, 500001, 4]},
+                "Field 'quick_start.bbox' must be [west, south, east, north] in WGS 84 degrees",
+            ),
         ],
     )
     def test_invalid_is_reported_and_leaves_the_default_window(
@@ -530,5 +542,5 @@ class TestQuickStartWindow:
         }
 
         [error] = validate_metadata(metadata)
-        assert message in error
+        assert error == message
         assert quick_start_window(metadata) is None

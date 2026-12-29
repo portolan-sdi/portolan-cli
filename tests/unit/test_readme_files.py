@@ -129,6 +129,13 @@ def _scenes(count: int, *names: str) -> dict[str, Any]:
     return {"id": "scenes", "items": items}
 
 
+def test_grouped_files_without_a_mirror_link_to_the_collection() -> None:
+    note = "[collection.json](collection.json) links each item, and the item lists its files."
+
+    assert note in generate_readme(stac=_scenes(22, "{}_nir"), metadata={})
+    assert note not in generate_readme(stac=_scenes(20, "{}_nir"), metadata={})
+
+
 def test_the_second_raster_of_each_item_gets_one_row() -> None:
     rows = _files(_scenes(22, "{}_nir", "{}_red"))
 

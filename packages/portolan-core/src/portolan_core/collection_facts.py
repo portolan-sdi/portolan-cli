@@ -554,24 +554,32 @@ def default_window(bbox: Sequence[float], shape: Any = None) -> tuple[float, ...
     if lon > 180:  # noqa: PLR2004 - the antimeridian
         lon -= 360
     half_width, half_height = width * fractions[0] / 2, height * fractions[1] / 2
+    digits = _degree_digits(half_width, half_height)
     return (
-        round(max(lon - half_width, -180.0), 7),
-        round(lat - half_height, 7),
-        round(min(lon + half_width, 180.0), 7),
-        round(lat + half_height, 7),
+        round(max(lon - half_width, -180.0), digits),
+        round(lat - half_height, digits),
+        round(min(lon + half_width, 180.0), digits),
+        round(lat + half_height, digits),
     )
+
+
+def _degree_digits(width: float, height: float) -> int:
+    """Seven decimals (1 cm), or more for a box that this rounding would collapse."""
+    return 7 if min(width, height) > 1e-6 else 15  # noqa: PLR2004 - ten times the rounding step
 
 
 def _band_comment(file: AssetFile) -> list[str]:
     """Comment lines that name the band order and a nodata value that only STAC may hold."""
     raw = file.asset.get("bands")
     bands = [band for band in raw if isinstance(band, dict)] if isinstance(raw, list) else []
-    names = [str(b["name"]).replace("\n", " ") for b in bands if b.get("name")]
+    names = [" ".join(str(b["name"]).splitlines()) for b in bands if b.get("name")]
     lines = ["    # The array shape is (bands, rows, columns), with the bands in file order."]
     if names:
         shown = ", ".join(names[:8]) + (", ..." if len(names) > 8 else "")  # noqa: PLR2004 - fits a line
         lines.append(f"    # Bands: {shown}.")
-    nodata = list(dict.fromkeys(str(b["nodata"]) for b in bands if b.get("nodata") is not None))
+    stated = [str(b["nodata"]) for b in bands if b.get("nodata") is not None]
+    # A line break would end the comment, and the rest would be code.
+    nodata = list(dict.fromkeys(" ".join(value.splitlines()) for value in stated))
     if nodata:
         lines.append(
             f"    # Nodata in STAC: {', '.join(nodata)}. "
@@ -622,7 +630,8 @@ def _cog_blocks(
     source = _gdal_path(location)
     if source is not None:
         west, south, east, north = box
-        lon, lat = round((west + east) / 2, 7), round((south + north) / 2, 7)
+        digits = _degree_digits(east - west, north - south)
+        lon, lat = round((west + east) / 2, digits), round((south + north) / 2, digits)
         options = "export GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR\n\n" if is_url(location) else ""
         blocks.append(
             (
