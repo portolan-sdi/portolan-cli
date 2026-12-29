@@ -237,3 +237,19 @@ def test_workers_gt_one_extracts_all_tables(
 
     assert sorted(extracted) == ["a", "b", "c"]  # parallel path extracts every table
     assert report.summary.succeeded == 3
+
+
+def test_a_filter_does_not_change_the_path_of_a_colliding_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portolan_cli.extract.common.source import LayerSourceOptions
+
+    _patch_discovery(
+        monkeypatch, [CartoTableInfo("flood risk", id=0), CartoTableInfo("flood_risk", id=1)]
+    )
+
+    def path(name: str) -> str | None:
+        options = LayerSourceOptions(layer_filter=[name])
+        return CartoLayerSource().discover("https://x.carto.com", options).layers[0].path
+
+    assert path("flood risk") != path("flood_risk")

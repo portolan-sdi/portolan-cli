@@ -35,6 +35,7 @@ from portolan_cli.extract.common.source import (
     SourceLink,
     assign_paths,
     run_layer_extraction,
+    separate_layers,
     slugify,
 )
 from portolan_cli.extract.common.styles import extract_esri_style
@@ -372,7 +373,7 @@ class ArcGISLayerSource:
         empty_reason = None
         if parsed.layer_id is not None:
             # A layer URL names one layer of the service.
-            named = self._service_refs(found, service_url, tables=True)
+            named = separate_layers(self._service_refs(found, service_url, tables=True))
             layers = [replace(ref, explicit=True) for ref in named if ref.id == parsed.layer_id]
             if not layers:
                 listed = ", ".join(f"{ref.id} ({ref.name})" for ref in named) or "none"
@@ -618,7 +619,7 @@ class ArcGISLayerSource:
         except ArcGISDiscoveryError as err:
             logger.warning("Could not fetch the ESRI layer JSON for %s: %s", layer.name, err)
             return
-        style = extract_esri_style(layer_json, collection_dir, source_layer=slugify(layer.name))
+        style = extract_esri_style(layer_json, collection_dir, source_layer=collection_dir.name)
         if style:
             logger.debug("Extracted style for %s: %s", layer.name, style.path)
 

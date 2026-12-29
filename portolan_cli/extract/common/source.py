@@ -238,8 +238,8 @@ def assign_paths(items: list[tuple[str, str]]) -> list[str]:
     return paths
 
 
-def _separate_layers(layers: list[LayerRef]) -> list[LayerRef]:
-    """Give each layer that the run can fetch its own collection path."""
+def separate_layers(layers: list[LayerRef]) -> list[LayerRef]:
+    """Give each layer that can be fetched its own path. Call it before any filter."""
     fetched = [layer for layer in layers if layer.skip_reason is None]
     paths = iter(
         assign_paths(
@@ -956,7 +956,7 @@ def run_layer_extraction(
         # any write, because the catalog build reads the unfiltered list too.
         for layer in discovery.layers:
             layer_path(layer)
-        discovery.layers = _separate_layers(discovery.layers)
+        discovery.layers = separate_layers(discovery.layers)
         stage.set(layers=len(discovery.layers))
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)

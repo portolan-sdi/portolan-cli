@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from pathlib import Path
@@ -37,6 +38,7 @@ from portolan_cli.extract.common.source import (
     LayerSourceOptions,
     NoLayersSelectedError,
     seed_collections,
+    separate_layers,
     slugify,
 )
 from tests.support.extract import make_layer_result, make_report
@@ -1147,6 +1149,52 @@ def test_layers_that_slugify_alike_in_one_service_keep_their_own_files(tmp_path:
     paths = [layer.output_path for layer in report.layers if layer.status == "success"]
     assert len(set(paths)) == 3
     assert paths[2] == "base/roads/roads.parquet"
+
+
+@pytest.mark.unit
+def test_a_style_names_the_tile_layer_of_a_colliding_layer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = {"type": "simple", "symbol": {"type": "esriSFS", "color": [1, 2, 3, 255]}}
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.discovery.fetch_layer_details",
+        lambda *a, **k: {"name": "L", "drawingInfo": {"renderer": renderer}},
+    )
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=0, name="Labels", layer_type="Feature Layer"),
+            LayerInfo(id=4, name="labels", layer_type="Feature Layer"),
+        ]
+    )
+
+    report, _, _ = _extract_root(tmp_path, [ServiceInfo("Base", "MapServer")], found)
+
+    for layer in report.layers:
+        data_file = tmp_path / (layer.output_path or "")
+        style = json.loads((data_file.parent / "styles" / "default.json").read_text())
+        assert {entry["source-layer"] for entry in style["layers"]} == {data_file.stem}
+
+
+@pytest.mark.unit
+def test_colliding_layer_urls_keep_the_paths_of_a_whole_service_run() -> None:
+    found = ServiceDiscoveryResult(
+        layers=[
+            LayerInfo(id=0, name="Labels", layer_type="Feature Layer"),
+            LayerInfo(id=4, name="labels", layer_type="Feature Layer"),
+        ]
+    )
+    service = "https://x.example/arcgis/rest/services/Base/MapServer"
+
+    with patch("portolan_cli.extract.arcgis.orchestrator.discover_layers", return_value=found):
+        paths = [
+            ArcGISLayerSource().discover(f"{service}/{i}", LayerSourceOptions()).layers[0].path
+            for i in (0, 4)
+        ]
+
+    assert paths == [
+        ref.path for ref in separate_layers([LayerRef(0, "Labels"), LayerRef(4, "labels")])
+    ]
+    assert paths[0] != paths[1]
 
 
 # Tasks 8 + 10: recursive folder discovery, scoping, routing, coverage

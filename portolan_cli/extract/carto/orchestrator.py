@@ -26,6 +26,7 @@ from portolan_cli.extract.common.source import (
     SourceLink,
     filter_refs,
     run_layer_extraction,
+    separate_layers,
 )
 
 if TYPE_CHECKING:
@@ -122,7 +123,9 @@ class CartoLayerSource:
         found = _discover_tables(source, options.layer_filter, self.options)
         sql_api_url = found.service_url
         refs = filter_refs(
-            [LayerRef(id=table.id, name=table.name, data=table) for table in found.tables],
+            separate_layers(
+                [LayerRef(id=table.id, name=table.name, data=table) for table in found.tables]
+            ),
             options.layer_filter,
             options.layer_exclude,
         )
