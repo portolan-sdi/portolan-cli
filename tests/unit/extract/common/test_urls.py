@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -13,6 +14,10 @@ from portolan_cli.extract.common.urls import (
     sanitize_published_string,
 )
 from portolan_cli.utils import mask_credentials
+from tests.support.growth import growth
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.unit
 
@@ -211,6 +216,20 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
     start = time.perf_counter()
     redact_credentials(text)
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("redact", [redact_credentials, mask_credentials])
+@pytest.mark.parametrize(
+    "part", ["ab12", "=/", "(/", "%3A%2F%2Fu", "%3A//u%40", "%25", "?token=a", "a://b:", "&#38;"]
+)
+def test_the_time_of_a_redaction_grows_with_the_length(
+    redact: Callable[[str], str], part: str
+) -> None:
+    assert growth(redact, part * (10_000 // len(part))) < 8
+
+
+def test_a_path_before_a_path_with_a_query_loses_only_the_credential() -> None:
+    assert redact_credentials("=/a=/b /c?token=K&x=1 /d") == "=/a=/b /c?x=1 /d"
 
 
 def test_a_credential_in_an_encoded_url_is_masked_in_place() -> None:

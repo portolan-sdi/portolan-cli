@@ -87,7 +87,9 @@ _CREDENTIAL_VALUE = re.compile(
     re.IGNORECASE,
 )
 _URL_IN_TEXT = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+"
+    # The query is optional, so the scan of a path with no query does not start again inside it.
+    r"|(?<![^\s(:=])/[^\s<>\"'`?]*(?P<query>\?[^\s<>\"'`]+)?"
 )
 
 
@@ -108,7 +110,14 @@ def redact_credentials(text: str) -> str:
     """Return ``text`` with no credential in any URL that it quotes."""
     text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
     text = _ENCODED_USERINFO.sub(r"\1", text)
-    text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
+    text = _URL_IN_TEXT.sub(
+        lambda match: (
+            match.group()
+            if match.group().startswith("/") and not match["query"]
+            else sanitize_url(match.group())
+        ),
+        text,
+    )
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 

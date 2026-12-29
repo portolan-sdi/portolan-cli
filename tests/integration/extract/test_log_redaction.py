@@ -18,10 +18,11 @@ from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions as ArcGIS
 from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog, list_services
 from portolan_cli.extract.csw.client import fetch_metadata_record
 from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
-from portolan_cli.extract.wfs.discovery import WFSDiscoveryError
+from portolan_cli.extract.wfs.discovery import WFSDiscoveryError, discover_layers, list_layers
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions as WFSOptions
 from portolan_cli.extract.wfs.orchestrator import extract_wfs_catalog
 from tests.support.feature_servers import FakeArcGIS, FakeWFS, WFSType, moldova_rows
+from tests.support.growth import growth
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -150,12 +151,16 @@ def _log(message: str, *args: object) -> logging.LogRecord:
         ("https://h/?token=a%2Fb%3D", "/w?b=2&token=a%2Fb%3D&a=1", "/w?b=2&token=***&a=1"),
         ("https://h/?token=a%2Fb%3D", "GET a/b= a%252fb%253D", "GET *** ***"),
         ("https://h/?token=a+bc", "a+bc a%20bc a bc", "*** *** ***"),
-        ("https://u:p%40w@h/", "https://u:p%40w@h/ p@w", "https://u:***@h/ ***"),
+        ("https://u:p%40wx@h/", "https://u:p%40wx@h/ p@wx", "https://u:***@h/ ***"),
         ("https://key@h/", "https://key@h/", "https://***@h/"),
         ("https://h/?next=%2Fw%3Ftoken%3Dabc", "token=abc", "token=***"),
         ("https://h/?token=abcdef", "url=/w?token=abcd...", "url=/w?token=***..."),
         ("https://h/?token=a%2Fbcdef", "%3Dx=a%2Fb%2...", "%3Dx=***..."),
         ("https://h/?token=abcdef", "/t?key=fr.json&b=2&sig=o", "/t?key=fr.json&b=2&sig=o"),
+        ("https://h/?token=a", "GET /a/data?token=a&x=ab", "GET /a/data?token=***&x=ab"),
+        ("https://h/?key=1", "HTTP/1.1 n=10 k%3D1 k%253D1", "HTTP/1.1 n=10 k%3D*** k%253D***"),
+        ("https://u@h/", "url https://u@h/ u%40h", "url https://***@h/ ***%40h"),
+        ("https://h/?token=abc", "=abcd...", "=abcd..."),
         ("https://h:port/", "https://h:port/", "https://h:port/"),
         ("https://[h/?token=abc", "text", "text"),
     ],
@@ -163,6 +168,24 @@ def _log(message: str, *args: object) -> logging.LogRecord:
 def test_only_a_credential_of_the_run_is_masked(url: str, text: str, clean: str) -> None:
     with redacted_logs(url):
         assert _log("%s", text).getMessage() == clean
+
+
+@pytest.mark.parametrize("text", ["ab12" * 5000, "ab12" * 5000 + "...", "=abc" * 5000 + "..."])
+def test_the_time_of_a_long_record_grows_with_its_length(text: str) -> None:
+    with redacted_logs("https://u:abca@h.example/?token=ab13"):
+        assert growth(lambda value: _log("%s", value), text) < 8
+
+
+@pytest.mark.parametrize("discover", [discover_layers, list_layers])
+def test_the_token_of_a_wfs_discovery_reaches_no_log(
+    every_record: pytest.LogCaptureFixture, discover: Callable[[str], object]
+) -> None:
+    with FakeWFS([WFSType("a:places", moldova_rows(5))]) as server:
+        discover(f"{server.url}?token={MARKER}")
+        assert any(query.get("token") == MARKER for query in server.requests)
+
+    assert MARKER not in every_record.text
+    assert "***" in every_record.text
 
 
 def test_a_credential_option_is_masked() -> None:

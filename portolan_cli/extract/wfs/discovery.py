@@ -10,6 +10,7 @@ from typing import Any
 import requests
 
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacted_logs
 
 
 class WFSDiscoveryError(Exception):
@@ -82,7 +83,8 @@ def list_layers(
     version: str = "1.1.0",
 ) -> list[LayerInfo]:
     """List available layers in a WFS service."""
-    raw_layers = gpio_list_layers(service_url, version)
+    with redacted_logs(service_url):
+        raw_layers = gpio_list_layers(service_url, version)
 
     layers = []
     for i, layer_dict in enumerate(raw_layers):
@@ -188,7 +190,8 @@ def discover_layers(
             "geoparquet-io is required for WFS extraction. Install with: pip install geoparquet-io"
         ) from e
     try:
-        wfs = get_wfs_capabilities(service_url, version)
+        with redacted_logs(service_url):
+            wfs = get_wfs_capabilities(service_url, version)
         svc = _extract_service_metadata(wfs)
         formats = _output_formats(wfs)
 

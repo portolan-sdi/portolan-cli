@@ -20,8 +20,10 @@ _active: list[frozenset[str]] = []
 # The factory to restore, and the one that is installed.
 _installed: tuple[Callable[..., logging.LogRecord], Callable[..., logging.LogRecord]] | None = None
 
-# The start of a value that a client cut with "...".
-_CUT_VALUE = re.compile(r"(?<=[=:DA])([^=:&\s]{3,})(?=\.\.\.)", re.IGNORECASE)
+# A shorter credential is also a part of ordinary words and numbers.
+_MIN_LENGTH = 4
+# The start of a value that a client cut with "...". The limit keeps a long text at linear time.
+_CUT_VALUE = re.compile(r"(?<=[=:DA])([^=:&\s]{3,200})(?=\.\.\.)", re.IGNORECASE)
 
 
 def _credentials(url: str) -> set[str]:
@@ -43,7 +45,7 @@ def _credentials(url: str) -> set[str]:
 
 def _pattern(credential: str) -> str:
     """Return a pattern for ``credential``, as it is or percent-encoded one or more times."""
-    return "".join(
+    pattern = "".join(
         character
         if character.isascii() and character.isalnum()
         else f"(?:{re.escape(character)}|"
@@ -51,6 +53,10 @@ def _pattern(credential: str) -> str:
         + ")"
         for character in credential
     )
+    if len(credential) >= _MIN_LENGTH:
+        return pattern
+    after = r"(?:(?<==)|(?<=%3[Dd])|(?<=253[Dd]))"
+    return rf"{after}{pattern}(?![0-9A-Za-z])|{pattern}(?=@|%(?:25)*40)"
 
 
 def _mask(text: str, credentials: frozenset[str]) -> str:
@@ -58,11 +64,12 @@ def _mask(text: str, credentials: frozenset[str]) -> str:
 
     def cut(match: re.Match[str]) -> str:
         start = unquote(re.sub(r"%[0-9A-Fa-f]?$", "", match.group()))
-        return "***" if any(item.startswith(start) for item in credentials) else match.group()
+        found = any(item.startswith(start) for item in credentials if len(item) >= _MIN_LENGTH)
+        return "***" if found else match.group()
 
     for credential in sorted(credentials, key=len, reverse=True):
         text = re.sub(_pattern(credential), "***", text)
-    return _CUT_VALUE.sub(cut, text)
+    return _CUT_VALUE.sub(cut, text) if "..." in text else text
 
 
 def _redact(record: logging.LogRecord) -> None:
@@ -116,7 +123,10 @@ def _hidden(credentials: frozenset[str]) -> Iterator[None]:
 
 @contextmanager
 def redacted_logs(url: str, *credentials: str | None) -> Iterator[None]:
-    """Mask ``credentials`` and those in ``url`` in each log record while the block runs."""
+    """Mask ``credentials`` and those in ``url`` in each log record while the block runs.
+
+    A credential that the server creates in that time, such as a signed redirect, is not masked.
+    """
     with _hidden(frozenset(_credentials(url) | {item for item in credentials if item})):
         yield
 
