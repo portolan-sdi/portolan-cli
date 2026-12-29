@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import geopandas
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from click.testing import CliRunner
 from hypothesis import example, given, settings
@@ -63,6 +65,15 @@ def _read(root: Path) -> dict[str, Any]:
 def _edit(root: Path, fields: dict[str, Any]) -> None:
     text = json.dumps({**_read(root), **fields})
     (root / "v" / "collection.json").write_text(text, encoding="utf-8")
+
+
+def _with_hand_column(tmp_path: Path) -> tuple[Path, Path]:
+    """A Parquet file beside a FlatGeobuf file, whose column a person described."""
+    root = _catalog(tmp_path / "c")
+    path = _write(root, "a")
+    _add(root, path, _write(root, "b", "fgb"))
+    _edit(root, {"table:columns": [HAND_COLUMN, *_read(root)["table:columns"]]})
+    return root, path
 
 
 def _assert_facts(stac: dict[str, Any], names: str) -> None:
@@ -136,10 +147,7 @@ def test_a_removed_flatgeobuf_file_changes_no_table_field(tmp_path: Path) -> Non
 
 
 def test_a_removal_after_the_file_was_deleted_updates_the_facts(tmp_path: Path) -> None:
-    root = _catalog(tmp_path / "c")
-    path = _write(root, "a")
-    _add(root, path, _write(root, "b", "fgb"))
-    _edit(root, {"table:columns": [HAND_COLUMN, *_read(root)["table:columns"]]})
+    root, path = _with_hand_column(tmp_path)
     path.unlink()
 
     remove_files(paths=[path], catalog_root=root)
@@ -161,3 +169,42 @@ def test_a_described_column_leaves_with_its_file(tmp_path: Path) -> None:
     found = {c["name"]: c.get("description") for c in _read(root)["table:columns"]}
     assert "only_a" not in found
     assert (found["geometry"], found["only_b"]) == ("Kept.", "Kept.")
+
+
+def test_the_count_leaves_with_the_last_spatial_file(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    path = _write(root, "a")
+    _add(root, path)
+    plain = root / "v" / "plain.parquet"
+    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), plain)
+    _add(root, plain)
+    assert _read(root)["table:row_count"] == 2
+
+    remove_files(paths=[path], catalog_root=root)
+
+    _assert_facts(_read(root), "")
+    assert _read(root)["assets"]["plain"]["table:row_count"] == 4
+
+
+def test_a_column_that_the_data_lost_leaves_beside_a_flatgeobuf_file(tmp_path: Path) -> None:
+    root, path = _with_hand_column(tmp_path)
+    geopandas.GeoDataFrame({"new": [1]}, geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(path)
+
+    _add(root, path)
+
+    names = {column["name"] for column in _read(root)["table:columns"]}
+    assert names - {"bbox"} == {"new", "geometry", "by_hand"}
+
+
+def test_a_removal_works_without_a_valid_collection(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    path = _write(root, "a")
+    _add(root, path)
+    stac = _read(root)
+    del stac["license"]
+    (root / "v" / "collection.json").write_text(json.dumps(stac), encoding="utf-8")
+
+    removed, _skipped = remove_files(paths=[path], catalog_root=root)
+
+    assert removed == [path]
+    assert not path.exists()

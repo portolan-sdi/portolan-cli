@@ -40,6 +40,7 @@ from portolan_cli.stac import (
     declare_file_extension,
     derive_collection_fields,
     holds_other_vectors,
+    is_hand_written_column,
     merge_table_columns,
     summarize_tables,
     update_catalog_provenance,
@@ -381,6 +382,10 @@ def derive_and_apply_fields(
     apply_collection_fields(collection, derive_collection_fields(members, own))
 
 
+#: What pystac raises for a document that is not a valid STAC object.
+_UNREADABLE = (pystac.STACError, pystac.STACTypeError, KeyError, TypeError, AttributeError)
+
+
 def refresh_collection_fields(
     catalog_root: Path, collection_dir: Path, *, state: RunState | None = None
 ) -> bool:
@@ -390,7 +395,7 @@ def refresh_collection_fields(
         return False
     try:
         collection = pystac.Collection.from_file(str(path))
-    except (pystac.STACError, pystac.STACTypeError, ValueError, OSError):
+    except (*_UNREADABLE, ValueError, OSError):
         # Not a collection pystac can read: nothing to derive, and check
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
@@ -1068,7 +1073,7 @@ def read_parquet_facts(collection_dir: Path) -> ParquetFacts | None:
         return None
     try:
         collection = pystac.Collection.from_file(str(path))
-    except (pystac.STACError, pystac.STACTypeError) as exc:
+    except _UNREADABLE as exc:
         raise ValueError(f"{path} is not a STAC collection: {exc}") from exc
     # A partition field or pattern stands for files that this function does not read.
     if any(key.startswith("partition:") for key in collection.extra_fields) or any(
@@ -1107,11 +1112,11 @@ def refresh_table_facts(collection_dir: Path, before: ParquetFacts) -> bool:
         return False
     data = json.loads(path.read_text(encoding="utf-8"))
     updated = dict(data)
+    # Each add of a Parquet file writes these keys, so no value of a person is in them.
     for key in _PARQUET_FACTS:
+        updated.pop(key, None)
         if key in after.fields:
             updated[key] = after.fields[key]
-        elif not before.complete or data.get(key) == before.fields.get(key):
-            updated.pop(key, None)
     columns = _remaining_columns(data, before, after)
     if columns:
         updated["table:columns"] = columns
@@ -1139,9 +1144,7 @@ def _remaining_columns(
             return True
         if column["name"] in schema or (before.complete and column["name"] not in removed):
             return column["name"] not in schema
-        # Portolan writes only these keys, so another key shows that a person wrote the entry.
-        by_hand = bool(column.keys() - {"name", "type", "statistics"})
-        return by_hand and (mixed or not before.complete)
+        return is_hand_written_column(column) and (mixed or not before.complete)
 
     return [
         *merge_table_columns(existing, schema, MergeStrategy.SMART),

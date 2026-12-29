@@ -809,9 +809,14 @@ def merge_table_columns(
         merged_columns += [
             col
             for col in existing_columns
-            if not isinstance(col, dict) or col.get("name") not in new_schema
+            if is_hand_written_column(col) and col.get("name") not in new_schema
         ]
     return merged_columns
+
+
+def is_hand_written_column(column: object) -> bool:
+    """Whether a column entry has a field that Portolan does not write, such as a description."""
+    return isinstance(column, dict) and bool(column.keys() - {"name", "type", "statistics"})
 
 
 def holds_other_vectors(assets: object) -> bool:
