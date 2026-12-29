@@ -365,6 +365,20 @@ def test_a_clean_second_read_does_not_clear_a_repeated_page(tmp_path: Path) -> N
     assert layer.completeness["outcome"] == "repeated"
 
 
+def test_an_error_after_the_extra_row_does_not_verify_the_layer(tmp_path: Path) -> None:
+    server = _places(moldova_rows(40), cap=10, counts=["10"])
+
+    def busy(query: dict[str, str]) -> tuple[int, str, str] | None:
+        first_row = query.get("count") == "1" and "startindex" not in query
+        asked = any(q.get("startindex") == "10" for q in server.requests)
+        return (503, "text/plain", "busy") if first_row and asked else None
+
+    server.fail = busy
+    layer = _wfs(server, tmp_path)
+
+    assert layer.status == "failed"
+
+
 def test_a_repaired_geometry_does_not_look_like_a_row_after_the_last(tmp_path: Path) -> None:
     """The file holds the repaired shape, so the row that comes back is not in the file."""
     rows = moldova_rows(40)

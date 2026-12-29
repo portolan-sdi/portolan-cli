@@ -138,11 +138,10 @@ class WFSQuery:
 
         try:
             shape = shape_at(rows)
-            # A server that ignores startIndex sends its first row again.
-            if shape is None or shape == shape_at(0):
-                return False
         except Exception as err:  # a server with no paging gives no answer
             logger.debug("No row after %d: %s", rows, redact_credentials(str(err)))
+            return False
+        if shape is None:
             return False
         with duckdb.connect() as con:
             con.execute("SET enable_geoparquet_conversion = false")
@@ -150,7 +149,10 @@ class WFSQuery:
             known = con.execute(
                 "SELECT count(*) FROM read_parquet(?) WHERE geometry = ?", [str(path), shape]
             ).fetchone()
-        return known is not None and known[0] == 0
+        if known is not None and known[0]:
+            return False
+        # A server that ignores startIndex sends its first row, which gpio can have repaired.
+        return shape != shape_at(0)
 
     def declared_crs(self) -> str | None:
         """Read one feature, and return the CRS that the response declares."""

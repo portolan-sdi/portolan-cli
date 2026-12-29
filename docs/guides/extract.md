@@ -35,7 +35,7 @@ or a count that changed. Then the layer succeeds with a warning that gives both 
 `short`, `extra`, or `changed`, never `verified`. The output may miss rows.
 
 The option covers row counts only. Repeated rows, swapped axes, a wrong CRS,
-and request errors still fail the layer.
+and request errors still fail the layer, also when an earlier attempt gave rows.
 
 ## Resume a run
 
