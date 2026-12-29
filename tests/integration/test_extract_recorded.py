@@ -275,6 +275,8 @@ def test_wfs_exclude_layers_matches_the_leaf_name(tmp_path: Path, run_cli: RunCl
     assert server.unmatched == []
     assert result.exit_code == 0, result.output
     assert _wfs_layers(out) == [("topp:tasmania_roads", "success", 2)]
+    assert _report(out)[0]["completeness"]["next_row"] == "none"
+    assert _report(out)[0]["completeness"]["outcome"] == "verified"
 
 
 @GPIO_WFS_OOM
@@ -284,6 +286,8 @@ def test_wfs_layers_matches_the_qualified_name(tmp_path: Path, run_cli: RunCli) 
     assert server.unmatched == []
     assert result.exit_code == 0, result.output
     assert _wfs_layers(out) == [("gs:us_states", "success", 2)]
+    assert _report(out)[0]["completeness"]["next_row"] == "none"
+    assert _report(out)[0]["completeness"]["outcome"] == "verified"
 
 
 def _index_mismatches(out: Path) -> dict[str, tuple[Any, Any]]:

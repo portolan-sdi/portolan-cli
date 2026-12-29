@@ -185,9 +185,11 @@ def _fetch_wms_style(url: str, timeout: float = 30.0) -> bytes:
     except httpx.HTTPStatusError as e:
         raise StyleExtractionError(
             f"WMS GetStyles request failed: HTTP {e.response.status_code}"
-        ) from e
+        ) from None
     except httpx.RequestError as e:
-        raise StyleExtractionError(redact_credentials(f"WMS GetStyles request failed: {e}")) from e
+        raise StyleExtractionError(
+            redact_credentials(f"WMS GetStyles request failed: {e}")
+        ) from None
 
 
 def _write_style_file(

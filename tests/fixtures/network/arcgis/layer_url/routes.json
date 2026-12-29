@@ -30,5 +30,13 @@
       "resultOffset": "0"
     },
     "body_file": "BaseServices_Open_Space_Public_MapServer_0_page0.json"
+  },
+  {
+    "method": "GET",
+    "path": "/arcgis/rest/services/BaseServices/Open_Space_Public/MapServer/0/query",
+    "query_subset": {
+      "resultOffset": "2"
+    },
+    "body_file": "BaseServices_Open_Space_Public_MapServer_0_page1.json"
   }
 ]

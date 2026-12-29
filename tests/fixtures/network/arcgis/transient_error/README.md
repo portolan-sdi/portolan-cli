@@ -12,3 +12,5 @@ one feature query and exits 1.
 
 - The bodies are the `layer_url` responses of the Boston service.
 - The 503 and 404 responses are hand-written.
+- Each `page1` response is written by hand. It is the `page0` response with no
+  feature, because the page after the last feature is empty.

@@ -24,6 +24,9 @@ class ExtractionProgress:
     layer_name: str
     status: str
     error: str | None = None
+    attempt: int | None = None
+    max_attempts: int | None = None
+    feature_count: int | None = None
 
 
 LayerProgressCallback: TypeAlias = Callable[[ExtractionProgress], None]
@@ -37,6 +40,10 @@ def emit_progress(
     layer_name: str,
     status: str,
     error: str | None = None,
+    *,
+    attempt: int | None = None,
+    max_attempts: int | None = None,
+    feature_count: int | None = None,
 ) -> None:
     """Emit a progress event if a callback is provided."""
     if on_progress:
@@ -47,6 +54,9 @@ def emit_progress(
                 layer_name=layer_name,
                 status=status,
                 error=error,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                feature_count=feature_count,
             )
         )
 

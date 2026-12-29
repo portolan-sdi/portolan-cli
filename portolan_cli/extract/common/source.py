@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
+import itertools
 import logging
 import re
 import shutil
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -17,10 +20,17 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from portolan_cli.extract.common.completeness import (
+    COUNT_MISMATCHES,
+    IncompleteLayerError,
+    RowCheck,
+)
+from portolan_cli.extract.common.report import source_options_digest
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
 from portolan_core.errors import PortolanError
 from portolan_core.stac_links import require_flat_collections
-from portolan_core.trace import count, span, submit
+from portolan_core.trace import span, submit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -66,7 +76,8 @@ class LayerRef:
     Attributes:
         id: Layer id as the source knows it. A numeric filter pattern matches it.
         name: Qualified layer name, such as ``workspace:layer``. Filters match it and its leaf.
-        path: Collection directory relative to the catalog. None uses a slug of the name.
+        path: Collection directory in the catalog. None uses the name. A collision adds a hash.
+        plain_path: The path without the hash of a collision. The driver sets it.
         data: The source's own data for the layer. The driver does not read it.
         notes: Warnings that a dry run reports for the layer.
         skip_reason: Why the layer cannot be fetched, so it is ``skipped``. None fetches it.
@@ -82,6 +93,11 @@ class LayerRef:
     skip_reason: str | None = None
     kind: Literal["layer", "table", "raster"] = "layer"
     explicit: bool = False
+    plain_path: str | None = None
+    # Service URL and source-native layer identifier.
+    source_identity: tuple[str, str] | None = field(default=None, repr=False)
+    # Content-changing options in a JSON-compatible form.
+    source_options: dict[str, Any] = field(default_factory=dict, repr=False, hash=False)
 
 
 @dataclass
@@ -165,6 +181,7 @@ class LayerSourceOptions:
         catalog_id: Catalog id. None derives it from the output directory.
         license: SPDX license identifier, or ``other`` with ``license_url``.
         license_url: URL of the license text.
+        allow_incomplete: Keep a layer whose ``LayerFetch`` is ``incomplete``, after the retries.
     """
 
     layer_filter: list[str] | None = None
@@ -179,6 +196,26 @@ class LayerSourceOptions:
     catalog_id: str | None = None
     license: str | None = None
     license_url: str | None = None
+    allow_incomplete: bool = False
+
+
+@dataclass(frozen=True)
+class LayerFetch:
+    """What ``fetch`` wrote, with the facts that the extraction report records.
+
+    Attributes:
+        rows: Rows in the data file.
+        check: Comparison of the rows with the source's own count. None makes no claim.
+        request: Request settings to record, such as the CRS. The values must fit in JSON.
+        warnings: Messages about the layer for the report.
+        incomplete: Error that fails the layer, unless ``allow_incomplete`` keeps it.
+    """
+
+    rows: int
+    check: RowCheck | None = None
+    request: dict[str, Any] | None = None
+    warnings: tuple[str, ...] = ()
+    incomplete: IncompleteLayerError | None = None
 
 
 @runtime_checkable
@@ -197,8 +234,8 @@ class LayerSource(Protocol):
         """Find the layers at ``source`` and the catalog-level metadata."""
         ...
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
-        """Write ``layer`` to ``dest`` as Parquet. Return the row count."""
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
+        """Write ``layer`` to ``dest`` as Parquet. Return the row count or a ``LayerFetch``."""
         ...
 
     def layer_metadata(self, source: str, layer: LayerRef) -> LayerMetadata | None:
@@ -222,6 +259,77 @@ def slugify(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", name.lower())
     slug = re.sub(r"_+", "_", slug).strip("_")
     return slug or "unnamed"
+
+
+def assign_paths(items: list[tuple[str, str]]) -> list[str]:
+    """Return a path for each ``(path, identity)``, with a hash suffix only on collision."""
+    counts = Counter(path for path, _ in items)
+    taken = set(counts)
+    paths: list[str] = []
+    for path, identity in items:
+        chosen = path
+        digest = identity
+        while counts[path] > 1 and chosen in taken:
+            digest = hashlib.sha256(digest.encode()).hexdigest()
+            chosen = f"{path}_{digest[:6]}"
+        taken.add(chosen)
+        paths.append(chosen)
+    return paths
+
+
+def separate_layers(layers: list[LayerRef]) -> list[LayerRef]:
+    """Give each layer that can be fetched its own path. Call it before any filter."""
+    fetched = [layer for layer in layers if layer.skip_reason is None]
+    plain = [layer.path or slugify(layer.name) for layer in fetched]
+    ids = [f"{layer.name}:{layer.id}" for layer in fetched]
+    placed = iter(
+        [
+            replace(layer, path=path, plain_path=layer.plain_path or old)
+            for layer, old, path in zip(
+                fetched, plain, assign_paths(list(zip(plain, ids, strict=True))), strict=True
+            )
+        ]
+    )
+    return [layer if layer.skip_reason else next(placed) for layer in layers]
+
+
+def _warn_of_old_paths(
+    layers: list[LayerRef], output_dir: Path, on_message: MessageCallback | None
+) -> None:
+    """Name existing collections outside the current layer layout that may hold stale data."""
+    from portolan_cli.extract.common.progress import emit_message
+    from portolan_core.stac_links import catalog_collections
+
+    moved: dict[str, list[str]] = {}
+    for layer in layers:
+        if layer.skip_reason is None and layer.plain_path and layer.path:
+            moved.setdefault(layer.plain_path, []).append(layer.path)
+    used = {layer.path for layer in layers}
+    warned: set[str] = set()
+    for old, new in moved.items():
+        files = ("collection.json", f"{PurePath(old).name}.parquet")
+        if old not in used and any((output_dir / old / name).is_file() for name in files):
+            emit_message(
+                on_message,
+                "warn",
+                f"{output_dir / old} holds a collection from an earlier run. Several layers of the "
+                f"source have that name, so their data now goes to {', '.join(new)}. Nothing updates "
+                f"{old} any more. Remove it when you have checked the new collections.",
+            )
+            warned.add(old)
+    if (output_dir / "catalog.json").is_file():
+        for old in sorted(set(catalog_collections(output_dir)) - used - warned):
+            emit_message(
+                on_message,
+                "warn",
+                f"{output_dir / old} is outside the current extraction paths and may hold stale data. "
+                "It remains in the catalog. Check it before publishing.",
+            )
+
+
+def _layers_by_path(discovery: Discovery) -> dict[str, LayerRef]:
+    """Map each data file to its layer. A skipped layer writes no file."""
+    return {layer_path(layer): layer for layer in discovery.layers if layer.skip_reason is None}
 
 
 def layer_path(layer: LayerRef) -> str:
@@ -362,7 +470,14 @@ def _result(layer: LayerRef, status: str, **fields: Any) -> LayerResult:
     # The terminal, the JSON envelope, and the report show these messages.
     values["error"] = values["error"] and redact_credentials(values["error"])
     values["warnings"] = [redact_credentials(warning) for warning in values["warnings"]]
-    return LayerResult(id=layer.id, name=layer.name, status=status, **values)
+    return LayerResult(
+        id=layer.id,
+        name=layer.name,
+        status=status,
+        source_identity=layer.source_identity,
+        source_options_sha256=source_options_digest(layer.source_options),
+        **values,
+    )
 
 
 def _skipped(layer: LayerRef) -> LayerResult:
@@ -408,6 +523,9 @@ class _Run:
     output_dir: Path
     options: LayerSourceOptions
     on_progress: LayerProgressCallback | None
+    # Index of each layer in the run, by data file, for the progress events of a worker.
+    positions: dict[str, int] = field(default_factory=dict)
+    total: int = 0
     # Data files of the layers that timed out. Their retries stop.
     abandoned: set[str] = field(default_factory=set)
     # Set after the fetch step. A late worker then removes the staging root.
@@ -430,40 +548,58 @@ class _Run:
             )
             return staged
 
-    def _stage_layer(self, layer: LayerRef) -> _Staged:
-        """Fetch one layer with retry, and write its styles, into a staging tree."""
+    def _fetch_once(self, layer: LayerRef, staged: Path, *, last: bool) -> LayerFetch:
+        """Fetch one layer. A failure that a retry cannot change becomes a ``PermanentError``."""
         from portolan_cli.extract.common.retry import (
             PERMANENT_NOTE,
             PermanentError,
-            RetryConfig,
             permanent_status,
+        )
+
+        try:
+            fetched = self.source.fetch(self.discovery.source_url, layer, staged)
+            if isinstance(fetched, int):
+                return LayerFetch(fetched)
+            err = fetched.incomplete
+            if err and not (self.options.allow_incomplete and (last or not err.retry)):
+                raise err
+            return fetched
+        except IncompleteLayerError as err:
+            if err.retry:
+                raise
+            raise PermanentError(str(err)) from err
+        except Exception as err:
+            status = permanent_status(err)
+            if status is None:
+                raise
+            # HTTP 401, 403, 404, or a token error: a retry cannot change it.
+            raise PermanentError(f"{err} The server answered {status}. {PERMANENT_NOTE}") from err
+
+    def _stage_layer(self, layer: LayerRef) -> _Staged:
+        """Fetch one layer with retry, and write its styles, into a staging tree."""
+        from portolan_cli.extract.common.retry import (
+            PermanentError,
+            RetryConfig,
             retry_with_backoff,
         )
 
         relative = layer_path(layer)
         root = self.output_dir / ".portolan" / "staging" / uuid.uuid4().hex
         staged = root / relative
-        source_url = self.discovery.source_url
 
-        def attempt() -> tuple[int, float]:
+        attempts = itertools.count(1)
+
+        def attempt() -> tuple[LayerFetch, float]:
+            last = next(attempts) >= self.options.retries
             if relative in self.abandoned:
                 raise TimeoutError(f"Layer {layer.name} timed out")
             staged.parent.mkdir(parents=True, exist_ok=True)
             start = time.monotonic()
-            try:
-                rows = self.source.fetch(source_url, layer, staged)
-            except Exception as err:
-                status = permanent_status(err)
-                if status is None:
-                    raise
-                # HTTP 401, 403, 404, or a token error: a retry cannot change it.
-                raise PermanentError(
-                    f"{err} The server answered {status}. {PERMANENT_NOTE}"
-                ) from err
-            if rows == 0:
+            fetched = self._fetch_once(layer, staged, last=last)
+            if fetched.rows == 0:
                 # A source that writes 0 rows has no features, as one that raises.
                 raise EmptyLayerError(f"Layer {layer.name} has no features")
-            return rows, time.monotonic() - start
+            return fetched, time.monotonic() - start
 
         outcome = retry_with_backoff(
             attempt,
@@ -471,9 +607,7 @@ class _Run:
                 max_attempts=max(self.options.retries, 1), initial_delay=self.options.retry_delay
             ),
             give_up_on=(EmptyLayerError, PermanentError),
-            on_retry=lambda count, err: logger.debug(
-                "Retry %d for layer %s: %s", count, layer.name, redact_credentials(str(err))
-            ),
+            on_retry=lambda attempt, err: self._report_retry(layer, attempt, err),
         )
         style_losses: list[str] = []
         if outcome.success and outcome.value is not None and relative not in self.abandoned:
@@ -487,16 +621,20 @@ class _Run:
                     root.parent.rmdir()
             return _Staged(_result(layer, "failed", error="Timed out"), None)
         if outcome.success and outcome.value is not None:
-            rows, duration = outcome.value
+            fetched, duration = outcome.value
+            for warning in fetched.warnings:
+                logger.warning("Layer %s: %s", layer.name, redact_credentials(warning))
             result = _result(
                 layer,
                 "success",
-                features=rows,
+                features=fetched.rows,
                 size_bytes=staged.stat().st_size if staged.exists() else 0,
                 duration_seconds=duration,
                 output_path=relative,
-                warnings=style_losses,
+                warnings=[*fetched.warnings, *style_losses],
                 attempts=outcome.attempts,
+                completeness=fetched.check.to_dict() if fetched.check else None,
+                request=fetched.request,
             )
             return _Staged(result, staged)
         shutil.rmtree(root, ignore_errors=True)
@@ -513,13 +651,24 @@ class _Run:
                     features=0,
                     size_bytes=0,
                     duration_seconds=0.0,
+                    output_path=relative,
                     warnings=["Layer has no features"],
                     error=error,
                     attempts=outcome.attempts,
                 ),
                 None,
             )
-        return _Staged(_result(layer, "failed", error=error, attempts=outcome.attempts), None)
+        # A settled download is the cause of a PermanentError.
+        causes = (outcome.error, outcome.error and outcome.error.__cause__)
+        check = next((e.check for e in causes if isinstance(e, IncompleteLayerError)), None)
+        failed = _result(
+            layer,
+            "failed",
+            error=error,
+            attempts=outcome.attempts,
+            completeness=check.to_dict() if check else None,
+        )
+        return _Staged(failed, None)
 
     def promote(self, staged: _Staged) -> LayerResult:
         """Move a successful layer's data file and styles into its collection."""
@@ -552,68 +701,91 @@ class _Run:
             )
             return [f"Style extraction failed: {err}"]
 
+    def _report_retry(self, layer: LayerRef, attempt: int, err: Exception) -> None:
+        """Report the failed attempt that a retry follows."""
+        relative, error = layer_path(layer), redact_credentials(str(err))
+        logger.debug("Retry %d for layer %s: %s", attempt, layer.name, error)
+        if relative in self.positions and relative not in self.abandoned:
+            index = self.positions[relative]
+            self.emit(index, self.total, layer, "retry", error, attempt=attempt)
+
     def emit(
-        self, index: int, total: int, layer: LayerRef, status: str, error: str | None = None
+        self,
+        index: int,
+        total: int,
+        layer: LayerRef,
+        status: str,
+        error: str | None = None,
+        *,
+        attempt: int | None = None,
+        feature_count: int | None = None,
     ) -> None:
+        """Send one progress event of a layer."""
         from portolan_cli.extract.common.progress import emit_progress
 
-        emit_progress(self.on_progress, index, total, layer.name, status, error=error)
+        emit_progress(
+            self.on_progress,
+            index,
+            total,
+            layer.name,
+            status,
+            error=error,
+            attempt=attempt,
+            max_attempts=max(self.options.retries, 1),
+            feature_count=feature_count,
+        )
+
+    def emit_end(self, index: int, total: int, layer: LayerRef, result: LayerResult) -> None:
+        """Send the event that ends a layer, with its rows and attempts."""
+        error = result.error if result.status == "failed" else None
+        self.emit(
+            index,
+            total,
+            layer,
+            result.status,
+            error,
+            attempt=result.attempts,
+            feature_count=result.features,
+        )
 
 
-def _previous_results(report_path: Path) -> tuple[dict[str, LayerResult], dict[str, LayerResult]]:
-    """Read the previous report: done layers by data file, other layers by name."""
+def _previous_results(report_path: Path, *, allow_incomplete: bool) -> dict[str, LayerResult]:
+    """Read completed layers whose report binds their file to a source identity."""
     from portolan_cli.extract.common.report import load_report
 
     by_path: dict[str, LayerResult] = {}
-    by_name: dict[str, LayerResult] = {}
     for result in load_report(report_path).layers:
-        if result.status in ("success", "skipped") and result.output_path:
+        mismatch = (result.completeness or {}).get("outcome") in COUNT_MISMATCHES
+        if mismatch and not allow_incomplete:
+            # Only --allow-incomplete accepts this layer, so fetch it again.
+            continue
+        if result.status in ("success", "empty") and result.output_path and result.source_identity:
             output_path = PurePath(result.output_path.replace("\\", "/")).as_posix()
             by_path[output_path] = replace(result, output_path=output_path)
-        elif result.status in ("empty", "skipped"):
-            by_name[result.name] = result
-    return by_path, by_name
+    return by_path
 
 
 def _resumed_result(
     layer: LayerRef,
     output_dir: Path,
     done_by_path: dict[str, LayerResult],
-    by_name: dict[str, LayerResult],
 ) -> LayerResult | None:
     """Return the earlier result that a resumed run keeps, or None to fetch."""
     relative = layer_path(layer)
-    if relative in done_by_path:
-        return done_by_path[relative]
-    previous = by_name.get(layer.name)
-    if previous is None:
+    previous = done_by_path.get(relative)
+    if (
+        previous is None
+        or previous.source_identity != layer.source_identity
+        or previous.source_options_sha256 != source_options_digest(layer.source_options)
+    ):
         return None
     if previous.status == "empty":
         # A named layer must have data, so a resumed run tries it again.
-        return None if layer.explicit else previous
-    # A legacy "skipped" result counts only when its data file is still there.
-    # It becomes "success", because the catalog build adds only those.
-    data_file = output_dir / relative
-    if not data_file.is_file():
+        if layer.explicit:
+            return None
+    elif not (output_dir / relative).is_file():
         return None
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    try:
-        count("parquet.opens")
-        rows = pq.ParquetFile(data_file).metadata.num_rows
-    except (pa.ArrowInvalid, OSError):
-        # An interrupted older run can leave a partial file. Fetch it again.
-        return None
-    # The legacy result holds 0 rows, 0 bytes, and an "Already extracted" error.
-    return replace(
-        previous,
-        status="success",
-        output_path=relative,
-        features=rows,
-        size_bytes=data_file.stat().st_size,
-        error=None,
-    )
+    return replace(previous, id=layer.id, name=layer.name)
 
 
 def _fetch_sequential(
@@ -629,9 +801,7 @@ def _fetch_sequential(
         run.emit(index, total, layer, "starting")
         run.emit(index, total, layer, "extracting")
         result = run.fetch_layer(layer)
-        run.emit(
-            index, total, layer, result.status, result.error if result.status == "failed" else None
-        )
+        run.emit_end(index, total, layer, result)
         results.append((index, result))
     return results
 
@@ -657,7 +827,8 @@ def _fetch_parallel(  # noqa: PLR0914 - one ordered fetch sequence
     def task(index: int, layer: LayerRef) -> _Staged:
         with lock:
             started[index] = time.monotonic()
-        return run.stage_layer(layer)
+        with still_redacted_logs():
+            return run.stage_layer(layer)
 
     def deadline(future: Future[_Staged]) -> float | None:
         index = futures[future][0]
@@ -683,13 +854,7 @@ def _fetch_parallel(  # noqa: PLR0914 - one ordered fetch sequence
                 except Exception as err:  # one layer must not stop the run
                     logger.error("Layer %s failed: %s", layer.name, redact_credentials(str(err)))
                     result = _result(layer, "failed", error=str(err), attempts=1)
-                run.emit(
-                    index,
-                    total,
-                    layer,
-                    result.status,
-                    result.error if result.status == "failed" else None,
-                )
+                run.emit_end(index, total, layer, result)
                 results.append((index, result))
             now = time.monotonic()
             # A future that ended while the main thread was busy counts as done.
@@ -801,7 +966,7 @@ def seed_collections(
     report: ExtractionReport,
 ) -> None:
     """Seed ``metadata.yaml`` for each successful layer's collection."""
-    by_path = {layer_path(layer): layer for layer in discovery.layers}
+    by_path = _layers_by_path(discovery)
     done = [
         (result, by_path[result.output_path])
         for result in report.layers
@@ -865,7 +1030,7 @@ def build_catalog(
     # their version, so the commit runs in any case.
     try:
         register_collection_styles(output_dir, report, include_legends=True, on_message=on_message)
-        by_path = {layer_path(layer): layer for layer in discovery.layers}
+        by_path = _layers_by_path(discovery)
 
         def link(result: LayerResult) -> SourceLink | None:
             layer = by_path.get(result.output_path or "")
@@ -928,15 +1093,41 @@ def run_layer_extraction(
         MissingLicenseError: Before any download, when no license resolves outside raw mode.
         InputValidationError: Before any write, when a layer's ``path`` could leave the catalog.
     """
+    with redacted_logs(source):
+        return _run_layers(
+            layer_source,
+            source,
+            output_dir,
+            options or LayerSourceOptions(),
+            on_progress=on_progress,
+            on_message=on_message,
+        )
+
+
+def _run_layers(
+    layer_source: LayerSource,
+    source: str,
+    output_dir: Path,
+    options: LayerSourceOptions,
+    *,
+    on_progress: LayerProgressCallback | None,
+    on_message: MessageCallback | None,
+) -> ExtractionReport:
     from portolan_cli.extract.common.report import save_report
 
-    options = options or LayerSourceOptions()
     with span("extract.discover") as stage:
         discovery = layer_source.discover(source, options)
         # A plugin source sets LayerRef.path. Check every discovered layer before
         # any write, because the catalog build reads the unfiltered list too.
+        refs = []
         for layer in discovery.layers:
             layer_path(layer)
+            service, native_id = layer.source_identity or (
+                discovery.source_url,
+                f"{layer.id}:{layer.name}",
+            )
+            refs.append(replace(layer, source_identity=(redact_credentials(service), native_id)))
+        discovery.layers = separate_layers(refs)
         stage.set(layers=len(discovery.layers))
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)
@@ -946,27 +1137,39 @@ def run_layer_extraction(
         require_flat_collections(output_dir, targets)
     if options.dry_run:
         return build_report(discovery, [_pending(layer) for layer in layers])
+    _warn_of_old_paths(layers, output_dir, on_message)
 
     resolved_license = _resolve_license(discovery, options)
     report_path = output_dir / ".portolan" / "extraction-report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    done_by_path, by_name = (
-        _previous_results(report_path) if options.resume and report_path.exists() else ({}, {})
+    done_by_path = (
+        _previous_results(report_path, allow_incomplete=options.allow_incomplete)
+        if options.resume and report_path.exists()
+        else {}
     )
 
-    run = _Run(layer_source, discovery, output_dir, options, on_progress)
     total = len(layers)
+    positions = {
+        layer_path(layer): index for index, layer in enumerate(layers) if layer.skip_reason is None
+    }
+    run = _Run(layer_source, discovery, output_dir, options, on_progress, positions, total)
     plan = [
         (
             index,
             layer,
             _skipped(layer)
             if layer.skip_reason
-            else _resumed_result(layer, output_dir, done_by_path, by_name),
+            else _resumed_result(layer, output_dir, done_by_path),
         )
         for index, layer in enumerate(layers)
     ]
     jobs = [(index, layer) for index, layer, kept in plan if kept is None]
+    if jobs and report_path.is_file():
+        # A job can replace a file before the final report is saved.
+        save_report(
+            build_report(discovery, [kept or _pending(layer) for _, layer, kept in plan]),
+            report_path,
+        )
 
     fetch_start = time.monotonic()
     with span("extract.fetch", layers=len(jobs), workers=options.workers):

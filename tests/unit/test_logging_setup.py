@@ -146,6 +146,26 @@ class TestHandlers:
         assert "rel" in records[0]
         assert "ts" in records[0]
 
+    @pytest.mark.parametrize("to_file", [True, False])
+    def test_a_traceback_that_a_record_holds_as_text_is_written(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        to_file: bool,
+    ) -> None:
+        path = tmp_path / "log.jsonl"
+        if to_file:
+            monkeypatch.setenv("PORTOLAN_LOG_FILE", str(path))
+        logging_setup.configure_logging(verbosity=2, quiet=False)
+        record = logging.makeLogRecord(
+            {"name": "httpx", "levelno": 30, "msg": "two", "exc_text": "ValueError: boom"}
+        )
+        logging.getLogger("httpx").handle(record)
+        logging_setup.reset_logging()
+        text = path.read_text() if to_file else capsys.readouterr().err
+        assert text.count("ValueError: boom") == 1
+
 
 class TestUserFormat:
     """At the default level a portolan_cli record reads as an output line."""

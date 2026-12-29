@@ -10,6 +10,7 @@ from typing import Any
 import requests
 
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacted_logs
 
 
 class WFSDiscoveryError(Exception):
@@ -28,6 +29,8 @@ class LayerInfo:
     metadata_urls: list[dict[str, Any]] | None = None
     bbox: tuple[float, float, float, float] | None = None
     id: int = 0
+    crs_list: list[str] = field(default_factory=list)
+    output_formats: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -72,7 +75,7 @@ def gpio_list_layers(service_url: str, version: str = "1.1.0") -> list[dict[str,
         result: list[dict[str, Any]] = list_available_layers(service_url, version=version)
         return result
     except (WFSError, *_NETWORK_ERRORS) as e:
-        raise WFSDiscoveryError(redact_credentials(f"Failed to list WFS layers: {e}")) from e
+        raise WFSDiscoveryError(redact_credentials(f"Failed to list WFS layers: {e}")) from None
 
 
 def list_layers(
@@ -80,7 +83,8 @@ def list_layers(
     version: str = "1.1.0",
 ) -> list[LayerInfo]:
     """List available layers in a WFS service."""
-    raw_layers = gpio_list_layers(service_url, version)
+    with redacted_logs(service_url):
+        raw_layers = gpio_list_layers(service_url, version)
 
     layers = []
     for i, layer_dict in enumerate(raw_layers):
@@ -129,7 +133,24 @@ def _extract_service_metadata(wfs: Any) -> dict[str, Any]:
     return result
 
 
-def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
+def _output_formats(wfs: Any) -> list[str]:
+    """Return the GetFeature formats that a WFS service advertises."""
+    for operation in getattr(wfs, "operations", None) or []:
+        if getattr(operation, "name", None) != "GetFeature":
+            continue
+        parameters = getattr(operation, "parameters", None)
+        if parameters is None:  # WFS 1.0.0 lists XML tags. Later versions have a dummy list.
+            tags = getattr(operation, "formatOptions", None) or []
+            return [str(tag).split("}")[-1] for tag in tags]
+        for name, parameter in parameters.items():
+            if name.lower() == "outputformat":
+                return [str(value) for value in parameter.get("values", [])]
+    return []
+
+
+def _build_layer_info(
+    typename: str, layer: Any, layer_id: int, output_formats: list[str]
+) -> LayerInfo:
     """Build LayerInfo from OWSLib layer object."""
     keywords: list[str] | None = None
     if hasattr(layer, "keywords") and layer.keywords:
@@ -152,6 +173,8 @@ def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
         metadata_urls=metadata_urls,
         bbox=bbox,
         id=layer_id,
+        crs_list=[str(crs) for crs in getattr(layer, "crsOptions", None) or []],
+        output_formats=output_formats,
     )
 
 
@@ -167,11 +190,13 @@ def discover_layers(
             "geoparquet-io is required for WFS extraction. Install with: pip install geoparquet-io"
         ) from e
     try:
-        wfs = get_wfs_capabilities(service_url, version)
+        with redacted_logs(service_url):
+            wfs = get_wfs_capabilities(service_url, version)
         svc = _extract_service_metadata(wfs)
+        formats = _output_formats(wfs)
 
         layers = [
-            _build_layer_info(typename, layer, i)
+            _build_layer_info(typename, layer, i, formats)
             for i, (typename, layer) in enumerate(wfs.contents.items())
         ]
 
@@ -187,4 +212,10 @@ def discover_layers(
         )
     except (WFSError, *_NETWORK_ERRORS) as e:
         # geoparquet-io and requests quote the service URL with its key.
-        raise WFSDiscoveryError(redact_credentials(f"Failed to discover WFS layers: {e}")) from e
+        other = "1.1.0" if version == "2.0.0" else "2.0.0"
+        raise WFSDiscoveryError(
+            redact_credentials(
+                f"Failed to discover WFS layers at {service_url} with WFS {version}: {e} "
+                f"Try --wfs-version {other}, or the endpoint of one workspace."
+            )
+        ) from None
