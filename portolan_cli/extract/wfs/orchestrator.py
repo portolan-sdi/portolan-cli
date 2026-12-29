@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.common.completeness import IncompleteLayerError, check_rows
+from portolan_cli.extract.common.completeness import check_rows
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
 from portolan_cli.extract.common.retry import PermanentError
@@ -118,6 +120,8 @@ class WFSLayerSource:
             )
         version = _negotiate_version(source, self.options.wfs_version)
         logger.debug("Using WFS version: %s", version)
+        if self.options.sort_by and version == "1.0.0":
+            logger.warning("WFS 1.0.0 has no sort order, so --sort-by has no effect.")
         return self.discovery_from(source, discover_layers(source, version=version), version)
 
     def discovery_from(
@@ -162,8 +166,11 @@ class WFSLayerSource:
             for other in query.other_bbox_forms():
                 try:
                     return self._download(other, layer, dest)
+                except (EmptyLayerError, MisreadBboxError):
+                    continue
                 except Exception as err:
-                    if _is_timeout(err) or isinstance(err, IncompleteLayerError):
+                    # Only a server that rejects this form, and counts no rows, has none to give.
+                    if not _is_rejection(err) or other.count():
                         raise
                     shown = redact_credentials(str(err))
                     logger.debug("No rows with bbox %s: %s", other.bbox_parameter(), shown)
@@ -211,15 +218,14 @@ class WFSLayerSource:
         requested = parse_crs(query.crs)
         found = Placement.read(dest)
         reprojected = target is not None and same_crs(target, found.crs)
-        outcome = check_placement(
-            info, target if reprojected else requested, found, query.declared_crs
-        )
+        outcome = check_placement(info, requested, found, query.declared_crs, target)
         if query.bbox and requested and found.bounds:
             self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
         returned = found.label
         if target is not None:
             # gpio reprojects a response in another CRS, so ask the server what it declares.
-            returned = query.declared_crs() or returned
+            with contextlib.suppress(Exception):  # here it is only a fact for the report
+                returned = query.declared_crs() or returned
         if target is not None and not reprojected:
             logger.warning(
                 "Layer %s does not offer %s. Reprojecting it from %s.",
@@ -275,7 +281,7 @@ class WFSLayerSource:
             limit=options.limit,
             page_size=self._page_sizes.get(typename, options.page_size),
             advertised_formats=tuple(layer.info.output_formats),
-            sort_by=options.sort_by,
+            sort_by=options.sort_by if layer.version != "1.0.0" else None,
         )
 
     def _shrink_pages(self, query: WFSQuery, rows: int | None) -> None:
@@ -462,6 +468,12 @@ def _is_timeout(error: BaseException) -> bool:
     """Check for a request that the server or a gateway gave up on."""
     text = str(error).lower()
     return "http 504" in text or "error 504" in text or "timeout" in text or "timed out" in text
+
+
+def _is_rejection(error: Exception) -> bool:
+    """Check for a request that the server refuses, by HTTP status or by an error document."""
+    refused = re.search(r"HTTP (error )?4(?!08|29)\d\d", str(error))
+    return refused is not None or isinstance(error, UnreadableFormatError)
 
 
 def _is_format_error(message: str) -> bool:

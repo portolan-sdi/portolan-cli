@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -100,6 +101,18 @@ def transform_box(box: Box, source: CRS, target: CRS) -> Box:
     return (west, south, east, north)
 
 
+def _to_wgs84(bounds: Box, crs: CRS) -> Box:
+    """Transform bounds to lon,lat, also when they are a point or a few meters wide."""
+    try:
+        return transform_bbox_to_wgs84(bounds, crs.to_json_dict())
+    except CRSTransformError:
+        # The shared transform builds a polygon, which a tiny box does not give.
+        box = transform_box(bounds, crs, CRS.from_epsg(4326))
+        if not all(map(math.isfinite, box)):
+            raise
+        return box
+
+
 def _axis_fit(low: float, high: float, box_low: float, box_high: float) -> float:
     """Return the share of ``low..high`` inside the box, with a margin for rounded bounds."""
     margin = 0.001 + (box_high - box_low) / 100
@@ -133,17 +146,18 @@ def check_placement(
     requested: CRS | None,
     found: Placement,
     declared: Callable[[], str | None],
+    target: CRS | None = None,
 ) -> str:
     """Compare the published CRS and extent with the server's own. Raise when they disagree.
 
-    The result is ``unverified`` when the server gives no extent. ``declared`` reads its CRS then.
+    Without an extent the result is ``unverified``, and the CRS must be ``declared`` or requested.
     """
     if found.bounds is None:
         return "unverified"
     relabelled = requested is not None and not same_crs(requested, found.crs)
     asked = crs_label(requested) if requested else "no CRS"
     try:
-        data = transform_bbox_to_wgs84(found.bounds, found.crs.to_json_dict())
+        data = _to_wgs84(found.bounds, found.crs)
     except (CRSMismatchError, CRSTransformError) as err:
         raise MisplacedLayerError(
             f"Layer {info.name} came back with coordinates that do not fit its CRS. "
@@ -163,12 +177,14 @@ def check_placement(
     if relabelled and witnesses:
         raise MisplacedLayerError(
             f"Layer {info.name} was requested in {asked} and came back in {found.label}, which "
-            f"puts it at {_text(data)}, but the server places it in {_text(witnesses[0])}. Pass --output-crs with a CRS of the layer: "
+            f"puts it at {_text(data)}, but the server places it in {_text(witnesses[0])}. "
+            "Pass --output-crs with a CRS of the layer: "
             f"{', '.join(info.crs_list[:5]) or 'none listed'}."
         )
     if relabelled:
         stated = parse_crs(declared() or "")
-        if stated is None or not same_crs(stated, found.crs):
+        reprojected = target is not None and same_crs(target, found.crs)
+        if stated is None or not (reprojected or same_crs(stated, found.crs)):
             raise MisplacedLayerError(
                 f"Layer {info.name} was requested in {asked}, and its coordinates look like "
                 f"{found.label}. The server declares no CRS and no extent to confirm it."

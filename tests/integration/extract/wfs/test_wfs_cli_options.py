@@ -10,6 +10,8 @@ import pytest
 from click.testing import CliRunner
 
 from portolan_cli.cli import cli
+from portolan_cli.extract.wfs.discovery import LayerInfo
+from portolan_cli.extract.wfs.orchestrator import ExtractionOptions, WFSLayer, WFSLayerSource
 from tests.support.feature_servers import Answer, FakeWFS, WFSType, moldova_rows
 
 if TYPE_CHECKING:
@@ -82,3 +84,11 @@ def test_sort_by_orders_every_page_and_is_reported(
     assert set(sorted_by) == {sent}
     report = json.loads((tmp_path / ".portolan" / "extraction-report.json").read_text())
     assert report["layers"][0]["request"].get("sort_by") == ("name" if options else None)
+
+
+@pytest.mark.parametrize(("version", "sort_by"), [("1.0.0", None), ("1.1.0", "name")])
+def test_wfs_1_0_0_has_no_sort_order(version: str, sort_by: str | None) -> None:
+    info = LayerInfo(name="places", typename="a:places", bbox=None)
+    source = WFSLayerSource(ExtractionOptions(sort_by="name"))
+
+    assert source._query("https://x.test/wfs", WFSLayer(info, version)).sort_by == sort_by

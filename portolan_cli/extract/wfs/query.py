@@ -91,7 +91,7 @@ class WFSQuery:
             return 0, True
         # GeoJSON output has no feature id. Two source rows can be equal, so read the ids.
         try:
-            again = self._with_ids(rows)
+            again = self._read(rows, ids=True)
         except Exception as err:  # gpio cannot read features that have no id
             logger.debug("No feature ids for %s: %s", self.typename, redact_credentials(str(err)))
             return equal, False
@@ -112,16 +112,12 @@ class WFSQuery:
         """Read one feature, and return the CRS that the response declares."""
         from geoparquet_io.core.wfs import _read_server_crs
 
-        try:
-            sample = replace(self, limit=1)._with_ids(1)
-        except Exception as err:  # the CRS is only a fact for the report
-            logger.debug("No CRS sample for %s: %s", self.typename, redact_credentials(str(err)))
-            return None
+        sample = replace(self, limit=1)._read(1, ids=False)
         declared: str | None = _read_server_crs(sample)
         return declared
 
-    def _with_ids(self, rows: int) -> pa.Table:
-        """Read the layer again with the request of the download, and keep the feature ids."""
+    def _read(self, rows: int, *, ids: bool) -> pa.Table:
+        """Read the layer again with the request of the download, with the feature ids or not."""
         from geoparquet_io.core.wfs import (
             _detect_best_output_format,
             fetch_all_features_duckdb,
@@ -138,7 +134,7 @@ class WFSQuery:
             crs=self.crs,
             page_size=self.page_size,
             axis_order=self.axis_order,
-            extract_fid=True,
+            extract_fid=ids,
             sort_by=self.sort_by or (None if self.version == "1.0.0" else info.sortable_attribute),
             total_count=rows,
             output_format=_detect_best_output_format(info.available_formats),

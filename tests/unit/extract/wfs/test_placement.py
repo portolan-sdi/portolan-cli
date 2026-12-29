@@ -39,9 +39,13 @@ def _layer(bbox: Box | None = MOLDOVA, crs: list[str] | None = None) -> LayerInf
 
 
 def _check(
-    layer: LayerInfo, requested: CRS | None, found: Placement, declared: str | None = None
+    layer: LayerInfo,
+    requested: CRS | None,
+    found: Placement,
+    declared: str | None = None,
+    target: CRS | None = None,
 ) -> str:
-    return check_placement(layer, requested, found, lambda: declared)
+    return check_placement(layer, requested, found, lambda: declared, target)
 
 
 def _turned(box: Box) -> Box:
@@ -122,6 +126,9 @@ def test_a_declared_crs_without_an_advertised_extent_is_not_a_failure() -> None:
     assert _check(_layer(None), WGS84, found, "urn:ogc:def:crs:EPSG::2056") == "unverified"
     with pytest.raises(MisplacedLayerError, match="declares no CRS and no extent"):
         _check(_layer(None), WGS84, found)
+    with pytest.raises(MisplacedLayerError, match="declares no CRS and no extent"):
+        _check(_layer(None), WGS84, found, None, swiss)
+    assert _check(_layer(None), WGS84, found, "EPSG:21781", swiss) == "unverified"
 
 
 def test_rows_outside_a_box_that_crosses_the_antimeridian(tmp_path: Path) -> None:
@@ -150,3 +157,10 @@ def test_crs84_and_epsg_4326_are_the_same_in_xy_order() -> None:
     assert crs_label(crs84) == "OGC:CRS84"
     assert same_crs(crs84, WGS84)
     assert not same_crs(WGS84, CRS.from_epsg(3857))
+
+
+def test_a_single_point_in_a_projected_crs_has_a_place() -> None:
+    mercator = CRS.from_epsg(3857)
+    point = Placement(mercator, (3116945.0, 5942074.0, 3116945.0, 5942074.0))
+
+    assert _check(_layer((27.0, 46.0, 29.0, 48.0)), mercator, point) == "verified"

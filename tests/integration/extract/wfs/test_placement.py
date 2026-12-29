@@ -145,6 +145,38 @@ def test_a_server_that_rejects_the_other_bbox_label_leaves_the_layer_empty(tmp_p
     assert (layer.status, layer.attempts) == ("empty", 1)
 
 
+def test_a_failure_of_the_form_that_has_rows_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("portolan_cli.extract.common.retry.time.sleep", lambda _: None)
+    failures = [1]
+
+    def busy_once(query: dict[str, str]) -> Answer | None:
+        rows = query.get("request") == "GetFeature" and query.get("resulttype") != "hits"
+        if rows and "EPSG::" in query.get("bbox", "") and failures[0]:
+            failures[0] -= 1
+            return 503, "text/plain", "busy"
+        return None
+
+    layer = _extract(_places(lat_lon_bbox=True, fail=busy_once), tmp_path, bbox=BBOX)
+
+    assert (layer.status, layer.features, layer.attempts) == ("success", 6, 2)
+
+
+def test_a_declared_crs_is_trusted_without_ids_and_without_an_extent(tmp_path: Path) -> None:
+    """The server ignores srsName, answers in EPSG:3857, and says so."""
+    rows = [{"fid": i, "name": f"p{i}", "x": 3116945.0 + i, "y": 5942074.0} for i in range(5)]
+    kind = WFSType("a:places", rows, bounds=(0, 0, 0, 0))
+    server = FakeWFS([kind], declared_crs=MERCATOR, feature_ids=False)
+
+    layer = _extract(server, tmp_path)
+
+    assert layer.error is None
+    assert layer.request is not None
+    assert layer.request["published_crs"] == "EPSG:3857"
+    assert layer.request["placement"] == "unverified"
+
+
 def test_no_match_keeps_the_previous_file(tmp_path: Path) -> None:
     first = _extract(_places(), tmp_path)
     assert first.output_path is not None
