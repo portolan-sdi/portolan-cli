@@ -162,7 +162,7 @@ an item JSON takes one of these two paths.
 An older Portolan wrote `proj:transform` in GDAL order, and no rashid rule
 reports that. The sweep reads the header of the local raster and rewrites a
 transform only when it equals the GDAL order of that header. Leave any other
-transform alone.
+transform alone. One warning counts the items it could not check.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened

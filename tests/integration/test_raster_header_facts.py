@@ -125,6 +125,36 @@ def test_check_fix_keeps_a_transform_it_cannot_explain(catalog: Path, run_cli: R
     assert _strict_json(item_path)["properties"]["proj:transform"] == foreign
 
 
+def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: RunCli) -> None:
+    rasters = [_scene(catalog / "grid" / name / f"{name}.tif") for name in ("gone", "far", "ok")]
+    run_cli("add", str(catalog / "grid"), "--portolan-dir", str(catalog))
+    gone, far, _ = (raster.with_suffix(".json") for raster in rasters)
+    _to_gdal_order(gone)
+    _to_gdal_order(far)
+    item = _strict_json(far)
+    item["assets"]["data"]["href"] = "https://example.invalid/far.tif"
+    far.write_text(json.dumps(item, indent=2), encoding="utf-8")
+    pixels = [raster.read_bytes() for raster in rasters]
+    for raster in rasters:
+        raster.unlink()
+
+    result = run_cli("check", str(catalog), "--fix", "--no-data", expect=None)
+
+    # The transform of "ok" is in STAC order by its shape, so it needs no raster.
+    assert "2 items have a proj:transform that was not checked" in result.output
+
+    # The raster is back, so the next run repairs the item, and the catalog is whole again.
+    for raster, content in zip(rasters, pixels, strict=True):
+        raster.write_bytes(content)
+    item["assets"]["data"]["href"] = "./far.tif"
+    far.write_text(json.dumps(item, indent=2), encoding="utf-8")
+    result = run_cli("check", str(catalog), "--fix", expect=None)
+    assert "was not checked" not in result.output
+    assert "have a proj:transform" not in result.output
+    assert _strict_json(gone)["properties"]["proj:transform"][0] == 30
+    assert _strict_json(far)["properties"]["proj:transform"][0] == 30
+
+
 def test_a_south_up_raster_has_a_sorted_bbox(catalog: Path, run_cli: RunCli) -> None:
     north = _scene(catalog / "grid" / "n" / "n.tif", Affine(30, 0, 500_000, 0, -30, 4_401_440))
     south = _scene(catalog / "grid" / "s" / "s.tif", SOUTH_UP)

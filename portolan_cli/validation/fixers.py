@@ -24,6 +24,7 @@ from rashid_core.api import (
 )
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
+from portolan_cli.report import emit
 from portolan_cli.validation.remediation import Bucket, remediation_of
 from portolan_core.stac_links import carry_link_fields
 
@@ -343,6 +344,12 @@ def _same_numbers(stored: list[Any], expected: Sequence[float]) -> bool:
     )
 
 
+def _is_north_up(stored: list[Any]) -> bool:
+    """Whether a transform is plainly in STAC order: a pixel width and height, and no rotation."""
+    a, b, _, d, e, _ = stored
+    return bool(a and e) and b == 0 and d == 0
+
+
 def repair_raster_transforms(
     root: Path, dry_run: bool, state: RunState | None = None
 ) -> list[FixResult]:
@@ -351,12 +358,15 @@ def repair_raster_transforms(
     A transform that is neither order of a header stays, because its origin is unknown.
     """
     results: list[FixResult] = []
+    unchecked = 0
     for node in _graph(root).iter("item"):
         properties = node.data.get("properties")
         stored = properties.get("proj:transform") if isinstance(properties, dict) else None
         if not isinstance(stored, list) or len(stored) != _AFFINE_LEN:
             continue
         headers = _raster_transforms(node, state)
+        if not headers and not _is_north_up(stored):
+            unchecked += 1
         if any(_same_numbers(stored, header) for header in headers):
             continue
         for a, b, c, d, e, f in headers:
@@ -365,6 +375,13 @@ def repair_raster_transforms(
                 _write_node(node, dry_run=dry_run)
                 results.append(_updated(node, "Put proj:transform in STAC order"))
                 break
+    if unchecked:
+        items = "1 item has" if unchecked == 1 else f"{unchecked} items have"
+        emit(
+            "warn",
+            f"{items} a proj:transform that was not checked, "
+            "because the raster is not in the catalog tree or does not open.",
+        )
     return results
 
 
