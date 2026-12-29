@@ -2019,7 +2019,9 @@ class TestDryRunNetworkIsolation:
         # Dry-run should succeed but record the error
         assert result.success is True
         assert result.dry_run is True
-        assert len(result.errors) == 1  # Missing asset recorded as error
+        assert (
+            len(result.errors) == 2
+        )  # The fixture has no collection.json either.  # Missing asset recorded as error
         assert "missing.parquet" in result.errors[0]
 
 

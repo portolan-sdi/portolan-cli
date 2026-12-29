@@ -323,20 +323,37 @@ def test_checkout_without_a_record_lists_a_file_that_it_could_not_compare(
     assert ("Replaced 1" in output and "imagery/README.md" in output) is (status == 503)
 
 
+@pytest.mark.parametrize(
+    ("both", "other"),
+    [("imagery/collection.json", "imagery/README.md"), ("README.md", "AGENTS.md")],
+    ids=["collection", "root"],
+)
 def test_forced_push_after_a_conflict_names_every_newer_remote_file(
-    first: Path, second: Path, push: Callable[..., str]
+    first: Path, second: Path, push: Callable[..., str], both: str, other: str
 ) -> None:
-    edit(first, "imagery/collection.json", "First edit")
-    edit(first, "imagery/README.md", "First edit")
+    edit(first, both, "First edit")
+    edit(first, other, "First edit")
     push(first)
-    edit(second, "imagery/collection.json", "Second edit")
+    edit(second, both, "Second edit")
 
     refusal = push(second, expect=1)
-    assert "The remote also has a newer copy of imagery/README.md" in refusal
+    assert f"The remote also has a newer copy of {other}" in refusal
     assert "--force replaces" in refusal
     forced = push(second, "--force")
     assert "Replaced 2" in forced
-    assert "imagery/README.md" in forced
+    assert other in forced
+    assert "Another writer changed them" in forced
+
+
+def test_forced_push_without_a_record_lists_the_files_that_differed(
+    first: Path, second: Path, push: Callable[..., str]
+) -> None:
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+    shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
+    output = push(second, "--force")
+    assert "Replaced 1 remote file(s): imagery/README.md" in output
+    assert "Another writer changed them" not in output
 
 
 def test_conflict_in_a_checkout_with_an_unpushed_version_has_a_way_out(

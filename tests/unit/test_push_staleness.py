@@ -581,9 +581,14 @@ def test_document_with_a_digest_is_not_downloaded(
 
 
 @PUSHES
+@pytest.mark.parametrize("tracked", [False, True], ids=["readme", "tracked-readme"])
 def test_dry_run_lists_each_document_that_the_push_sends(
-    catalog: Path, push: Any, monkeypatch: pytest.MonkeyPatch
+    catalog: Path, push: Any, monkeypatch: pytest.MonkeyPatch, tracked: bool
 ) -> None:
+    if tracked:
+        readme = "roads/README.md"
+        assets = {"roads/north/north.parquet": DATA, readme: (catalog / readme).read_bytes()}
+        write_versions(catalog, assets)
     lines: list[str] = []
     push(catalog, dry_run=True, report=lambda _level, message: lines.append(message.strip()))
     names = [line.split()[-1] for line in lines if line]
@@ -595,3 +600,8 @@ def test_dry_run_lists_each_document_that_the_push_sends(
     sent = {key.removeprefix("catalog/") for key in puts if not key.endswith("versions.json")}
     assert sent <= set(listed)
     assert len(listed) == len(set(listed))
+
+
+def test_dry_run_without_a_collection_json_returns_the_error(catalog: Path) -> None:
+    (catalog / "roads" / "collection.json").unlink()
+    assert "collection.json not found" in push_one(catalog, dry_run=True).errors[0]

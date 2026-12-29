@@ -1196,9 +1196,11 @@ def _handle_push_dry_run(
         stac_files = _discover_stac_files(catalog_root, collection, include_catalog=include_catalog)
     except FileNotFoundError as e:
         tell(report, "warn", f"[DRY RUN] Warning: {e}")
+        missing_assets.append(str(e))
         stac_files = {}
     documents = {*found, *(path for group in stac_files.values() for path in group)}
-    metadata_files = sorted(documents - set(intermediate_files))
+    listed = {*intermediate_files, *(catalog_root / path for path in asset_paths)}
+    metadata_files = sorted(documents - listed)
     if metadata_files:
         tell(report, "info", f"[DRY RUN] Would sync {len(metadata_files)} metadata file(s)")
         for f in metadata_files:
@@ -1462,7 +1464,9 @@ class _Comparison:
     force: bool = False
     stale: set[Path] = field(default_factory=set)
     behind: list[str] = field(default_factory=list)
+    #: The files with no known origin, and the ones that another writer changed.
     replaced: list[str] = field(default_factory=list)
+    overwritten: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     digests: dict[str, str] = field(default_factory=dict)
     current: set[str] = field(default_factory=set)
@@ -1492,6 +1496,8 @@ class _Comparison:
         side = changed_side(self.digests[rel], remote, self.record.get(rel))
         if self.force:
             if side in {"both", "remote"}:
+                self.overwritten.append(rel)
+            elif side == "unknown":
                 self.replaced.append(rel)
             return "local"
         noted = {"both": self.conflicts, "unknown": self.replaced, "remote": self.behind}
@@ -1538,19 +1544,17 @@ class _Comparison:
         self.record.save(
             {rel: d for rel, d in self.digests.items() if rel in self.current or rel in uploaded}
         )
-        replaced = sorted(uploaded.intersection(self.replaced))
-        if replaced:
-            tell(
-                report,
-                "info",
-                f"Replaced {len(replaced)} remote file(s): {', '.join(replaced)}. "
-                + (
-                    "Another writer changed them"
-                    if self.force
-                    else "They differed or could not be compared, and this checkout has no record "
-                    "of the remote that tells which copy is newer"
-                ),
-            )
+        for files, reason in (
+            (self.overwritten, "Another writer changed them"),
+            (
+                self.replaced,
+                "They differed or could not be compared, and this checkout has no record of the "
+                "remote that tells which copy is newer",
+            ),
+        ):
+            if names := sorted(uploaded.intersection(files)):
+                message = f"Replaced {len(names)} remote file(s): {', '.join(names)}. {reason}"
+                tell(report, "info", message)
 
 
 async def _read_object(store: ObjectStore, key: str) -> bytes:
@@ -2956,7 +2960,8 @@ async def _refuse_root_conflict(
         concurrency=concurrency or get_default_concurrency(),
     )
     # The root upload compares again, and it lists the files that push leaves.
-    found.behind = []
+    if not found.conflicts:
+        found.behind = []
     found.check(report)
 
 
