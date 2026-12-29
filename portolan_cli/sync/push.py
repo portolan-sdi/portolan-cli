@@ -8,6 +8,7 @@ import contextvars
 import fnmatch  # Module-level import for performance (used in hot path)
 import hashlib
 import json
+import os
 import posixpath
 import threading
 import time
@@ -53,7 +54,7 @@ from portolan_cli.sync.upload import (
 )
 from portolan_core.checksums import compute_checksum
 from portolan_core.constants import LEGACY_GLOB_FIELD
-from portolan_core.errors import PushDriftError, PushVerifyError
+from portolan_core.errors import LinkOutsideCatalogError, PushDriftError, PushVerifyError
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
@@ -563,7 +564,11 @@ def _resolve_local_asset(
     """Return the local file of an asset to upload, or None to skip it."""
     asset_path = catalog_root / href
     if asset_path.exists():
-        return asset_path.resolve()
+        target = asset_path.resolve()
+        if not target.is_relative_to(catalog_root.resolve()):
+            raise LinkOutsideCatalogError(href, str(target))
+        # The key comes from the href. A link to another catalog file keeps its own name.
+        return Path(os.path.normpath(asset_path))
     # The spec calls visual, thumbnail, style and collection-mirror optional derivatives.
     # An absent one must not fail a push. data and source stay a hard error.
     if is_optional_derivative(catalog_root, href):

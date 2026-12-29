@@ -787,6 +787,22 @@ class PushDriftError(SyncError):
         )
 
 
+class LinkOutsideCatalogError(SyncError):
+    """Raised when a tracked asset to upload is a link to a file outside the catalog."""
+
+    code = "PRTLN-SYN003"
+    href: str
+    target: str
+
+    def __init__(self, href: str, target: str) -> None:
+        super().__init__(
+            f"{href} links to {target}, which is outside the catalog, so push does not publish "
+            "it. Replace the link with a copy of the file, then push again.",
+            href=href,
+            target=target,
+        )
+
+
 # Extract Errors (PRTLN-EXT*)
 class ArcGISAuthError(PortolanError):
     """Raised when ArcGIS token resolution or authentication fails.

@@ -19,6 +19,7 @@ from portolan_cli.sync.push import (
     push_all_collections,
     push_async,
 )
+from portolan_core.errors import LinkOutsideCatalogError
 from tests.memory_remote import memory_remote, record_puts, stored_json, stored_keys
 
 if TYPE_CHECKING:
@@ -607,3 +608,30 @@ def test_dry_run_without_a_collection_json_returns_the_error(catalog: Path) -> N
     assert "collection.json not found" in push_one(catalog, dry_run=True).errors[0]
     errors = push_all(catalog, dry_run=True).collection_errors
     assert "collection.json not found" in errors["roads"][0]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_link_to_a_file_outside_the_catalog_stops_the_push(
+    catalog: Path, tmp_path: Path, dry_run: bool
+) -> None:
+    outside = tmp_path / "private.parquet"
+    outside.write_bytes(DATA)
+    link = catalog / "roads" / "north" / "north.parquet"
+    link.unlink()
+    link.symlink_to(outside)
+    with memory_remote() as store:
+        with pytest.raises(LinkOutsideCatalogError) as raised:
+            push_one(catalog, dry_run=dry_run)
+        assert "roads/north/north.parquet" in str(raised.value)
+        assert str(outside) in str(raised.value)
+        assert not stored_keys(store)
+
+
+def test_link_inside_the_catalog_publishes_the_name_of_the_link(catalog: Path) -> None:
+    link = catalog / "roads" / "north" / "north.parquet"
+    link.rename(link.with_name("real.parquet"))
+    link.symlink_to("real.parquet")
+    with memory_remote() as store:
+        assert push_one(catalog).success
+        assert "catalog/roads/north/north.parquet" in stored_keys(store)
+        assert "catalog/roads/north/real.parquet" not in stored_keys(store)
