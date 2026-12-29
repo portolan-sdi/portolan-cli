@@ -9,6 +9,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
+from portolan_core.errors import InvalidStacObjectError
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
 
@@ -174,15 +176,48 @@ def contained_path(catalog_root: Path, path: Path) -> Path | None:
         return None
 
 
-def read_object(path: Path, *, boundary: Path | None = None) -> dict[str, Any] | None:
-    """Parse a JSON object, or return None when it is missing or unreadable."""
+def _document_exists(path: Path) -> bool:
+    """Distinguish a missing document from an unreadable entry or dangling symlink."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise InvalidStacObjectError(str(path), str(exc)) from exc
+    return True
+
+
+def read_object(
+    path: Path, *, boundary: Path | None = None, strict: bool = False
+) -> dict[str, Any] | None:
+    """Parse a JSON object, returning None for absent files or excluded targets.
+
+    Strict reads reject existing unreadable or non-object documents.
+    """
     if boundary is not None and contained_path(boundary, path) is None:
+        return None
+    if strict and not _document_exists(path):
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise InvalidStacObjectError(str(path), str(exc)) from exc
         return None
-    return data if isinstance(data, dict) else None
+    if isinstance(data, dict):
+        return data
+    if strict:
+        raise InvalidStacObjectError(str(path), "expected a JSON object")
+    return None
+
+
+def guide_stac_path(directory: Path) -> Path | None:
+    """The STAC document whose facts belong in the directory's single guide."""
+    for name in ("collection.json", "catalog.json"):
+        path = directory / name
+        if _document_exists(path):
+            return path
+    return None
 
 
 def _local_link_path(
@@ -229,7 +264,11 @@ def contained_link_target(
     if path.absolute().is_relative_to(catalog_root.absolute()):
         return path
     root = catalog_root.resolve()
-    relative = path.relative_to(root) if path.is_relative_to(root) else target.relative_to(root)
+    if path.is_relative_to(root):
+        return catalog_root / path.relative_to(root)
+    # An absolute href can start at an alias of the root and retain logical names below it.
+    alias = next((parent for parent in path.parents if parent.resolve() == root), None)
+    relative = path.relative_to(alias) if alias is not None else target.relative_to(root)
     return catalog_root / relative
 
 
@@ -446,6 +485,23 @@ def owned_item_hrefs(
     )
 
 
+def guide_walk_root(
+    node_json_path: Path, catalog_root: Path | None, *, boundary: Path | None = None
+) -> Path:
+    """The logical root for guide items, allowing explicitly selected external collections."""
+    root = boundary or catalog_root or node_json_path.parent
+    if boundary is None and contained_path(root, node_json_path) is None:
+        return node_json_path.parent
+    return root
+
+
+def guide_item_hrefs(node_json_path: Path, catalog_root: Path) -> list[tuple[str, Path]]:
+    """Local item targets for guides, skipping unreadable organizers and retaining logical names."""
+    return owned_item_hrefs(
+        node_json_path, catalog_root=catalog_root, logical=True, tolerate_invalid=True
+    )
+
+
 def _owned_item_hrefs(
     node_json_path: Path,
     active: set[Path],
@@ -462,7 +518,7 @@ def _owned_item_hrefs(
         data = read_object(node_json_path, boundary=catalog_root)
         if data is None:
             return []
-    elif not node_json_path.exists():
+    elif not active and not node_json_path.exists():
         return []
     else:
         data = json.loads(node_json_path.read_text(encoding="utf-8"))

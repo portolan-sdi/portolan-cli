@@ -1379,6 +1379,236 @@ class TestRequiredFilesFixer:
         assert _snapshot(tmp_path) == before
         assert results != []
 
+    @pytest.mark.parametrize("recursive", [False, True])
+    @pytest.mark.parametrize("malformed", [b"{", b"[]", b"\xff", None, "dangling", "unreadable"])
+    def test_readme_rejects_bad_collection_before_writing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        malformed: bytes | str | None,
+        *,
+        recursive: bool,
+    ) -> None:
+        from click.testing import CliRunner
+
+        from portolan_cli.cli import cli
+
+        root = tmp_path / "catalog"
+        collection = _tiny_catalog(root)
+        config = root / ".portolan/config.yaml"
+        config.parent.mkdir()
+        config.write_text("version: 1\n")
+        FIXERS["required_files"](root, False)
+        for directory in (root, collection):
+            (directory / "README.md").write_bytes(b"# Existing guide\r\n")
+        document = collection / "collection.json"
+        if malformed == "unreadable":
+            read_text = Path.read_text
+
+            def unreadable(path: Path, *args: Any, **kwargs: Any) -> str:
+                if path == document:
+                    raise PermissionError("collection unreadable")
+                return read_text(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "read_text", unreadable)
+        elif isinstance(malformed, bytes):
+            document.write_bytes(malformed)
+        else:
+            document.unlink()
+            if malformed is None:
+                document.mkdir()
+            else:
+                document.symlink_to(collection / "missing.json")
+        before = {path: path.read_bytes() for path in root.rglob("*.md")}
+        monkeypatch.chdir(root)
+        args = ["readme"] if recursive else ["readme", "roads", "--no-recursive"]
+
+        result = CliRunner().invoke(cli, [*args, "--json"])
+
+        assert {path: path.read_bytes() for path in before} == before
+        assert result.exit_code == 1, result.output
+        envelope = json.loads(result.output)
+        assert envelope["success"] is False
+        assert envelope["errors"][0]["type"] == "InvalidStacObjectError"
+        assert "collection.json" in envelope["errors"][0]["message"]
+
+    @pytest.mark.parametrize("recursive", [False, True])
+    @pytest.mark.parametrize("malformed", [b"{", b"[]", b"\xff", None])
+    def test_readme_command_restamps_with_tolerant_logical_organizers(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        malformed: bytes | None,
+        *,
+        recursive: bool,
+    ) -> None:
+        from click.testing import CliRunner
+
+        from portolan_cli.cli import cli
+        from portolan_core.checksums import file_fields
+
+        root = tmp_path / "catalog"
+        collection = _tiny_catalog(root)
+        config = root / ".portolan/config.yaml"
+        config.parent.mkdir()
+        config.write_text("version: 1\n")
+        bad = collection / "bad/catalog.json"
+        bad.parent.mkdir()
+        if malformed is not None:
+            bad.write_bytes(malformed)
+        organizer = collection / "organizer/catalog.json"
+        _write_json(
+            root / "shared/catalog.json",
+            {
+                "type": "Catalog",
+                "id": "organizer",
+                "links": [
+                    {"rel": "item", "href": "../../sibling/item.json"},
+                    {"rel": "agents", "href": "./AGENTS.md", "type": "text/markdown"},
+                    {
+                        "rel": "describedby",
+                        "href": "./README.md",
+                        "type": "text/markdown",
+                        "title": "Human-readable documentation",
+                    },
+                ],
+            },
+        )
+        organizer.parent.mkdir()
+        organizer.symlink_to(root / "shared/catalog.json")
+        item = root / "sibling/item.json"
+        _write_json(
+            item,
+            {
+                "type": "Feature",
+                "id": "valid",
+                "assets": {
+                    "data": {
+                        "href": "sample.parquet",
+                        "type": "application/vnd.apache.parquet",
+                        "roles": ["data"],
+                    },
+                    "docs": {"href": "../roads/README.md", "roles": ["documentation"]},
+                },
+            },
+        )
+        document = collection / "collection.json"
+        data = _read_json(document)
+        data["links"] = [
+            {"rel": "child", "href": "bad/catalog.json"},
+            {"rel": "child", "href": "organizer/catalog.json"},
+        ]
+        data["assets"] = {"docs": {"href": "../roads/README.md", "roles": ["documentation"]}}
+        _write_json(document, data)
+        FIXERS["required_files"](root, False)
+        assert organizer.is_symlink()
+        readme = collection / "README.md"
+        expected = readme.read_bytes()
+        assert b"read_parquet('../sibling/sample.parquet')" in expected
+        monkeypatch.chdir(root)
+        args = ["readme", "roads"] + ([] if recursive else ["--no-recursive"])
+        runner = CliRunner()
+        checked = runner.invoke(cli, [*args, "--check"])
+        assert checked.exit_code == 0, checked.output
+        readme.write_bytes(b"stale\n")
+
+        result = runner.invoke(cli, args)
+
+        assert result.exit_code == 0, result.output
+        assert readme.read_bytes() == expected
+        fields = file_fields(readme)
+        for path in (document, item):
+            asset = _read_json(path)["assets"]["docs"]
+            assert {key: asset[key] for key in fields} == fields
+        assert runner.invoke(cli, [*args, "--check"]).exit_code == 0
+        assert organizer.is_symlink()
+        if malformed is not None:
+            assert bad.read_bytes() == malformed
+
+    @pytest.mark.parametrize("inner_alias", [False, True])
+    def test_repaired_readme_check_normalizes_absolute_catalog_alias(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, inner_alias: bool
+    ) -> None:
+        from click.testing import CliRunner
+
+        from portolan_cli.cli import cli
+
+        root = tmp_path / "catalog"
+        _tiny_catalog(root)
+        alias = tmp_path / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        name = "roads"
+        if inner_alias:
+            name = "logical"
+            (root / name).symlink_to(root / "roads", target_is_directory=True)
+        config = root / ".portolan/config.yaml"
+        config.parent.mkdir()
+        config.write_text("version: 1\n")
+        data = _read_json(root / "catalog.json")
+        data["links"] = [{"rel": "child", "href": str(alias / name / "collection.json")}]
+        _write_json(root / "catalog.json", data)
+        FIXERS["required_files"](root, False)
+        readme = root / "README.md"
+        expected = readme.read_bytes()
+        assert f"[roads]({name}/README.md)".encode() in expected
+        monkeypatch.chdir(root)
+        runner = CliRunner()
+
+        checked = runner.invoke(cli, ["readme", "--check"])
+
+        assert checked.exit_code == 0, checked.output
+        assert runner.invoke(cli, ["readme"]).exit_code == 0
+        assert readme.read_bytes() == expected
+
+    @pytest.mark.parametrize("collection_state", ["valid", "malformed", "external"])
+    def test_required_guides_prefer_collection_in_shared_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collection_state: str
+    ) -> None:
+        from click.testing import CliRunner
+
+        from portolan_cli.cli import cli
+
+        root = tmp_path / "catalog"
+        collection = _tiny_catalog(root)
+        config = root / ".portolan/config.yaml"
+        config.parent.mkdir()
+        config.write_text("version: 1\n")
+        catalog = collection / "catalog.json"
+        document = collection / "collection.json"
+        _write_json(catalog, {"type": "Catalog", "id": "organizer", "links": []})
+        self._set_example_asset(collection, "roads.parquet", "application/vnd.apache.parquet")
+        if collection_state == "malformed":
+            document.write_bytes(b"{")
+        elif collection_state == "external":
+            outside = tmp_path / "outside.json"
+            document.rename(outside)
+            document.symlink_to(outside)
+            _guard_catalog_reads(root, monkeypatch)
+
+        FIXERS["required_files"](root, False)
+
+        if collection_state != "valid":
+            assert not (collection / "README.md").exists()
+            assert not (collection / "AGENTS.md").exists()
+            if collection_state == "malformed":
+                assert document.read_bytes() == b"{"
+            else:
+                assert document.is_symlink()
+            assert _read_json(catalog)["links"] == []
+            return
+        readme = (collection / "README.md").read_bytes()
+        agents = (collection / "AGENTS.md").read_bytes()
+        assert readme.startswith(b"# roads\n")
+        assert agents.startswith("# AGENTS.md — roads\n".encode())
+        for guide in (readme, agents):
+            assert b"read_parquet('roads.parquet')" in guide
+        for path in (catalog, document):
+            links = {link["rel"]: link["href"] for link in _read_json(path)["links"]}
+            assert links == {"agents": "./AGENTS.md", "describedby": "./README.md"}
+        monkeypatch.chdir(root)
+        checked = CliRunner().invoke(cli, ["readme", "--check"])
+        assert checked.exit_code == 0, checked.output
+
     @pytest.mark.parametrize("symlink", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
     def test_readme_repair_excludes_off_tree_child_metadata(

@@ -17,7 +17,7 @@ from rashid_core.api import is_pmtiles_asset
 from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, to_2d_bbox
 from portolan_core.config import load_publish_url
 from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
-from portolan_core.stac_links import contained_path, owned_item_hrefs
+from portolan_core.stac_links import guide_item_hrefs, guide_walk_root
 from portolan_core.stac_links import read_object as read_object
 
 if TYPE_CHECKING:
@@ -109,12 +109,16 @@ def with_item_id(text: str, item: dict[str, Any]) -> str:
     return re.sub(rf"(?<![^\W_]){re.escape(item_id)}(?![^\W_])", "{item}", text)
 
 
-def rebase_href(href: str, directory: str) -> str:
+def rebase_href(href: str, directory: str, *, base: Path | None = None) -> str:
     """Rebase an href that is relative to ``directory`` onto the parent of ``directory``."""
     encoded = encode_href(href)
     if not href or is_url(href) or href.startswith("/"):
         return encoded
-    return posixpath.normpath(f"{quote(directory)}/{encoded}")
+    path = posixpath.normpath(f"{quote(directory)}/{encoded}")
+    if base is not None:
+        origin = quote(base.absolute().as_posix())
+        return posixpath.relpath(posixpath.join(origin, path), origin)
+    return path
 
 
 def load_collection_stac(
@@ -125,35 +129,32 @@ def load_collection_stac(
     Each item gains its own ``href``. That one and the asset hrefs are collection-relative.
     """
     collection_json = collection_path / "collection.json"
-    stac = read_object(collection_json, boundary=boundary)
+    stac = read_object(collection_json, boundary=boundary, strict=True)
     if stac is None:
         return {}
-    walk_root = boundary or catalog_root or collection_path
-    if boundary is None and contained_path(walk_root, collection_json) is None:
-        walk_root = collection_path
+    stac = _rebase_assets(stac, ".", collection_path)
+    walk_root = guide_walk_root(collection_json, catalog_root, boundary=boundary)
     items = []
-    for _href, item_path in owned_item_hrefs(
-        collection_json, catalog_root=walk_root, logical=True, tolerate_invalid=True
-    ):
+    for _href, item_path in guide_item_hrefs(collection_json, walk_root):
         item = read_object(item_path, boundary=walk_root)
         if item is not None:
             directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
             document = rebase_href(quote(item_path.name), directory)
-            items.append({**_rebase_item(item, directory), "href": document})
+            items.append({**_rebase_assets(item, directory, collection_path), "href": document})
     if items:
         stac["items"] = items
     return stac
 
 
-def _rebase_item(item: dict[str, Any], directory: str) -> dict[str, Any]:
-    """Copy an item with its asset hrefs relative to the collection."""
-    assets = item.get("assets")
+def _rebase_assets(owner: dict[str, Any], directory: str, base: Path) -> dict[str, Any]:
+    """Copy the STAC object with its asset hrefs relative to the collection."""
+    assets = owner.get("assets")
     if not isinstance(assets, dict):
-        return item
+        return owner
     return {
-        **item,
+        **owner,
         "assets": {
-            key: {**asset, "href": rebase_href(asset["href"], directory)}
+            key: {**asset, "href": rebase_href(asset["href"], directory, base=base)}
             if isinstance(asset, dict) and isinstance(asset.get("href"), str)
             else asset
             for key, asset in assets.items()

@@ -18,7 +18,12 @@ from portolan_core.collection_facts import (
 from portolan_core.config import load_merged_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import contained_path, read_object, visible_stac_files
+from portolan_core.stac_links import (
+    contained_path,
+    guide_stac_path,
+    read_object,
+    visible_stac_files,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -218,9 +223,17 @@ def ensure_agents_md(
 
     # 1. Scaffold AGENTS.md next to the STAC object if it does not exist.
     if not agents_path.exists():
-        is_catalog = data.get("type") == "Catalog"
+        guide_file = guide_stac_path(stac_json.parent) or stac_json
+        if contained_path(root, guide_file) is None:
+            return False
+        guide_data = data if guide_file == stac_json else read_object(guide_file, boundary=boundary)
+        if guide_data is None:
+            return False
+        is_catalog = guide_file.name == "catalog.json" or (
+            guide_file.name != "collection.json" and guide_data.get("type") == "Catalog"
+        )
         facts = {}
-        if stac_json.name == "collection.json":
+        if guide_file.name == "collection.json":
             directory = stac_json.parent
             site, window = Site(), None
             if catalog_root is not None:
@@ -234,7 +247,7 @@ def ensure_agents_md(
                 window,
             )
         agents_path.write_text(
-            scaffold_content(_title_for(data), is_catalog=is_catalog, facts=facts),
+            scaffold_content(_title_for(guide_data), is_catalog=is_catalog, facts=facts),
             encoding="utf-8",
             newline="\n",
         )

@@ -4435,7 +4435,11 @@ def readme(
         portolan readme --stdout --no-recursive      # Print single README
     """
     from portolan_cli.readme import UnsupportedOptionError, generate_readmes
-    from portolan_core.errors import ConfigInvalidStructureError, PathNotFoundError
+    from portolan_core.errors import (
+        ConfigInvalidStructureError,
+        InvalidStacObjectError,
+        PathNotFoundError,
+    )
 
     use_json = should_output_json(ctx, json_output)
     catalog_path = _metadata_catalog_root("readme", use_json)
@@ -4452,6 +4456,7 @@ def readme(
         _fail_invalid_yaml("readme", err, use_json)
     except (
         UnsupportedOptionError,
+        InvalidStacObjectError,
         InputValidationError,
         PathNotFoundError,
         NotADirectoryError,

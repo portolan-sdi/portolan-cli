@@ -37,6 +37,8 @@ from portolan_core.stac_links import (
     contained_link_target,
     contained_path,
     file_href,
+    guide_stac_path,
+    guide_walk_root,
     iter_links,
     iter_stac_objects,
     read_object,
@@ -707,15 +709,18 @@ class Child:
 
 
 def _child_links(
-    data: dict[str, Any], directory: Path, boundary: Path | None
+    data: dict[str, Any], directory: Path, catalog_root: Path, *, contain_links: bool
 ) -> Iterator[tuple[dict[str, Any], str, Path]]:
     """Follow child links within the repair boundary, retaining external URL references."""
     for entry, href, path in iter_links(data, directory, ("child",)):
         if is_url(href):
             yield entry, href, path
             continue
-        root = boundary or Path(path.absolute().anchor)
-        target = contained_link_target(root, directory, href, logical=True)
+        target = contained_link_target(catalog_root, directory, href, logical=True)
+        if target is None and not contain_links:
+            target = contained_link_target(
+                Path(path.absolute().anchor), directory, href, logical=True
+            )
         if target is None:
             continue
         try:
@@ -737,7 +742,9 @@ def _child_objects(
     """The children that ``data`` links, by title, each with a link to its own README."""
     children: dict[str, Child] = {}
     boundary = catalog_root if contain_links else None
-    for entry, href, path in _child_links(data, directory, boundary):
+    for entry, href, path in _child_links(
+        data, directory, catalog_root, contain_links=contain_links
+    ):
         if is_url(href):
             stac, metadata, target = {}, {}, href
         else:
@@ -769,7 +776,7 @@ def _child_objects(
 
 
 def _descendant_collections(
-    stac_json: Path, active: frozenset[Path], boundary: Path | None
+    stac_json: Path, active: frozenset[Path], catalog_root: Path, boundary: Path | None
 ) -> Iterator[dict[str, Any]]:
     """Yield each collection below a catalog, along its ``child`` links."""
     key = stac_json.resolve() if boundary is None else contained_path(boundary, stac_json)
@@ -779,17 +786,26 @@ def _descendant_collections(
     if data.get("type") == "Collection":
         yield data
         return
-    for _, href, path in _child_links(data, stac_json.parent, boundary):
+    for _, href, path in _child_links(
+        data, stac_json.parent, catalog_root, contain_links=boundary is not None
+    ):
         if not is_url(href):
-            yield from _descendant_collections(path, active | {key}, boundary)
+            yield from _descendant_collections(path, active | {key}, catalog_root, boundary)
 
 
-def aggregate_catalog_extent(catalog_path: Path, *, boundary: Path | None = None) -> dict[str, Any]:
+def aggregate_catalog_extent(
+    catalog_path: Path, *, boundary: Path | None = None, catalog_root: Path | None = None
+) -> dict[str, Any]:
     """The bbox and the stated dates that cover every collection the catalog links."""
     from portolan_core.bbox import compute_bbox_union
 
     collections = list(
-        _descendant_collections(catalog_path / "catalog.json", frozenset(), boundary)
+        _descendant_collections(
+            catalog_path / "catalog.json",
+            frozenset(),
+            boundary or catalog_root or catalog_path,
+            boundary,
+        )
     )
     bboxes = [bbox for data in collections if (bbox := extent_bbox(data)) is not None]
     intervals = [interval for data in collections if (interval := _interval(data)) is not None]
@@ -882,7 +898,7 @@ def generate_catalog_readme(
         sections.append("")
 
     # Aggregate from collections
-    aggregation = aggregate_catalog_extent(catalog_path, boundary=boundary)
+    aggregation = aggregate_catalog_extent(catalog_path, boundary=boundary, catalog_root=root)
 
     # Child catalogs and collections
     children = _child_objects(
@@ -975,12 +991,15 @@ def readme_link_gap(root: Path, stac_path: Path, data: dict[str, Any]) -> bool:
     return markdown_link_gap(root, stac_path, data, rel=README_LINK_REL, target=README_FILENAME)
 
 
-def write_readme(readme_path: Path, content: str) -> None:
+def write_readme(readme_path: Path, content: str, *, catalog_root: Path | None = None) -> None:
     """Write a README and re-stamp the collection that holds it."""
     from portolan_cli.stac_parquet import restamp_collection_assets
 
+    collection_json = readme_path.parent / "collection.json"
+    read_object(collection_json, strict=True)
+    root = guide_walk_root(collection_json, catalog_root)
     readme_path.write_text(content, encoding="utf-8", newline="\n")
-    restamp_collection_assets(readme_path.parent, only={readme_path})
+    restamp_collection_assets(readme_path.parent, only={readme_path}, guide_root=root)
 
 
 def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> bool:
@@ -992,11 +1011,16 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
         if contained_path(catalog_root, readme_path) is None:
             continue
         if not readme_path.exists():
+            guide_file = guide_stac_path(directory)
+            if guide_file is None or (
+                guide_file != stac_file and read_object(guide_file, boundary=catalog_root) is None
+            ):
+                continue
             content = (
                 generate_readme_for_collection(
                     directory, catalog_root, state=state, contain_links=True
                 )
-                if stac_file.name == "collection.json"
+                if guide_file.name == "collection.json"
                 else generate_catalog_readme(
                     directory, catalog_root=catalog_root, state=state, contain_links=True
                 )
@@ -1065,23 +1089,21 @@ class ReadmeRunResult:
 def _readme_for_dir(directory: Path, catalog_root: Path, say: Callable[[str], None]) -> str:
     """Generate the README text of one catalog or collection directory."""
     rel = "" if directory == catalog_root else f"{directory.relative_to(catalog_root)}/"
-    is_collection = (directory / "collection.json").exists()
-    is_catalog = not is_collection and (directory / "catalog.json").exists()
-    if is_collection or is_catalog:
-        stac_file = "collection.json" if is_collection else "catalog.json"
-        say(f"Reading {stac_file} from {rel or 'catalog root'}")
+    stac_file = guide_stac_path(directory)
+    if stac_file is not None:
+        say(f"Reading {stac_file.name} from {rel or 'catalog root'}")
     if (directory / ".portolan" / "metadata.yaml").exists():
         say(f"Reading metadata.yaml from {rel}.portolan/")
-    if is_catalog:
+    if stac_file is not None and stac_file.name == "catalog.json":
         return generate_catalog_readme(directory, catalog_root=catalog_root)
     return generate_readme_for_collection(directory, catalog_root)
 
 
-def _settle_readme(readme_path: Path, content: str, *, check: bool) -> bool:
+def _settle_readme(readme_path: Path, content: str, catalog_root: Path, *, check: bool) -> bool:
     """Write the README, or in check mode compare it. True when it is fresh."""
     if check:
         return readme_path.exists() and readme_path.read_text(encoding="utf-8") == content
-    write_readme(readme_path, content)
+    write_readme(readme_path, content, catalog_root=catalog_root)
     return True
 
 
@@ -1096,25 +1118,20 @@ def _readme_walk(
 ) -> ReadmeRunResult:
     """Write or check the README of each catalog and collection at and below ``base_dir``."""
     result = ReadmeRunResult(recursive=True, check=check)
-    for directory in _start_then_subtree(base_dir):
-        if not directory.is_dir():
-            continue
+    for stac_file in _readme_documents(catalog_root, base_dir):
+        directory = stac_file.parent
         rel_dir = directory.relative_to(catalog_root)
-        if directory != base_dir and any(part.startswith(".") for part in rel_dir.parts):
-            continue
-        if (directory / "collection.json").exists():
+        if stac_file.name == "collection.json":
             say(f"Processing collection: {rel_dir}/")
-        elif (directory / "catalog.json").exists():
+        else:
             say(
                 "Processing catalog root"
                 if directory == catalog_root
                 else f"Processing subcatalog: {rel_dir}/"
             )
-        else:
-            continue
         readme_path = directory / README_FILENAME
         content = _readme_for_dir(directory, catalog_root, say)
-        fresh = _settle_readme(readme_path, content, check=check)
+        fresh = _settle_readme(readme_path, content, catalog_root, check=check)
         (result.fresh if fresh else result.stale).append(str(readme_path.relative_to(catalog_root)))
     # The root README comes first.
     for paths in (result.fresh, result.stale):
@@ -1122,6 +1139,26 @@ def _readme_walk(
             paths.remove(README_FILENAME)
             paths.insert(0, README_FILENAME)
     return result
+
+
+def _readme_documents(catalog_root: Path, base_dir: Path) -> list[Path]:
+    """Preflight collections before writing guides and omit unreadable descendant organizers."""
+    documents = []
+    for directory in _start_then_subtree(base_dir):
+        if not directory.is_dir():
+            continue
+        rel_dir = directory.relative_to(catalog_root)
+        if directory != base_dir and any(part.startswith(".") for part in rel_dir.parts):
+            continue
+        stac_file = guide_stac_path(directory)
+        if stac_file is None:
+            continue
+        is_collection = stac_file.name == "collection.json"
+        if (directory == base_dir and not is_collection) or read_object(
+            stac_file, strict=is_collection
+        ) is not None:
+            documents.append(stac_file)
+    return documents
 
 
 def generate_readmes(
@@ -1147,6 +1184,6 @@ def generate_readmes(
     rel_path = [str(readme_path.relative_to(catalog_root))]
     if not check and stdout:
         return ReadmeRunResult(recursive=False, check=False, fresh=rel_path, content=content)
-    if _settle_readme(readme_path, content, check=check):
+    if _settle_readme(readme_path, content, catalog_root, check=check):
         return ReadmeRunResult(recursive=False, check=check, fresh=rel_path)
     return ReadmeRunResult(recursive=False, check=check, stale=rel_path)

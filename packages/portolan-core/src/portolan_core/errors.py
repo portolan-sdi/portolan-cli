@@ -311,6 +311,15 @@ class ValidationError(PortolanError):
     code = "PRTLN-VAL000"
 
 
+class InvalidStacObjectError(ValidationError):
+    """An existing STAC document cannot be read as a JSON object."""
+
+    code = "PRTLN-VAL006"
+
+    def __init__(self, path: str, reason: str) -> None:
+        super().__init__(f"Cannot read {path}: {reason}", path=path)
+
+
 class NoGeometryError(ValueError):
     """Raised when a file lacks geometry needed to create a STAC item.
 

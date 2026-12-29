@@ -52,8 +52,9 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("missing", [False, True])
 def test_document_generation_does_not_make_mirror_traversal_tolerant(
-    collection_with_items: Path,
+    collection_with_items: Path, *, missing: bool
 ) -> None:
     import pyarrow.parquet as pq
 
@@ -83,7 +84,10 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
     mirror = generate_items_parquet(collection)
     assert pq.read_table(mirror).num_rows == 5
     before = mirror.read_bytes()
-    bad.write_text("{", encoding="utf-8")
+    if missing:
+        bad.unlink()
+    else:
+        bad.write_text("{", encoding="utf-8")
 
     readme = generate_readme_for_collection(collection, collection.parent)
 
@@ -91,7 +95,8 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         asset = f"scene-{index:03d}/scene-{index:03d}.tif"
         assert f"[{asset}]({asset})" in readme
     assert "scene-004/scene-004.tif" not in readme
-    with pytest.raises(ValueError, match="Expecting property name"):
+    match = r"broken[/\\]catalog\.json" if missing else "Expecting property name"
+    with pytest.raises((ValueError, FileNotFoundError), match=match):
         generate_items_parquet(collection)
     assert mirror.read_bytes() == before
 
@@ -1901,6 +1906,21 @@ class TestWriteReadme:
         ]
         assert asset["file:size"] == readme.stat().st_size
         assert asset["file:checksum"] == file_fields(readme)["file:checksum"]
+
+    @pytest.mark.unit
+    def test_writing_the_readme_rejects_an_invalid_collection(self, tmp_path: Path) -> None:
+        from portolan_cli.readme import write_readme
+        from portolan_core.errors import InvalidStacObjectError
+
+        collection_dir = _stale_collection(tmp_path)
+        readme = collection_dir / "README.md"
+        before = readme.read_bytes()
+        (collection_dir / "collection.json").write_text("{")
+
+        with pytest.raises(InvalidStacObjectError, match=r"collection\.json"):
+            write_readme(readme, "# regenerated\n")
+
+        assert readme.read_bytes() == before
 
     @pytest.mark.integration
     @pytest.mark.parametrize("recursive", [True, False])

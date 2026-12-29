@@ -20,6 +20,7 @@ from portolan_core.models.schema import nodata_from_json
 from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
+    guide_item_hrefs,
     owned_item_hrefs,
 )
 from portolan_core.trace import count
@@ -292,9 +293,11 @@ def _declares_file_fields(assets: Any) -> bool:
     )
 
 
-def _items_declare_file_fields(collection_json_path: Path) -> bool:
+def _items_declare_file_fields(
+    collection_json_path: Path, owned: list[tuple[str, Path]] | None = None
+) -> bool:
     """Whether any item the collection owns carries a ``file:`` field on an asset."""
-    for _href, item_path in owned_item_hrefs(collection_json_path):
+    for _href, item_path in owned if owned is not None else owned_item_hrefs(collection_json_path):
         try:
             item = json.loads(item_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -305,7 +308,11 @@ def _items_declare_file_fields(collection_json_path: Path) -> bool:
 
 
 def sync_file_extension(
-    data: dict[str, Any], assets: dict[str, Any], collection_json_path: Path
+    data: dict[str, Any],
+    assets: dict[str, Any],
+    collection_json_path: Path,
+    *,
+    owned: list[tuple[str, Path]] | None = None,
 ) -> bool:
     """Declare the STAC file extension while an asset uses it, withdraw it after."""
     from portolan_cli.stac import EXTENSION_URLS
@@ -316,7 +323,9 @@ def sync_file_extension(
         return False
 
     url = EXTENSION_URLS["file"]
-    in_use = _declares_file_fields(assets) or _items_declare_file_fields(collection_json_path)
+    in_use = _declares_file_fields(assets) or _items_declare_file_fields(
+        collection_json_path, owned
+    )
 
     if in_use:
         if extensions is None:
@@ -374,13 +383,22 @@ def _is_selected(
 
 
 def restamp_collection_assets(
-    collection_dir: Path, *, only: AbstractSet[Path] | None = None
+    collection_dir: Path, *, only: AbstractSet[Path] | None = None, guide_root: Path | None = None
 ) -> bool:
-    """Stamp ``file:size``/``file:checksum`` on the local assets of a collection."""
+    """Stamp ``file:size``/``file:checksum`` on the local assets of a collection.
+
+    With ``guide_root``, use the same tolerant logical traversal as the guide writer.
+    """
     collection_json = collection_dir / "collection.json"
-    if contained_path(collection_dir, collection_json) is None or not collection_json.is_file():
+    root = guide_root or collection_dir
+    if contained_path(root, collection_json) is None or not collection_json.is_file():
         return False
-    documents = [collection_json, *(path for _href, path in owned_item_hrefs(collection_json))]
+    owned = (
+        owned_item_hrefs(collection_json)
+        if guide_root is None
+        else guide_item_hrefs(collection_json, guide_root)
+    )
+    documents = [collection_json, *(path for _href, path in owned)]
     if only is not None:
         only = {path.resolve() for path in only}
     changed_any = False
@@ -395,18 +413,16 @@ def restamp_collection_assets(
         selected = [
             asset
             for asset in assets.values()
-            if isinstance(asset, dict) and _is_selected(asset, path.parent, only, collection_dir)
+            if isinstance(asset, dict) and _is_selected(asset, path.parent, only, root)
         ]
         if not selected:
             # A document that names no selected file is not this writer's.
             continue
         # A list, not a generator: any() would stop at the first stamp.
-        stamped = [
-            stamp_file_fields(asset, path.parent, catalog_root=collection_dir) for asset in selected
-        ]
+        stamped = [stamp_file_fields(asset, path.parent, catalog_root=root) for asset in selected]
         changed = any(stamped)
         if path == collection_json:
-            changed = sync_file_extension(data, assets, collection_json) or changed
+            changed = sync_file_extension(data, assets, collection_json, owned=owned) or changed
         changed = declare_extensions_in_use(data) or changed
         if changed:
             write_json_atomic(path, data)
