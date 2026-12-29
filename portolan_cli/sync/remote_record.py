@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import posixpath
 import re
 from contextlib import nullcontext
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from portolan_cli.extract.redacted_logging import redact_for_url, redacted_logs
 from portolan_cli.sync.upload import _redact_endpoint
 from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
+from portolan_core.errors import PortolanError
 from portolan_core.json_io import write_json_atomic, write_text_atomic
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Coroutine, Iterable, Mapping
     from contextlib import AbstractContextManager
 
     from portolan_cli.sync.report import Report
@@ -76,7 +79,7 @@ def safe_remote_url(remote_url: str) -> str:
         except ValueError:
             return "(invalid HTTP URL)"
         query = "&".join(
-            part
+            redact_for_url(part, unquote_plus(part.partition("=")[2]))
             for part in parts.query.split("&")
             if unquote_plus(part.partition("=")[0]).casefold()
             not in CREDENTIAL_QUERY_PARAMS | {"user", "username"}
@@ -95,31 +98,12 @@ def safe_remote_url(remote_url: str) -> str:
 _HTTP_URL = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 
 
-def _extra_credentials(remote_url: str) -> tuple[str | None, ...]:
-    try:
-        parts = urlsplit(remote_url)
-        username = unquote(parts.username) if parts.username is not None else None
-        values = [
-            value
-            for name, value in parse_qsl(parts.query)
-            if name.casefold() in {"user", "username"}
-        ]
-        values += [
-            value
-            for name, value in parse_qsl(parts.fragment)
-            if name.casefold() in CREDENTIAL_QUERY_PARAMS | {"user", "username"}
-        ]
-    except ValueError:
-        return ()
-    return (username, *values)
-
-
 def safe_remote_message(remote_url: str, message: str) -> str:
     """Format HTTP URLs embedded in diagnostics without changing object-store keys."""
     if remote_url.casefold().startswith(("http://", "https://")):
         message = message.replace(remote_url, safe_remote_url(remote_url))
         message = _HTTP_URL.sub(lambda match: safe_remote_url(match.group()), message)
-        return redact_for_url(message, remote_url, *_extra_credentials(remote_url))
+        return redact_for_url(message, remote_url)
     return message
 
 
@@ -133,8 +117,55 @@ def safe_remote_report(remote_url: str, report: Report) -> Report:
 def safe_remote_logs(remote_url: str) -> AbstractContextManager[None]:
     """Keep HTTP credentials out of SDK and transport logs during a request."""
     if remote_url.casefold().startswith(("http://", "https://")):
-        return redacted_logs(remote_url, *_extra_credentials(remote_url))
+        return redacted_logs(remote_url)
     return nullcontext()
+
+
+def safe_remote_exception(remote_url: str, error: Exception) -> Exception:
+    """Sanitize a transport exception while keeping its typed diagnostic."""
+    message = safe_remote_message(remote_url, str(error))
+    if message == str(error):
+        return error
+    if isinstance(error, PortolanError):
+        error.message = safe_remote_message(remote_url, error.message)
+        for key, value in error.context.items():
+            if isinstance(value, str):
+                clean = safe_remote_message(remote_url, value)
+                error.context[key] = clean
+                setattr(error, key, clean)
+    error.args = (message,)
+    return error if str(error) == message else ValueError(message)
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def safe_remote_async(
+    url_parameter: str,
+) -> Callable[[Callable[_P, Coroutine[Any, Any, _T]]], Callable[_P, Coroutine[Any, Any, _T]]]:
+    """Redact logs and exceptions throughout an asynchronous remote API call."""
+
+    def decorate(
+        function: Callable[_P, Coroutine[Any, Any, _T]],
+    ) -> Callable[_P, Coroutine[Any, Any, _T]]:
+        signature = inspect.signature(function)
+
+        @wraps(function)
+        async def call(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+            remote = signature.bind(*args, **kwargs).arguments[url_parameter]
+            with safe_remote_logs(remote):
+                try:
+                    return await function(*args, **kwargs)
+                except Exception as error:
+                    clean = safe_remote_exception(remote, error)
+                    if clean is error and not remote.casefold().startswith(("http://", "https://")):
+                        raise
+                    raise clean from None
+
+        return call
+
+    return decorate
 
 
 class RemoteRecord:

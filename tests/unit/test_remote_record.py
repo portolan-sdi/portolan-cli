@@ -198,3 +198,20 @@ def test_record_http_url_keeps_identity_when_credentials_rotate(
         RemoteRecord(tmp_path, clean.replace("view=one%2fother", "view=two")).get("README.md")
         is None
     )
+
+
+def test_record_removes_credentials_from_nested_http_query(tmp_path: Path) -> None:
+    remote = "https://example.org/catalog?next=https%3A%2F%2Fhost%2Fdata%3Ftoken%3DSECRET&view=one"
+    RemoteRecord(tmp_path, remote).save({"README.md": "old"})
+    (path,) = (tmp_path / ".portolan/remotes").glob("*.json")
+    assert "SECRET" not in path.read_text()
+    assert "view=one" in path.read_text()
+
+
+def test_record_removes_repeatedly_encoded_nested_credentials(tmp_path: Path) -> None:
+    from urllib.parse import unquote
+
+    remote = "https://example.org/catalog?next=https%253A%252F%252Fhost%252Fdata%253Ftoken%253D%2553%2545%2543%2552%2545%2554"
+    RemoteRecord(tmp_path, remote).save({"README.md": "old"})
+    (path,) = (tmp_path / ".portolan/remotes").glob("*.json")
+    assert "SECRET" not in unquote(unquote(path.read_text()))

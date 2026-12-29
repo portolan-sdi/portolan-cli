@@ -230,6 +230,7 @@ def test_root_catalog_with_merged_child_links_is_not_stale(
         digest = hashlib.sha256(body).hexdigest()
         kind: Any = {"Content-Type": "application/json", "sha256": digest}
         obs.put(store, "catalog/catalog.json", body, attributes=kind)
+        obs.put(store, "catalog/rivers/collection.json", b'{"type":"Collection","links":[]}')
         puts = record_puts(monkeypatch)
 
         push_all(catalog)
@@ -627,7 +628,11 @@ def test_document_with_a_digest_is_not_downloaded(
         push_one(catalog)
         monkeypatch.setattr(obs, "get_async", get)
         push_one(catalog)
-    assert sorted(downloads) == ["catalog/roads/versions.json"]
+    assert sorted(downloads) == [
+        "catalog/catalog.json",
+        "catalog/roads/versions.json",
+        "catalog/versions.json",
+    ]
 
 
 @PUSHES
@@ -764,4 +769,203 @@ def test_push_refuses_an_item_source_alias_to_a_manifest_asset(catalog: Path) ->
     with memory_remote() as store:
         with pytest.raises(PushConflictError, match=r"alias\.json"):
             push_one(catalog)
+        assert not stored_keys(store)
+
+
+@PUSHES
+@pytest.mark.parametrize("kind", ["excluded", "invalid", "missing", "missing-group"])
+def test_push_refuses_unpublishable_required_link(
+    catalog: Path, push: Callable[[Path], object], kind: str
+) -> None:
+    href = {
+        "excluded": "north/private.log",
+        "invalid": "north/invalid.json",
+        "missing": "north/missing.json",
+        "missing-group": "north/group/catalog.json",
+    }[kind]
+    path = catalog / "roads" / href
+    if kind == "excluded":
+        path.write_text('{"type":"Feature"}')
+    if kind == "invalid":
+        path.write_text('{"type":"Catalog"}')
+    rel = "child" if kind == "missing-group" else "item"
+    edit_json(catalog / "roads/collection.json", links=[{"rel": rel, "href": href}])
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match=path.name):
+            push(catalog)
+        assert not stored_keys(store)
+
+
+def test_push_refuses_duplicate_href_with_different_checksums(catalog: Path) -> None:
+    path = catalog / "roads/versions.json"
+    manifest = json.loads(path.read_bytes())
+    assets = manifest["versions"][-1]["assets"]
+    entry = assets["north/north.parquet"]
+    assets["contradiction"] = {**entry, "sha256": "0" * 64}
+    # The last entry agrees with the file, so collapsing by href hides the contradiction.
+    assets["last"] = entry
+    write_json(path, manifest)
+    with memory_remote() as store:
+        with pytest.raises((PushConflictError, ValueError), match="Conflicting"):
+            push_one(catalog)
+        assert not stored_keys(store)
+
+
+@PUSHES
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cli_push_redacts_http_store_setup_errors(
+    catalog: Path, push: Callable[[Path], object], as_json: bool
+) -> None:
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    remote = "HTTPS://reader:password@example.org/catalog?token=secret-token"
+    args = ["push", remote, "--catalog", str(catalog)]
+    if push is push_one:
+        args += ["-c", "roads"]
+    if as_json:
+        args.append("--json")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    assert "reader" not in result.output
+    assert "password" not in result.output
+    assert "secret-token" not in result.output
+
+
+@PUSHES
+def test_push_redacts_http_upload_errors_and_logs(
+    catalog: Path,
+    push: Callable[[Path], Any],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    remote = "https://reader:password@example.org/catalog?token=secret-token"
+
+    async def fail(*_args: Any, **_kwargs: Any) -> Any:
+        logging.getLogger("test.push").warning("Upload failed at %s", remote)
+        raise OSError(f"Upload failed at {remote}")
+
+    with memory_remote():
+        monkeypatch.setattr(obs, "put_async", fail)
+        result: PushResult | PushAllResult
+        if push is push_one:
+            result = asyncio.run(push_async(catalog, "roads", remote))
+        else:
+            result = push_all_collections(catalog, remote)
+    assert not result.success
+    details = str(result) + caplog.text
+    for secret in ("reader", "password", "secret-token"):
+        assert secret not in details
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_http_clone_uses_query_on_object_requests_and_keeps_child_links(
+    catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    import threading
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    collection = "group/roads" if nested else "roads"
+    child = "group/catalog.json" if nested else "roads/collection.json"
+    if nested:
+        (catalog / "group").mkdir()
+        (catalog / "roads").rename(catalog / collection)
+        manifest = catalog / collection / "versions.json"
+        manifest.write_text(manifest.read_text().replace('"roads/', '"group/roads/'))
+        write_json(catalog / "versions.json", {"collections": {collection: "1.0.0"}})
+    edit_json(
+        catalog / "catalog.json",
+        links=[{"rel": "child", "href": f"{child}?token=secret-token"}],
+    )
+    requested: list[str] = []
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, directory=str(tmp_path), **kwargs)
+
+        def do_GET(self) -> None:
+            requested.append(self.path)
+            super().do_GET()
+
+        def log_message(self, _format: str, *args: Any) -> None:
+            pass
+
+    real_store = obs.store.from_url
+
+    def http_store(url: str, **kwargs: Any) -> Any:
+        return real_store(url, client_options={"allow_http": True}, **kwargs)
+
+    monkeypatch.setattr(obs.store, "from_url", http_store)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    target = tmp_path / "clone"
+    try:
+        base = f"http://127.0.0.1:{server.server_port}/catalog"
+        remote = f"{base}?token=secret-token"
+        if nested:
+            write_json(
+                catalog / "group/catalog.json",
+                {
+                    "type": "Catalog",
+                    "links": [
+                        {
+                            "rel": "child",
+                            "href": f"{base}/{collection}/collection.json?token=secret-token",
+                        }
+                    ],
+                },
+            )
+        result = CliRunner().invoke(cli, ["clone", remote, str(target)])
+        assert result.exit_code == 0, result.output
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    requests = [urlsplit(url) for url in requested]
+    assert f"/catalog/{collection}/versions.json" in {url.path for url in requests}
+    assert all(url.query == "token=secret-token" for url in requests)
+    links = json.loads((target / "catalog.json").read_bytes())["links"]
+    assert links == [{"rel": "child", "href": child}]
+    if nested:
+        links = json.loads((target / "group/catalog.json").read_bytes())["links"]
+        assert links == [{"rel": "child", "href": "roads/collection.json"}]
+
+
+@PUSHES
+@pytest.mark.parametrize("remote_state", ["valid", "missing", "invalid"])
+def test_missing_local_required_item_needs_valid_remote_copy(
+    catalog: Path, push: Callable[[Path], Any], remote_state: str
+) -> None:
+    rel = "roads/north/north.json"
+    with memory_remote() as store:
+        push(catalog)
+        (catalog / rel).unlink()
+        edit_json(catalog / "roads/collection.json", description="new")
+        if remote_state == "missing":
+            obs.delete(store, f"catalog/{rel}")
+        elif remote_state == "invalid":
+            obs.put(store, f"catalog/{rel}", b'{"type":"Catalog"}')
+        if remote_state == "valid":
+            assert push(catalog).success
+            assert stored_json(store, "catalog/roads/collection.json")["description"] == "new"
+        else:
+            with pytest.raises(PushConflictError, match=r"north\.json"):
+                push(catalog)
+            assert stored_json(store, "catalog/roads/collection.json")["description"] == "old"
+
+
+def test_catalog_push_refuses_missing_child_before_publishing_parent(catalog: Path) -> None:
+    edit_json(catalog / "catalog.json", links=[{"rel": "child", "href": "missing/collection.json"}])
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match=r"missing/collection\.json"):
+            push_all(catalog)
         assert not stored_keys(store)

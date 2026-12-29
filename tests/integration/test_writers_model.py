@@ -1131,16 +1131,17 @@ def test_clone_manifest_checked_at_the_actual_download(
 def test_clone_generated_files_and_backups_have_no_http_credentials(
     requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from urllib.parse import urlsplit
+
     from portolan_cli.sync import pull as pull_module
     from portolan_cli.sync.transport import clone
-    from portolan_cli.sync.upload import parse_object_store_url
 
     start(requests, tmp_path)
     remote = "https://reader:my-password@example.org/catalog?user=my-user&token=my-token"
     monkeypatch.setattr(
         pull_module,
         "parse_object_store_url",
-        lambda url: parse_object_store_url(url.replace(remote, URL)),
+        lambda url: ("s3://bucket", urlsplit(url).path.strip("/")),
     )
     from click.testing import CliRunner
 
@@ -1607,16 +1608,16 @@ def test_direct_http_pull_reports_no_credentials_from_document_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import logging
+    from urllib.parse import urlsplit
 
     from portolan_cli.sync import pull as pull_module
-    from portolan_cli.sync.upload import parse_object_store_url
 
     world = start(requests, tmp_path)
     remote = "https://reader:my-password@example.org/catalog?user=my-user&token=my-token"
     monkeypatch.setattr(
         pull_module,
         "parse_object_store_url",
-        lambda url: parse_object_store_url(url.replace(remote, URL)),
+        lambda url: ("s3://bucket", urlsplit(url).path.strip("/")),
     )
     real_download = pull_module._download_bytes
 
@@ -1686,3 +1687,205 @@ def test_push_refuses_an_item_link_to_another_collections_manifest(
     assert result.startswith("failed")
     assert rel in result
     assert bytes(REAL["get"](world.server, f"catalog/{rel}").bytes()) == before
+
+
+@pytest.mark.parametrize("advertised", [True, False])
+def test_partial_clone_push_preserves_remote_only_asset(
+    requests: list[World], tmp_path: Path, advertised: bool
+) -> None:
+    from click.testing import CliRunner
+
+    from portolan_cli.cli import cli
+
+    world = start(requests, tmp_path)
+    if advertised:
+        root_catalog = json.loads(world.remote("catalog.json"))
+        root_catalog["links"].append({"rel": "child", "href": "roads/sub/collection.json"})
+        REAL["put"](world.server, "catalog/catalog.json", json.dumps(root_catalog).encode())
+    target = tmp_path / "partial"
+    runner = CliRunner()
+    result = runner.invoke(cli, ["clone", URL, str(target), "-c", "roads"])
+    assert result.exit_code == 0, result.output
+    assert not (target / "roads/sub/versions.json").exists()
+    file = target / "roads/sub/sub.parquet"
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(b"edited")
+    collection = json.loads((target / COLLECTION).read_bytes())
+    collection["assets"] = {"reference": {"href": "sub/sub.parquet"}}
+    write_json(target / COLLECTION, collection)
+    result = runner.invoke(cli, ["push", URL, "-c", "roads", "--catalog", str(target)])
+    assert result.exit_code == 0, result.output
+    assert bytes(REAL["get"](world.server, "catalog/roads/sub/sub.parquet").bytes()) == b"sub"
+
+
+@pytest.mark.parametrize("rel", [COLLECTION, "roads/north/north.json"])
+def test_clone_rejects_missing_required_document(
+    requests: list[World], tmp_path: Path, rel: str
+) -> None:
+    from portolan_cli.sync.transport import clone
+
+    world = start(requests, tmp_path)
+    REAL["delete"](world.server, f"catalog/{rel}")
+    target = tmp_path / "clone"
+    assert not clone(URL, target, collection="roads").success
+    assert not (target / "roads/versions.json").exists()
+
+
+def test_pull_protects_linked_item_when_local_assets_are_malformed(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    href = "roads/noncanonical.json"
+    item = root / href
+    item.write_bytes(b'{"type":"Feature","id":"local"}')
+    collection = json.loads((root / COLLECTION).read_bytes())
+    collection.update(assets=["invalid"], links=[{"rel": "item", "href": "noncanonical.json"}])
+    write_json(root / COLLECTION, collection)
+    other = world.roots["b"]
+    (other / href).write_bytes(b"replacement")
+    world.record_version("b", {href: b"replacement"})
+    world.push("b")
+    result = asyncio.run(pull_async(URL, root, "roads"))
+    assert not result.success
+    assert item.read_bytes() == b'{"type":"Feature","id":"local"}'
+
+
+def _record_shared_snapshot(root: Path, content: bytes) -> None:
+    rel = "shared.txt"
+    (root / rel).write_bytes(content)
+    for collection in ("roads", "roads/sub"):
+        file = root / collection / "versions.json"
+        manifest = json.loads(file.read_bytes())
+        version = {**manifest["versions"][-1], "version": f"2.0.{len(manifest['versions'])}"}
+        version["assets"] = {
+            **version["assets"],
+            "shared": {
+                "href": rel,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size_bytes": len(content),
+            },
+        }
+        manifest["versions"].append(version)
+        manifest["current_version"] = version["version"]
+        write_json(file, manifest)
+
+
+def test_coordinated_shared_asset_update_round_trip(requests: list[World], tmp_path: Path) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    other = world.roots["b"]
+    for content in (b"first", b"second"):
+        _record_shared_snapshot(root, content)
+        result = asyncio.run(push_all_collections_async(root, URL))
+        assert result.success, result.collection_errors
+        assert asyncio.run(pull_all_collections_async(URL, other)).success
+        assert (other / "shared.txt").read_bytes() == content
+
+
+@pytest.mark.parametrize("failure", ["missing-asset", "manifest-upload"])
+def test_failed_shared_owner_push_preserves_old_snapshot(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    _record_shared_snapshot(root, b"first")
+    assert asyncio.run(push_all_collections_async(root, URL)).success
+    manifests = {c: world.manifest(c) for c in ("roads", "roads/sub")}
+    _record_shared_snapshot(root, b"second")
+
+    if failure == "missing-asset":
+        path = root / "roads/sub/sub.parquet"
+        path.unlink()
+        manifest = json.loads((root / "roads/sub/versions.json").read_bytes())
+        manifest["versions"][-1]["assets"]["sub.parquet"]["sha256"] = "0" * 64
+        write_json(root / "roads/sub/versions.json", manifest)
+    else:
+        real_put = obstore.put_async
+
+        async def fail(store: Any, key: str, *args: Any, **kwargs: Any) -> Any:
+            if key == "catalog/roads/sub/versions.json":
+                raise OSError("injected manifest upload failure")
+            return await real_put(store, key, *args, **kwargs)
+
+        monkeypatch.setattr(obstore, "put_async", fail)
+
+    if failure == "missing-asset":
+        from portolan_cli.sync.push import PushConflictError
+
+        before = world.count
+        with pytest.raises(PushConflictError, match=r"sub\.parquet"):
+            asyncio.run(push_all_collections_async(root, URL, concurrency=1))
+        assert world.count == before
+    else:
+        result = asyncio.run(push_all_collections_async(root, URL, concurrency=1))
+        assert not result.success
+    assert world.remote("shared.txt") == "first"
+    assert {c: world.manifest(c) for c in manifests} == manifests
+
+
+def test_failed_shared_owner_pull_preserves_old_snapshot(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    other = world.roots["b"]
+    _record_shared_snapshot(root, b"first")
+    assert asyncio.run(push_all_collections_async(root, URL)).success
+    assert asyncio.run(pull_all_collections_async(URL, other)).success
+    manifests = {c: (other / c / "versions.json").read_bytes() for c in ("roads", "roads/sub")}
+    _record_shared_snapshot(root, b"second")
+    assert asyncio.run(push_all_collections_async(root, URL)).success
+
+    real_get = obstore.get_async
+
+    async def fail(store: Any, key: str, **kwargs: Any) -> Any:
+        if (
+            key == "catalog/roads/sub/versions.json"
+            and (other / "shared.txt").read_bytes() == b"second"
+        ):
+            raise OSError("injected manifest download failure")
+        return await real_get(store, key, **kwargs)
+
+    monkeypatch.setattr(obstore, "get_async", fail)
+    result = asyncio.run(pull_all_collections_async(URL, other, concurrency=1))
+    assert not result.success
+    assert (other / "shared.txt").read_bytes() == b"first"
+    assert {c: (other / c / "versions.json").read_bytes() for c in manifests} == manifests
+
+
+@pytest.mark.parametrize("permission", [False, True])
+def test_sync_manifest_failure_is_not_first_sync(
+    requests: list[World],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    permission: bool,
+) -> None:
+    from click.testing import CliRunner
+    from obstore.exceptions import PermissionDeniedError
+
+    from portolan_cli.cli import cli
+    from portolan_cli.sync import core
+
+    world = start(requests, tmp_path)
+    root = world.roots["a"]
+    if permission:
+        real_get = obstore.get_async
+
+        async def denied(store: Any, key: str, **kwargs: Any) -> Any:
+            if key.endswith("roads/versions.json"):
+                raise PermissionDeniedError("permission denied")
+            return await real_get(store, key, **kwargs)
+
+        monkeypatch.setattr(obstore, "get_async", denied)
+    else:
+        REAL["put"](world.server, "catalog/roads/versions.json", b"malformed manifest")
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("sync continued after manifest failure")
+
+    monkeypatch.setattr(core, "_step_scan", unexpected)
+    result = CliRunner().invoke(cli, ["sync", URL, "-c", "roads", "--catalog", str(root), "--json"])
+    assert result.exit_code == 1, result.output
+    assert "first sync" not in result.output
+    assert ("permission denied" if permission else "versions.json") in result.output

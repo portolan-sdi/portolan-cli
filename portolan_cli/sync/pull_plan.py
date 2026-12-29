@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import tempfile
 from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -11,7 +14,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from portolan_cli.input_hardening import validate_safe_path
+from portolan_cli.sync.remote_record import REPLACED_DIR, make_local_dir
 from portolan_cli.sync.upload import UnpublishedPathError
+from portolan_core.checksums import compute_checksum
 from portolan_core.stac_links import (
     STRUCTURAL_FILE_TYPES,
     published_files_with_types,
@@ -88,7 +93,20 @@ class PullPlan:
     named: dict[Path, set[str]] = field(default_factory=lambda: defaultdict(set))
     documents: dict[str, bytes | None] = field(default_factory=dict)
     trees: dict[tuple[str, str, bool], _Tree] = field(default_factory=dict)
-    published: set[str] = field(default_factory=set)
+    replacing: set[str] = field(default_factory=set)
+    blocked: dict[str, list[str]] = field(default_factory=dict)
+    coordinate: bool = False
+    coordinated: set[str] = field(default_factory=set)
+    record_updates: dict[str, str] = field(default_factory=dict)
+    backup_dir: Path | None = None
+    backups: dict[Path, Path | None] = field(default_factory=dict)
+    written: dict[Path, str] = field(default_factory=dict)
+    exclude_patterns: list[str] = field(init=False)
+
+    def __post_init__(self) -> None:
+        from portolan_cli.sync.push import _get_effective_exclude_patterns
+
+        self.exclude_patterns = _get_effective_exclude_patterns(self.root)
 
     def reset(self) -> None:
         """A clone retry reads fresh snapshots and document roles."""
@@ -99,7 +117,60 @@ class PullPlan:
         self.named.clear()
         self.documents.clear()
         self.trees.clear()
-        self.published.clear()
+        self.replacing.clear()
+        self.blocked.clear()
+        self.coordinated.clear()
+
+    def coordinate_replacements(self) -> None:
+        if not self.coordinate:
+            return
+        for target, claims in self.assets.items():
+            old = {c.collection: c.digest for c in claims if not c.incoming}
+            new = {c.collection: c.digest for c in self._active_claims(target)}
+            participants = (old.keys() | new.keys()) & self.replacing
+            if old and new and len(participants) > 1 and set(old.values()) != set(new.values()):
+                self.coordinated.update(participants)
+
+    def capture(self, target: Path) -> None:
+        """Keep the original inode until every shared owner has installed its snapshot."""
+        if target in self.backups:
+            return
+        if self.backup_dir is None:
+            directory = self.root / REPLACED_DIR
+            make_local_dir(directory)
+            self.backup_dir = Path(tempfile.mkdtemp(prefix="shared-", dir=directory))
+        backup = None
+        if target.is_file():
+            backup = self.backup_dir / target.relative_to(self.root.resolve())
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(target, backup)
+            except OSError:
+                shutil.copy2(target, backup)
+        self.backups[target] = backup
+
+    def finish_coordinated(self, keep: bool, report: Report) -> None:
+        """Restore the prior snapshots if an owner failed, keeping backups on rollback errors."""
+        failed = False
+        if not keep:
+            self.replacing.difference_update(self.coordinated)
+            for target, backup in reversed(self.backups.items()):
+                try:
+                    if target not in self.written:
+                        continue
+                    if not target.is_file() or compute_checksum(target) != self.written[target]:
+                        raise OSError("the file changed during rollback")
+                    if backup is None:
+                        target.unlink()
+                    else:
+                        backup.replace(target)
+                except OSError as error:
+                    report(
+                        "error", f"Could not restore {target}: {error}. Backups: {self.backup_dir}"
+                    )
+                    failed = True
+        if self.backup_dir is not None and not failed:
+            shutil.rmtree(self.backup_dir)
 
     def read_local(self) -> None:
         for collection in sorted(set(self.collections) | set(versioned_collections(self.root))):
@@ -129,8 +200,14 @@ class PullPlan:
         self.structural[target].add((rel, kind))
         return target
 
-    def _names(self, content: bytes, rel: str, kind: str, in_collection: bool) -> _Tree:
-        document = validate_stac_document(json.loads(content), kind)
+    def _names(
+        self, content: bytes, rel: str, kind: str, in_collection: bool, *, local: bool = False
+    ) -> _Tree:
+        document = json.loads(content)
+        if not local:
+            document = validate_stac_document(document, kind)
+        elif not isinstance(document, dict):
+            raise ValueError(f"Invalid local STAC document: {rel}")
         named, below = published_files_with_types(document, rel, in_collection=in_collection)
         named = {name for name in named if "*" not in name}
         for name in named:
@@ -156,9 +233,7 @@ class PullPlan:
             with suppress(ValueError, OSError, RecursionError):
                 self._claim_document(rel, kind)
                 path = destination_path(self.root, rel, kind)
-                if path in self.assets:
-                    continue
-                tree = self._names(path.read_bytes(), rel, kind, inside)
+                tree = self._names(path.read_bytes(), rel, kind, inside, local=True)
                 pending.extend((name, role, inside) for name, role in tree.below.items())
 
         # An existing unlinked canonical item is also a document, unless the
@@ -205,7 +280,11 @@ class PullPlan:
                 return key, _Tree()
             except FileNotFoundError:
                 self.documents[rel] = None
-                return key, _Tree()
+                return key, _Tree(
+                    error=f"Required document not found: {rel}"
+                    if inside or kind == "Feature"
+                    else None
+                )
             except Exception as error:
                 return key, _Tree(error=str(error))
 
@@ -218,23 +297,29 @@ class PullPlan:
                 self.trees[key] = tree
                 pending.update((name, role, key[2]) for name, role in tree.below.items())
 
-    def _active_claims(
-        self, target: Path, collection: str | None, replacing: bool
-    ) -> set[_AssetClaim]:
+    def _active_claims(self, target: Path) -> set[_AssetClaim]:
         return {
             claim
             for claim in self.assets.get(target, ())
-            if claim.incoming
-            or (
-                claim.collection not in self.published
-                and not (replacing and claim.collection == collection)
-            )
+            if claim.incoming == (claim.collection in self.replacing)
         }
 
-    def destination(
-        self, rel: str, kind: str | None, collection: str | None = None, *, replacing: bool = False
-    ) -> Path:
+    def _named_claims(self, target: Path) -> set[_AssetClaim]:
+        # A named download reads remote bytes even when we retain the local snapshot.
+        return self._active_claims(target) | {c for c in self.assets.get(target, ()) if c.incoming}
+
+    def destination(self, rel: str, kind: str | None, collection: str | None = None) -> Path:
         target = destination_path(self.root, rel, kind)
+        if kind in {"Catalog", "Collection", "Feature"}:
+            from portolan_cli.sync.push import _matches_exclude_pattern
+
+            root = self.root.resolve()
+            if any(
+                _matches_exclude_pattern(path, pattern, root)
+                for path in (root / rel, target)
+                for pattern in self.exclude_patterns
+            ):
+                raise ValueError(f"Refused excluded structural document: {rel}")
         claims = self.assets.get(target, set())
         roles = self.structural.get(target, set())
         names = self.named.get(target, set())
@@ -243,13 +328,11 @@ class PullPlan:
                 raise ValueError(f"Refused asset overwrite of STAC document: {rel}")
             if names - {claim.href for claim in claims}:
                 raise ValueError(f"Conflicting named-file alias for manifest asset: {rel}")
-            self._check_asset_claims(rel, collection, claims)
+            self._check_asset_claims(rel, target, collection, claims)
         elif kind is None:
             if roles:
                 raise ValueError(f"Refused named-file overwrite of STAC document: {rel}")
-            if self._active_claims(target, collection, replacing) or any(
-                claim.href != rel for claim in claims
-            ):
+            if self._named_claims(target) or any(claim.href != rel for claim in claims):
                 raise ValueError(f"Refused named-file overwrite of manifest asset: {rel}")
             if names - {rel}:
                 raise ValueError(f"Conflicting named-file aliases: {rel}")
@@ -257,16 +340,16 @@ class PullPlan:
             raise ValueError(f"Conflicting structural document destination: {rel}")
         return target
 
-    @staticmethod
-    def _check_asset_claims(rel: str, collection: str | None, claims: set[_AssetClaim]) -> None:
-        selected = {c.digest for c in claims if c.incoming or c.collection != collection}
+    def _check_asset_claims(
+        self, rel: str, target: Path, collection: str | None, claims: set[_AssetClaim]
+    ) -> None:
+        final = {c.digest for c in self._active_claims(target)}
         local = {c.digest for c in claims if not c.incoming and c.collection == collection}
-        if len(selected) > 1 or len(local) > 1:
+        incoming = {c.digest for c in claims if c.incoming and c.collection == collection}
+        if len(final) > 1 or len(local) > 1 or len(incoming) > 1:
             raise ValueError(f"Conflicting manifest checksums at resolved destination: {rel}")
 
-    def wanted(
-        self, files: set[str], collection: str | None = None, *, replacing: bool = False
-    ) -> set[str]:
+    def wanted(self, files: set[str]) -> set[str]:
         """Exclude named references to exact manifest hrefs; reject aliases at the writer."""
         wanted = set()
         for rel in files:
@@ -275,14 +358,12 @@ class PullPlan:
             except ValueError:
                 wanted.add(rel)
                 continue
-            active = self._active_claims(target, collection, replacing)
+            active = self._named_claims(target)
             if not any(claim.href == rel for claim in active):
                 wanted.add(rel)
         return wanted
 
-    def validate_collection(
-        self, collection: str, roots: list[str], report: Report, *, replacing: bool = False
-    ) -> bool:
+    def validate_collection(self, collection: str, roots: list[str], report: Report) -> bool:
         """Check every selected asset and structural or named destination before writes."""
         ok = True
         for manifest in (self.local.get(collection), self.remote.get(collection)):
@@ -296,15 +377,12 @@ class PullPlan:
                 except (ValueError, OSError) as error:
                     report("error", str(error))
                     ok = False
-        return self.validate_tree(roots, report, collection=collection, replacing=replacing) and ok
+        return self.validate_tree(roots, report) and ok
 
     def validate_tree(
         self,
         roots: list[str],
         report: Report,
-        *,
-        collection: str | None = None,
-        replacing: bool = False,
     ) -> bool:
         pending = [(rel, _document_type(rel), _document_type(rel) == "Collection") for rel in roots]
         visited: set[tuple[str, str, bool]] = set()
@@ -328,10 +406,10 @@ class PullPlan:
                 ok = False
             named.update(tree.named)
             pending.extend((name, role, inside) for name, role in tree.below.items())
-        files = self.wanted(named - {rel for rel, _, _ in visited}, collection, replacing=replacing)
+        files = self.wanted(named - {rel for rel, _, _ in visited})
         for rel in sorted(files):
             try:
-                self.destination(rel, None, collection, replacing=replacing)
+                self.destination(rel, None)
             except UnpublishedPathError:
                 self.refused.add(rel)
             except (ValueError, OSError) as error:

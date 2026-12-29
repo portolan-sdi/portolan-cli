@@ -93,14 +93,14 @@ def _step_pull(
 
         if not pull_result.success:
             # Check if this is a "first sync" case (remote doesn't exist yet)
-            is_first_sync = (
-                pull_result.remote_version is None and not pull_result.uncommitted_changes
-            )
+            is_first_sync = pull_result.remote_not_found is True
 
             if is_first_sync:
                 report("info", "No remote catalog found (first sync)")
             else:
-                error_msg = "Pull failed"
+                error_msg = (
+                    f"Pull failed: {pull_result.error}" if pull_result.error else "Pull failed"
+                )
                 if pull_result.uncommitted_changes:
                     files = ", ".join(pull_result.uncommitted_changes)
                     error_msg += f": uncommitted changes in {files}"

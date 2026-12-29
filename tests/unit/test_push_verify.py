@@ -554,37 +554,27 @@ class TestSkipRuleHasOneSource:
         return _versions("1.0.0", snap)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("order", ["remote-first", "remote-last"])
-    def test_duplicate_href_is_either_verified_or_uploaded(
-        self, tmp_path: Path, order: str
-    ) -> None:
-        """An href is in the verify set exactly when the upload rule skips it."""
-        from portolan_cli.sync.push import _get_assets_to_upload, _skipped_entries
-
-        aaa, bbb = b"AAA", b"BBB-longer"
-        local = (
-            self._duplicate_href(aaa, bbb)
-            if order == "remote-first"
-            else self._duplicate_href(bbb, aaa)
+    @pytest.mark.parametrize("same", [False, True])
+    def test_duplicate_href_requires_equal_checksums(self, tmp_path: Path, same: bool) -> None:
+        from portolan_cli.sync.push import (
+            PushConflictError,
+            _get_assets_to_upload,
+            _skipped_entries,
         )
-        remote = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": aaa}))
+
+        content = b"AAA"
+        local = self._duplicate_href(content, content if same else b"BBB-longer")
+        remote = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": content}))
         (tmp_path / "test").mkdir()
-        a_file = tmp_path / "test" / "a.parquet"
-        a_file.write_bytes(bbb)
-
-        verify_set = {
-            href: entry["size_bytes"] for href, entry in _skipped_entries(local, remote).items()
-        }
-        uploads = _get_assets_to_upload(tmp_path, local, remote)
-
-        if order == "remote-first":
-            # The last entry (y, BBB) wins. It differs, so it uploads and gets no HEAD.
-            assert verify_set == {}
-            assert uploads == [a_file.resolve()]
+        (tmp_path / "test" / "a.parquet").write_bytes(content)
+        if same:
+            assert set(_skipped_entries(local, remote)) == {"test/a.parquet"}
+            assert _get_assets_to_upload(tmp_path, local, remote) == []
         else:
-            # The last entry (y, AAA) wins. It matches, so it skips and gets a HEAD.
-            assert verify_set == {"test/a.parquet": len(aaa)}
-            assert uploads == []
+            with pytest.raises(PushConflictError, match="Conflicting manifest checksums"):
+                _skipped_entries(local, remote)
+            with pytest.raises(PushConflictError, match="Conflicting manifest checksums"):
+                _get_assets_to_upload(tmp_path, local, remote)
 
 
 class TestPushAllVerifyCounts:

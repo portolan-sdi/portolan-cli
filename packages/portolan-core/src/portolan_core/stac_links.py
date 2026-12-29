@@ -133,12 +133,21 @@ def published_files(
 
 
 def published_files_with_types(
-    document: dict[str, Any], document_rel: str, *, in_collection: bool = False
+    document: dict[str, Any],
+    document_rel: str,
+    *,
+    in_collection: bool = False,
+    catalog_children: bool = False,
 ) -> tuple[set[str], dict[str, str]]:
     """Return published files and each document's type from the link that leads to it."""
     base = posixpath.dirname(document_rel)
-    links = [link for link in document.get("links") or [] if isinstance(link, dict)]
-    assets = (document.get("assets") or {}).values()
+    raw_links, raw_assets = document.get("links"), document.get("assets")
+    links = (
+        [link for link in raw_links if isinstance(link, dict)]
+        if isinstance(raw_links, list)
+        else []
+    )
+    assets = raw_assets.values() if isinstance(raw_assets, dict) else ()
     named = [asset.get("href") for asset in assets if isinstance(asset, dict)]
     named += [link.get("href") for link in links if link.get("rel") not in TREE_RELS]
     below = [link.get("href") for link in links if link.get("rel") == "item"]
@@ -152,8 +161,16 @@ def published_files_with_types(
     files |= {f + GDAL_PAM_SUFFIX for f in files if f.lower().endswith((".tif", ".tiff"))}
     # The name of a child counts after the decoding, as in catalog%2ejson.
     grouping = {c: "Catalog" for c in resolve(children) if posixpath.basename(c) == "catalog.json"}
+    if catalog_children:
+        grouping.update(
+            {
+                c: "Collection"
+                for c in resolve(children)
+                if posixpath.basename(c) == "collection.json"
+            }
+        )
     return files, {
-        **(grouping if in_collection else {}),
+        **(grouping if in_collection or catalog_children else {}),
         **dict.fromkeys(resolve(below), "Feature"),
     }
 

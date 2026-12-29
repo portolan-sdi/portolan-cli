@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from portolan_cli.catalog import init_catalog, intermediate_catalog_ids
 from portolan_cli.sync.download import download_file
 from portolan_cli.sync.pull import (
-    PullError,
     PullResult,
     UnpublishedPathError,
     _PullWriter,
@@ -31,9 +31,14 @@ from portolan_cli.sync.remote_record import (
     safe_remote_url,
 )
 from portolan_cli.sync.report import Report, silent
+from portolan_cli.sync.upload import join_remote_url
+from portolan_core.errors import ConfigError
 from portolan_core.json_io import json_bytes
-from portolan_core.stac_links import validate_stac_document
+from portolan_core.stac_links import file_href, validate_stac_document
 from portolan_core.versions import read_versions
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 _MIN_URL_PARTS = 3
 
@@ -85,7 +90,7 @@ def _fetch_remote_catalog_json(
     """Fetch and parse catalog.json from a remote catalog."""
     report = safe_remote_report(remote_url, report)
     # Build remote catalog.json path
-    catalog_url = f"{remote_url.rstrip('/')}/catalog.json"
+    catalog_url = join_remote_url(remote_url, "catalog.json")
 
     # Download to temp file
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
@@ -119,6 +124,8 @@ def _fetch_remote_catalog_json(
             f"Failed to parse {safe_remote_url(catalog_url)}: {safe_remote_message(remote_url, str(e))}"
         ) from None
 
+    except ConfigError:
+        raise
     except Exception as error:
         raise CloneError(safe_remote_message(remote_url, str(error))) from None
     finally:
@@ -137,13 +144,44 @@ def list_remote_collections(
     refused: set[str] | None = None,
 ) -> list[str]:
     """List all collections available in a remote catalog."""
+
+    async def fetch(url: str) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            _fetch_remote_catalog_json, url, profile=profile, report=report
+        )
+
+    return asyncio.run(
+        list_remote_collections_async(
+            remote_url,
+            fetch,
+            max_depth=max_depth,
+            report=report,
+            local_root=local_root,
+            refused=refused,
+        )
+    )
+
+
+async def list_remote_collections_async(
+    remote_url: str,
+    fetch_catalog: Callable[[str], Awaitable[dict[str, Any]]],
+    *,
+    max_depth: int | None = 10,
+    report: Report = silent,
+    local_root: Path | None = None,
+    refused: set[str] | None = None,
+    contained_only: bool = False,
+) -> list[str]:
+    """Walk the catalog using the caller's remote document source."""
     # Track visited URLs to detect circular references
     visited_urls: set[str] = set()
 
     refused_paths = set() if refused is None else refused
-    collections = _list_remote_collections_recursive(
+    collections = await _list_remote_collections_recursive(
         remote_url=remote_url,
-        profile=profile,
+        fetch_catalog=fetch_catalog,
+        root_url=remote_url,
+        contained_only=contained_only,
         max_depth=max_depth,
         current_depth=0,
         visited_urls=visited_urls,
@@ -163,12 +201,16 @@ def _resolve_href(base_url: str, href: str) -> str:
     if "://" in href:
         return href
 
+    if base_url.casefold().startswith(("http://", "https://")):
+        parts = urlsplit(join_remote_url(base_url, href))
+        return urlunsplit(parts._replace(path=posixpath.normpath(parts.path)))
+
     # Handle relative paths
     # Strip trailing slash from base
     base = base_url.rstrip("/")
 
     # Handle "./" prefix
-    href = href.removeprefix("./")
+    href = posixpath.normpath(href)
 
     # Handle "../" prefix
     while href.startswith("../"):
@@ -183,6 +225,11 @@ def _resolve_href(base_url: str, href: str) -> str:
 def _extract_catalog_url_from_href(base_url: str, href: str) -> str:
     """Extract the catalog directory URL from a catalog.json href."""
     full_url = _resolve_href(base_url, href)
+
+    if full_url.casefold().startswith(("http://", "https://")):
+        parts = urlsplit(full_url)
+        path = parts.path.removesuffix("catalog.json").rstrip("/")
+        return urlunsplit(parts._replace(path=path))
 
     # Remove the catalog.json suffix to get the catalog directory
     if full_url.endswith("/catalog.json"):
@@ -203,11 +250,23 @@ def _collection_href_name(remote_url: str, href: str) -> str:
     return href
 
 
-def _list_remote_collections_recursive(
+def _relative_child_href(root_url: str, directory: str, href: str) -> str | None:
+    name = _collection_href_name(root_url, href)
+    if "://" not in name:
+        return name
+    base = _collection_href_name(root_url, root_url).rstrip("/")
+    if not name.startswith(f"{base}/"):
+        return None
+    return posixpath.relpath(name.removeprefix(f"{base}/"), directory or ".")
+
+
+async def _list_remote_collections_recursive(
     remote_url: str,
     *,
-    profile: str | None,
-    max_depth: int,
+    fetch_catalog: Callable[[str], Awaitable[dict[str, Any]]],
+    root_url: str,
+    contained_only: bool,
+    max_depth: int | None,
     current_depth: int,
     visited_urls: set[str],
     path_prefix: str = "",
@@ -216,139 +275,65 @@ def _list_remote_collections_recursive(
     refused: set[str],
 ) -> list[str]:
     """Recursively list collections from a catalog and its subcatalogs."""
-    # Normalize URL for visited check
-    normalized_url = remote_url.rstrip("/")
-
-    # Check for circular reference
+    normalized_url = _collection_href_name(remote_url, remote_url).rstrip("/")
     if normalized_url in visited_urls:
         return []
-
-    # Check depth limit
-    if current_depth >= max_depth:
+    if max_depth is not None and current_depth >= max_depth:
         report(
             "warn", f"Maximum catalog depth ({max_depth}) reached at {safe_remote_url(remote_url)}"
         )
         return []
-
-    # Mark as visited
     visited_urls.add(normalized_url)
 
-    # Fetch this catalog
-    catalog_data = _fetch_remote_catalog_json(remote_url, profile=profile, report=report)
-
+    catalog_data = await fetch_catalog(remote_url)
     collections: list[str] = []
-
-    # Parse STAC links to find child collections and subcatalogs
-    links = catalog_data.get("links", [])
-    for link in links:
-        if link.get("rel") != "child":
+    for link in catalog_data.get("links", []):
+        if link.get("rel") != "child" or not (href := link.get("href")):
             continue
-
-        href = link.get("href", "")
-        if not href:
-            continue
-        name_href = _collection_href_name(remote_url, href)
-        if local_root is not None and "://" not in name_href:
-            rel = posixpath.normpath(posixpath.join(path_prefix, unquote(name_href)))
-            try:
-                _validate_safe_path(local_root, rel)
-            except UnpublishedPathError:
-                refused.add(rel)
+        relative = _relative_child_href(root_url, path_prefix, href)
+        if relative is None:
+            if contained_only:
                 continue
-            except ValueError as e:
-                raise CloneError(f"Invalid child link {name_href}: {e}") from e
+            name = _collection_href_name(remote_url, href).rstrip("/")
+            relative = (
+                "/".join(name.split("/")[-2:]) if name.endswith(".json") else name.split("/")[-1]
+            )
+        if remote_url.casefold().startswith(("http://", "https://")):
+            relative = unquote(relative)
+        rel = posixpath.normpath(posixpath.join(path_prefix, relative))
+        try:
+            if local_root is not None:
+                _validate_safe_path(local_root, unquote(rel))
+            elif rel.startswith(("../", "/")) or rel == "..":
+                raise ValueError(f"Child link escapes the catalog: {rel}")
+        except UnpublishedPathError:
+            refused.add(rel)
+            continue
+        except ValueError as error:
+            raise CloneError(f"Invalid child link {rel}: {error}") from None
 
-        # Determine if this is a subcatalog or a collection
-        if name_href.endswith("catalog.json"):
-            # This is a subcatalog - recurse into it
-            subcatalog_url = _extract_catalog_url_from_href(remote_url, href)
-
-            # Extract the subcatalog directory name to build the path prefix
-            # e.g., "./climate/catalog.json" -> "climate"
-            subcatalog_dir = _extract_subcatalog_dir_from_href(name_href)
-            new_prefix = f"{path_prefix}{subcatalog_dir}/" if subcatalog_dir else path_prefix
-
-            nested_collections = _list_remote_collections_recursive(
-                remote_url=subcatalog_url,
-                profile=profile,
+        if posixpath.basename(rel) == "catalog.json":
+            nested = await _list_remote_collections_recursive(
+                remote_url=_extract_catalog_url_from_href(remote_url, href),
+                fetch_catalog=fetch_catalog,
+                root_url=root_url,
+                contained_only=contained_only,
                 max_depth=max_depth,
                 current_depth=current_depth + 1,
                 visited_urls=visited_urls,
-                path_prefix=new_prefix,
+                path_prefix=posixpath.dirname(rel),
                 report=report,
                 local_root=local_root,
                 refused=refused,
             )
-            collections.extend(nested_collections)
-
-        elif name_href.endswith("collection.json"):
-            # This is an actual collection - extract the name with full path
-            collection_name = _extract_collection_name_from_href(name_href)
-            if collection_name:
-                # Prepend path prefix for nested collections
-                full_path = f"{path_prefix}{collection_name}" if path_prefix else collection_name
-                collections.append(full_path)
-
+            collections.extend(nested)
         else:
-            # Unknown link type - could be a collection without .json suffix
-            # Try to extract a name anyway (backwards compatibility)
-            collection_name = _extract_collection_name_from_href(name_href)
-            if collection_name:
-                full_path = f"{path_prefix}{collection_name}" if path_prefix else collection_name
-                collections.append(full_path)
-
+            collection = (
+                posixpath.dirname(rel) if posixpath.basename(rel) == "collection.json" else rel
+            )
+            if collection:
+                collections.append(collection)
     return collections
-
-
-def _extract_subcatalog_dir_from_href(href: str) -> str:
-    """Extract the subcatalog directory name from an href."""
-    # Remove catalog.json suffix
-    if href.endswith("/catalog.json"):
-        href = href[: -len("/catalog.json")]
-    elif href.endswith("catalog.json"):
-        href = href[: -len("catalog.json")]
-
-    # Remove any trailing slashes
-    href = href.rstrip("/")
-
-    # Handle relative paths
-    href = href.removeprefix("./")
-
-    # Get the last path component (subcatalog directory name)
-    if "/" in href:
-        return href.split("/")[-1]
-
-    return href
-
-
-def _extract_collection_name_from_href(href: str) -> str:
-    """Extract collection path from an href."""
-    # Remove collection.json suffix if present
-    if href.endswith("/collection.json"):
-        href = href[: -len("/collection.json")]
-    elif href.endswith("collection.json"):
-        href = href[: -len("collection.json")]
-
-    # Remove any trailing slashes
-    href = href.rstrip("/")
-
-    # Handle relative paths - preserve full structure
-    if href.startswith("./"):
-        return href[2:]  # Remove "./" prefix, keep rest (e.g., "environment/bodemkwaliteit")
-
-    # Handle absolute URLs - extract only leaf directory
-    # (absolute URLs are already resolved to a specific location)
-    if "://" in href:
-        # Get the last path component for absolute URLs
-        if "/" in href:
-            return href.split("/")[-1]
-        return href
-
-    # For other cases (bare relative paths), return as-is
-    return href
-
-
-# Clone Function
 
 
 @dataclass
@@ -389,14 +374,23 @@ def _drop_missing_child_links(writer: _PullWriter, collections: list[str]) -> No
             continue
         document = json.loads(path.read_text(encoding="utf-8"))
         links = document.get("links", [])
-        kept = [
-            link
-            for link in links
-            if link.get("rel") != "child"
-            or "://" in str(link.get("href", ""))
-            or (path.parent / str(link.get("href", ""))).is_file()
-        ]
-        if len(kept) != len(links):
+        kept = []
+        for link in links:
+            href = str(link.get("href", ""))
+            if link.get("rel") != "child":
+                kept.append(link)
+                continue
+            name = _relative_child_href(
+                writer.remote_url, path.parent.relative_to(writer.root).as_posix(), href
+            )
+            if name is None:
+                kept.append({**link, "href": safe_remote_url(href)})
+                continue
+            if writer.remote_url.casefold().startswith(("http://", "https://")):
+                name = unquote(name)
+            if (path.parent / name).is_file():
+                kept.append({**link, "href": file_href(name)} if name != href else link)
+        if kept != links:
             document["links"] = kept
             writer.write(path.relative_to(writer.root).as_posix(), json_bytes(document), "Catalog")
     writer.finish()
@@ -440,7 +434,7 @@ def _finish_clone(
         writer.finish()
 
 
-def clone(  # noqa: PLR0915 - one ordered clone sequence
+def clone(  # noqa: PLR0912, PLR0915 - one ordered clone sequence
     remote_url: str,
     local_path: Path,
     collection: str | None = None,
@@ -543,7 +537,8 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
     last_pull_result: PullResult | None = None
 
     plan = PullPlan(local_path, collections_to_clone, refused)
-    for coll in collections_to_clone:
+    for index, coll in enumerate(collections_to_clone):
+        plan.collections = collections_to_clone[index:]
         report("info", f"Pulling collection '{coll}' from {safe_remote_url(remote_url)}...")
         try:
             pull_result = pull(
@@ -562,12 +557,13 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
 
             if not pull_result.success:
                 # Check if remote doesn't exist
-                if pull_result.remote_version is None:
+                if pull_result.remote_not_found is True:
                     error_msg = (
                         f"Remote collection '{coll}' not found at {safe_remote_url(remote_url)}"
                     )
                 else:
-                    error_msg = f"Pull failed for collection '{coll}'"
+                    detail = f": {pull_result.error}" if pull_result.error else ""
+                    error_msg = f"Pull failed for collection '{coll}'{detail}"
                 errors.append(error_msg)
                 report("error", error_msg)
                 # Continue with other collections instead of failing immediately
@@ -578,7 +574,9 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             last_pull_result = pull_result
             report("detail", f"Cloned {pull_result.files_downloaded} file(s) from '{coll}'")
 
-        except (PullError, ValueError, OSError) as e:
+        except ConfigError:
+            raise
+        except Exception as e:
             error_msg = (
                 f"Clone failed for collection '{coll}': {safe_remote_message(remote_url, str(e))}"
             )

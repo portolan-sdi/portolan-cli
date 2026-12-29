@@ -478,9 +478,12 @@ class TestPush:
         """Push should fail when remote diverged and --force not specified."""
         from portolan_cli.sync.push import PushConflictError, push
 
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
+        with (
+            patch("portolan_cli.sync.push.setup_store", return_value=(MemoryStore(), "catalog")),
+            patch(
+                "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
+            ) as mock_fetch,
+        ):
             # Remote has a version we don't have locally
             mock_fetch.return_value = (
                 {
@@ -980,7 +983,7 @@ class TestStoreSetup:
             mock_fetch.return_value = (None, None)
 
             with patch("portolan_cli.sync.push.setup_store") as mock_setup:
-                mock_store = MagicMock()
+                mock_store = MemoryStore()
                 mock_setup.return_value = (mock_store, "prefix")
 
                 with patch(
@@ -1865,7 +1868,7 @@ class TestDryRunNetworkIsolation:
             ) as mock_fetch,
             patch("portolan_cli.sync.push.setup_store") as mock_setup,
         ):
-            mock_setup.return_value = (MagicMock(), "prefix")
+            mock_setup.return_value = (MemoryStore(), "prefix")
 
             result = push(
                 catalog_root=local_catalog,
@@ -1949,7 +1952,7 @@ class TestDryRunNetworkIsolation:
             patch("portolan_cli.sync.push.setup_store") as mock_setup,
         ):
             mock_fetch.return_value = (None, None)
-            mock_setup.return_value = (MagicMock(), "prefix")
+            mock_setup.return_value = (MemoryStore(), "prefix")
 
             with patch(
                 "portolan_cli.sync.push._upload_assets_async", new_callable=AsyncMock
@@ -2041,7 +2044,7 @@ class TestDiscoverStacFilesReadmes:
         catalog_dir.mkdir()
         collection_dir = catalog_dir / "test"
         collection_dir.mkdir()
-        (collection_dir / "collection.json").write_text("{}")
+        (collection_dir / "collection.json").write_text('{"type":"Collection"}')
         (collection_dir / "README.md").write_text("# Test Collection")
 
         result = _discover_stac_files(catalog_dir, "test")
@@ -2058,11 +2061,11 @@ class TestDiscoverStacFilesReadmes:
         # Setup catalog with root README and collection
         catalog_dir = tmp_path / "catalog"
         catalog_dir.mkdir()
-        (catalog_dir / "catalog.json").write_text("{}")
+        (catalog_dir / "catalog.json").write_text('{"type":"Catalog"}')
         (catalog_dir / "README.md").write_text("# Catalog")
         collection_dir = catalog_dir / "test"
         collection_dir.mkdir()
-        (collection_dir / "collection.json").write_text("{}")
+        (collection_dir / "collection.json").write_text('{"type":"Collection"}')
         (collection_dir / "README.md").write_text("# Collection")
 
         result = _discover_stac_files(catalog_dir, "test", include_catalog=True)
@@ -2083,7 +2086,7 @@ class TestDiscoverStacFilesReadmes:
         catalog_dir.mkdir()
         collection_dir = catalog_dir / "test"
         collection_dir.mkdir()
-        (collection_dir / "collection.json").write_text("{}")
+        (collection_dir / "collection.json").write_text('{"type":"Collection"}')
 
         result = _discover_stac_files(catalog_dir, "test")
 

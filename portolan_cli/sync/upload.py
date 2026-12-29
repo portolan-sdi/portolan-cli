@@ -71,6 +71,23 @@ class UnpublishedPathError(ValueError):
     """A path reserved for local control state."""
 
 
+def join_remote_url(base: str, path: str) -> str:
+    """Append an object path before an HTTP URL's query and fragment."""
+    if base.casefold().startswith(("http://", "https://")):
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(base)
+        href = urlsplit(path)
+        return urlunsplit(
+            parts._replace(
+                path=f"{parts.path.rstrip('/')}/{href.path.lstrip('/')}",
+                query=href.query or parts.query,
+                fragment=href.fragment or parts.fragment,
+            )
+        )
+    return f"{base.rstrip('/')}/{path}"
+
+
 def parse_object_store_url(url: str) -> tuple[str, str]:
     """Parse object store URL into (bucket_url, prefix)."""
     if url.startswith("s3://"):

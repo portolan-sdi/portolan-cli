@@ -319,6 +319,8 @@ class TestEarlyExit:
             result = MagicMock()
             result.success = False
             result.uncommitted_changes = ["data.parquet"]
+            result.remote_not_found = False
+            result.error = None
             return result
 
         with _patched_sync_steps(pull_side_effect=failing_pull) as (
@@ -807,6 +809,8 @@ class TestCloneFunction:
             mock_pull.return_value = MagicMock(
                 success=False,
                 remote_version="1.0.0",
+                remote_not_found=False,
+                error=None,
                 uncommitted_changes=[],
             )
 
@@ -833,7 +837,8 @@ class TestCloneFunction:
         ):
             mock_pull.return_value = MagicMock(
                 success=False,
-                remote_version=None,  # Remote doesn't exist
+                remote_version=None,
+                remote_not_found=True,
                 uncommitted_changes=[],
             )
 

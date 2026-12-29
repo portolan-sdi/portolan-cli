@@ -2952,7 +2952,7 @@ def _warn_push_footprint(
 def _report_push_error(err: Exception, *, collection: str | None, use_json: bool) -> bool:
     """Report an error that a push raised."""
     from portolan_cli.sync.push import PushConflictError
-    from portolan_core.errors import ProfileCredentialsError, SyncError
+    from portolan_core.errors import ConfigError, SyncError
 
     if isinstance(err, PushConflictError):
         if use_json:
@@ -2965,7 +2965,7 @@ def _report_push_error(err: Exception, *, collection: str | None, use_json: bool
             error(f"Push conflict: {err}")
             info_output("Use --force to overwrite, or pull remote changes first")
         return True
-    known = (ProfileCredentialsError, SyncError, FileNotFoundError, NotImplementedError)
+    known = (ConfigError, SyncError, FileNotFoundError, NotImplementedError)
     if collection is not None and not isinstance(err, known):
         if not isinstance(err, ValueError):
             return False
@@ -3355,7 +3355,7 @@ def _single_pull_errors(result: PullResult) -> list[ErrorDetail]:
                 message=f"Uncommitted changes: {', '.join(result.uncommitted_changes)}",
             )
         ]
-    return [ErrorDetail(type="PullError", message="Pull failed")]
+    return [ErrorDetail(type="PullError", message=result.error or "Pull failed")]
 
 
 @cli.command()
@@ -3462,6 +3462,7 @@ def pull_command(
         portolan pull s3://mybucket/catalog --workers 4
     """
     from portolan_cli.sync.pull import BackendPull, PullAllResult, pull_catalog
+    from portolan_core.errors import ConfigError
 
     use_json = should_output_json(ctx, json_output)
 
@@ -3483,7 +3484,7 @@ def pull_command(
     # A catalog-wide pull reports any error. A one-collection pull reports
     # these two and lets the others propagate.
     caught: tuple[type[Exception], ...] = (
-        (Exception,) if collection is None else (FileNotFoundError, ValueError)
+        (Exception,) if collection is None else (FileNotFoundError, ValueError, ConfigError)
     )
     try:
         result = pull_catalog(
@@ -3501,9 +3502,9 @@ def pull_command(
         )
     except caught as err:
         error_type = type(err).__name__
-        if collection is not None:
+        if collection is not None and not isinstance(err, ConfigError):
             error_type = "FileNotFoundError" if isinstance(err, FileNotFoundError) else "ValueError"
-        emit_error("pull", error_type, str(err), use_json=use_json)
+        emit_error("pull", error_type, str(err), use_json=use_json, code=getattr(err, "code", None))
         raise SystemExit(1) from err
 
     outcome = result.result if isinstance(result, BackendPull) else result
@@ -3590,7 +3591,7 @@ def sync(
         portolan sync --collection demographics  # Uses configured remote
     """
     from portolan_cli.sync.core import sync as sync_fn
-    from portolan_core.errors import ProfileCredentialsError
+    from portolan_core.errors import ConfigError
 
     use_json = should_output_json(ctx, json_output)
 
@@ -3629,7 +3630,7 @@ def sync(
             report=_report,
             show_progress=True,
         )
-    except ProfileCredentialsError as err:
+    except ConfigError as err:
         emit_error("sync", type(err).__name__, str(err), use_json=use_json, code=err.code)
         raise SystemExit(1) from err
 
@@ -3718,6 +3719,7 @@ def clone(
     """
     from portolan_cli.sync.transport import clone as clone_fn
     from portolan_cli.sync.transport import infer_local_path_from_url
+    from portolan_core.errors import ConfigError
 
     use_json = should_output_json(ctx, json_output)
 
@@ -3739,14 +3741,18 @@ def clone(
             emit_error("clone", "CloneError", str(e), use_json=use_json, code="INVALID_URL")
             raise SystemExit(1) from None
 
-    result = clone_fn(
-        remote_url=remote_url,
-        local_path=local_path,
-        collection=collection,
-        profile=resolved_profile,
-        report=_report,
-        show_progress=True,
-    )
+    try:
+        result = clone_fn(
+            remote_url=remote_url,
+            local_path=local_path,
+            collection=collection,
+            profile=resolved_profile,
+            report=_report,
+            show_progress=True,
+        )
+    except ConfigError as err:
+        emit_error("clone", type(err).__name__, str(err), use_json=use_json, code=err.code)
+        raise SystemExit(1) from err
 
     if use_json:
         if result.success:
