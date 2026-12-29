@@ -140,13 +140,22 @@ def _drop_from_documents(
     collection_path = collection_dir / "collection.json"
     dropped = _drop_assets(collection_path, gone, dry_run=dry_run)
     kept, companions = [collection_path], set()
-    for item in ItemIndex(gone[0].parent).items.values():
+    index = ItemIndex(gone[0].parent)
+    owners = dict(index.primary_files())
+    for item in index.items.values():
         kept.append(item.path)
         if not _drop_assets(item.path, gone, dry_run=dry_run):
             continue
         dropped = True
         assets = _assets_of(item.path)
-        if not dry_run and (not assets or (item.primary and not data_asset_key(assets))):
+        # Data that another item has as its primary file does not keep this item.
+        own = {
+            key: asset
+            for key, asset in assets.items()
+            if owners.get(local_file(item.path.parent, asset["href"]).resolve(), item.path)
+            == item.path
+        }
+        if not dry_run and (not assets or (item.primary and not data_asset_key(own))):
             companions |= _asset_files(item.path)
             kept.pop().unlink()
     if companions:

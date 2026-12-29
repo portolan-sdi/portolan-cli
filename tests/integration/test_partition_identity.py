@@ -359,9 +359,10 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
     (tmp_path / ".portolan").mkdir()
     (tmp_path / ".portolan" / "config.yaml").write_text("{}", encoding="utf-8")
     _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": []})
-    for name in ("a", "b"):
+    for name, neighbour in (("a", "b"), ("b", "a")):
         assets = {
             "data": {"href": f"./{name}.parquet", "roles": ["data"]},
+            "neighbour": {"href": f"./{neighbour}.parquet", "roles": ["data"]},
             "notes": {"href": "./notes.xml", "roles": ["metadata"]},
         }
         _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
