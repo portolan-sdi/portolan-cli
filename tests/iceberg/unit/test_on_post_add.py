@@ -206,6 +206,16 @@ def test_on_post_add_uploads_an_item_named_otherwise(
     assert f"{remote}/boundaries/state=01/01.json" in destinations
 
 
+@pytest.mark.unit
+def test_a_collection_document_is_no_item(tmp_path):
+    """A collection-level file can have the stem that is the collection id."""
+    from portolan_cli.backends.iceberg.backend import _item_document
+
+    collection = tmp_path / "collection.json"
+    collection.write_text('{"type": "Collection", "id": "boundaries"}', encoding="utf-8")
+    assert _item_document(tmp_path, "boundaries") is None
+
+
 @pytest.mark.integration
 def test_on_post_add_uploads_correct_remote_paths(iceberg_backend, parquet_file, catalog_with_stac):
     """Remote paths should follow the correct pattern for STAC metadata."""

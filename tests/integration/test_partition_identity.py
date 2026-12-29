@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -222,6 +223,23 @@ def test_repair_in_a_sub_catalog_uses_the_managed_root(
 
     glob = _load(blocks / "collection.json")["partition:glob"]
     assert glob == f"{REMOTE}/census/blocks/state_fips=*/*.parquet"
+
+
+def test_repair_reads_the_env_file_of_an_unmanaged_catalog(
+    plain: Path, run_cli: RunCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A catalog with no .portolan directory still sets its remote in .env."""
+    root = tmp_path / "unmanaged"
+    shutil.copytree(plain.parent, root, ignore=shutil.ignore_patterns(".portolan", ".env"))
+    (root / ".env").write_text(f"PORTOLAN_REMOTE={REMOTE}\n", encoding="utf-8")
+    # The CLI loads .env into the environment, so register the variable for teardown.
+    monkeypatch.setenv("PORTOLAN_REMOTE", "")
+    monkeypatch.delenv("PORTOLAN_REMOTE")
+
+    run_cli("check", str(root), "--fix", "--no-data", expect=None)
+
+    glob = _load(root / "blocks" / "collection.json")["partition:glob"]
+    assert glob == f"{REMOTE}/blocks/state_fips=*/*.parquet"
 
 
 @contextmanager

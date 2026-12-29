@@ -83,7 +83,8 @@ def _item_document(item_dir: Path, item_id: str) -> Path | None:
         return named
     for path in sorted(item_dir.glob("*.json")):
         with contextlib.suppress(OSError, ValueError, AttributeError):
-            if json.loads(path.read_text(encoding="utf-8")).get("id") == item_id:
+            document = json.loads(path.read_text(encoding="utf-8"))
+            if document.get("type") == "Feature" and document.get("id") == item_id:
                 return path
     return None
 
