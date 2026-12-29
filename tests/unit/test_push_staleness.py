@@ -23,6 +23,7 @@ from portolan_core.errors import LinkOutsideCatalogError
 from tests.memory_remote import memory_remote, record_puts, stored_json, stored_keys
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from obstore.store import MemoryStore
@@ -652,6 +653,28 @@ def test_dry_run_without_a_collection_json_returns_the_error(catalog: Path) -> N
     assert "collection.json not found" in push_one(catalog, dry_run=True).errors[0]
     errors = push_all(catalog, dry_run=True).collection_errors
     assert "collection.json not found" in errors["roads"][0]
+
+
+@PUSHES
+@pytest.mark.parametrize("rel", ["README.md", "roads/README.md"])
+def test_document_that_links_outside_the_catalog_stops_the_push(
+    catalog: Path, tmp_path: Path, rel: str, push: Callable[[Path], object]
+) -> None:
+    outside = tmp_path / "private.md"
+    outside.write_text("secret")
+    (catalog / rel).unlink()
+    (catalog / rel).symlink_to(outside)
+    with memory_remote() as store:
+        with pytest.raises(LinkOutsideCatalogError, match=rel):
+            push(catalog)
+        assert not stored_keys(store)
+
+
+def test_null_asset_does_not_stop_the_push(catalog: Path) -> None:
+    edit_json(catalog / "roads" / "collection.json", assets={"gone": None})
+    with memory_remote() as store:
+        assert push_one(catalog).success
+        assert stored_json(store, "catalog/roads/collection.json")["assets"] == {"gone": None}
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

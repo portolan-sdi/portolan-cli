@@ -35,8 +35,10 @@ from portolan_cli.sync.remote_record import (
     Side,
     changed_side,
     document_digest,
+    list_conflicts,
     merge_root_catalog,
     merge_root_index,
+    open_conflicts,
     without_dead_links,
 )
 from portolan_cli.sync.report import Report, tell
@@ -286,10 +288,9 @@ def _transform_collection_glob_assets(
     except json.JSONDecodeError:
         return content  # Return unchanged if not valid JSON
 
-    assets = data.get("assets", {})
     modified = False
 
-    for asset_data in assets.values():
+    for asset_data in filter(None, (data.get("assets") or {}).values()):
         href = asset_data.get("href", "")
         # Check if this is a glob pattern (contains *)
         if "*" in href:
@@ -567,9 +568,7 @@ def _resolve_local_asset(
     """Return the local file of an asset to upload, or None to skip it."""
     asset_path = catalog_root / href
     if asset_path.exists():
-        target = asset_path.resolve()
-        if not target.is_relative_to(catalog_root.resolve()):
-            raise LinkOutsideCatalogError(href, str(target))
+        _refuse_outside_link(catalog_root.resolve(), asset_path, href)
         # The key comes from the href. A link to another catalog file keeps its own name.
         return Path(os.path.normpath(asset_path))
     # The spec calls visual, thumbnail, style and collection-mirror optional derivatives.
@@ -1559,7 +1558,7 @@ class _Comparison:
             raise PushConflictError(
                 "These files changed here and on the remote: "
                 f"{', '.join(sorted(self.conflicts))}. Run 'portolan pull'. It keeps both copies "
-                "and prints their paths. Merge them, and push again. --force uploads your copies "
+                "and prints their paths. Merge them as it says, and push again. --force uploads your copies "
                 f"without a merge{newer}"
             )
         if self.behind:
@@ -1589,6 +1588,11 @@ async def _read_object(store: ObjectStore, key: str) -> bytes:
     return bytes(await (await obs.get_async(store, key)).bytes_async())
 
 
+def _refuse_outside_link(resolved_root: Path, path: Path, rel: str) -> None:
+    if not (target := path.resolve()).is_relative_to(resolved_root):
+        raise LinkOutsideCatalogError(rel, str(target))
+
+
 async def _compare_files(
     store: ObjectStore,
     catalog_root: Path,
@@ -1612,8 +1616,11 @@ async def _compare_files(
         collection=collection,
     )
 
+    resolved_root = catalog_root.resolve()
+
     async def compare(path: Path) -> None:
         rel = path.relative_to(catalog_root).as_posix()
+        _refuse_outside_link(resolved_root, path, rel)
         async with semaphore:
             try:
                 content = _published_bytes(catalog_root, destination, path)
@@ -2413,6 +2420,8 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         raise FileNotFoundError(f"Catalog root not found: {catalog_root}")
 
     catalog_root = catalog_root.resolve()
+    if not force:
+        _refuse_open_conflicts(catalog_root)
 
     # Read local versions
     local_data = _read_local_versions(catalog_root, collection)
@@ -2737,6 +2746,8 @@ def _discover_intermediate_catalog_files(
     seen: set[str] = set()
     for collection in collections:
         seen.update(intermediate_catalog_ids(collection))
+    # A collection that holds another one uploads its own files.
+    seen -= set(collections)
 
     ctx = _ExcludeContext(
         exclude_patterns=_get_effective_exclude_patterns(catalog_root, None),
@@ -2866,6 +2877,7 @@ async def _compare_root_files(
         def edited(path: Path) -> bool:
             """A document that equals the record is no conflict, so it needs no request."""
             rel = path.relative_to(catalog_root).as_posix()
+            _refuse_outside_link(catalog_root.resolve(), path, rel)
             content = _published_bytes(catalog_root, destination, path)
             digest, seen = document_digest(rel, content), found.record.get(rel)
             return seen is not None and seen != digest
@@ -2876,10 +2888,8 @@ async def _compare_root_files(
                 # A version conflict needs other advice, so it comes first.
                 remote, _ = await _fetch_remote_versions_async(store, prefix, collection)
                 _refuse_other_versions(_read_local_versions(catalog_root, collection), remote)
-        if first.conflicts:
-            full = await compare(below)
-            found.conflicts += full.conflicts
-            found.behind += full.behind
+        found.conflicts += first.conflicts
+        found.behind += first.behind
     found.check(report)
     return _RootFiles(store, prefix, metadata, intermediate, found)
 
@@ -2888,7 +2898,7 @@ async def _compare_before_push(*args: Any, **options: Any) -> _RootFiles | None:
     """Return the comparison of the root files, or None when the root upload must repeat it."""
     try:
         return await _compare_root_files(*args, **options)
-    except PushConflictError:
+    except (PushConflictError, LinkOutsideCatalogError):
         raise
     except Exception:
         # The root upload fails in the same way, and it reports the error.
@@ -3027,6 +3037,16 @@ async def _push_all_upload_root_files(
         return False
 
 
+def _refuse_open_conflicts(catalog_root: Path) -> None:
+    """Raise while a pull waits for the user to merge a remote copy."""
+    if conflicts := open_conflicts(catalog_root):
+        raise PushConflictError(
+            "These files changed here and on the remote, and the remote copies are not merged: "
+            f"{list_conflicts(conflicts)}. Merge each remote copy into the local file, and delete "
+            "the remote copy. Then push again. --force uploads your files without a merge"
+        )
+
+
 def _refuse_drift(catalog_root: Path, collections: list[str], state: RunState) -> None:
     """Raise when any collection holds a drifted asset. An unreadable one fails in its own push."""
     drifted: list[str] = []
@@ -3077,6 +3097,9 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
 
     tell(report, "info", f"Found {total} collection(s) to push")
     _run_notices.set(set())
+
+    if not force:
+        _refuse_open_conflicts(catalog_root)
 
     # One drifted asset refuses the whole push, before any collection uploads.
     # A dry run reports the drift of each collection beside its plan.

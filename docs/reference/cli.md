@@ -1222,7 +1222,8 @@ without a new version. It keeps a file that only you changed. When both
 sides changed a file, pull takes the remote one, names it, and keeps your
 file in a directory of this pull below .portolan/replaced/. When you have
 a version that you did not push, pull keeps your file and puts the remote
-one below .portolan/incoming/. Copy what you need from it, and push.
+one below .portolan/incoming/. Merge it into your file, and delete it.
+Push and sync stop until then.
 
 ```text
 Examples:
@@ -1288,7 +1289,9 @@ changed one of these files and you did not, push leaves it and tells you
 to run `portolan pull`. When both of you changed the same file, push
 uploads nothing and names it, also when it pushes all collections. Run
 `portolan pull`, which keeps both copies and prints their paths. Merge
-them, and push again. --force uploads your copy without a merge. A
+them, and push again. Push stops as long as a remote copy lies below
+.portolan/incoming/, so delete each copy after the merge. --force
+uploads your copy without a merge. A
 checkout that never read the remote, such as a new CI checkout, has no
 such memory: push uploads its files and lists the ones that it replaces.
 

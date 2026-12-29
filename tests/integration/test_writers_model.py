@@ -6,6 +6,8 @@ Two checkouts and two servers with one bucket name run the real push and pull.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import shutil
 import tempfile
@@ -23,9 +25,11 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from obstore.store import MemoryStore
 
-from portolan_cli.sync.pull import pull_async
-from portolan_cli.sync.push import push_async
-from tests.unit.test_push_staleness import write_catalog, write_versions
+from portolan_cli.sync.core import sync
+from portolan_cli.sync.pull import pull_all_collections_async, pull_async
+from portolan_cli.sync.push import push_all_collections_async, push_async
+from portolan_cli.sync.remote_record import open_conflicts
+from tests.unit.test_push_staleness import write_catalog, write_json, write_versions
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -34,7 +38,8 @@ pytestmark = pytest.mark.integration
 
 URL = "s3://bucket/catalog"
 COLLECTION = "roads/collection.json"
-DOCUMENTS = ("README.md", "roads/README.md", COLLECTION)
+NESTED = "roads/sub/README.md"
+DOCUMENTS = ("README.md", "roads/README.md", COLLECTION, NESTED)
 
 
 class Killed(BaseException):
@@ -82,13 +87,28 @@ class World:
     def start(self) -> None:
         """Publish one catalog to both servers, and give both writers a copy."""
         write_catalog(self.roots["a"])
+        self.nest(self.roots["a"])
         for rel in DOCUMENTS:
             (self.roots["a"] / rel).write_bytes(content(rel, "000"))
         for server in self.servers.values():
             self.server = server
-            self.push("a")
+            self.push("a", every=True)
         shutil.copytree(self.roots["a"], self.roots["b"])
         self.server = self.servers["staging"]
+
+    @staticmethod
+    def nest(root: Path) -> None:
+        """Put a second collection below the first one."""
+        sub = root / "roads" / "sub"
+        write_json(sub / "collection.json", {"type": "Collection", "id": "sub", "links": []})
+        data = b"sub"
+        (sub / "sub.parquet").write_bytes(data)
+        asset = {"href": "roads/sub/sub.parquet", "size_bytes": len(data)}
+        asset["sha256"] = hashlib.sha256(data).hexdigest()
+        version = {"version": "1.0.0", "created": "2026-01-01T00:00:00+00:00", "breaking": False}
+        version |= {"changes": ["sub.parquet"], "assets": {"sub.parquet": asset}}
+        manifest = {"spec_version": "1.0.0", "current_version": "1.0.0", "versions": [version]}
+        write_json(sub / "versions.json", manifest)
 
     def local(self, writer: str, rel: str) -> str:
         return text_of(rel, (self.roots[writer] / rel).read_bytes())
@@ -128,7 +148,9 @@ class World:
         lines: list[str] = []
         self.writer.name = writer
         try:
-            result = asyncio.run(work(lambda _level, line: lines.append(line)))
+            result = work(lambda _level, line: lines.append(line))
+            if inspect.isawaitable(result):
+                result = asyncio.run(result)  # type: ignore[arg-type]
             if not result.success:
                 lines.insert(0, "failed")
         except (Exception, Killed) as error:
@@ -139,32 +161,86 @@ class World:
         """Lose the record of the remote, as in a checkout that an older portolan made."""
         shutil.rmtree(self.roots[writer] / ".portolan" / "remotes", ignore_errors=True)
 
-    def push(self, writer: str) -> None:
+    def merge(self, writer: str) -> None:
+        """Merge each remote copy into the local file, and delete it, as pull says."""
+        for conflict in open_conflicts(self.roots[writer]):
+            copy, rel = self.roots[writer] / conflict["remote_copy"], conflict["file"]
+            theirs = text_of(rel, copy.read_bytes())
+            self.edit(writer, rel)
+            self.accept(self.local(writer, rel), theirs)
+            copy.unlink()
+
+    def push(self, writer: str, *, every: bool = False) -> str:
         root = self.roots[writer]
-        output = self.run(writer, lambda report: push_async(root, "roads", URL, report=report))
+        work: Callable[..., Any] = partial(push_async, root, "roads", URL)
+        if every:
+            work = partial(push_all_collections_async, root, URL)
+        output = self.run(writer, lambda report: work(report=report))
+        self.check_push(writer, output)
+        if not (self.shared or output.startswith("failed")):
+            for rel in DOCUMENTS if every else set(DOCUMENTS) - {NESTED}:
+                assert self.remote(rel) == self.local(writer, rel) or rel in output, (rel, output)
+        return output
+
+    def check_push(self, writer: str, output: str) -> None:
+        """Each replaced text was merged, or the output names its file."""
         mine = [put for put in self.puts if put[0] == writer]
         self.puts = [put for put in self.puts if put[0] != writer]
+        conflicts = open_conflicts(self.roots[writer])
+        assert not (mine and conflicts), (mine, conflicts, output)
         for _, rel, old, new in mine:
             assert old in {new} | self.replaces[new] or rel in output, (rel, old, new, output)
             self.accept(new, old)
-        if not (self.shared or output.startswith("failed")):
-            for rel in DOCUMENTS:
-                assert self.remote(rel) == self.local(writer, rel) or rel in output, (rel, output)
+        assert self.shared or "Another writer changed catalog" not in output, output
 
-    def pull(self, writer: str) -> None:
+    def kept(self, writer: str) -> set[tuple[str, bytes]]:
+        """The copies that the pulls of one writer made."""
+        folder = self.roots[writer] / ".portolan"
+        files = [*folder.glob("replaced/*/**/*"), *folder.glob("incoming/*/**/*")]
+        return {(str(path), path.read_bytes()) for path in files if path.is_file()}
+
+    def pull(self, writer: str, *, every: bool = False) -> str:
         root = self.roots[writer]
-        before = {rel: self.local(writer, rel) for rel in DOCUMENTS}
-        output = self.run(writer, lambda report: pull_async(URL, root, "roads", report=report))
+        work: Callable[..., Any] = partial(pull_async, URL, root, "roads")
+        if every:
+            work = partial(pull_all_collections_async, URL, root)
+        before, kept = self.texts(writer), self.kept(writer)
+        output = self.run(writer, lambda report: work(report=report))
+        self.check_pull(writer, before, kept, output)
+        return output
+
+    def texts(self, writer: str) -> dict[str, str]:
+        return {rel: self.local(writer, rel) for rel in DOCUMENTS}
+
+    def check_pull(
+        self, writer: str, before: dict[str, str], kept: set[tuple[str, bytes]], output: str
+    ) -> None:
+        """No local text goes away without a copy and a message, and no copy goes away."""
+        now = self.kept(writer)
+        assert kept <= now, output
         for rel, old in before.items():
-            new, remote = self.local(writer, rel), self.remote(rel)
+            new = self.local(writer, rel)
             if new != old and old not in self.replaces[new]:
                 assert rel in output, (rel, old, new, output)
-                kept = (root / ".portolan" / "replaced").glob(f"*/{rel}")
-                assert old in {text_of(rel, path.read_bytes()) for path in kept}
-            if new == old and rel in output:
-                # Pull named the remote text, and the writer decides on it.
-                self.accept(new, remote)
+                made = {text_of(rel, body) for path, body in now if path.endswith(f"Z/{rel}")}
+                assert old in made, (rel, old, new, output)
             self.accept(new, old)
+        for conflict in open_conflicts(self.roots[writer]):
+            assert output.startswith("failed") or conflict["remote_copy"] in output, output
+
+    def sync(self, writer: str) -> str:
+        """Pull and push in one command. The documents hold no real data to scan or convert."""
+        root = self.roots[writer]
+        before, kept = self.texts(writer), self.kept(writer)
+        nothing = (None, None)
+        with (
+            patch("portolan_cli.sync.core._step_scan", return_value=nothing),
+            patch("portolan_cli.sync.core._step_check", return_value=nothing),
+        ):
+            output = self.run(writer, lambda report: sync(root, "roads", URL, report=report))
+        self.check_pull(writer, before, kept, output)
+        self.check_push(writer, output)
+        return output
 
     def before_put(self, store: object, key: str, body: Any) -> None:
         if self.dead:
@@ -250,10 +326,11 @@ def requests() -> Iterator[list[World]]:
 
 
 WRITERS = st.sampled_from("ab")
+PLAIN = ["push", "push all", "pull", "pull all", "sync", "add", "merge", "forget"]
 STEPS = st.lists(
     st.one_of(
         st.tuples(st.just("edit"), WRITERS, st.sampled_from(DOCUMENTS)),
-        st.tuples(st.sampled_from(["push", "pull", "add", "forget"]), WRITERS, st.none()),
+        st.tuples(st.sampled_from(PLAIN), WRITERS, st.none()),
         st.tuples(
             st.sampled_from(["killed push", "push during a push"]), WRITERS, st.integers(1, 6)
         ),
@@ -268,13 +345,20 @@ STEPS = st.lists(
 EDIT, OTHER_EDIT = ("edit", "a", COLLECTION), ("edit", "b", COLLECTION)
 PUSH, PULL, ADD = ("push", "a", None), ("pull", "a", None), ("add", "a", None)
 OTHER_PUSH, PRODUCTION = ("push", "b", None), ("server", None, "production")
+MERGE, SYNC, FORGET = ("merge", "a", None), ("sync", "a", None), ("forget", "a", None)
+CONFLICT = [EDIT, OTHER_EDIT, OTHER_PUSH, PULL]
 
 
 @settings(deadline=None)
 @given(steps=STEPS)
 @example(steps=[EDIT, PUSH, PRODUCTION, PUSH, PULL])
-@example(steps=[ADD, OTHER_EDIT, OTHER_PUSH, PULL, PUSH])
-@example(steps=[OTHER_EDIT, OTHER_PUSH, ("no digests", None, None), ("forget", "a", None), PUSH])
+@example(steps=[ADD, OTHER_EDIT, OTHER_PUSH, PULL, PUSH, MERGE, PUSH])
+@example(steps=[ADD, OTHER_EDIT, OTHER_PUSH, SYNC, MERGE, SYNC])
+@example(steps=[ADD, OTHER_EDIT, OTHER_PUSH, PULL, OTHER_EDIT, OTHER_PUSH, PULL, MERGE, PUSH])
+@example(steps=[*CONFLICT, *CONFLICT])
+@example(steps=[EDIT, ("add", "b", None), OTHER_PUSH, FORGET, PULL])
+@example(steps=[("edit", "a", "roads/README.md"), ("push all", "a", None)])
+@example(steps=[OTHER_EDIT, OTHER_PUSH, ("no digests", None, None), FORGET, PUSH])
 @example(steps=[ADD, OTHER_EDIT, ("push during a push", "a", 1), PULL, PUSH])
 def test_no_document_is_replaced_without_a_message(
     requests: list[World], steps: list[tuple[str, Any, Any]]
@@ -288,14 +372,16 @@ def test_no_document_is_replaced_without_a_message(
                 world.server = world.servers[detail]
             elif step == "no digests":
                 world.forget_digests()
+            elif step == "forget":
+                world.forget(writer)
             elif step == "killed push":
                 world.push_with(writer, detail, world.kill)
             elif step == "push during a push":
                 other = {"a": "b", "b": "a"}[writer]
                 world.push_with(writer, detail, partial(world.push_inside, other))
             else:
-                plain = {"push": world.push, "pull": world.pull, "add": world.add}
-                {**plain, "forget": world.forget}[step](writer)
+                name, _, every = step.partition(" ")
+                getattr(world, name)(writer, **({"every": True} if every else {}))
 
 
 def start(requests: list[World], root: Path) -> World:
@@ -318,8 +404,9 @@ def test_killed_push_does_not_make_a_conflict_with_itself(
     assert world.remote(COLLECTION) == world.local("a", COLLECTION)
 
 
-def test_pull_with_an_unpushed_version_keeps_the_local_file_and_the_next_push_works(
-    requests: list[World], tmp_path: Path
+@pytest.mark.parametrize("command", ["pull", "sync"])
+def test_conflict_of_an_unpushed_version_stops_each_push_until_the_copy_is_gone(
+    requests: list[World], tmp_path: Path, command: str
 ) -> None:
     world = start(requests, tmp_path)
     world.add("a")
@@ -329,13 +416,61 @@ def test_pull_with_an_unpushed_version_keeps_the_local_file_and_the_next_push_wo
     world.push("a")
     assert world.remote(COLLECTION) == theirs
 
-    world.pull("a")
+    output = getattr(world, command)("a")
 
+    assert "Already up to date" not in output
+    assert "Run 'portolan push'" not in output
     assert world.local("a", COLLECTION) == mine
     (copy,) = (tmp_path / "a" / ".portolan" / "incoming").glob(f"*/{COLLECTION}")
     assert text_of(COLLECTION, copy.read_bytes()) == theirs
-    world.push("a")
-    assert world.remote(COLLECTION) == mine
+    path = copy.relative_to(tmp_path / "a").as_posix()
+    for push in (world.push, partial(world.push, every=True), world.sync):
+        output = push("a")
+        assert output.startswith("failed")
+        assert COLLECTION in output
+        assert path in output
+    assert world.remote(COLLECTION) == theirs
+
+    world.merge("a")
+    assert not copy.exists()
+    assert not world.push("a").startswith("failed")
+    assert world.remote(COLLECTION) == world.local("a", COLLECTION) != mine
+
+
+def test_force_uploads_the_local_file_of_an_open_conflict(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("a")
+    world.edit("b", COLLECTION)
+    world.push("b")
+    world.pull("a")
+    root = tmp_path / "a"
+    world.run("a", lambda report: push_async(root, "roads", URL, force=True, report=report))
+    assert world.remote(COLLECTION) == world.local("a", COLLECTION)
+
+
+def test_push_all_works_when_one_collection_holds_another(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    for _ in range(2):
+        world.edit("a", "roads/README.md")
+        world.edit("a", NESTED)
+        assert not world.push("a", every=True).startswith("failed")
+        assert world.remote("roads/README.md") == world.local("a", "roads/README.md")
+
+
+def test_copies_of_a_pull_stay_out_of_git(requests: list[World], tmp_path: Path) -> None:
+    world = start(requests, tmp_path)
+    for change in (world.edit, lambda writer, _rel: world.add(writer)):
+        change("a", COLLECTION)
+        world.edit("b", COLLECTION)
+        world.push("b")
+        world.pull("a")
+    folder = tmp_path / "a" / ".portolan"
+    names = [path.parent.name for path in folder.glob("*/.gitignore") if path.read_text() == "*\n"]
+    assert sorted(names) == ["incoming", "remotes", "replaced"]
 
 
 def test_edit_goes_to_each_of_two_servers_with_one_bucket_name(

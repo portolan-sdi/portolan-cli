@@ -328,22 +328,30 @@ def test_checkout_without_a_record_lists_a_file_that_it_could_not_compare(
 
 
 @pytest.mark.parametrize(
-    ("both", "other"),
-    [("imagery/collection.json", "imagery/README.md"), ("README.md", "AGENTS.md")],
+    ("both", "other", "scope"),
+    [
+        ("imagery/collection.json", "imagery/README.md", ("-c", "imagery")),
+        ("README.md", "AGENTS.md", ()),
+    ],
     ids=["collection", "root"],
 )
 def test_forced_push_after_a_conflict_names_every_newer_remote_file(
-    first: Path, second: Path, push: Callable[..., str], both: str, other: str
+    first: Path,
+    second: Path,
+    push: Callable[..., str],
+    both: str,
+    other: str,
+    scope: tuple[str, ...],
 ) -> None:
     edit(first, both, "First edit")
     edit(first, other, "First edit")
     push(first)
     edit(second, both, "Second edit")
 
-    refusal = push(second, expect=1)
+    refusal = push(second, *scope, expect=1)
     assert f"The remote also has a newer copy of {other}" in refusal
     assert "--force replaces" in refusal
-    forced = push(second, "--force")
+    forced = push(second, *scope, "--force")
     assert "Replacing 2" in forced
     assert other in forced
     assert "Another writer changed them" in forced
@@ -361,6 +369,7 @@ def test_forced_push_without_a_record_lists_the_files_that_differed(
 
 
 def test_conflict_in_a_checkout_with_an_unpushed_version_ends_without_force(
+    run_cli: RunCli,
     pull: Callable[..., str],
     push: Callable[..., str],
     change_scenes: Callable[[Path], None],
@@ -380,7 +389,12 @@ def test_conflict_in_a_checkout_with_an_unpushed_version_ends_without_force(
     (copy,) = (second / ".portolan" / "incoming").glob(f"*/{rel}")
     assert copy.relative_to(second).as_posix() in output
     assert "First edit" in copy.read_text(encoding="utf-8")
+    data = json.loads(run_cli("pull", bucket.url, "--json", cwd=second).stdout)["data"]
+    assert data["conflicts"] == [{"file": rel, "remote_copy": copy.relative_to(second).as_posix()}]
     edit(second, rel, "Both edits")
+    assert copy.relative_to(second).as_posix() in push(second, expect=1)
+    assert "First edit" in text(bucket, rel)
+    copy.unlink()
     push(second)
     assert "Both edits" in text(bucket, rel)
 

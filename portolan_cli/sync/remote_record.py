@@ -15,9 +15,37 @@ if TYPE_CHECKING:
 
 Side = Literal["same", "local", "remote", "both", "unknown"]
 
-#: Holds one record per remote. Its .gitignore keeps the records out of a git-backed catalog.
+#: Holds one record per remote.
 RECORD_DIR = Path(".portolan") / "remotes"
+#: Where a pull keeps each local document that a remote one replaced, in a directory per pull.
+REPLACED_DIR = Path(".portolan") / "replaced"
+#: Where it puts the remote copy when the local document stays. Each copy is an open conflict.
+INCOMING_DIR = Path(".portolan") / "incoming"
 _ROOT_CATALOG = "catalog.json"
+
+
+def make_local_dir(path: Path) -> None:
+    """Create a directory for local state. Its .gitignore keeps it out of a git-backed catalog."""
+    path.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path / ".gitignore", "*\n")
+
+
+def open_conflicts(catalog_root: Path) -> list[dict[str, str]]:
+    """Return each document that has an unmerged remote copy. Deleting the copy closes it."""
+    copies = sorted((catalog_root / INCOMING_DIR).glob("*/**/*"))
+    return [
+        {
+            "file": path.relative_to(catalog_root / INCOMING_DIR).as_posix().split("/", 1)[1],
+            "remote_copy": path.relative_to(catalog_root).as_posix(),
+        }
+        for path in copies
+        if path.is_file()
+    ]
+
+
+def list_conflicts(conflicts: list[dict[str, str]]) -> str:
+    """Give the local file and the remote copy of each open conflict."""
+    return ", ".join(f"{c['file']} (remote copy: {c['remote_copy']})" for c in conflicts)
 
 
 def changed_side(local: str, remote: str, seen: str | None) -> Side:
@@ -72,8 +100,7 @@ class RemoteRecord:
         if (documents, sent) == self._read() and self._path.exists():
             return
         self._documents, self._sent = documents, sent
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(self._path.parent / ".gitignore", "*\n")
+        make_local_dir(self._path.parent)
         content = {"remote": self._remote, "documents": documents, "sent": sent}
         write_json_atomic(self._path, content)
 

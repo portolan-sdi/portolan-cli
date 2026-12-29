@@ -93,8 +93,8 @@ new version, without one, and with `--force`.
 
 A stale file is not always ours to send. `remote_record.py` keeps the SHA-256 of
 each document as this checkout last saw it on one remote (a URL and an endpoint), in
-`.portolan/remotes/`. Push, pull, and clone write it. It is local: git ignores
-it and push never uploads it. `changed_side` compares the local file, the remote
+`.portolan/remotes/`. Push, pull, and clone write it. `remotes/`, `replaced/`, and `incoming/`
+are local: each has a `.gitignore`, and push never uploads them. `changed_side` compares the local file, the remote
 object, and that record:
 
 | Changed since the record | `push` | `pull` |
@@ -104,6 +104,10 @@ object, and that record:
 | on both sides | `PushConflictError` before any upload | takes it, and keeps the old file in `.portolan/replaced/` |
 | on both sides, with an unpushed version | the same | keeps it, and puts the remote copy in `.portolan/incoming/` |
 | no record, for example in CI | uploads it, and lists what it replaces | keeps it, and warns |
+
+Each file below `.portolan/incoming/` is an open conflict (`open_conflicts`). Push, and the
+push step of `sync`, raise `PushConflictError` before any request until the user merges and
+deletes it. A pull lists the open conflicts, also in its JSON output.
 
 `--force` takes the side of the command. The child links of the root
 `catalog.json` and the entries of the root `versions.json` never conflict, because
@@ -131,7 +135,7 @@ A checkout that takes a commit with `git pull` has an old record. Run `portolan 
   another writer in between fails the push. GCS needs the version beside the ETag (`ETag.version`).
 - `--verify` writes nothing before the document comparison passes. It corrects
   each `Content-Type` last, after a push that worked.
-- An asset that links outside the catalog raises `LinkOutsideCatalogError`. The
+- An asset or a document that links outside the catalog raises `LinkOutsideCatalogError`. The
   key comes from the href, so a link inside the catalog keeps its own name.
 - When push cannot read the object, the file is stale. An extra upload is safe,
   and a silent skip is not.

@@ -32,10 +32,15 @@ from portolan_cli.sync.download import (
     get_remote_file_size_async,
 )
 from portolan_cli.sync.remote_record import (
+    INCOMING_DIR,
+    REPLACED_DIR,
     RemoteRecord,
     Side,
     changed_side,
     document_digest,
+    list_conflicts,
+    make_local_dir,
+    open_conflicts,
     with_child_links_of,
 )
 from portolan_cli.sync.report import Report, silent
@@ -107,6 +112,7 @@ class PullResult:
         up_to_date: True if already at remote version (nothing to pull).
         dry_run: True if this was a dry-run operation (no network calls made).
         files_restored: Number of files restored (re-downloaded because missing locally).
+        conflicts: Each file with an unmerged remote copy, which stops the next push.
     """
 
     success: bool
@@ -118,6 +124,7 @@ class PullResult:
     up_to_date: bool = False
     dry_run: bool = False
     files_restored: int = 0
+    conflicts: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the envelope ``data`` of ``portolan pull --collection``."""
@@ -128,6 +135,7 @@ class PullResult:
             "local_version": self.local_version,
             "remote_version": self.remote_version,
             "up_to_date": self.up_to_date,
+            "conflicts": self.conflicts,
         }
 
 
@@ -140,7 +148,7 @@ class BackendPull:
     def to_dict(self) -> dict[str, Any]:
         """Return the envelope ``data`` of the backend pull."""
         data = self.result.to_dict()
-        del data["files_restored"]
+        del data["files_restored"], data["conflicts"]
         return data
 
 
@@ -169,6 +177,7 @@ class PullAllResult:
     failed_collections: int
     total_files_downloaded: int
     collection_errors: dict[str, list[str]] = field(default_factory=dict)
+    conflicts: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the envelope ``data`` of ``portolan pull`` for the whole catalog."""
@@ -178,6 +187,7 @@ class PullAllResult:
             "failed_collections": self.failed_collections,
             "total_files_downloaded": self.total_files_downloaded,
             "collection_errors": self.collection_errors,
+            "conflicts": self.conflicts,
         }
 
 
@@ -966,7 +976,9 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
     # An unpushed version is no reason to refuse the documents. --force discards it.
     unpushed = diff.is_local_ahead and not diff.is_diverged and not force
     if (versions_match or unpushed) and not files_to_restore:
-        return _document_result(*await refresh(), diff, report)
+        ok, changed = await refresh()
+        conflicts = _report_conflicts(local_root, collection, documents, report)
+        return _document_result(ok, changed, diff, conflicts, report)
 
     # Merge restore files into download list
     all_files_to_download = diff.files_to_download + files_to_restore
@@ -1052,6 +1064,7 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
         local_version=diff.local_version,
         remote_version=diff.remote_version,
         files_restored=restore_count,
+        conflicts=_report_conflicts(local_root, collection, documents, report),
     )
 
 
@@ -1132,12 +1145,6 @@ def pull(
 _CLONE_ATTEMPTS = 3
 
 
-#: Where a pull keeps each local document that a remote one replaced, in a directory per pull.
-REPLACED_DIR = Path(".portolan") / "replaced"
-#: Where it puts the remote copy when the local document stays.
-INCOMING_DIR = Path(".portolan") / "incoming"
-
-
 @dataclass
 class _DocumentRefresh:
     """Bring documents to the remote state, and keep a copy of each one that also changed here."""
@@ -1154,7 +1161,6 @@ class _DocumentRefresh:
     pull_id: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"))
     seen: dict[str, str] = field(default_factory=dict)
     replaced: list[str] = field(default_factory=list)
-    beside: list[str] = field(default_factory=list)
     returned: list[str] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     changed: int = 0
@@ -1205,10 +1211,10 @@ class _DocumentRefresh:
             self._note_kept(rel, remote, side)
             return
         elif side == "both" and self.unpushed:
+            make_local_dir(self.local_root / INCOMING_DIR)
             copy = self.local_root / INCOMING_DIR / self.pull_id / rel
             copy.parent.mkdir(parents=True, exist_ok=True)
             incoming.replace(copy)
-            self.beside.append(rel)
         else:
             self._replace(rel, target, incoming, keep=side != "remote")
         self.seen[rel] = remote
@@ -1226,6 +1232,7 @@ class _DocumentRefresh:
 
     def _replace(self, rel: str, target: Path, incoming: Path, *, keep: bool) -> None:
         if keep:
+            make_local_dir(self.local_root / REPLACED_DIR)
             kept = self.local_root / REPLACED_DIR / self.pull_id / rel
             kept.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, kept)
@@ -1245,13 +1252,6 @@ class _DocumentRefresh:
                 f"Replaced {len(self.replaced)} local document(s) with the remote ones: "
                 f"{', '.join(sorted(self.replaced))}. "
                 f"The old files are in {(REPLACED_DIR / self.pull_id).as_posix()}/",
-            )
-        for rel in sorted(self.beside):
-            report(
-                "warn",
-                f"{rel} changed here and on the remote, and the local file belongs to an unpushed "
-                f"version. The remote copy is {(INCOMING_DIR / self.pull_id / rel).as_posix()}. "
-                f"Copy what you need into {rel}, because the next push replaces the remote file",
             )
         if self.returned:
             report(
@@ -1355,21 +1355,42 @@ async def _refresh_collection(
     return ok, changed
 
 
-def _document_result(ok: bool, changed: int, diff: VersionDiff, report: Report) -> PullResult:
+def _report_conflicts(
+    local_root: Path, collection: str | None, documents: list[str] | None, report: Report
+) -> list[dict[str, str]]:
+    """Warn about each open conflict. A pull of all collections warns once, at its end."""
+    conflicts = open_conflicts(local_root)
+    if documents is not None:
+        return [c for c in conflicts if c["file"].startswith(f"{collection}/")]
+    if conflicts:
+        report(
+            "warn",
+            "These files changed here and on the remote, and pull kept your copy: "
+            f"{list_conflicts(conflicts)}. Merge each remote copy into your file, and delete the "
+            "remote copy. Push stops until then",
+        )
+    return conflicts
+
+
+def _document_result(
+    ok: bool, changed: int, diff: VersionDiff, conflicts: list[dict[str, str]], report: Report
+) -> PullResult:
     """Report a pull that found no new version."""
-    if ok:
+    if ok and (changed or not conflicts):
         message = f"Updated {changed} document(s)" if changed else "Already up to date"
         report("success" if changed else "info", message)
     if diff.is_local_ahead:
         names = ", ".join(diff.local_only_versions)
-        report("info", f"Local has unpushed version(s): {names}. Run 'portolan push'")
+        advice = "" if conflicts else ". Run 'portolan push'"
+        report("info", f"Local has unpushed version(s): {names}{advice}")
     return PullResult(
         success=ok,
         files_downloaded=changed,
         files_skipped=0,
         local_version=diff.local_version,
         remote_version=diff.remote_version,
-        up_to_date=ok and not changed,
+        up_to_date=ok and not changed and not conflicts,
+        conflicts=conflicts,
     )
 
 
@@ -1675,6 +1696,7 @@ async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport s
         report("warn", f"Completed with errors: {successful} succeeded, {failed} failed")
         for collection, errors in collection_errors.items():
             report("warn", f" {collection}: {', '.join(errors)}")
+    conflicts = _report_conflicts(local_root, None, None, report)
 
     return PullAllResult(
         success=not collection_errors,
@@ -1683,6 +1705,7 @@ async def pull_all_collections_async(  # noqa: PLR0915 - one ordered transport s
         failed_collections=failed,
         total_files_downloaded=total_files,
         collection_errors=collection_errors,
+        conflicts=conflicts,
     )
 
 

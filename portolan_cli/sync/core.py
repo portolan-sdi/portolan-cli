@@ -49,6 +49,7 @@ class SyncResult:
                 "up_to_date": self.pull_result.up_to_date,
                 "local_version": self.pull_result.local_version,
                 "remote_version": self.pull_result.remote_version,
+                "conflicts": self.pull_result.conflicts,
             }
         if self.push_result is not None:
             data["push"] = {
@@ -106,7 +107,7 @@ def _step_pull(
 
         if pull_result.up_to_date:
             report("info", "Already up to date with remote")
-        else:
+        elif pull_result.files_downloaded or not pull_result.conflicts:
             report("success", f"Pulled {pull_result.files_downloaded} file(s)")
 
         return pull_result, None

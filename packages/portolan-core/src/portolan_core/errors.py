@@ -772,7 +772,7 @@ class PushVerifyError(SyncError):
 
 
 class LinkOutsideCatalogError(SyncError):
-    """Raised when a tracked asset to upload is a link to a file outside the catalog."""
+    """Raised when a file to upload is a link to a file outside the catalog."""
 
     code = "PRTLN-SYN003"
     href: str
