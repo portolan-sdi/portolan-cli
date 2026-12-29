@@ -831,7 +831,10 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
         if first.source_paths:
             # Another file of the directory, in any collection, can have changed since the scan.
-            files = _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
+            others = group[0][0].exclude_names
+            files = _rescan_assets(
+                item, path.parent, first, collection_dir, catalog_root, state, others
+            )
             for prepared, _item in group:
                 prepared.asset_files.update(files)
         recorded = {
@@ -949,6 +952,7 @@ def _rescan_assets(
     collection_dir: Path,
     catalog_root: Path,
     state: RunState,
+    exclude_names: frozenset[str],
 ) -> dict[str, tuple[Path, str, int]]:
     """List and measure the files of an item again. A later file of the batch changed them."""
     assets, files, _paths = _scan_item_assets(
@@ -957,7 +961,7 @@ def _rescan_assets(
         next(iter(first.source_paths)),
         collection_dir,
         collection_id=first.collection_id,
-        exclude_names=first.exclude_names,
+        exclude_names=exclude_names,
         ignored_patterns=get_ignored_files(catalog_root, state=state),
         state=state,
     )
@@ -1262,7 +1266,8 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         created_output=created_output,
         source_paths=source_paths,
         earlier_data=earlier_data,
-        exclude_names=exclude_sibling_names,
+        # With an --item-id, the rasters of the directory are one item.
+        exclude_names=exclude_sibling_names if is_collection_level_asset else frozenset(),
     )
 
 

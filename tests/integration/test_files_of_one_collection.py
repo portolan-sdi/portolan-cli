@@ -495,6 +495,24 @@ def test_a_raster_in_the_collection_directory_lists_no_other_raster(tmp_path: Pa
         assert hrefs == {f"{stem}.tif"}
 
 
+@pytest.mark.parametrize("together", [True, False])
+def test_an_item_id_joins_the_rasters_of_the_collection_directory(
+    tmp_path: Path, together: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    paths = [path.rename(root / "scenes" / path.name) for path in sorted(item.glob("*.tif"))]
+    item.rmdir()
+
+    for batch in [paths] if together else [[path] for path in paths]:
+        _add(root, *batch, collection_id="scenes", item_id="custom")
+
+    [path] = (root / "scenes").rglob("custom.json")
+    assets = json.loads(path.read_text("utf-8"))["assets"].values()
+    hrefs = {Path(asset["href"]).name for asset in assets if "data" in asset["roles"]}
+    assert hrefs == {"s1_nir.tif", "s1_red.tif"}
+
+
 def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100, 9000)
