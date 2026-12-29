@@ -161,6 +161,35 @@ def test_add_keeps_each_pixel_of_a_lossless_striped_raster(
         assert src.overviews(1) == [2, 4, 8]
 
 
+@pytest.mark.parametrize("dtype", ["uint8", "complex64", "complex_int16"])
+@pytest.mark.parametrize("codec", ["DEFLATE", "RAW", "PACKBITS"])
+def test_add_converts_a_striped_raster_that_takes_no_predictor(
+    tmp_path: Path, codec: str, dtype: str
+) -> None:
+    """GDAL rejects PREDICTOR 2 for one-bit samples and PREDICTOR 3 for complex ones."""
+    from portolan_cli.preparation import convert_raster
+
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text(
+        f"conversion:\n  cog:\n    compression: {codec}\n", encoding="utf-8"
+    )
+    raster = tmp_path / "mask.tif"
+    options = {"nbits": 1} if dtype == "uint8" else {}
+    pixels = np.random.default_rng(0).integers(0, 2, (1, 1500, 400))
+    with rasterio.open(
+        raster, "w", driver="GTiff", width=400, height=1500, count=1, dtype=dtype, **options
+    ) as dst:
+        dst.write(pixels.astype("uint8" if dtype == "uint8" else "complex64"))
+
+    convert_raster(raster, tmp_path, tmp_path)
+
+    with rasterio.open(raster) as src:
+        assert np.array_equal(src.read(), pixels)
+        assert src.overviews(1) == [2, 4]
+        expected = {"RAW": None, "DEFLATE": "deflate", "PACKBITS": "packbits"}[codec]
+        assert src.profile.get("compress") == expected
+
+
 def test_add_names_the_cure_for_a_tiled_cog_without_overviews(
     tmp_path: Path, warned: list[str]
 ) -> None:

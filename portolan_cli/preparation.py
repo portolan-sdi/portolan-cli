@@ -16,7 +16,7 @@ from pyproj import CRS
 
 from portolan_cli.collection_id import normalize_collection_id, validate_collection_id
 from portolan_cli.conversion_config import (
-    AUTO,
+    PREDICTOR_COMPRESSIONS,
     CogSettings,
     VectorSettings,
     get_cog_settings,
@@ -1434,8 +1434,10 @@ def _lacks_overviews(src: Any, striped: bool) -> bool:
 
 def _lossless(settings: CogSettings) -> CogSettings:
     """The settings for a rewrite nobody asked for: it must keep each pixel of any data type."""
-    codec = settings.compression if settings.compression in _LOSSLESS_COG_CODECS else "DEFLATE"
-    return replace(settings, compression=codec, quality=None, predictor=AUTO)
+    exact = PREDICTOR_COMPRESSIONS | {"RAW", "PACKBITS"}
+    codec = settings.compression if settings.compression in exact else "DEFLATE"
+    # GDAL rejects a predictor for one-bit and complex samples, and 1 means none.
+    return replace(settings, compression=codec, quality=None, predictor=1)
 
 
 def _embed_statistics(src: Any, source: Path, output: Path) -> Path | None:
