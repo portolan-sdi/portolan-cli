@@ -118,21 +118,22 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     points, line = root / "v" / "points.parquet", root / "v" / "line.parquet"
     points.parent.mkdir()
-    geopandas.GeoDataFrame(geometry=[Point(5, 52), Point(6, 52)], crs="EPSG:4326").to_parquet(
-        points
-    )
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52), Point(6, 52)], crs="EPSG:4326")
+    frame.rename_geometry("geom").to_parquet(points)
     _add(root, points)
-    geopandas.GeoDataFrame(geometry=[LineString([(5, 52), (6, 53)])], crs="EPSG:4326").to_parquet(
-        line
-    )
-    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), root / "v" / "lookup.parquet")
-    _add(root, line, root / "v" / "lookup.parquet")
+    frame = geopandas.GeoDataFrame(geometry=[LineString([(5, 52), (6, 53)])], crs="EPSG:4326")
+    frame.rename_geometry("geom").to_parquet(line)
+    # This table sorts first, and its text column has the default name of a geometry column.
+    table = pa.table({"code": [1, 2], "geometry": ["POINT (5 52)", "POINT (6 52)"]})
+    pq.write_table(table, root / "v" / "areas.parquet")
+    _add(root, line, root / "v" / "areas.parquet")
     geopandas.read_parquet(line).to_parquet(root / "v" / "line2.parquet")
     _add(root, root / "v" / "line2.parquet")
 
     stac = _collection(root)
 
-    assert "lookup" in stac["assets"]
+    assert "areas" in stac["assets"]
+    assert stac["table:primary_geometry"] == "geom"
     assert stac["geoparquet:feature_count"] == 4
     assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
 

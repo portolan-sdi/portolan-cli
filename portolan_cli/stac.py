@@ -821,8 +821,8 @@ def add_geoparquet_facts(
     collection: pystac.Collection, metadata_list: Sequence[GeoParquetMetadata]
 ) -> None:
     """Make the ``geoparquet:*`` fields cover every GeoParquet file of a collection."""
-    # A plain Parquet table has no geometry column, and its rows are not features.
-    spatial = [m for m in metadata_list if m.geometry_column in (m.schema or {})]
+    # The rows of a plain Parquet table are not features.
+    spatial = [m for m in metadata_list if m.has_geo]
     if not spatial:
         return
     collection.extra_fields["geoparquet:feature_count"] = sum(m.feature_count for m in spatial)
@@ -990,7 +990,8 @@ def aggregate_table_metadata(metadata_list: Sequence[object]) -> GeoParquetMetad
     union_bbox = _compute_bbox_union(metadata_list)
     _warn_on_mismatches(metadata_list)
 
-    first = metadata_list[0]
+    # A plain Parquet table names no geometry column and no CRS.
+    first = next((m for m in metadata_list if getattr(m, "has_geo", True)), metadata_list[0])
     return GeoParquetMetadata(
         bbox=union_bbox,
         crs=getattr(first, "crs", None) or "EPSG:4326",
