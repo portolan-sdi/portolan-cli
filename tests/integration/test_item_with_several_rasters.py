@@ -16,6 +16,7 @@ from rasterio.transform import Affine
 from shapely.geometry import box
 
 from portolan_cli.cli import cli
+from portolan_cli.collection_thumbnail import ensure_collection_thumbnail
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import update_item_metadata
 from portolan_cli.raster_assets import raster_footprint
@@ -75,6 +76,16 @@ def _add(scene: Path, first: Grid, second: Grid) -> None:
     _raster(scene / "a.tif", first)
     _raster(scene / "b.tif", second)
     _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+
+
+def _add_two_items(scene: Path) -> Path:
+    """Add the scene and a second item beside it, and return the directory of the second one."""
+    second = scene.parent / "other"
+    second.mkdir()
+    _raster(second / "o.tif", UTM)
+    _add(scene, UTM, UTM)
+    _portolan("add", str(second), "--portolan-dir", str(scene.parents[1]))
+    return second
 
 
 def _json(path: Path) -> dict[str, Any]:
@@ -494,11 +505,7 @@ def test_check_fix_leaves_the_bbox_of_a_hand_made_geometry(scene: Path) -> None:
 def test_check_fix_survives_an_item_with_a_null_field(scene: Path, name: str) -> None:
     """The repair of the second item writes the mirror of the collection again."""
     root = scene.parents[1]
-    second = root / "grid" / "other"
-    second.mkdir(parents=True)
-    _raster(second / "o.tif", UTM)
-    _add(scene, UTM, UTM)
-    _portolan("add", str(second), "--portolan-dir", str(root))
+    second = _add_two_items(scene)
     broken = _json(scene / "scene.json") | {name: None}
     (scene / "scene.json").write_text(json.dumps(broken), encoding="utf-8")
     item = _json(second / "other.json")
@@ -511,6 +518,31 @@ def test_check_fix_survives_an_item_with_a_null_field(scene: Path, name: str) ->
     assert isinstance(result.exception, SystemExit | None), result.exception
     assert "NoneType" not in result.output
     assert _json(second / "other.json")["properties"]["proj:transform"] == fresh
+
+
+@pytest.mark.parametrize("name", ["properties", "assets"])
+def test_a_refresh_fills_a_null_field(scene: Path, name: str) -> None:
+    _add(scene, UTM, UTM)
+    whole = _json(scene / "scene.json")
+    (scene / "scene.json").write_text(json.dumps(whole | {name: None}), encoding="utf-8")
+
+    update_item_metadata(scene / "scene.json", scene / "a.tif")
+
+    after = _json(scene / "scene.json")
+    assert after["properties"]["proj:transform"] == whole["properties"]["proj:transform"]
+    assert after["properties"]["datetime"] is None
+    assert any(asset["href"].endswith("a.tif") for asset in after["assets"].values())
+
+
+def test_the_thumbnail_search_passes_an_item_with_null_assets(scene: Path) -> None:
+    second = _add_two_items(scene)
+    grid = scene.parent
+    for path, change in ((scene / "scene.json", None), (grid / "collection.json", {})):
+        path.write_text(json.dumps(_json(path) | {"assets": change}), encoding="utf-8")
+
+    thumbnail = ensure_collection_thumbnail(grid, scene.parents[1], generate=True)
+
+    assert thumbnail == second / "o.thumb.jpg"
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:

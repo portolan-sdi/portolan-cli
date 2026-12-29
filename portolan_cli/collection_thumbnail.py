@@ -17,6 +17,8 @@ from portolan_core.trace import span
 from portolan_core.versions import track_generated_assets
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
 from portolan_cli.report import emit
@@ -111,14 +113,14 @@ def register_collection_thumbnail(
 
 def _has_thumbnail_asset(data: dict[str, Any]) -> bool:
     return any(
-        ROLE_THUMBNAIL in asset.get("roles", []) for asset in data.get("assets", {}).values()
+        ROLE_THUMBNAIL in asset.get("roles", []) for asset in (data.get("assets") or {}).values()
     )
 
 
 def _claimed_hrefs(data: dict[str, Any]) -> set[str]:
     """Every href spoken for by a non-thumbnail asset, collection-relative."""
     claimed: set[str] = set()
-    for asset in data.get("assets", {}).values():
+    for asset in (data.get("assets") or {}).values():
         if ROLE_THUMBNAIL in asset.get("roles", []):
             continue
         href = asset.get("href", "")
@@ -172,26 +174,32 @@ def _item_paths(collection_path: Path, data: dict[str, Any]) -> list[Path]:
     return items
 
 
-def _find_item_thumbnail(collection_path: Path, data: dict[str, Any]) -> Path | None:
-    """The sidecar `add` already writes beside a converted COG."""
+def _item_files(
+    collection_path: Path, data: dict[str, Any]
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Each asset file on disk of the collection's items, with its asset."""
     for item_json in _item_paths(collection_path, data):
         try:
             item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        for asset in item.get("assets", {}).values():
-            if ROLE_THUMBNAIL not in asset.get("roles", []):
-                continue
-            href = str(asset.get("href", "")).removeprefix("./")
-            candidate = item_json.parent / href
+        for asset in (item.get("assets") or {}).values():
+            candidate = item_json.parent / str(asset.get("href", "")).removeprefix("./")
             if candidate.exists():
-                return candidate
+                yield candidate, asset
+
+
+def _find_item_thumbnail(collection_path: Path, data: dict[str, Any]) -> Path | None:
+    """The sidecar `add` already writes beside a converted COG."""
+    for candidate, asset in _item_files(collection_path, data):
+        if ROLE_THUMBNAIL in asset.get("roles", []):
+            return candidate
     return None
 
 
 def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list[Path]:
     paths: list[Path] = []
-    for asset in data.get("assets", {}).values():
+    for asset in (data.get("assets") or {}).values():
         roles = asset.get("roles", [])
         if roles and "data" not in roles:
             continue
@@ -209,20 +217,9 @@ def _find_geoparquet(collection_path: Path, data: dict[str, Any]) -> Path | None
     for path in _collection_data_assets(collection_path, data):
         if path.suffix.lower() == ".parquet" and is_geoparquet(path):
             return path
-    for item_json in _item_paths(collection_path, data):
-        try:
-            item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        for asset in item.get("assets", {}).values():
-            href = str(asset.get("href", "")).removeprefix("./")
-            candidate = item_json.parent / href
-            if (
-                candidate.suffix.lower() == ".parquet"
-                and candidate.exists()
-                and is_geoparquet(candidate)
-            ):
-                return candidate
+    for candidate, _asset in _item_files(collection_path, data):
+        if candidate.suffix.lower() == ".parquet" and is_geoparquet(candidate):
+            return candidate
     return None
 
 

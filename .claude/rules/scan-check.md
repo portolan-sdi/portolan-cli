@@ -173,7 +173,8 @@ dry run too. One warning counts the items it could not check.
 
 A directory can hold `catalog.json` and `collection.json`. rashid gives its items
 to the catalog. The fixers use `_Graph`, which gives them to the collection, so
-the item links stay. rashid still reports `PTL-LNK-006` for such items.
+the item links stay. rashid still reports `PTL-LNK-002` on the catalog, and
+`PTL-LNK-006` on the collection and its items, after each `--fix`.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
