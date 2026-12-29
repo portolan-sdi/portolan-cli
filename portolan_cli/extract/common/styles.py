@@ -31,6 +31,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _XML_AMPERSAND = re.compile(r"&(?:amp|#0*38|#x0*26);", re.IGNORECASE)
+# A CDATA section, or a run of XML text that can hold a URL.
+_XML_TEXT = re.compile(
+    rf"(?P<open><!\[CDATA\[)(?P<raw>.*?)(?=\]\]>)|(?:{_XML_AMPERSAND.pattern}|[^\s\"'<>&])+",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 class StyleExtractionError(Exception):
@@ -211,19 +216,16 @@ def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> None:
     sld_path = collection_path / "styles" / f"{name}.sld"
     sld_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def redact(token: re.Match[str]) -> str:
-        # XML writes the ampersand between two query parameters as an entity.
-        plain = _XML_AMPERSAND.sub("&", token[0])
+    def redact(text: re.Match[str]) -> str:
+        if text["open"]:
+            return text["open"] + redact_credentials(text["raw"])
+        plain = _XML_AMPERSAND.sub("&", text[0])
         clean = redact_credentials(plain)
-        if clean == plain:
-            return token[0]
-        # A CDATA section writes the ampersand as it is.
-        return clean if plain == token[0] else re.sub(r"&(?![#\w]+;)", "&amp;", clean)
+        return text[0] if clean == plain else clean.replace("&", "&amp;")
 
     # Latin-1 maps each byte to one character, so every other byte stays as it was.
     encoding = "utf-16" if sld_xml.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "latin-1"
-    text = re.sub(r"[^\s\"'<>\]]+", redact, sld_xml.decode(encoding))
-    sld_path.write_bytes(text.encode(encoding))
+    sld_path.write_bytes(_XML_TEXT.sub(redact, sld_xml.decode(encoding)).encode(encoding))
 
 
 def _column_types(collection_path: Path) -> dict[str, type]:

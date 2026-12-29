@@ -6,26 +6,29 @@ Tests the high-level API for extracting styles from WMS and ESRI endpoints.
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import patch
 
+import defusedxml.ElementTree as ET
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from portolan_cli.extract.common.styles import (
     ExtractedStyle,
     StyleExtractionError,
     _build_wms_getstyles_url,
+    _write_source_sld,
     extract_esri_style,
     extract_wms_style,
 )
 
 from .converters.sld_builders import document, equal, line, rule
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
@@ -345,6 +348,8 @@ class TestSourceSLD:
             ("?size=2&amp;apikey=SECRET", "?size=2"),
             ("?apikey=SECRET&amp;size=2&#38;a=b", "?size=2&amp;a=b"),
             ("?size=2&#x26;a=b", "?size=2&#x26;a=b"),
+            ("?apikey=SEC]RET&amp;size=2", "?size=2"),
+            ("?apikey=SECRET&lt;/a&gt;", "&lt;/a&gt;"),
         ],
     )
     def test_drops_a_credential_from_a_url_in_the_sld(
@@ -358,6 +363,27 @@ class TestSourceSLD:
         self._extract(tmp_path, sld(query), monkeypatch)
 
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
+
+    @given(
+        before=st.dictionaries(st.sampled_from("abc"), st.text("xyz019", min_size=1)),
+        secret=st.text("SECRT]._-", min_size=1).map(lambda text: f"SECRET{text}Z"),
+        after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
+        cdata=st.booleans(),
+    )
+    def test_the_kept_sld_parses_and_holds_no_credential(
+        self, before: dict[str, str], secret: str, after: dict[str, str], cdata: bool
+    ) -> None:
+        def note(parameters: dict[str, str]) -> str:
+            query = "&".join(f"{name}={value}" for name, value in parameters.items())
+            return "see https://h.example/i.png" + (f"?{query}" if query else "")
+
+        text = note({**before, "token": secret, **after})
+        body = f"<![CDATA[{text}]]>" if cdata else text.replace("&", "&amp;")
+        with TemporaryDirectory() as folder:
+            _write_source_sld(f"<Abstract>{body}</Abstract>".encode(), Path(folder), "default")
+            kept = ET.fromstring((Path(folder) / "styles" / "default.sld").read_bytes()).text
+
+        assert kept == note({**before, **after})
 
     def test_a_url_in_cdata_stays_well_formed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
