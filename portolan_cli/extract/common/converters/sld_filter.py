@@ -157,7 +157,8 @@ class FilterReader:
         """Return the input and the label that compare a column with a literal."""
         source: Expression = ["get", column]
         kind = self.columns.get(column)
-        if kind is str:
+        # The text of a null is empty, so an empty literal is compared with the value itself.
+        if kind is str or not literal:
             return source, literal
         number = parse_number(literal)
         if kind is bool:

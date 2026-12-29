@@ -337,20 +337,27 @@ class TestSourceSLD:
         assert style["layers"][0]["filter"] == ["==", ["to-string", ["get", "uso"]], "año"]
         assert "metadata" not in style
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+    @pytest.mark.parametrize(
+        ("query", "kept"),
+        [
+            ("?apikey=SECRET", ""),
+            ("?size=2&amp;apikey=SECRET", "?size=2"),
+            ("?apikey=SECRET&amp;size=2&#38;a=b", "?size=2&amp;a=b"),
+            ("?size=2&#x26;a=b", "?size=2&#x26;a=b"),
+        ],
+    )
     def test_drops_a_credential_from_a_url_in_the_sld(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, query: str, kept: str, encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        icon = (
-            "<PointSymbolizer><Graphic><ExternalGraphic><OnlineResource "
-            'href="https://h.example/icon.png?apikey=SECRET"/></ExternalGraphic></Graphic>'
-            "</PointSymbolizer>"
-        )
+        def sld(query: str) -> bytes:
+            icon = f'<ExternalGraphic><OnlineResource href="https://h.example/i.png{query}"/>'
+            body = f"<PointSymbolizer><Graphic>{icon}</ExternalGraphic></Graphic></PointSymbolizer>"
+            return document(rule(body)).encode(encoding)
 
-        self._extract(tmp_path, document(rule(icon)).encode(), monkeypatch)
+        self._extract(tmp_path, sld(query), monkeypatch)
 
-        kept = (tmp_path / "styles" / "default.sld").read_text()
-        assert "SECRET" not in kept
-        assert "https://h.example/icon.png" in kept
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
     def test_labels_follow_the_types_of_the_extracted_data(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

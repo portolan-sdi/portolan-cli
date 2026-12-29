@@ -494,6 +494,7 @@ def _read_rules(
     """Read the rules and the else rules of a FeatureTypeStyle."""
     rules: list[_Rule] = []
     fallbacks: list[_Rule] = []
+    lost: list[tuple[float, float]] = []
     for number, element in enumerate(style.findall("Rule"), start=1):
         name = element.findtext("Title") or element.findtext("Name") or str(number)
 
@@ -516,18 +517,27 @@ def _read_rules(
                 when, selects = reader.expression(tests[0]), reader.selects(tests[0])
             except UnsupportedError as error:
                 report(f"not drawn, because MapLibre has no expression for {error}")
+                lost.append(zoom)
                 continue
             rule = replace(rule, when=when, selects=selects)
         rules.append(rule)
-    return rules, [part for rule in fallbacks for part in _split_else(rule, rules)]
+    return rules, [part for rule in fallbacks for part in _split_else(rule, rules, lost, warn)]
 
 
-def _split_else(fallback: _Rule, rules: list[_Rule]) -> list[_Rule]:
-    """Limit an else rule to the features that no other rule draws, zoom range by zoom range."""
+def _split_else(
+    fallback: _Rule, rules: list[_Rule], lost: list[tuple[float, float]], warn: Warn
+) -> list[_Rule]:
+    """Limit an else rule to the features that no other rule draws, zoom range by zoom range.
+
+    ``lost`` holds the zooms of the rules whose filter has no expression.
+    """
     low, high = fallback.zoom
-    bounds = {bound for rule in rules for bound in rule.zoom if low < bound < high}
+    ends = [end for zoom in [*(rule.zoom for rule in rules), *lost] for end in zoom]
     split: list[_Rule] = []
-    for zoom in pairwise(sorted({low, high} | bounds)):
+    for zoom in pairwise(sorted({low, high, *(end for end in ends if low < end < high)})):
+        if any(start <= zoom[0] and zoom[1] <= end for start, end in lost):
+            warn("the else rule is not drawn where the filter of another rule is lost")
+            continue
         tests = [rule.when for rule in _active(rules, zoom)]
         if None not in tests:
             when = ["!", ["any", *tests]] if tests else None
@@ -731,6 +741,19 @@ def _group_layers(group: _Group, source_layer: str) -> list[dict[str, Any]]:
     return layers
 
 
+def _keep_marks_on_points(layers: list[dict[str, Any]], warn: Warn) -> None:
+    """Limit circles to point features when the style also draws lines or polygons.
+
+    MapLibre draws a circle on each vertex of a line or polygon. An SLD draws one mark.
+    """
+    circles = [layer for layer in layers if layer["type"] == "circle"]
+    if circles and any(layer["type"] in ("line", "fill") for layer in layers):
+        warn("PointSymbolizer draws on point features only, and not on lines or polygons")
+        for layer in circles:
+            test = ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]]
+            layer["filter"] = ["all", test, layer["filter"]] if "filter" in layer else test
+
+
 def _pick_user_style(root: Element, warn: Warn) -> Element | None:
     """Return the default UserStyle, or the first. A layer can offer several to choose from."""
     styles = list(root.iter("UserStyle"))
@@ -798,6 +821,7 @@ def convert_sld(
         rules, fallbacks = _read_rules(style, columns or {}, warnings.append)
         for group in _group_rules(rules, fallbacks):
             layers += _group_layers(group, source_layer)
+    _keep_marks_on_points(layers, warnings.append)
     warnings = list(dict.fromkeys(warnings))
     if not layers:
         raise SLDConverterError("; ".join(["No valid symbolizers found in SLD rules", *warnings]))

@@ -211,6 +211,28 @@ class TestCategories:
         assert "filter" not in layers[0]
         assert layers[0]["paint"]["line-color"] == ["match", ["get", "zone"], "a", RED, GREY]
 
+    def test_the_else_rule_does_not_draw_the_features_of_a_lost_rule(self) -> None:
+        """No filter can say which features the lost rule selects, so none is drawn as other."""
+        like = (
+            "<PropertyIsLike><PropertyName>a</PropertyName><Literal>A%</Literal></PropertyIsLike>"
+        )
+        layers, warnings = convert(
+            rule(line(RED), like, scales=(None, 10000))
+            + rule(line(BLUE), equal("a", "x"))
+            + rule(line(GREY), "else")
+        )
+
+        style = {"layers": layers}
+        assert [layer["paint"]["line-color"] for layer in drawn(style, {"a": "Ab"}, 10)] == [GREY]
+        assert drawn(style, {"a": "Ab"}, 20) == []
+        assert "the else rule is not drawn where the filter of another rule is lost" in warnings
+
+    @pytest.mark.parametrize("columns", [{}, {"a": str}, {"a": float}])
+    def test_an_empty_literal_does_not_select_a_null(self, columns: dict[str, type]) -> None:
+        layers, _ = convert(rule(line(RED), equal("a", "")), **columns)
+
+        assert drawn({"layers": layers}, {"a": None}) == []
+
     def test_only_some_classes_have_an_outline(self) -> None:
         outline = css(stroke=GREY, stroke_width=3)
         style = convert_sld(
@@ -397,6 +419,17 @@ class TestPaint:
             "circle-stroke-opacity": 0.5,
         }
         assert warnings == []
+
+    def test_a_mark_beside_a_polygon_is_not_drawn_on_its_vertices(self) -> None:
+        layers, warnings = convert(rule(polygon(RED) + point("circle"), equal("a", 1)), a=int)
+
+        fill, circle = layers
+        points = ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]]
+        assert fill["filter"] == ["==", ["get", "a"], 1]
+        assert circle["filter"] == ["all", points, ["==", ["get", "a"], 1]]
+        assert "PointSymbolizer draws on point features only, and not on lines or polygons" in (
+            warnings
+        )
 
     def test_a_mark_with_only_a_stroke_is_hollow(self) -> None:
         layers, _ = convert(rule(point(f"<Stroke>{css(stroke=BLUE)}</Stroke>")))
