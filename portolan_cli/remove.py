@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from portolan_cli.collection_id import resolve_collection_id
 from portolan_cli.discovery import get_sidecars
+from portolan_cli.partitioning import item_file_count, lower_file_count
+from portolan_core.constants import GEOSPATIAL_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import item_of, local_file
 from portolan_core.versions import (
     Version,
     read_versions,
@@ -91,9 +94,9 @@ def _remove_one_file(
     item_dir = file_path.parent
     drops_item_dir = (
         not keep
-        and not file_missing
         and item_dir.is_dir()
         and not (item_dir / "collection.json").exists()
+        and (not file_missing or _was_last_data_file(file_path, versions_path))
     )
     # Deleting the item dir deletes every file in it, so the version that
     # untracks the file untracks them too.
@@ -101,10 +104,14 @@ def _remove_one_file(
     untracked = _remove_from_versions(file_path, versions_path, siblings=siblings)
 
     # A file gone from disk leaves the collection assets with the files.
-    if (file_missing or not keep) and not drops_item_dir:
-        _drop_collection_assets(collection_dir, [file_path, *get_sidecars(file_path)])
+    if file_missing or not keep:
+        gone = [file_path, *get_sidecars(file_path), *siblings]
+        _drop_assets(collection_dir / "collection.json", gone)
+        found = None if drops_item_dir else item_of(file_path)
+        if found is not None:
+            _drop_assets(found[0], gone)
 
-    if file_missing:
+    if file_missing and not drops_item_dir:
         return untracked
 
     # Remove STAC item and files (unless --keep)
@@ -123,9 +130,19 @@ def _remove_one_file(
     return True
 
 
-def _drop_collection_assets(collection_dir: Path, files: list[Path]) -> None:
-    """Drop each collection-level asset whose local href names one of ``files``."""
-    path = collection_dir / "collection.json"
+def _was_last_data_file(file_path: Path, versions_path: Path) -> bool:
+    """Whether a tracked file that is gone was the primary data of an item with no other data."""
+    return (
+        item_of(file_path, primary_only=True) is not None
+        and _file_is_tracked(file_path, versions_path)
+        and not any(
+            other.suffix.lower() in GEOSPATIAL_EXTENSIONS for other in file_path.parent.rglob("*")
+        )
+    )
+
+
+def _drop_assets(path: Path, files: list[Path]) -> None:
+    """Drop each asset of the STAC document at ``path`` whose href names one of ``files``."""
     if not path.is_file():
         return
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -133,6 +150,7 @@ def _drop_collection_assets(collection_dir: Path, files: list[Path]) -> None:
     if not isinstance(assets, dict):
         return
     gone = {file.resolve() for file in files}
+    base_dir = path.parent
     kept = {
         key: asset
         for key, asset in assets.items()
@@ -140,7 +158,8 @@ def _drop_collection_assets(collection_dir: Path, files: list[Path]) -> None:
             isinstance(asset, dict)
             and isinstance(asset.get("href"), str)
             and "://" not in asset["href"]
-            and (collection_dir / asset["href"]).resolve() in gone
+            and gone
+            & {(base_dir / asset["href"]).resolve(), local_file(base_dir, asset["href"]).resolve()}
         )
     }
     if kept != assets:
@@ -158,6 +177,8 @@ def remove_files(
     """Remove files from Portolan catalog tracking."""
     removed: list[Path] = []
     skipped: list[Path] = []
+    owners = {_resolve_collection_dir(path, catalog_root) for path in paths}
+    counts = {owner: item_file_count(owner) for owner in owners if owner and not dry_run}
 
     for path in paths:
         for file_path in _gather_removable_files(path):
@@ -172,6 +193,8 @@ def remove_files(
         for result in repair_written_items(catalog_root, removed, dry_run=False):
             if not result.success:
                 logger.warning("%s: %s", result.file_path, result.message)
+        for owner, count in counts.items():
+            lower_file_count(owner, count)
 
     return removed, skipped
 

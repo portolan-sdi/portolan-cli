@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
     is_glob_href,
     iter_links,
@@ -382,6 +383,26 @@ def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
         for names in _partition_files_of(path, root)
         for name in names
     }
+
+
+def item_file_count(collection_dir: Path) -> int:
+    """How many partition files the items name. Zero without a ``partition:file_count``."""
+    path = collection_dir / "collection.json"
+    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    counted = isinstance(document.get("partition:file_count"), int)
+    return len(_item_files(document, collection_dir)) if counted else 0
+
+
+def lower_file_count(collection_dir: Path, before: int) -> None:
+    """Take the files that left the items since ``before`` off ``partition:file_count``."""
+    gone = before - item_file_count(collection_dir)
+    if not before or gone <= 0:
+        return
+    path = collection_dir / "collection.json"
+    if path.is_file():
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["partition:file_count"] = max(document["partition:file_count"] - gone, 0)
+        write_json_atomic(path, document)
 
 
 def _is_data_glob(asset: object) -> bool:

@@ -294,6 +294,36 @@ def test_check_compares_the_partition_schemas_on_disk(
     assert "PTL-PRT-002" not in rules
 
 
+@pytest.mark.parametrize("on_disk", [True, False], ids=["on disk", "already deleted"])
+def test_rm_lowers_the_file_count(plain: Path, run_cli: RunCli, on_disk: bool) -> None:
+    """The item goes with its last data file, and so does the thumbnail link that it held."""
+    before = _load(plain / "collection.json")["partition:file_count"]
+    path = plain / "state_fips=01" / "01.parquet"
+    if not on_disk:
+        path.unlink()
+
+    run_cli("rm", "--portolan-dir", str(plain.parent), "--force", str(path))
+
+    assert before == len(STATES)
+    assert _load(plain / "collection.json")["partition:file_count"] == len(STATES) - 1
+    assert not path.parent.exists()
+
+
+def test_rm_of_a_missing_file_keeps_the_other_data(plain: Path, run_cli: RunCli) -> None:
+    gone = plain / "state_fips=01" / "01.parquet"
+    other = gone.with_name("more.parquet")
+    shutil.copy(gone, other)
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(gone.parent))
+    gone.unlink()
+
+    run_cli("rm", "--portolan-dir", str(plain.parent), "--force", str(gone))
+
+    assert other.is_file()
+    named = [asset["href"] for i in _items(plain).values() for asset in i["assets"].values()]
+    assert "./more.parquet" in named
+    assert "./01.parquet" not in named
+
+
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
     import pyarrow.parquet as pq
 
