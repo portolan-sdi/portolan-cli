@@ -250,19 +250,6 @@ wheels = [
 ]
 
 [[package]]
-name = "antimeridian"
-version = "0.4.6"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-    { name = "shapely" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/81/f6/9f78256aeaf4d22b562e198d655c40a532b9f146079a8b7ff980335f2a05/antimeridian-0.4.6.tar.gz", hash = "sha256:57b8f9013d15300324bb5bd94993d5077545b36a381e08c3462931f3cd278ef9", size = 12633112, upload-time = "2026-03-03T17:16:05.652Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/78/4c89075defd1761cf7aa64f8f572a4b75a8a0a63cd7f03ff4a13cd192b6a/antimeridian-0.4.6-py3-none-any.whl", hash = "sha256:76de915ebf1b8238de21858091d4f886729960a7bfd5bc88583944554f3d2fe9", size = 15501, upload-time = "2026-03-03T17:16:03.99Z" },
-]
-
-[[package]]
 name = "antlr4-python3-runtime"
 version = "4.13.2"
 source = { registry = "https://pypi.org/simple" }
@@ -3670,7 +3657,6 @@ version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
-    { name = "antimeridian" },
     { name = "certifi" },
     { name = "click" },
     { name = "cryptography" },
@@ -3767,7 +3753,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.4" },
-    { name = "antimeridian", specifier = ">=0.3.11" },
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.35.0" },
     { name = "boto3", marker = "extra == 'e2e'", specifier = ">=1.35.0" },
     { name = "botocore", marker = "extra == 'aws'", specifier = ">=1.35.0" },

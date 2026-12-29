@@ -161,13 +161,77 @@ def test_a_datum_with_several_shifts_stays_in_the_domain(side: float) -> None:
     assert 49.2 < south < north < 49.4
 
 
-def test_a_point_is_not_reported_as_outside_the_domain() -> None:
-    x, y = 500_000.3, 4_400_000.7
+def _corners_as_lon_lat(
+    bbox: tuple[float, float, float, float], crs: str
+) -> tuple[list[float], list[float]]:
+    minx, miny, maxx, maxy = bbox
+    to_wgs84 = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    lon, lat = to_wgs84.transform([minx, maxx, maxx, minx], [miny, miny, maxy, maxy])
+    return list(lon), list(lat)
 
-    with pytest.raises(CRSTransformError) as error:
-        transform_bbox_to_wgs84((x, y, x, y), "EPSG:32618")
 
-    assert "outside the domain" not in str(error.value)
+@given(
+    lon=st.floats(-75.5, -74.5),
+    lat=st.floats(39.0, 41.0),
+    width=st.just(0.0) | st.floats(1e-3, 200.0),
+    height=st.just(0.0) | st.floats(1e-3, 200.0),
+    crs=st.sampled_from(["EPSG:3857", "EPSG:32618", "EPSG:5070", "EPSG:6933", MOLLWEIDE]),
+)
+def test_a_small_projected_bbox_holds_its_corners(
+    lon: float, lat: float, width: float, height: float, crs: str
+) -> None:
+    x, y = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(lon, lat)
+    source = (x, y, x + width, y + height)
+
+    west, south, east, north = transform_bbox_to_wgs84(source, crs)
+
+    # An edge of 200 metres bows by less than 1e-6 degrees.
+    lons, lats = _corners_as_lon_lat(source, crs)
+    assert (west, east) == pytest.approx((min(lons), max(lons)), abs=1e-6)
+    assert (south, north) == pytest.approx((min(lats), max(lats)), abs=1e-6)
+
+
+def test_a_point_in_web_mercator_is_a_point_on_the_globe() -> None:
+    x, y = 3_116_945.0, 5_942_074.0
+
+    bbox = transform_bbox_to_wgs84((x, y, x, y), WEB_MERCATOR)
+
+    assert bbox == pytest.approx((28.0, 47.0, 28.0, 47.0), abs=2e-2)
+    assert bbox[0] == bbox[2]
+    assert bbox[1] == bbox[3]
+
+
+#: Half the world in x, in metres, and a height that stays on the globe.
+WHOLE_WORLDS = [("EPSG:6933", 17_367_530.4451615, 7e6), (WEB_MERCATOR, 20_037_508.342789244, 2e7)]
+
+
+@given(
+    world=st.sampled_from(WHOLE_WORLDS),
+    south=st.floats(-1.0, -0.01),
+    north=st.floats(0.01, 1.0),
+    past=st.just(0.0) | st.floats(0.0, 30_000.0),
+)
+def test_a_projected_grid_of_the_whole_world_holds_every_longitude(
+    world: tuple[str, float, float], south: float, north: float, past: float
+) -> None:
+    crs, half, top = world
+
+    bbox = transform_bbox_to_wgs84((-half - past, south * top, half + past, north * top), crs)
+
+    assert (bbox[0], bbox[2]) == (-180.0, 180.0)
+    assert bbox[1] < 0 < bbox[3]
+
+
+@given(west=st.floats(100.0, 179.0), width=st.floats(82.0, 170.0))
+def test_a_nad83_bbox_past_180_crosses_the_antimeridian(west: float, width: float) -> None:
+    bbox = transform_bbox_to_wgs84((west, 10.0, west + width, 20.0), "EPSG:4269")
+
+    assert bbox == pytest.approx((west, 10.0, west + width - 360.0, 20.0), abs=1e-3)
+
+
+def test_a_nad83_bbox_past_the_pole_fails() -> None:
+    with pytest.raises(CRSTransformError, match="past a pole"):
+        transform_bbox_to_wgs84((-100.0, 60.0, -90.0, 113.0), "EPSG:4269")
 
 
 def test_a_bbox_wholly_outside_the_domain_fails() -> None:
