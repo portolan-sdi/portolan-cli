@@ -548,6 +548,30 @@ class TestUpdateItemMetadata:
 
         assert _read_bands(item_path) == bands
 
+    @pytest.mark.unit
+    @pytest.mark.realdata
+    def test_update_item_metadata_refreshes_the_grid(self, tmp_path: Path) -> None:
+        """A raster replaced on disk has another CRS, shape, and transform."""
+        item_path, data_file = _raster_item(tmp_path, FOUR_BAND_RASTER)
+        item = json.loads(item_path.read_text(encoding="utf-8"))
+        item["properties"] |= {
+            "proj:projjson": {"type": "ProjectedCRS"},
+            "proj:transform": [364800.0, 3.0, 0.0, 4824000.0, 0.0, -3.0],
+            "raster:spatial_resolution": 3.0,
+        }
+        item_path.write_text(json.dumps(item), encoding="utf-8")
+        shutil.copy(ONE_BAND_RASTER, data_file)
+
+        update_item_metadata(item_path, data_file)
+
+        properties = json.loads(item_path.read_text(encoding="utf-8"))["properties"]
+        pixel = 0.15 / 64
+        assert properties["proj:code"] == "EPSG:4326"
+        assert "proj:projjson" not in properties
+        assert properties["proj:shape"] == [64, 64]
+        assert properties["proj:transform"] == pytest.approx([pixel, 0, -122.5, 0, -pixel, 37.85])
+        assert properties["raster:spatial_resolution"] == pytest.approx(pixel)
+
 
 class TestPrepareMissingItem:
     """Tests for prepare_missing_item function."""

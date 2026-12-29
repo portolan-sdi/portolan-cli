@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -57,6 +58,8 @@ _STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 _PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 _MIRROR_ROLE = "collection-mirror"
 _MIRROR_FILENAME = "items.parquet"
+#: STAC also allows the nine numbers of a 3x3 matrix, which GDAL order never had.
+_AFFINE_LEN = 6
 
 
 # --- shared plumbing ---
@@ -304,6 +307,64 @@ def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list
         for node in graph.iter("catalog", "collection")
         if (result := _fix_container_bbox(node, graph, dry_run=dry_run)) is not None
     )
+    return results
+
+
+# --- proj:transform: no rashid rule, so check --fix runs it on every catalog ---
+
+
+def _raster_transforms(node: Node, state: RunState | None) -> list[tuple[float, ...]]:
+    """The affine transform in the header of each local raster asset of an item."""
+    from portolan_cli.metadata.cog import extract_cog_metadata
+
+    found: list[tuple[float, ...]] = []
+    for asset in _assets_of(node).values():
+        path = _local_asset_path(node, asset)
+        if path is None or path.suffix.lower() not in (".tif", ".tiff"):
+            continue
+        try:
+            metadata = (
+                extract_cog_metadata(path)
+                if state is None
+                else state.memo("cog.metadata", path, extract_cog_metadata)
+            )
+        except Exception as exc:  # any reader failure means the header is unknown
+            logger.warning("Cannot read the transform of %s: %s", path.name, exc)
+            continue
+        if metadata.transform is not None:
+            found.append(metadata.transform)
+    return found
+
+
+def _same_numbers(stored: list[Any], expected: Sequence[float]) -> bool:
+    return all(
+        isinstance(value, (int, float)) and math.isclose(value, other, rel_tol=1e-9, abs_tol=1e-12)
+        for value, other in zip(stored, expected, strict=True)
+    )
+
+
+def repair_raster_transforms(
+    root: Path, dry_run: bool, state: RunState | None = None
+) -> list[FixResult]:
+    """Put each ``proj:transform`` that is in GDAL order into STAC order, from the raster header.
+
+    A transform that is neither order of a header stays, because its origin is unknown.
+    """
+    results: list[FixResult] = []
+    for node in _graph(root).iter("item"):
+        properties = node.data.get("properties")
+        stored = properties.get("proj:transform") if isinstance(properties, dict) else None
+        if not isinstance(stored, list) or len(stored) != _AFFINE_LEN:
+            continue
+        headers = _raster_transforms(node, state)
+        if any(_same_numbers(stored, header) for header in headers):
+            continue
+        for a, b, c, d, e, f in headers:
+            if _same_numbers(stored, (c, a, b, f, d, e)):
+                node.data["properties"]["proj:transform"] = [a, b, c, d, e, f]
+                _write_node(node, dry_run=dry_run)
+                results.append(_updated(node, "Put proj:transform in STAC order"))
+                break
     return results
 
 

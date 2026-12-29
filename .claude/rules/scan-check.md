@@ -158,8 +158,14 @@ them, `--fix` publishes items with no structural links, no checksums, and a
 stale mirror, so the finding count goes **up**. Any new pass that writes
 an item JSON takes one of these two paths.
 
-`update_item_metadata` owns bbox, geometry and the raster `bands` array. It does
-**not** own `properties.datetime`, which records when the observation happened
+`fixers.repair_raster_transforms` runs on every `check --fix`, with no finding.
+An older Portolan wrote `proj:transform` in GDAL order, and no rashid rule
+reports that. The sweep reads the header of the local raster and rewrites a
+transform only when it equals the GDAL order of that header. Leave any other
+transform alone.
+
+`update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
+`proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
 and cannot be read off the bytes. Keep whatever the item carries, including the
 `null` `add` writes without `--datetime`. Keep the href's existing spelling when
 it already resolves to the same file, or every run rewrites `./x.tif` to `x.tif`

@@ -489,6 +489,10 @@ def add_collection_properties_from_metadata(
     # published STAC. Translate to proj:code on the data asset below.
     epsg = props.pop("proj:epsg", None)
 
+    if "geoparquet:feature_count" in props:
+        # A file declares its geometry types under one key, so drop what an earlier add wrote.
+        collection.extra_fields.pop("geoparquet:geometry_type", None)
+        collection.extra_fields.pop("geoparquet:geometry_types", None)
     for key, value in props.items():
         collection.extra_fields[key] = value
 
@@ -1007,50 +1011,60 @@ def add_projection_extension(
 
     Args:
         item: The item to add extension fields to.
-        metadata: A metadata object with crs and bbox attributes. For rasters, should also have width, height, and transform.
+        metadata: A metadata object with crs and bbox attributes. For rasters, should also have width, height, and transform in proj:transform order.
     """
-    if not hasattr(metadata, "crs") or metadata.crs is None:
+    fields = projection_properties(metadata)
+    if not fields:
         return
 
-    # Set proj:code or proj:projjson. Drop both first, so a repeat call names one CRS.
+    # Drop both CRS fields first, so a repeat call names one CRS.
     item.properties.pop("proj:code", None)
     item.properties.pop("proj:projjson", None)
-    crs_str = metadata.crs
-    if isinstance(crs_str, str):
-        # Normalize EPSG codes
-        if crs_str.upper().startswith("EPSG:"):
-            item.properties["proj:code"] = crs_str.upper()
-        else:
-            # WKT or other format - store as-is
-            item.properties["proj:code"] = crs_str
-    elif isinstance(crs_str, dict):
-        # PROJJSON format (used by some GeoParquet files). A CRS with no code
-        # to name goes in proj:projjson (projection v2.0.0), not proj:code.
-        code = _projjson_code(crs_str)
-        if code is None:
-            item.properties["proj:projjson"] = crs_str
-        else:
-            item.properties["proj:code"] = code
-
-    # Set proj:bbox (native CRS bbox)
-    if hasattr(metadata, "bbox") and metadata.bbox is not None:
-        item.properties["proj:bbox"] = list(metadata.bbox)
-
-    # proj:shape is [height, width]. Test for real ints: MagicMock invents attributes.
-    height = getattr(metadata, "height", None)
-    width = getattr(metadata, "width", None)
-    if isinstance(height, int) and isinstance(width, int):
-        item.properties["proj:shape"] = [height, width]
-
-    # proj:transform is GDAL GeoTransform array
-    transform = getattr(metadata, "transform", None)
-    if transform is not None and isinstance(transform, (list, tuple)):
-        item.properties["proj:transform"] = list(transform)
+    item.properties.update(fields)
 
     # Update stac_extensions if not already present
     ext_url = EXTENSION_URLS["projection"]
     if ext_url not in item.stac_extensions:
         item.stac_extensions.append(ext_url)
+
+
+def projection_properties(metadata: object) -> dict[str, Any]:
+    """The ``proj:`` fields that a file's metadata gives, or none without a CRS."""
+    if not hasattr(metadata, "crs") or metadata.crs is None:
+        return {}
+
+    fields: dict[str, Any] = {}
+    crs_str = metadata.crs
+    if isinstance(crs_str, str):
+        # Normalize EPSG codes
+        if crs_str.upper().startswith("EPSG:"):
+            fields["proj:code"] = crs_str.upper()
+        else:
+            # WKT or other format - store as-is
+            fields["proj:code"] = crs_str
+    elif isinstance(crs_str, dict):
+        # PROJJSON format (used by some GeoParquet files). A CRS with no code
+        # to name goes in proj:projjson (projection v2.0.0), not proj:code.
+        code = _projjson_code(crs_str)
+        if code is None:
+            fields["proj:projjson"] = crs_str
+        else:
+            fields["proj:code"] = code
+
+    # Set proj:bbox (native CRS bbox)
+    if hasattr(metadata, "bbox") and metadata.bbox is not None:
+        fields["proj:bbox"] = list(metadata.bbox)
+
+    # proj:shape is [height, width]. Test for real ints: MagicMock invents attributes.
+    height = getattr(metadata, "height", None)
+    width = getattr(metadata, "width", None)
+    if isinstance(height, int) and isinstance(width, int):
+        fields["proj:shape"] = [height, width]
+
+    transform = getattr(metadata, "transform", None)
+    if transform is not None and isinstance(transform, (list, tuple)):
+        fields["proj:transform"] = list(transform)
+    return fields
 
 
 def _projjson_code(crs: dict[str, Any]) -> str | None:

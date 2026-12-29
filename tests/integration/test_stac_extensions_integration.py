@@ -140,8 +140,8 @@ class TestProjectionExtensionRaster:
         assert len(item.properties["proj:transform"]) == 6
 
     @pytest.mark.integration
-    def test_projection_extension_transform_is_gdal_format(self, fixtures_dir: Path) -> None:
-        """proj:transform is in GDAL GeoTransform format."""
+    def test_projection_extension_transform_is_in_row_order(self, fixtures_dir: Path) -> None:
+        """proj:transform holds the first two rows of the affine matrix."""
         cog_path = fixtures_dir / "raster" / "valid" / "singleband.tif"
         metadata = extract_cog_metadata(cog_path)
 
@@ -150,13 +150,12 @@ class TestProjectionExtensionRaster:
 
         transform = item.properties["proj:transform"]
 
-        # GDAL GeoTransform: [origin_x, pixel_width, rotation_x, origin_y, rotation_y, pixel_height]
-        # For north-up images: rotation_x and rotation_y should be 0
+        # [pixel_width, rotation, origin_x, rotation, pixel_height, origin_y]
         assert len(transform) == 6
-        # pixel_width (index 1) should be positive
-        assert transform[1] > 0
-        # pixel_height (index 5) should be negative for north-up
-        assert transform[5] < 0
+        assert transform[0] > 0
+        assert transform[4] < 0
+        west, _, _, north = metadata.bbox
+        assert (transform[2], transform[5]) == (west, north)
 
     @pytest.mark.integration
     def test_cog_metadata_includes_transform(self, fixtures_dir: Path) -> None:

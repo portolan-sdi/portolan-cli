@@ -398,7 +398,7 @@ class TestProjectionExtension:
             dtype="uint8",
             nodata=None,
             resolution=(0.01, 0.01),
-            transform=(0.0, 0.01, 0.0, 1.0, 0.0, -0.01),
+            transform=(0.01, 0.0, 0.0, 0.0, -0.01, 1.0),
         )
 
         add_projection_extension(item, metadata)
@@ -412,7 +412,7 @@ class TestProjectionExtension:
         from portolan_cli.stac import add_projection_extension, create_item
 
         item = create_item(item_id="test-transform", bbox=[0, 0, 1, 1])
-        transform = (0.0, 0.01, 0.0, 1.0, 0.0, -0.01)  # GDAL GeoTransform
+        transform = (0.01, 0.0, 0.0, 0.0, -0.01, 1.0)
         metadata = COGMetadata(
             bbox=(0, 0, 1, 1),
             crs="EPSG:4326",

@@ -1130,7 +1130,9 @@ def check(
     passes are offline. The data pass reads asset bytes, including remote https
     assets over HTTP range requests. Use --data-scope local to read only the
     assets inside the catalog tree. Use --no-data to skip the pass. With --fix,
-    applies the mechanical repairs and re-checks.
+    applies the mechanical repairs and re-checks. It also puts a proj:transform
+    that an older Portolan wrote in GDAL order into STAC order. That repair
+    reads the raster, so the raster must be inside the catalog tree.
 
     The --live pass probes the published host for HTTP Range support and CORS
     headers. It also requests every link target under the base URL, and reports

@@ -20,6 +20,7 @@ from portolan_core.versions import (
 )
 
 if TYPE_CHECKING:
+    from portolan_cli.metadata.cog import COGMetadata
     from portolan_cli.preparation import PreparedItem
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
@@ -70,7 +71,11 @@ def update_item_metadata(
     if not data_asset.get("type"):
         data_asset["type"] = _get_media_type(file_path)
     data_asset.setdefault("roles", ["data"])
-    _refresh_raster_bands(data_asset, file_path, state)
+    if file_path.suffix.lower() in RASTER_EXTENSIONS:
+        raster = _raster_metadata(file_path)
+        _refresh_raster_bands(data_asset, file_path, raster, state)
+        if raster is not None:
+            _refresh_grid(item_data, raster)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -78,14 +83,47 @@ def update_item_metadata(
     return ItemModel.from_dict(item_data)
 
 
+def _raster_metadata(file_path: Path) -> COGMetadata | None:
+    """The metadata of a raster header, or None when the raster does not open."""
+    # Imported here, because `portolan check` must not load rasterio early.
+    import rasterio
+
+    from portolan_cli.metadata.cog import extract_cog_metadata
+
+    with rasterio.Env(GDAL_PAM_ENABLED="NO"):
+        try:
+            return extract_cog_metadata(file_path)
+        except Exception:
+            logger.warning("Raster metadata extraction failed for '%s'", file_path, exc_info=True)
+            return None
+
+
+def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
+    """Refresh the grid fields of an item, because a changed raster can have another grid."""
+    from portolan_cli.stac import EXTENSION_URLS, projection_properties
+
+    properties = item_data["properties"]
+    if "raster:spatial_resolution" in properties:
+        properties["raster:spatial_resolution"] = sum(raster.resolution) / 2
+    fields = projection_properties(raster)
+    if not fields:
+        return
+    properties.pop("proj:code", None)
+    properties.pop("proj:projjson", None)
+    properties.update(fields)
+    extensions = item_data.setdefault("stac_extensions", [])
+    if EXTENSION_URLS["projection"] not in extensions:
+        extensions.append(EXTENSION_URLS["projection"])
+
+
 def _refresh_raster_bands(
-    data_asset: dict[str, Any], file_path: Path, state: ConfigSource | None
+    data_asset: dict[str, Any],
+    file_path: Path,
+    raster: COGMetadata | None,
+    state: ConfigSource | None,
 ) -> None:
     """Refresh raster band metadata on the asset."""
-    if file_path.suffix.lower() not in RASTER_EXTENSIONS:
-        return
-
-    fresh = _extract_raster_bands(file_path, state)
+    fresh = [] if raster is None else _extract_raster_bands(file_path, raster, state)
     if not fresh:
         logger.warning(
             "Could not re-extract bands from '%s'; keeping the recorded array",
@@ -103,12 +141,13 @@ def _refresh_raster_bands(
     data_asset["bands"] = fresh
 
 
-def _extract_raster_bands(file_path: Path, state: ConfigSource | None) -> list[dict[str, Any]]:
+def _extract_raster_bands(
+    file_path: Path, raster: COGMetadata, state: ConfigSource | None
+) -> list[dict[str, Any]]:
     """The ``bands`` array ``portolan add`` would write for this raster."""
     # Imported here: `preparation` imports this package (cycle), and `portolan check` must not load rasterio early.
     import rasterio
 
-    from portolan_cli.metadata.cog import extract_cog_metadata
     from portolan_cli.preparation import (
         _add_statistics_to_properties,
         _extract_statistics_best_effort,
@@ -116,9 +155,9 @@ def _extract_raster_bands(file_path: Path, state: ConfigSource | None) -> list[d
 
     with rasterio.Env(GDAL_PAM_ENABLED="NO"):
         try:
-            stac_properties = extract_cog_metadata(file_path).to_stac_properties()
+            stac_properties = raster.to_stac_properties()
         except Exception:
-            logger.warning("Raster metadata extraction failed for '%s'", file_path, exc_info=True)
+            logger.warning("Band extraction failed for '%s'", file_path, exc_info=True)
             return []
 
         # Statistics are a configured enrichment, so they need the catalog whose

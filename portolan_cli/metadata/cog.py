@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class COGMetadata:
-    """Metadata extracted from a COG file."""
+    """Metadata extracted from a COG file. ``transform`` is in ``proj:transform`` order."""
 
     bbox: tuple[float, float, float, float]
     crs: str | None
@@ -111,31 +112,17 @@ def cog_metadata_of(src: Any) -> COGMetadata:
         crs = f"EPSG:{epsg}" if epsg else src.crs.to_wkt()
 
     # Extract bbox from bounds
-    bbox = (
-        src.bounds.left,
-        src.bounds.bottom,
-        src.bounds.right,
-        src.bounds.top,
-    )
+    # A south-up raster has its bottom above its top, so sort each axis.
+    left, bottom, right, top = src.bounds
+    bbox = (min(left, right), min(bottom, top), max(left, right), max(bottom, top))
 
-    # Extract resolution from transform
-    resolution = (abs(src.transform.a), abs(src.transform.e))
+    # The length of each pixel side, which a rotation keeps.
+    a, b, c, d, e, f = tuple(src.transform)[:6]
+    resolution = (math.hypot(a, d), math.hypot(b, e))
 
     # Extract per-band nodata values
     # src.nodatavals returns a tuple with one value per band
     nodatavals = src.nodatavals or None
-
-    # Extract affine transform as GDAL GeoTransform format
-    # GDAL format: (origin_x, pixel_width, rotation_x, origin_y, rotation_y, pixel_height)
-    gdal_transform = src.transform.to_gdal()
-    transform = (
-        gdal_transform[0],
-        gdal_transform[1],
-        gdal_transform[2],
-        gdal_transform[3],
-        gdal_transform[4],
-        gdal_transform[5],
-    )
 
     return COGMetadata(
         bbox=bbox,
@@ -147,7 +134,7 @@ def cog_metadata_of(src: Any) -> COGMetadata:
         nodata=src.nodata,  # Keep for backward compatibility
         resolution=resolution,
         nodatavals=nodatavals,
-        transform=transform,
+        transform=(a, b, c, d, e, f),
     )
 
 

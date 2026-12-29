@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from portolan_cli.conversion_config import CogSettings, VectorSettings
     from portolan_cli.convert import ConversionResult
-    from portolan_cli.metadata.fix import FixReport
+    from portolan_cli.metadata.fix import FixReport, FixResult
     from portolan_cli.scan.check import FixWorkflowOutcome
     from portolan_cli.validation.runner import CheckOutcome
     from portolan_core.run_state import RunState
@@ -212,6 +212,8 @@ def _run_fix_and_repairs(
     from portolan_cli.scan.check import run_fix_workflow
     from portolan_cli.validation import build_fix_payload
 
+    # Before the registry, so that a mirror it generates holds the repaired items.
+    transforms = _repair_transforms(state, dry_run) if run_metadata else []
     fixer_report, applied, selected, skip_reasons = _run_fixer_registry(
         findings=findings,
         run_metadata=run_metadata,
@@ -235,6 +237,8 @@ def _run_fix_and_repairs(
             state=state,
         )
         legacy_data, legacy_failed, written_items = _legacy_fix_result(outcome, on_fix_report)
+    written_items.extend(result.file_path for result in transforms)
+    fixer_report = FixReport(results=[*transforms, *fixer_report.results])
     # The mirror writer rebuilds a named items.parquet, under the mirror rules.
     written_items.extend(mirrors)
 
@@ -262,6 +266,14 @@ def _run_fix_and_repairs(
         dry_run=dry_run,
     )
     return fix_data, legacy_failed or fixer_report.failure_count > 0
+
+
+def _repair_transforms(state: RunState, dry_run: bool) -> list[FixResult]:
+    """Run the ``proj:transform`` sweep, which no rashid finding asks for."""
+    from portolan_cli.validation.fixers import repair_raster_transforms
+
+    with span("check.fix.transforms"):
+        return repair_raster_transforms(state.catalog_root, dry_run, state)
 
 
 #: The largest internal COG tile that PTL-DAT-013 allows.
