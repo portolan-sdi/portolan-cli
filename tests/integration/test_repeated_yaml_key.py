@@ -32,7 +32,7 @@ COMMANDS = [
     ["version", "current", "imagery"],
 ]
 # These need no setting, so they work.
-NEED_NO_CONFIG = {"info", "readme", "stac-geoparquet"}
+NEED_NO_CONFIG = {"info", "stac-geoparquet"}
 
 
 @pytest.mark.parametrize("command", COMMANDS, ids=" ".join)
