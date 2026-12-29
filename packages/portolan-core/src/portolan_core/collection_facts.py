@@ -337,16 +337,14 @@ def quick_start_lines(
     window: Sequence[float] | None = None,
 ) -> list[str]:
     """Examples that read a part of the analytical file, or no lines when there is none."""
-    candidates = data_files(stac, site)
+    candidates = [f for f in data_files(stac, site) if _location(stac, f, site) is not None]
     if not candidates:
         return []
     file = candidates[0]
     peers = [c for c in candidates if c.key == file.key and c.family == file.family]
     if file.family == "cog" and window is not None:
         file = next((c for c in peers if _covers(_file_bbox(c, stac), window)), file)
-    location, gap = _location(stac, file, site)
-    if location is None:
-        return []
+    location, gap = _location(stac, file, site) or (file.path, None)
     remote = is_url(location)
     lines = [_intro(file, len(peers), remote=remote)]
     if gap:
@@ -366,8 +364,8 @@ def quick_start_lines(
     return lines
 
 
-def _location(stac: dict[str, Any], file: AssetFile, site: Site) -> tuple[str | None, str | None]:
-    """The path that the example reads, or None, and why it is a local one."""
+def _location(stac: dict[str, Any], file: AssetFile, site: Site) -> tuple[str, str | None] | None:
+    """The path that the example reads and why it is a local one, or None for no usable path."""
     url = site.data_href(file.href)
     if "*" not in file.path:
         return (url, None) if is_url(url) else (file.path, "This catalog states no published URL")
@@ -375,7 +373,7 @@ def _location(stac: dict[str, Any], file: AssetFile, site: Site) -> tuple[str | 
         if isinstance(pattern, str) and is_url(pattern) and _http_url(pattern) is None:
             return pattern, None
     if is_url(file.path):
-        return None, None
+        return None
     return file.path, "A web server cannot list the files that match a pattern"
 
 

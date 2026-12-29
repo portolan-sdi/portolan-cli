@@ -138,7 +138,13 @@ def test_a_partitioned_file_set_uses_its_bucket_pattern(arguments: dict[str, Any
 
 
 def test_a_pattern_on_another_web_server_gives_no_quick_start() -> None:
-    assert _partitioned("https://up.org/cell=*/*.parquet") == ""
+    pattern = _asset("https://up.org/cell=*/*.parquet", PARQUET, "data")
+    plain = _asset("https://up.org/sample.parquet", PARQUET, "data")
+
+    assert quick_start_lines({"assets": {"a": pattern}}, SITE) == []
+    text = "\n".join(quick_start_lines({"assets": {"a": pattern, "b": plain}}, SITE))
+    assert "https://up.org/sample.parquet" in text
+    assert "*.parquet" not in text
 
 
 @pytest.mark.parametrize(
