@@ -399,6 +399,54 @@ def _data_file(item: Path) -> str:
     return Path(asset["href"]).name
 
 
+def _assert_records_match_the_disk(root: Path) -> int:
+    """Compare each recorded size and checksum with the file. Return the number of records."""
+    records: list[tuple[Path, int, str]] = []
+    for path in root.rglob("*.json"):
+        document = json.loads(path.read_text("utf-8"))
+        if path.name == "versions.json":
+            for version in document.get("versions", [])[-1:]:
+                for key, asset in version["assets"].items():
+                    records.append((path.parent / key, asset["size_bytes"], asset["sha256"]))
+            continue
+        for asset in (document.get("assets") or {}).values():
+            if "file:size" in asset:
+                digest = asset["file:checksum"][-64:]
+                records.append((path.parent / asset["href"], asset["file:size"], digest))
+    for path, size, digest in records:
+        data = path.read_bytes()
+        assert (path.name, size, digest) == (path.name, len(data), sha256(data).hexdigest())
+    return len(records)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("vector", ["pts", "zones"])
+def test_a_raster_and_a_vector_in_one_directory_record_the_files_on_disk(
+    tmp_path: Path, workers: int, vector: str
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    # The vector file sorts before or after the raster, and add rewrites it with a bbox column.
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+    frame.to_parquet(item / f"{vector}.parquet")
+
+    for force in (False, True):
+        _add(root, item, workers=workers, force=force)
+        assert _assert_records_match_the_disk(root) >= 6
+
+    path = item / "collection.json"
+    stac = json.loads(path.read_text("utf-8"))
+    assert vector in stac["assets"]
+    assert "s1.json" not in {Path(asset["href"]).name for asset in stac["assets"].values()}
+
+    # An older release registered the item JSON, with a size that soon was wrong.
+    stac["assets"]["metadata"] = {"href": "./s1.json", "roles": ["metadata"], "file:size": 1}
+    stac["assets"]["metadata"]["file:checksum"] = "1220" + "0" * 64
+    path.write_text(json.dumps(stac), encoding="utf-8")
+    _add(root, item, workers=workers, force=True)
+    assert _assert_records_match_the_disk(root) >= 6
+
+
 @pytest.mark.parametrize("flat", [False, True])
 def test_one_worker_prepares_all_rasters_of_an_item(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flat: bool
@@ -527,7 +575,7 @@ def test_an_unchanged_copy_keeps_its_deleted_source(tmp_path: Path) -> None:
 def test_two_rasters_with_one_stem_share_a_worker(tmp_path: Path) -> None:
     flat = tmp_path / "scenes"
     paths = [flat / "a.jp2", flat / "a.tiff", flat / "b.tiff", flat / "s" / "c.tif"]
-    paths += [flat / "s" / "d.tif", flat / "s" / "e.parquet", flat / "s" / "f.parquet"]
+    paths += [flat / "s" / "d.tif", flat / "s" / "e.parquet", flat / "t" / "f.parquet"]
     options = add_module._PrepareOptions(tmp_path, None, None, False, False, False, frozenset())
 
     groups = add_module._files_for_one_worker([(path, "scenes") for path in paths], options)
@@ -536,8 +584,7 @@ def test_two_rasters_with_one_stem_share_a_worker(tmp_path: Path) -> None:
     assert names == [
         ["a.jp2", "a.tiff"],
         ["b.tiff"],
-        ["c.tif", "d.tif"],
-        ["e.parquet"],
+        ["c.tif", "d.tif", "e.parquet"],
         ["f.parquet"],
     ]
 

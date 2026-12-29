@@ -544,6 +544,19 @@ def _add_prepared_items_to_collection(
             add_item_to_collection(collection, p.stac_item)
 
 
+def _drop_stac_documents(
+    collection: pystac.Collection, collection_dir: Path, collection_id: str, state: RunState
+) -> None:
+    """Drop the assets that an older release made from the item of another collection."""
+    from portolan_cli.preparation import is_stac_document
+
+    for key, asset in list(collection.assets.items()):
+        path = collection_dir / asset.href
+        if "://" not in asset.href and is_stac_document(path):
+            del collection.assets[key]
+            state.stage(collection_id, removed={versions_asset_key(path, collection_dir)})
+
+
 def _collect_parquet_metadata_from_disk(
     collection_dir: Path,
     collection: pystac.Collection,
@@ -1220,6 +1233,7 @@ def _finalize_collection(
     from portolan_cli.preparation import complete_items
 
     complete_items(items, catalog_root, state)
+    _drop_stac_documents(collection, collection_dir, collection_id, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
 

@@ -186,6 +186,14 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
+def is_stac_document(path: Path) -> bool:
+    """Whether a local JSON file is a STAC document, from its first bytes."""
+    if path.suffix.lower() != ".json" or not path.is_file():
+        return False
+    with path.open("rb") as file:
+        return b'"stac_version"' in file.read(4096)
+
+
 def _scan_item_assets(
     item_dir: Path,
     item_id: str,
@@ -219,6 +227,9 @@ def _scan_item_assets(
         ):
             continue
         if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
+            continue
+        # A later pass writes the item of another collection again, so no size stays right.
+        if is_stac_document(file_path):
             continue
         # The primary is the file this add publishes. The input filter already
         # accepted its source, so a pattern never drops it here.
@@ -816,7 +827,8 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         lead = _earlier_lead(group, catalog_root, state)
         first, item = lead or group[0]
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
-        if (len(group) > 1 or lead) and first.source_paths:
+        if first.source_paths:
+            # Another file of the directory, in any collection, can have changed since the scan.
             files = _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
             for prepared, _item in group:
                 prepared.asset_files.update(files)

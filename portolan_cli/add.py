@@ -880,17 +880,24 @@ def _record_prepared(
 def _files_for_one_worker(
     files: list[tuple[Path, str]], opts: _PrepareOptions
 ) -> list[list[tuple[Path, str]]]:
-    """Keep the rasters of one item together.
+    """Keep the files of one raster item together.
 
-    Each one reads the others, and Windows cannot replace a file that another thread reads.
+    A raster reads every file of its item, and Windows cannot replace a file that is open.
     """
+    items = {
+        path.parent
+        for path, collection_id in files
+        if path.suffix.lower() in RASTER_EXTENSIONS
+        and not (opts.item_id is None and path.parent == opts.catalog_root / collection_id)
+    }
     groups: dict[Path, list[tuple[Path, str]]] = {}
     for path, collection_id in files:
         key = path
-        if path.suffix.lower() in RASTER_EXTENSIONS:
+        if path.parent in items:
+            key = path.parent
+        elif path.suffix.lower() in RASTER_EXTENSIONS:
             # In the collection directory, the stem is the item ID.
-            flat = opts.item_id is None and path.parent == opts.catalog_root / collection_id
-            key = path.with_suffix("") if flat else path.parent
+            key = path.with_suffix("")
         groups.setdefault(key, []).append((path, collection_id))
     return list(groups.values())
 
