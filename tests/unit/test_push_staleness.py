@@ -578,3 +578,20 @@ def test_document_with_a_digest_is_not_downloaded(
         monkeypatch.setattr(obs, "get_async", get)
         push_one(catalog)
     assert sorted(downloads) == ["catalog/roads/versions.json"]
+
+
+@PUSHES
+def test_dry_run_lists_each_document_that_the_push_sends(
+    catalog: Path, push: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lines: list[str] = []
+    push(catalog, dry_run=True, report=lambda _level, message: lines.append(message.strip()))
+    names = [line.split()[-1] for line in lines if line]
+    listed = [name for name in names if (catalog / name).is_file()]
+    with memory_remote():
+        puts = record_puts(monkeypatch)
+        push(catalog)
+    # The two manifests change with every push, so the dry run gives versions, not the file.
+    sent = {key.removeprefix("catalog/") for key in puts if not key.endswith("versions.json")}
+    assert sent <= set(listed)
+    assert len(listed) == len(set(listed))

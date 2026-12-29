@@ -1155,6 +1155,7 @@ def _handle_push_dry_run(
     local_data: dict[str, Any],
     local_versions: list[str],
     *,
+    include_catalog: bool = True,
     verify: bool = False,
     report: Report | None = None,
 ) -> PushResult:
@@ -1182,12 +1183,22 @@ def _handle_push_dry_run(
         tell(report, "detail", f" {rel_path}")
 
     # Show metadata files that would be synced
-    metadata_files = _discover_catalog_files(
-        catalog_root,
-        collection,
-        include_catalog_root=True,
-        report=report,  # Dry-run shows complete picture
+    # A push of the whole catalog lists the files above the collections once, at the end.
+    intermediate_files = (
+        _discover_intermediate_catalog_files(catalog_root, [collection], report=report)
+        if include_catalog
+        else []
     )
+    found = _discover_catalog_files(
+        catalog_root, collection, include_catalog_root=include_catalog, report=report
+    )
+    try:
+        stac_files = _discover_stac_files(catalog_root, collection, include_catalog=include_catalog)
+    except FileNotFoundError as e:
+        tell(report, "warn", f"[DRY RUN] Warning: {e}")
+        stac_files = {}
+    documents = {*found, *(path for group in stac_files.values() for path in group)}
+    metadata_files = sorted(documents - set(intermediate_files))
     if metadata_files:
         tell(report, "info", f"[DRY RUN] Would sync {len(metadata_files)} metadata file(s)")
         for f in metadata_files:
@@ -1195,9 +1206,6 @@ def _handle_push_dry_run(
             tell(report, "detail", f" {rel_path}")
 
     # Show intermediate catalog files for nested collections
-    intermediate_files = _discover_intermediate_catalog_files(
-        catalog_root, [collection], report=report
-    )
     if intermediate_files:
         tell(
             report,
@@ -2340,7 +2348,13 @@ async def push_async(  # noqa: PLR0913, PLR0914 - each transport option is threa
     # Dry-run: return early without network I/O
     if dry_run:
         plan = _handle_push_dry_run(
-            catalog_root, collection, local_data, local_versions, verify=verify, report=report
+            catalog_root,
+            collection,
+            local_data,
+            local_versions,
+            include_catalog=include_catalog,
+            verify=verify,
+            report=report,
         )
         if not drifted:
             return plan
