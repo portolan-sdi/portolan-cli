@@ -163,6 +163,68 @@ def contained_link_target(catalog_root: Path, base_dir: Path, href: str) -> Path
     return target if catalog_root.resolve() in target.parents else None
 
 
+def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
+    """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
+    if not isinstance(href, str) or not href:
+        return False
+    target = file_path.resolve()
+    return target in ((base_dir / href).resolve(), resolve_href(base_dir, href).resolve())
+
+
+def data_asset_key(assets: dict[str, Any]) -> str | None:
+    """The key of an item's primary data asset: ``data``, else the first with that role."""
+    keys = [
+        key
+        for key, asset in assets.items()
+        if isinstance(asset, dict)
+        and isinstance(asset.get("roles"), list)
+        and "data" in asset["roles"]
+    ]
+    return "data" if "data" in keys else next(iter(keys), None)
+
+
+def item_of(
+    file_path: Path, *, names: Iterable[str] = (), primary_only: bool = False
+) -> tuple[Path, dict[str, Any]] | None:
+    """The item beside ``file_path`` whose asset href names it, with its path.
+
+    An item that has the file as primary data wins. One with no data asset matches by its name.
+    """
+    directory = file_path.parent
+    likely = [directory / f"{name}.json" for name in (*names, directory.name, file_path.stem)]
+
+    def candidates() -> Iterator[Path]:
+        yield from likely
+        yield from (path for path in sorted(directory.glob("*.json")) if path not in likely)
+
+    companion: tuple[Path, dict[str, Any]] | None = None
+    empty: tuple[Path, dict[str, Any]] | None = None
+    for path in candidates():
+        if not path.is_file():
+            continue
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(item, dict) or item.get("type") != "Feature":
+            continue
+        found = item.get("assets")
+        assets: dict[str, Any] = found if isinstance(found, dict) else {}
+        primary = data_asset_key(assets)
+        if primary is None and path in likely:
+            empty = empty or (path, item)
+        named = {
+            key
+            for key, asset in assets.items()
+            if isinstance(asset, dict) and href_names(directory, asset.get("href"), file_path)
+        }
+        if primary in named:
+            return path, item
+        if named and companion is None:
+            companion = path, item
+    return None if primary_only else companion or empty
+
+
 # The link walkers read only the documents that the links name. They do not
 # use rashid's CatalogGraph.load, because it parses every JSON file in the tree.
 def iter_links(

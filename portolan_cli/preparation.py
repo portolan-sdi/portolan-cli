@@ -99,7 +99,7 @@ from portolan_core.errors import (
 )
 from portolan_core.format_families import RASTER, VECTOR
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, item_of
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -197,7 +197,7 @@ def _scan_item_assets(
     in_collection_dir = item_dir.resolve() == collection_dir.resolve()
     # Prune cross-item siblings only for collection-level (flat) scans. Resolve once, not per file.
     is_flat = bool(exclude_names) and in_collection_dir
-    # _create_and_save_item writes the item JSON into item_dir, so an item's hrefs are bare names.
+    # The item JSON sits in item_dir, so an item's hrefs are bare names.
     href_prefix = "./" if collection_level else ""
 
     scanned: list[_ScannedFile] = []
@@ -693,8 +693,8 @@ def _create_and_save_item(
     stac_assets: dict[str, pystac.Asset],
     describe: Callable[[pystac.Item], None],
     metadata: AllMetadata,
-    item_dir: Path,
-) -> tuple[pystac.Item, Path]:
+    item_json_path: Path,
+) -> pystac.Item:
     """Create a STAC item, let the format handler describe it, and save it."""
     item = create_item(
         item_id=item_id,
@@ -710,11 +710,10 @@ def _create_and_save_item(
     if declare_extensions_in_use(document):
         item.stac_extensions = document["stac_extensions"]
 
-    item_json_path = item_dir / f"{item_id}.json"
     item.set_self_href(str(item_json_path))
     item.save_object()
 
-    return item, item_json_path
+    return item
 
 
 def _apply_nodata_defaults_to_bands(
@@ -846,6 +845,16 @@ def _item_bbox(
         raise
 
 
+def _item_document(
+    data_file: Path, item_dir: Path, item_id: str, *, reuse: bool
+) -> tuple[Path, str]:
+    """The item file and id for ``data_file``: with ``reuse``, those of the item it already has."""
+    existing = item_of(data_file, names=(item_id,), primary_only=True) if reuse else None
+    if existing is None:
+        return item_dir / f"{item_id}.json", item_id
+    return existing[0], str(existing[1].get("id") or item_id)
+
+
 def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
     *,
     path: Path,
@@ -896,6 +905,9 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
     # Step 3: Convert and extract metadata. The output never replaces a file
     # that the source did not make (claim_output).
     target = claim_output(path, handler.output_path(path, item_dir), state=state)
+    item_json_path, item_id_resolved = _item_document(
+        target, item_dir, item_id_resolved, reuse=item_id is None and not is_collection_level_asset
+    )
     created_output = not target.exists()
     with in_run(state):
         output_path, metadata = _convert_and_extract_metadata(
@@ -921,9 +933,9 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
 
     # Validate defaults section if present (fail fast on invalid config)
     if defaults:
-        validation_errors = validate_metadata({"defaults": defaults})
-        # Filter to only defaults-related errors
-        defaults_errors = [e for e in validation_errors if "defaults" in e.lower()]
+        defaults_errors = [
+            e for e in validate_metadata({"defaults": defaults}) if "defaults" in e.lower()
+        ]
         if defaults_errors:
             raise ValueError(
                 "Invalid metadata.yaml defaults configuration:\n"
@@ -944,7 +956,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
     try:
         stac_assets, asset_files, _asset_paths = _scan_item_assets(
             item_dir=item_dir,
-            item_id=item_id_resolved,
+            item_id=item_json_path.stem,
             primary_file=output_path,
             collection_dir=collection_dir,
             collection_id=collection_id,
@@ -993,7 +1005,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         )
 
     # Item-level: create STAC item and save item.json
-    item, item_json_path = _create_and_save_item(
+    item = _create_and_save_item(
         item_id=item_id_resolved,
         bbox=bbox,
         item_datetime=effective_datetime,
@@ -1012,7 +1024,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
             ),
         ),
         metadata=metadata,
-        item_dir=item_dir,
+        item_json_path=item_json_path,
     )
 
     return PreparedItem(

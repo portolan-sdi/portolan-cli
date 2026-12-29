@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
 from portolan_core.run_state import stat_matches
+from portolan_core.stac_links import item_of
 from portolan_core.trace import count
 from portolan_core.versions import (
     VersionsFile,
@@ -119,31 +119,6 @@ def stored_baseline_mtime(entry: dict[str, Any]) -> float | None:
     return baseline if isinstance(baseline, (int, float)) else None
 
 
-def _item_registering(file_path: Path) -> dict[str, Any] | None:
-    """The STAC item beside ``file_path`` that registers it, or None."""
-    named = file_path.parent / f"{file_path.stem}.json"
-    candidates = [named] if named.exists() else sorted(file_path.parent.glob("*.json"))
-    target = file_path.resolve()
-    for path in candidates:
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-            continue
-        if not isinstance(item, dict) or item.get("type") != "Feature":
-            continue
-        if path == named:
-            return item
-        assets = item.get("assets")
-        hrefs = (
-            [a.get("href") for a in assets.values() if isinstance(a, dict)]
-            if isinstance(assets, dict)
-            else []
-        )
-        if any(isinstance(h, str) and (path.parent / h).resolve() == target for h in hrefs):
-            return item
-    return None
-
-
 def get_stored_metadata(
     file_path: Path,
     collection_dir: Path,
@@ -151,10 +126,10 @@ def get_stored_metadata(
     state: RunState | None = None,
 ) -> StoredMetadata | None:
     """Read existing STAC item and versions.json metadata."""
-    # Item JSON sits at {item_dir}/{item_id}.json; the flat sibling layout is reported as ORPHANED.
-    item_data = _item_registering(file_path)
-    if item_data is None:
+    registered = item_of(file_path)
+    if registered is None:
         return None
+    item_data = registered[1]
 
     # Extract bbox from item (None if not explicitly provided)
     bbox = item_data.get("bbox")
