@@ -100,12 +100,19 @@ from portolan_core.errors import (
     CRSMismatchError,
     CRSTransformError,
     InvalidBboxError,
+    ItemFileTakenError,
     NoGeometryError,
     RewriteFidelityError,
 )
-from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR
+from portolan_core.format_families import (
+    GEOJSON_TYPES,
+    RASTER,
+    RASTER_EXTENSIONS,
+    VECTOR,
+    is_geojson,
+)
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, iter_links
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -119,6 +126,8 @@ if TYPE_CHECKING:
     from portolan_core.config import ConfigSource
 
 logger = logging.getLogger(__name__)
+
+_TIME_PROPERTIES = ("datetime", "start_datetime", "end_datetime")
 
 
 # Structural STAC/Portolan files, not user data. AGENTS.md is a rel="agents" link, not an asset.
@@ -195,8 +204,8 @@ def is_item_document(path: Path, collection_dir: Path, state: RunState) -> bool:
         # A large data file must not be parsed.
         if b'"stac_version"' not in file.read(4096):
             return False
-    item = read_object(path) or {}
-    if item.get("type") != "Feature" or "stac_version" not in item:
+    item = state.memo("stac.item", path, ItemFile.read)
+    if item is None or "stac_version" not in item.item:
         return False
     directory = path.resolve().parent
     if directory != collection_dir.resolve() and path.stem == directory.name:
@@ -205,7 +214,7 @@ def is_item_document(path: Path, collection_dir: Path, state: RunState) -> bool:
     if state.memo(_WRITTEN_ITEM, path, lambda _path: False):
         return True
     # The item can belong to a collection above this one.
-    named = [target for _link, _href, target in iter_links(item, path.parent, ("collection",))]
+    named = [target for _link, _href, target in iter_links(item.item, path.parent, ("collection",))]
     entry = (path.name, path.resolve())
     return any(
         entry in state.memo("stac.item_links", document, _linked_items)
@@ -237,12 +246,22 @@ def _scan_item_assets(
     state: RunState | None = None,
 ) -> tuple[dict[str, pystac.Asset], dict[str, tuple[Path, str, int]], list[str]]:
     """Scan an item directory for all trackable assets."""
+    state = state or RunState.open(collection_dir)
     in_collection_dir = item_dir.resolve() == collection_dir.resolve()
     # Prune cross-item siblings only for collection-level (flat) scans. Resolve once, not per file.
     is_flat = bool(exclude_names) and in_collection_dir
-    # _create_and_save_item writes the item JSON into item_dir, so an item's hrefs are bare names.
+    # The item JSON sits in item_dir, so an item's hrefs are bare names.
     href_prefix = "./" if collection_level else ""
 
+    found = _items_in(item_dir, state) if in_collection_dir else []
+    others = [
+        item
+        for item in found
+        if item.path.stem != item_id and is_item_document(item.path, collection_dir, state)
+    ]
+    stems = _primary_stems(others) | {primary_file.stem}
+    # A worker can write the item of a batch sibling during this scan.
+    batch_items = {item_dir / f"{Path(name).stem}.json" for name in exclude_names if is_flat}
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
     for file_path in sorted(item_dir.iterdir()):
@@ -259,7 +278,11 @@ def _scan_item_assets(
         if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
             continue
         # A later pass writes the item of another collection again, so no size stays right.
-        if is_item_document(file_path, collection_dir, state or RunState.open(collection_dir)):
+        if is_item_document(file_path, collection_dir, state):
+            continue
+        if file_path in batch_items and file_path != primary_file:
+            continue
+        if _owned_by(file_path, stems) not in (None, primary_file.stem):
             continue
         # The primary is the file this add publishes. The input filter already
         # accepted its source, so a pattern never drops it here.
@@ -292,6 +315,34 @@ def _scan_item_assets(
 def _distinct_stem(source: Path) -> str:
     """The stem of the distinct output name of ``source`` (``convert.claim_output``)."""
     return distinct_output_path(source, source.with_suffix(".parquet")).stem
+
+
+def _items_in(directory: Path, state: RunState) -> list[ItemFile]:
+    """The STAC items in ``directory``, without plain GeoJSON. A run reads each item file once."""
+    found = [
+        state.memo("stac.item", path, ItemFile.read) for path in sorted(directory.glob("*.json"))
+    ]
+    return [item for item in found if item is not None and "stac_version" in item.item]
+
+
+def _primary_stems(items: list[ItemFile]) -> set[str]:
+    """The stems of the data files of ``items``."""
+    return {
+        Path(name).stem
+        for item in items
+        for name, keys in item.keys.items()
+        if item.primary in keys
+    }
+
+
+def _owned_by(file_path: Path, stems: set[str]) -> str | None:
+    """The longest of ``stems`` that starts the name: ``a.b.tif`` belongs to ``a.b``, not to ``a``."""
+    # A source belongs to the output that took its distinct name.
+    if (distinct := _distinct_stem(file_path)) in stems:
+        return distinct
+    name = file_path.name
+    prefixes = (name[:i] for i in range(len(name) - 1, 0, -1) if name[i] == ".")
+    return next((prefix for prefix in prefixes if prefix in stems), None)
 
 
 def _in_batch(name: str, batch_names: frozenset[str]) -> bool:
@@ -440,8 +491,6 @@ def _pre_validate_geometry(path: Path) -> None:
 
     # GeoJSON: check for features with geometry
     if ext in {".geojson", ".json"}:
-        import json
-
         try:
             # Per RFC 7946: GeoJSON MUST be encoded as UTF-8
             with Path(path).open(encoding="utf-8") as f:
@@ -731,6 +780,31 @@ def _add_statistics_to_properties(
             stac_properties["table:column_statistics"] = col_stats
 
 
+def _stored_times(item_json_path: Path) -> dict[str, Any]:
+    """The temporal properties of the item on disk, or none when they are not a valid set."""
+    try:
+        stored = json.loads(item_json_path.read_text(encoding="utf-8"))["properties"]
+        times = {key: stored[key] for key in _TIME_PROPERTIES if key in stored}
+        # A null datetime needs both ends of the range.
+        given = [key for key in times if times[key] is not None]
+        required = _TIME_PROPERTIES[1:] if times["datetime"] is None else given
+        parsed = {key: pystac.utils.str_to_datetime(times[key]) for key in required}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+    return {**{key: times[key] for key in required}, "datetime": parsed.get("datetime")}
+
+
+def _data_changed(
+    data_file: Path, collection_dir: Path, files: dict[str, tuple[Path, str, int]], state: RunState
+) -> bool:
+    """Whether a file differs from the last version that tracks it."""
+    tracked = state.tracked_assets(collection_dir).get(
+        versions_asset_key(data_file, collection_dir)
+    )
+    measured = files.get(data_file.name)
+    return tracked is not None and measured is not None and tracked.sha256 != measured[1]
+
+
 def _create_and_save_item(
     *,
     item_id: str,
@@ -740,9 +814,22 @@ def _create_and_save_item(
     stac_assets: dict[str, pystac.Asset],
     describe: Callable[[pystac.Item], None],
     metadata: AllMetadata,
-    item_dir: Path,
-) -> tuple[pystac.Item, Path, Path | None]:
-    """Create, describe, and save a STAC item. The last value is the data file of the item it replaced."""
+    item_json_path: Path,
+    data_changed: bool,
+) -> tuple[pystac.Item, Path | None]:
+    """Create, describe, and save a STAC item. The last value is the data file of the item it replaced.
+
+    Without ``item_datetime``, a new version of an item keeps the times that it already has.
+    """
+    kept = {} if item_datetime is not None else _stored_times(item_json_path)
+    if kept and data_changed:
+        times = [kept["datetime"]] if kept["datetime"] else [kept[k] for k in _TIME_PROPERTIES[1:]]
+        shown = [t if isinstance(t, str) else pystac.utils.datetime_to_str(t) for t in times]
+        emit(
+            "info",
+            f"The data of item '{item_id}' changed, and its datetime stays {' to '.join(shown)}. "
+            "To set it, use --datetime",
+        )
     item = create_item(
         item_id=item_id,
         bbox=bbox,
@@ -750,6 +837,11 @@ def _create_and_save_item(
         properties=stac_properties,
         assets=stac_assets,
     )
+    if kept:
+        item.datetime = kept.pop("datetime")
+        for key in _TIME_PROPERTIES[1:]:
+            item.properties.pop(key, None)
+        item.properties.update(kept)
     add_projection_extension(item, metadata)
     describe(item)
     # The item carries file:* on its assets and may carry table:* statistics, so it declares those extensions.
@@ -757,12 +849,11 @@ def _create_and_save_item(
     if declare_extensions_in_use(document):
         item.stac_extensions = document["stac_extensions"]
 
-    item_json_path = item_dir / f"{item_id}.json"
     item.set_self_href(str(item_json_path))
     earlier_data = _data_file_of(item_json_path)
     item.save_object()
 
-    return item, item_json_path, earlier_data
+    return item, earlier_data
 
 
 def _apply_nodata_defaults_to_bands(
@@ -856,15 +947,13 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
     for path, group in groups.items():
         # Workers finish in any order, and the data asset must not depend on it.
         group.sort(key=lambda entry: min(entry[0].source_paths, default=path))
-        lead = _earlier_lead(group, catalog_root, state)
+        lead = _earlier_lead(group, path.stem, catalog_root, state)
         first, item = lead or group[0]
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
         if first.source_paths:
             # Another file of the directory, in any collection, can have changed since the scan.
             others = group[0][0].exclude_names
-            files = _rescan_assets(
-                item, path.parent, first, collection_dir, catalog_root, state, others
-            )
+            files = _rescan_assets(item, path, first, collection_dir, catalog_root, state, others)
             for prepared, _item in group:
                 prepared.asset_files.update(files)
         recorded = {
@@ -932,7 +1021,7 @@ def _merged_sources(
 
 
 def _earlier_lead(
-    group: list[tuple[PreparedItem, pystac.Item]], catalog_root: Path, state: RunState
+    group: list[tuple[PreparedItem, pystac.Item]], stem: str, catalog_root: Path, state: RunState
 ) -> tuple[PreparedItem, pystac.Item] | None:
     """Prepare the earlier data file of an item when this batch holds only its other files."""
     batch = {path for prepared, _item in group for path in prepared.source_paths}
@@ -951,7 +1040,8 @@ def _earlier_lead(
                 collection_id=first.collection_id,
                 title=item.properties.get("title"),
                 description=item.properties.get("description"),
-                item_id=first.item_id,
+                # The file name of an item can differ from its id.
+                item_id=stem,
                 item_datetime=item.datetime,
                 exclude_sibling_names=first.exclude_names,
                 state=state,
@@ -961,6 +1051,12 @@ def _earlier_lead(
             logger.debug("Preparation failed", exc_info=True)
             continue
         if lead.stac_item is not None:
+            lead.item_id = lead.stac_item.id = first.item_id
+            lead.stac_item.datetime = item.datetime
+            for key in _TIME_PROPERTIES[1:]:
+                lead.stac_item.properties.pop(key, None)
+                if key in item.properties:
+                    lead.stac_item.properties[key] = item.properties[key]
             return lead, lead.stac_item
     return None
 
@@ -977,7 +1073,7 @@ def _data_file_of(item_json_path: Path) -> Path | None:
 
 def _rescan_assets(
     item: pystac.Item,
-    item_dir: Path,
+    item_json_path: Path,
     first: PreparedItem,
     collection_dir: Path,
     catalog_root: Path,
@@ -985,9 +1081,10 @@ def _rescan_assets(
     exclude_names: frozenset[str],
 ) -> dict[str, tuple[Path, str, int]]:
     """List and measure the files of an item again. A later file of the batch changed them."""
+    item_dir = item_json_path.parent
     assets, files, _paths = _scan_item_assets(
         item_dir,
-        first.item_id,
+        item_json_path.stem,
         next(iter(first.source_paths)),
         collection_dir,
         collection_id=first.collection_id,
@@ -1113,6 +1210,82 @@ def _item_bbox(
         raise
 
 
+def _item_document(
+    data_file: Path,
+    item_dir: Path,
+    collection_dir: Path,
+    item_id: str,
+    *,
+    reuse: bool,
+    collection_level: bool,
+    state: RunState,
+) -> tuple[Path, str]:
+    """The item file and id for ``data_file``: with ``reuse``, those of the item it already has."""
+    path = item_dir / f"{item_id}.json"
+    if collection_level:
+        return path, item_id
+    if reuse:
+        # An item that a data provider shipped stays as it is.
+        found = [
+            item
+            for item in _items_in(item_dir, state)
+            if item.path == path or is_item_document(item.path, collection_dir, state)
+        ]
+        item = _item_for(data_file, item_id, found)
+    else:
+        item = state.memo("stac.item", path, ItemFile.read) if path.is_file() else None
+    if item is None or item.path == path:
+        _require_free(path)
+    if item is None:
+        return path, item_id
+    found_id = str(item.item.get("id") or item_id) if reuse else item_id
+    href = _data_href(item)
+    if "://" in href:
+        emit("info", f"Item '{found_id}' now names {data_file.name} on disk in place of {href}")
+    return item.path, found_id
+
+
+def _require_free(path: Path) -> None:
+    """Refuse to write an item over a GeoJSON file of the user."""
+    if not path.is_file():
+        return
+    try:
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+        taken = (
+            isinstance(document, dict)
+            and "stac_version" not in document
+            and document.get("type") in GEOJSON_TYPES
+        )
+    except (OSError, ValueError):
+        taken = is_geojson(path)
+    if taken:
+        raise ItemFileTakenError(path.name)
+
+
+def _data_href(item: ItemFile) -> str:
+    href = item.assets[item.primary].get("href") if item.primary else None
+    return href if isinstance(href, str) else ""
+
+
+def _item_for(data_file: Path, item_id: str, items: list[ItemFile]) -> ItemFile | None:
+    """The item in a directory that a data file belongs to. The only item takes a new file."""
+    items = sorted(items, key=lambda item: item.path.stem not in (item_id, data_file.stem))
+    named = [item for item in items if item.keys_of(data_file)]
+    of_url = [
+        item
+        for item in items
+        if "://" in _data_href(item) and item.primary in item.keys.get(data_file.name, ())
+    ]
+    found = [
+        *(item for item in named if item.primary in item.keys_of(data_file)),
+        *of_url,
+        *named,
+        *(item for item in items if item.path.stem == item_id),
+        *(items if len(items) == 1 else ()),
+    ]
+    return next(iter(found), None)
+
+
 def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one sequence
     *,
     path: Path,
@@ -1160,9 +1333,20 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
             f"Expected path under '{collection_dir}'."
         ) from err
 
+    collection_level = is_collection_level_asset and handler.asset_level == "collection"
+
     # Step 3: Convert and extract metadata. The output never replaces a file
     # that the source did not make (claim_output).
     target = claim_output(path, handler.output_path(path, item_dir), state=state)
+    item_json_path, item_id_resolved = _item_document(
+        target,
+        item_dir,
+        collection_dir,
+        item_id_resolved,
+        reuse=item_id is None and not is_collection_level_asset,
+        collection_level=collection_level,
+        state=state,
+    )
     created_output = not target.exists()
     with in_run(state):
         output_path, metadata = _convert_and_extract_metadata(
@@ -1188,9 +1372,9 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
 
     # Validate defaults section if present (fail fast on invalid config)
     if defaults:
-        validation_errors = validate_metadata({"defaults": defaults})
-        # Filter to only defaults-related errors
-        defaults_errors = [e for e in validation_errors if "defaults" in e.lower()]
+        defaults_errors = [
+            e for e in validate_metadata({"defaults": defaults}) if "defaults" in e.lower()
+        ]
         if defaults_errors:
             raise ValueError(
                 "Invalid metadata.yaml defaults configuration:\n"
@@ -1198,7 +1382,6 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
             )
 
     # Step 4: Extract and transform bbox
-    collection_level = is_collection_level_asset and handler.asset_level == "collection"
     bbox = _item_bbox(
         metadata,
         path,
@@ -1211,7 +1394,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
     try:
         stac_assets, asset_files, _asset_paths = _scan_item_assets(
             item_dir=item_dir,
-            item_id=item_id_resolved,
+            item_id=item_json_path.stem,
             primary_file=output_path,
             collection_dir=collection_dir,
             collection_id=collection_id,
@@ -1260,7 +1443,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
         )
 
     # Item-level: create STAC item and save item.json
-    item, item_json_path, earlier_data = _create_and_save_item(
+    item, earlier_data = _create_and_save_item(
         item_id=item_id_resolved,
         bbox=bbox,
         item_datetime=effective_datetime,
@@ -1279,7 +1462,8 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
             ),
         ),
         metadata=metadata,
-        item_dir=item_dir,
+        item_json_path=item_json_path,
+        data_changed=_data_changed(output_path, collection_dir, asset_files, state),
     )
 
     state.remember(_WRITTEN_ITEM, item_json_path, True)

@@ -254,19 +254,31 @@ def _capture_options(monkeypatch: Any) -> dict[str, Any]:
 class TestDataScope:
     """``data_scope`` selects the rashid reader the data pass uses."""
 
-    def test_scope_all_uses_the_default_reader(self, tmp_path: Path, monkeypatch: Any) -> None:
+    def test_a_live_check_uses_the_default_reader(self, tmp_path: Path, monkeypatch: Any) -> None:
+        _minimal_catalog(tmp_path)
+        captured = _capture_options(monkeypatch)
+        run_check(tmp_path, data=True, geo_assets=False, live=True)
+        assert captured["data_reader_factory"] is None
+
+    def test_scope_all_reads_remote_assets(self, tmp_path: Path, monkeypatch: Any) -> None:
+        from rashid_core.api import CatalogGraph
+
         _minimal_catalog(tmp_path)
         captured = _capture_options(monkeypatch)
         run_check(tmp_path, data=True, geo_assets=False)
-        assert captured["data_reader_factory"] is None
+        graph = CatalogGraph.load(tmp_path)
+        node = next(iter(graph.iter("catalog", "collection")))
+        located = captured["data_reader_factory"](graph).locate(node, "https://example.org/a.tif")
+        assert located.is_remote
 
     def test_scope_local_uses_the_local_only_reader(self, tmp_path: Path, monkeypatch: Any) -> None:
-        from rashid_core.api import LocalOnlyReader
+        from rashid_core.api import CatalogGraph, LocalOnlyReader
 
         _minimal_catalog(tmp_path)
         captured = _capture_options(monkeypatch)
         run_check(tmp_path, data=True, data_scope="local", geo_assets=False)
-        assert captured["data_reader_factory"] is LocalOnlyReader
+        reader = captured["data_reader_factory"](CatalogGraph.load(tmp_path))
+        assert isinstance(reader, LocalOnlyReader)
 
 
 class TestLiveHint:

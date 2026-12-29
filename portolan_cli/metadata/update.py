@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
+from portolan_core.stac_links import data_asset_key, href_names
 from portolan_core.versions import (
     Asset,
     read_versions,
@@ -49,25 +50,29 @@ def update_item_metadata(
     # scope is dropped.
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
 
-    assets: dict[str, Any] = item_data.setdefault("assets", {})
-    data_key = _find_data_asset_key(assets)
-    asset_key = _asset_key_naming(assets, file_path) or data_key
-
-    # Extract fresh metadata from file. The data asset gives the item its footprint.
-    if asset_key == data_key:
-        bbox, geometry = _extract_geometry_from_file(file_path)
-        item_data["bbox"] = bbox
-        item_data["geometry"] = geometry
-
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
     properties = item_data.setdefault("properties", {})
     properties.setdefault("datetime", None)
 
     # Refresh the href/type of the file's asset in place, leaving any human-authored
     # title and all other assets untouched.
-    data_asset = assets.setdefault(asset_key, {})
-    # Keep the href spelling when it already names this file.
-    if not _href_names(data_asset.get("href"), file_path):
+    assets: dict[str, Any] = item_data.setdefault("assets", {})
+    # Keep the href spelling when an asset already names this file.
+    data_key = next(
+        (
+            key
+            for key, asset in assets.items()
+            if isinstance(asset, dict)
+            and href_names(item_path.parent, asset.get("href"), file_path)
+        ),
+        None,
+    )
+    primary = data_asset_key(assets) or "data"
+    if data_key in (None, primary):
+        # A companion, such as a mask, does not set the footprint of the item.
+        item_data["bbox"], item_data["geometry"] = _extract_geometry_from_file(file_path)
+    data_asset = assets.setdefault(data_key or primary, {})
+    if data_key is None:
         data_asset["href"] = file_path.name
     # Keep the registered media type; the local map lacks the COG profile suffix (PORTO-CORE-026).
     if not data_asset.get("type"):
@@ -190,31 +195,6 @@ def _tracked_asset_key(
         if asset.href and PurePath(asset.href).as_posix().endswith(relative):
             return key
     return None
-
-
-def _href_names(href: Any, file_path: Path) -> bool:
-    """Whether ``href`` already points at ``file_path``, whatever its spelling."""
-    if not isinstance(href, str) or not href:
-        return False
-    resolved = (file_path.parent / href).resolve()
-    return resolved == file_path.resolve()
-
-
-def _asset_key_naming(assets: dict[str, Any], file_path: Path) -> str | None:
-    """The key of the asset whose href names ``file_path``, or None."""
-    for key, asset in assets.items():
-        if isinstance(asset, dict) and _href_names(asset.get("href"), file_path):
-            return key
-    return None
-
-
-def _find_data_asset_key(assets: dict[str, Any]) -> str:
-    """Return the key of the item's data asset, defaulting to ``"data"``."""
-    for key, asset in assets.items():
-        roles = asset.get("roles") if isinstance(asset, dict) else None
-        if isinstance(roles, list) and "data" in roles:
-            return key
-    return "data"
 
 
 def prepare_missing_item(
