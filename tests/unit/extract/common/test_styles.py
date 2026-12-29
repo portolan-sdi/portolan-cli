@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import httpx
@@ -29,7 +29,14 @@ from portolan_cli.extract.common.styles import (
 
 from .converters.sld_builders import both, document, equal, line, rule
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 pytestmark = pytest.mark.unit
+
+
+def _as_references(text: str) -> str:
+    return "".join(f"&#{ord(character)};" for character in text)
 
 
 class TestWMSErrorsKeepNoKey:
@@ -352,7 +359,8 @@ class TestSourceSLD:
             ("?apikey=&#83;EC&#82;ET&amp;size=2", "?apikey=***&amp;size=2"),
             ("?apikey=SEC&#x52;ET&#38;size=2", "?apikey=***&#38;size=2"),
             ("?apikey=SECRET&#224;&#xE0;&#x3C;b", "?apikey=***&#x3C;b"),
-            ("?api&#107;ey&#61;SECRET", "?apikey=***"),
+            ("?api&#107;ey&#61;SECRET", "?api&#107;ey&#61;***"),
+            ("?apikey=SECRET&#93;&#93;>", "?apikey=***&#93;&#93;>"),
             ("?size=&#50;&amp;a=b", "?size=&#50;&amp;a=b"),
         ],
     )
@@ -368,7 +376,9 @@ class TestSourceSLD:
 
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
-    @pytest.mark.parametrize("login", ["u:SEC&#82;ET@", "u:SECR&#224;ET@", "u&#58;SECRET&#64;"])
+    @pytest.mark.parametrize(
+        "login", ["u:SEC&#82;ET@", "u:SECR&#224;ET@", "u:SEC&#39;RE&#x26;T@", "u&#58;SECRET&#64;"]
+    )
     def test_drops_a_login_with_a_character_reference(self, login: str, tmp_path: Path) -> None:
         kept = _write_source_sld(f"<a>https://{login}h.example/x</a>".encode(), tmp_path, "default")
 
@@ -406,10 +416,17 @@ class TestSourceSLD:
         private=st.text("SECRT]._-:@\u00e0\u00c5", min_size=1).map(lambda text: f"SECRET{text}"),
         after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
         ampersand=st.sampled_from(["&", "&amp;", "&#38;", "&amp;amp;"]),
+        spell=st.sampled_from([str, _as_references]),
         wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!--{}-->", '<a href="{}"/>']),
     )
     def test_only_the_credential_changes_in_the_kept_sld(
-        self, before: dict[str, str], private: str, after: dict[str, str], ampersand: str, wrap: str
+        self,
+        before: dict[str, str],
+        private: str,
+        after: dict[str, str],
+        ampersand: str,
+        spell: Callable[[str], str],
+        wrap: str,
     ) -> None:
         """This holds for text, CDATA, comments, and attributes, however the ampersand is written."""
 
@@ -419,7 +436,9 @@ class TestSourceSLD:
             return wrap.format(f"https://{login}h.example/i.png?{query}").encode()
 
         with TemporaryDirectory() as folder:
-            _write_source_sld(sld(f"me:{private}@", private), Path(folder), "default")
+            _write_source_sld(
+                sld(f"{spell(f'me:{private}')}@", spell(private)), Path(folder), "default"
+            )
             kept = (Path(folder) / "styles" / "default.sld").read_bytes()
 
         assert kept == sld("", "***")

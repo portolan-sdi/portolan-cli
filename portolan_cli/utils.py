@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import sys
 from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -77,17 +78,12 @@ CREDENTIAL_QUERY_PARAMS = frozenset(
     }
 )
 
-# An XML reference to a character outside ASCII, such as "&#224;". It never ends a value.
-_FAR_REFERENCE = r"&#(?:0*[1-9]\d\d+|x0*(?:[89a-f][0-9a-f]|[1-9a-f][0-9a-f]{2,}));"
-
 # A credential parameter anywhere in a text, also in a URL with no scheme,
 # such as "phl.carto.com/api/v2/sql?api_key=K". XML ends an ampersand with ";".
 _CREDENTIAL_VALUE = re.compile(
     r"([?&;](?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")=)(?:(?!\]\]>|-->)[^&\s<>\"'`]|"
-    + _FAR_REFERENCE
-    + ")+",
+    + r")=)(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
 _URL_IN_TEXT = re.compile(
@@ -96,7 +92,7 @@ _URL_IN_TEXT = re.compile(
 
 
 # The userinfo of a URL: the text between "://" and the last "@" before the path.
-_USERINFO = re.compile(rf"(://)(?:[^/?#\s<>]|{_FAR_REFERENCE})*@", re.IGNORECASE)
+_USERINFO = re.compile(r"(://)[^/?#\s<>]*@")
 # A URL with userinfo, with the quote before it. A scheme has at most 64
 # characters, so a long run of letters costs linear time.
 _QUOTED_USERINFO = re.compile(r"(['\"`]?)([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s/?#@<>]*)@")
@@ -109,30 +105,28 @@ def redact_credentials(text: str) -> str:
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
-# A run of text with no space or tag, and the ">" that can end a CDATA section or a comment.
-_WORD = re.compile(r"[^\s<>]+>?")
-_REFERENCE = re.compile(r"&#(?:(\d{1,9})|x([0-9a-f]{1,9}));", re.IGNORECASE)
+# One character of an XML text, as it is or as a numeric reference.
+_XML_CHARACTER = re.compile(r"&#(?:\d{1,9}|x[0-9a-f]{1,9});|.", re.IGNORECASE | re.DOTALL)
 
 
 def mask_credentials(text: str) -> str:
     """Remove each credential in place, so an XML text or a CDATA section stays well-formed."""
-    return _WORD.sub(_mask_word, text)
+    characters = _XML_CHARACTER.findall(text)
+    for pattern, mask in ((_USERINFO, ""), (_CREDENTIAL_VALUE, "***")):
+        # One character for each entry, so a position in ``plain`` is a position in the list.
+        plain = "".join(map(_read_reference, characters))
+        for match in reversed(list(pattern.finditer(plain))):
+            characters[match.end(1) : match.end()] = mask
+    return "".join(characters)
 
 
-def _mask_word(match: re.Match[str]) -> str:
-    """Mask one word. Only a word that holds a credential changes."""
-    word = _REFERENCE.sub(_spell_ascii, match.group())
-    masked = _CREDENTIAL_VALUE.sub(r"\1***", _USERINFO.sub(r"\1", word))
-    return match.group() if masked == word else masked
-
-
-def _spell_ascii(match: re.Match[str]) -> str:
-    """Write an XML reference as its character, unless XML needs the reference."""
-    decimal, hexadecimal = match.groups()
-    code = int(decimal) if decimal else int(hexadecimal, 16)
-    return (
-        chr(code) if ord("!") <= code <= ord("~") and chr(code) not in "&<>\"'" else match.group()
-    )
+def _read_reference(character: str) -> str:
+    """Return the character that a numeric XML reference stands for."""
+    if len(character) == 1:
+        return character
+    digits = character[2:-1].lower()
+    code = int(digits[1:], 16) if digits.startswith("x") else int(digits)
+    return chr(code) if code <= sys.maxunicode else "\N{REPLACEMENT CHARACTER}"
 
 
 def _drop_userinfo(match: re.Match[str]) -> str:
