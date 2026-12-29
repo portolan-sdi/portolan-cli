@@ -443,6 +443,33 @@ def test_unsafe_layer_path_fails_even_when_filtered_out(fixtures_dir: Path, tmp_
     assert source.fetched == []
 
 
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("destination", ["direct", "directory-alias", "file-alias"])
+def test_layer_destination_cannot_use_reserved_directory(
+    fixtures_dir: Path, tmp_path: Path, raw: bool, destination: str
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    reserved = out / ".portolan" / "staging"
+    path = ".portolan/staging/roads"
+    if destination == "directory-alias":
+        reserved.mkdir(parents=True)
+        (out / "alias").symlink_to(reserved, target_is_directory=True)
+        path = "alias/roads"
+    elif destination == "file-alias":
+        reserved.mkdir(parents=True)
+        (out / "roads").mkdir()
+        (out / "roads/roads.parquet").symlink_to(reserved / "roads.parquet")
+        path = "roads"
+    source = _EscapingSource(fixtures_dir, path)
+    with pytest.raises(InputValidationError, match=r"reserved.*\.portolan"):
+        run_layer_extraction(source, "src", out, _options(raw=raw))
+    assert source.fetched == []
+    assert not (reserved / "roads").exists()
+    assert not (out / ".portolan/extraction-report.json").exists()
+
+
 def test_nested_layer_path_is_accepted(fixtures_dir: Path, tmp_path: Path) -> None:
     out = tmp_path / "out"
 

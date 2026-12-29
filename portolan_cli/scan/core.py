@@ -51,7 +51,7 @@ from portolan_cli.scan.detect import (
     is_hive_partition_dir,
 )
 from portolan_core.constants import PARQUET_EXTENSION, TABULAR_EXTENSIONS, WINDOWS_RESERVED_NAMES
-from portolan_core.errors import NestedCollectionError
+from portolan_core.errors import ConfigError, ConversionError, NestedCollectionError
 
 # Import format detection from formats.py (delegate to upstream)
 from portolan_core.format_families import RASTER, VECTOR, is_geojson
@@ -123,6 +123,7 @@ class IssueType(Enum):
     LONG_PATH = "long_path"
     DUPLICATE_BASENAME = "duplicate_basename"
     MIXED_FORMATS = "mixed_formats"
+    FORMAT_HANDLER = "format_handler"
 
     # NEW: Special format detection
     FILEGDB_DETECTED = "filegdb_detected"
@@ -698,27 +699,72 @@ def _check_nested_collections(ctx: _ScanContext) -> None:
         if path.is_relative_to(root)
     } - {"", "."}
     try:
+        require_flat_collections(root, keys)
+        return
+    except (NestedCollectionError, OSError, ValueError):
+        pass
+    targets = _scan_collection_targets(ctx, root, tables)
+    _report_nested_targets(ctx, root, targets)
+
+
+def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) -> set[str]:
+    """Resolve each source directory independently so one bad host cannot hide another."""
+    from portolan_cli.add import _collect_files_for_add, _collection_targets
+    from portolan_core.run_state import RunState
+
+    state = RunState.open(root)
+    groups: dict[Path, list[Path]] = defaultdict(list)
+    for path in tables + [file.path for file in ctx.ready]:
+        resolved = path.resolve()
+        groups[resolved.parent].append(resolved)
+    targets: set[str] = set()
+    for directory, paths in groups.items():
+        try:
+            files = _collect_files_for_add(paths, root, None, [], force=True, state=state)
+            targets.update(_collection_targets(files, root, state))
+        except (
+            ConfigError,
+            ConversionError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ) as error:
+            ctx.issues.append(
+                ScanIssue(
+                    directory,
+                    _get_relative_path(directory, ctx.root),
+                    IssueType.NESTED_COLLECTION,
+                    Severity.ERROR,
+                    f"Cannot check collection nesting: {error}",
+                )
+            )
+    return targets
+
+
+def _report_nested_targets(ctx: _ScanContext, root: Path, targets: set[str]) -> None:
+    """Check independent catalog branches even when one cannot be read."""
+    branches: dict[Path, set[str]] = defaultdict(set)
+    directories = {key: (root / key).resolve() for key in sorted(targets)}
+    paths = set(directories.values())
+    for key, directory in directories.items():
+        branch = next(
+            (parent for parent in reversed(directory.parents) if parent in paths), directory
+        )
+        branches[branch].add(key)
+    for keys in branches.values():
         try:
             require_flat_collections(root, keys)
-            return
-        except NestedCollectionError:
-            pass
-        from portolan_cli.add import _collect_files_for_add, _collection_targets
-        from portolan_core.run_state import RunState
-
-        state = RunState.open(root)
-        paths = [f.path.absolute() for f in ctx.ready] + [path.absolute() for path in tables]
-        files = _collect_files_for_add(paths, root, None, [], force=True, state=state)
-        require_flat_collections(root, _collection_targets(files, root, state))
-    except NestedCollectionError as error:
-        message = error.message
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        message = f"Cannot check collection nesting: {error}"
-    else:
-        return
-    ctx.issues.append(
-        ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, message)
-    )
+        except NestedCollectionError as error:
+            message = error.message
+        except (OSError, ValueError) as error:
+            message = f"Cannot check collection nesting: {error}"
+        else:
+            continue
+        ctx.issues.append(
+            ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, message)
+        )
 
 
 def _check_multiple_geo_primaries(ctx: _ScanContext) -> None:
@@ -1255,7 +1301,18 @@ def scan_directory(
 
     # Discover and process files
     for file_path, file_size in _discover_files(ctx):
-        _process_file(ctx, file_path, file_size)
+        try:
+            _process_file(ctx, file_path, file_size)
+        except ConversionError as error:
+            ctx.issues.append(
+                ScanIssue(
+                    file_path,
+                    _get_relative_path(file_path, ctx.root),
+                    IssueType.FORMAT_HANDLER,
+                    Severity.ERROR,
+                    str(error),
+                )
+            )
 
     # Check incomplete shapefiles
     for scanned in ctx.ready:

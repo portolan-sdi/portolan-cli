@@ -208,6 +208,43 @@ def test_scan_reads_the_pin(register_plugin: Callable[..., None], tmp_path: Path
     assert [f.path.name for f in result.ready] == ["a.xyz"]
 
 
+@pytest.mark.parametrize("command", ["scan", "add"])
+def test_scan_and_add_report_ambiguous_format_handlers(
+    register_plugin: Callable[..., None], tmp_path: Path, command: str
+) -> None:
+    import json
+
+    from click.testing import CliRunner
+
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.cli import cli
+    from portolan_cli.scan.core import scan_directory
+
+    register_plugin(_Plugin(StubHandler("one", frozenset({".xyz"}))), "one-plugin")
+    register_plugin(_Plugin(StubHandler("two", frozenset({".xyz"}))), "two-plugin")
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    custom = tmp_path / "custom/data.xyz"
+    custom.parent.mkdir()
+    custom.write_text("x")
+    for subdir in ("other", "other/sub"):
+        directory = tmp_path / subdir
+        directory.mkdir()
+        (directory / "data.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+    if command == "add":
+        result = CliRunner().invoke(
+            cli, ["add", "--json", "--portolan-dir", str(tmp_path), str(custom)]
+        )
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["errors"][0]["type"] == "AmbiguousFormatError"
+        assert not (custom.parent / "collection.json").exists()
+    else:
+        scan = scan_directory(tmp_path)
+        assert any("conversion.handlers" in issue.message for issue in scan.issues)
+        assert any(
+            "'other/sub'" in issue.message and "'other'" in issue.message for issue in scan.issues
+        )
+
+
 def test_collection_id_reads_the_pin(register_plugin: Callable[..., None], tmp_path: Path) -> None:
     from portolan_cli.collection_id import infer_nested_collection_id
 

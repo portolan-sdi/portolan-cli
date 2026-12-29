@@ -7,6 +7,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from portolan_cli.input_hardening import InputValidationError, validate_safe_path
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -19,6 +21,24 @@ if TYPE_CHECKING:
     from portolan_core.run_state import RunState
 
 logger = logging.getLogger(__name__)
+
+
+def validate_extraction_destination(output_dir: Path, relative: Path) -> None:
+    """Keep extracted data inside the output directory and outside its private state."""
+    resolved = validate_safe_path(relative, output_dir)
+    reserved = Path(".portolan")
+    state_dir = validate_safe_path(reserved, output_dir)
+    if relative.is_relative_to(reserved) or resolved.is_relative_to(state_dir):
+        raise InputValidationError(
+            f"Extraction destination '{relative}' uses the reserved .portolan directory"
+        )
+
+
+def validate_extraction_state(output_dir: Path, *names: str) -> None:
+    """Keep the extractor's report, resume and staging paths in its state directory."""
+    state_dir = validate_safe_path(Path(".portolan"), output_dir)
+    for name in names:
+        validate_safe_path(Path(name), state_dir)
 
 
 def collect_successful_parquet_files(

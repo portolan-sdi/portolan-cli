@@ -72,7 +72,7 @@ from portolan_cli.formats import (
 )
 from portolan_cli.hookspecs import EnrichContext
 from portolan_cli.humanize import humanize_slug
-from portolan_cli.plugins.formats import handler_for, plugin_extensions, plugin_handler_for
+from portolan_cli.plugins.formats import handler_for, is_builtin, plugin_extensions, select_handler
 from portolan_cli.preparation import (
     _MEDIA_TYPE_MAP as _MEDIA_TYPE_MAP,
 )
@@ -166,6 +166,7 @@ from portolan_core.query import (  # noqa: F401 - reexport
     is_current,
     list_items,
 )
+from portolan_core.run_state import RunState
 from portolan_core.stac_links import require_flat_collections
 from portolan_core.trace import span, submit
 from portolan_core.versions import Asset, versions_asset_key
@@ -180,7 +181,6 @@ if TYPE_CHECKING:
     from portolan_cli.extract.common.progress import MessageCallback
     from portolan_cli.stac_parquet import MirrorReport
     from portolan_cli.viz.pmtiles import PMTilesOutcome, PMTilesReport
-    from portolan_core.run_state import RunState
 
 
 logger = logging.getLogger(__name__)
@@ -864,11 +864,13 @@ def _phase_process(
     *,
     workers: int,
     on_progress: Callable[[Path], None] | None,
+    result: _ProcessResult | None = None,
 ) -> _ProcessResult:
     """Phase 2: prepare every collected file, sequentially or across workers."""
     from portolan_cli.convert import _batch_has_output_inputs
 
-    result = _ProcessResult()
+    if result is None:
+        result = _ProcessResult()
     if workers > 1 and _batch_has_output_inputs(
         [path for path, _ in files_to_process], opts.catalog_root, opts.state
     ):
@@ -909,6 +911,50 @@ def _phase_process(
                 _fold_prepared(result, outcome, file_path, coll_id, opts.catalog_root)
 
     return result
+
+
+def _prepare_batch(
+    files: list[tuple[Path, str]],
+    opts: _PrepareOptions,
+    targets: set[str],
+    *,
+    workers: int,
+    on_progress: Callable[[Path], None] | None,
+) -> _ProcessResult:
+    """Resolve possible late conflicts before preparing independent catalog branches."""
+    root = opts.catalog_root.resolve()
+    candidates = {key for _, key in files}
+    uncertain = candidates - targets
+    result = _ProcessResult()
+    if uncertain:
+        try:
+            require_flat_collections(root, candidates)
+        except (ValueError, OSError):
+            directories = {key: (root / key).resolve() for key in candidates}
+            new = {
+                path for path in directories.values() if not (path / "collection.json").is_file()
+            }
+            uncertain_dirs = {directories[key] for key in uncertain} & new
+            ancestors = uncertain_dirs | {
+                parent
+                for directory in uncertain_dirs
+                for parent in directory.parents
+                if parent in new
+            }
+            related = {
+                key
+                for key, directory in directories.items()
+                if directory in new
+                and (directory in ancestors or not ancestors.isdisjoint(directory.parents))
+            }
+            # Keep hosts and companions from the same source directory together.
+            sources = {path.parent for path, key in files if key in related}
+            first = [(path, key) for path, key in files if path.parent in sources]
+            files = [(path, key) for path, key in files if path.parent not in sources]
+            result = _phase_process(first, opts, workers=workers, on_progress=on_progress)
+            state = opts.state or RunState.open(root)
+            _require_prepared_flat(result, opts.catalog_root, state)
+    return _phase_process(files, opts, workers=workers, on_progress=on_progress, result=result)
 
 
 def _collection_license_on_disk(collection_json_path: Path) -> tuple[str | None, bool]:
@@ -1019,9 +1065,10 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
 
         # Phase 2: prepare each file (GDAL work), accumulating prepared items.
         with span("add.process", files=len(files_to_process), workers=workers) as stage:
-            proc = _phase_process(
+            proc = _prepare_batch(
                 files_to_process,
                 opts,
+                targets,
                 workers=workers,
                 on_progress=on_progress,
             )
@@ -1257,9 +1304,14 @@ _COMPANION_HOST_EXTENSIONS = GEOSPATIAL_EXTENSIONS - TABULAR_EXTENSIONS - {PMTIL
 def _hosts_companions(path: Path, catalog_root: Path, state: RunState) -> bool:
     """Report whether a tracked file is geospatial data that companions attach to."""
     suffix = path.suffix.lower()
-    if suffix in _COMPANION_HOST_EXTENSIONS or plugin_handler_for(path, catalog_root, state=state):
-        return path.exists()
-    return suffix == ".parquet" and path.is_file() and is_geoparquet(path)
+    if not path.exists():
+        return False
+    selected = select_handler(path, catalog_root, state=state)
+    if selected is None:
+        return False
+    if suffix == ".parquet":
+        return path.is_file() and is_geoparquet(path)
+    return suffix in _COMPANION_HOST_EXTENSIONS or not is_builtin(selected[0])
 
 
 def _map_recorded_geo_dirs(
@@ -1371,6 +1423,29 @@ class _DeferredPlan:
     companion_files: list[Path] = field(default_factory=list)
 
 
+def _require_prepared_flat(
+    proc: _ProcessResult,
+    catalog_root: Path,
+    state: RunState,
+) -> None:
+    """Resolve recorded hosts and check the actual collection targets before finalization."""
+    _map_recorded_geo_dirs(
+        proc.deferred_non_geo,
+        proc.source_to_item_dir,
+        proc.source_to_collection_dir,
+        catalog_root,
+        state,
+    )
+    targets = {p.collection_id for p in proc.prepared_items} | {
+        key
+        for _, directory, key in proc.deferred_non_geo
+        if directory not in proc.source_to_item_dir
+        and directory not in proc.source_to_collection_dir
+        and state.setting("tabular.enabled", collection_dir=catalog_root / key)
+    }
+    require_flat_collections(catalog_root, targets)
+
+
 def _plan_deferred(
     proc: _ProcessResult,
     catalog_root: Path,
@@ -1379,19 +1454,9 @@ def _plan_deferred(
 ) -> _DeferredPlan:
     """Decide where each deferred file goes, before any collection is written."""
     plan = _DeferredPlan()
-    source_to_item_dir = dict(proc.source_to_item_dir)
-    source_to_collection_dir = dict(proc.source_to_collection_dir)
-    _map_recorded_geo_dirs(
-        proc.deferred_non_geo, source_to_item_dir, source_to_collection_dir, catalog_root, state
-    )
-    targets = {p.collection_id for p in proc.prepared_items} | {
-        key
-        for _, directory, key in proc.deferred_non_geo
-        if directory not in source_to_item_dir
-        and directory not in source_to_collection_dir
-        and state.setting("tabular.enabled", collection_dir=catalog_root / key)
-    }
-    require_flat_collections(catalog_root, targets)
+    _require_prepared_flat(proc, catalog_root, state)
+    source_to_item_dir = proc.source_to_item_dir
+    source_to_collection_dir = proc.source_to_collection_dir
     for file_path, source_dir, coll_id in proc.deferred_non_geo:
         try:
             if source_dir in source_to_item_dir:

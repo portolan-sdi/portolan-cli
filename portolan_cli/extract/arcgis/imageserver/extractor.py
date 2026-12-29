@@ -48,6 +48,10 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
     select_probe_lod,
 )
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_tile_grid
+from portolan_cli.extract.common.orchestrator_base import (
+    validate_extraction_destination,
+    validate_extraction_state,
+)
 from portolan_cli.extract.common.progress import emit_message
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, permanent_status
 from portolan_cli.extract.common.urls import redact_credentials
@@ -720,6 +724,17 @@ async def _wait_for_slot(
         last_request_time[slot_id] = time.monotonic()
 
 
+def _validate_tile_destinations(
+    output_dir: Path, collection_name: str, tiles: list[TileSpec]
+) -> None:
+    """Check both tile files and their containing directory before downloading data."""
+    for tile in tiles:
+        tile_id = tile.get_id()
+        directory = Path(collection_name) / tile_id
+        for path in (directory, directory / f"{tile_id}_raw.tif", directory / f"{tile_id}.tif"):
+            validate_extraction_destination(output_dir, path)
+
+
 async def _process_tile(  # noqa: PLR0915, PLR0917 - one ordered sequence over every ImageServer option
     tile: TileSpec,
     url: str,
@@ -745,6 +760,7 @@ async def _process_tile(  # noqa: PLR0915, PLR0917 - one ordered sequence over e
         slot_id = str(id(asyncio.current_task()))
         # STAC layout: collection/tile_X_Y/tile_X_Y.tif
         tile_id = tile.get_id()
+        _validate_tile_destinations(output_dir, collection_name, [tile])
         item_dir = output_dir / collection_name / tile_id
         item_dir.mkdir(parents=True, exist_ok=True)
         raw_path = item_dir / f"{tile_id}_raw.tif"
@@ -1374,6 +1390,8 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     else:
         collection_name = _validate_collection_name(collection_name)
 
+    validate_extraction_destination(output_dir, Path(collection_name))
+    validate_extraction_state(output_dir, "imageserver-resume.json", "extraction-report.json")
     if not config.raw:
         require_flat_collections(output_dir, [collection_name])
     start_time = time.monotonic()
@@ -1414,6 +1432,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     plan = _plan_tiles(metadata, extent, config, on_message=on_message)
     tiles = plan.tiles
     emit_message(on_message, "info", f"Computed {len(tiles)} tiles to extract")
+    _validate_tile_destinations(output_dir, collection_name, tiles)
 
     if not tiles:
         emit_message(

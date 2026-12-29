@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Fixture path helper
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures" / "scan"
@@ -35,7 +38,7 @@ class TestEnums:
         assert Severity.INFO.value == "info"
 
     def test_issue_type_has_all_types(self) -> None:
-        """IssueType enum has all 21 issue types."""
+        """IssueType enum has all 22 issue types."""
         from portolan_cli.scan.core import IssueType
 
         # All expected issue type values
@@ -50,6 +53,7 @@ class TestEnums:
             "long_path",
             "duplicate_basename",
             "mixed_formats",
+            "format_handler",
             "filegdb_detected",
             "hive_partition",
             "existing_catalog",
@@ -64,7 +68,7 @@ class TestEnums:
         }
         actual_values = {t.value for t in IssueType}
         assert actual_values == expected_values, f"Missing: {expected_values - actual_values}"
-        assert len(IssueType) == 21
+        assert len(IssueType) == 22
 
     def test_format_families_have_their_json_names(self) -> None:
         """Scan JSON output writes the built-in families as "vector" and "raster"."""
@@ -1748,10 +1752,16 @@ def test_scan_detects_nesting_through_file_symlink(tmp_path: Path, extension: st
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "versions",
-    ["invalid JSON", '{"spec_version":"1.0.0","current_version":null,"versions":null}'],
+    ("metadata_path", "metadata"),
+    [
+        ("col/versions.json", "invalid JSON"),
+        ("col/versions.json", '{"spec_version":"1.0.0","current_version":null,"versions":null}'),
+        ("col/sub/.portolan/config.yaml", "tabular: ["),
+    ],
 )
-def test_scan_malformed_versions_preserves_findings(tmp_path: Path, versions: str) -> None:
+def test_scan_malformed_metadata_preserves_findings(
+    tmp_path: Path, metadata_path: str, metadata: str
+) -> None:
     from portolan_cli.catalog import init_catalog
     from portolan_cli.scan.core import scan_directory
 
@@ -1760,15 +1770,76 @@ def test_scan_malformed_versions_preserves_findings(tmp_path: Path, versions: st
     table.parent.mkdir(parents=True)
     table.write_text("name,value\nA,1\n", encoding="utf-8")
     (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "col/versions.json").write_text(versions, encoding="utf-8")
+    document = tmp_path / metadata_path
+    document.parent.mkdir(parents=True, exist_ok=True)
+    document.write_text(metadata, encoding="utf-8")
     other = tmp_path / "other/data.geojson"
     other.parent.mkdir()
     other.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    inner = other.parent / "sub/data.geojson"
+    inner.parent.mkdir()
+    inner.write_text(other.read_text(), encoding="utf-8")
     result = scan_directory(tmp_path)
-    assert [file.path for file in result.ready] == [other]
+    assert {file.path for file in result.ready} == {other, inner}
     assert any(
-        str(tmp_path / "col/versions.json") in issue.message
-        and "Cannot check collection nesting" in issue.message
+        str(document) in issue.message and "Cannot check collection nesting" in issue.message
+        for issue in result.issues
+    )
+    assert any(
+        "'other/sub'" in issue.message and "'other'" in issue.message for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+def test_scan_missing_csv_handler_preserves_independent_nesting(tmp_path: Path) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "conversion.handlers.csv", "missing-handler")
+    table = tmp_path / "col/sub/data.csv"
+    table.parent.mkdir(parents=True)
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
+    other = tmp_path / "other/data.geojson"
+    inner = other.parent / "sub/data.geojson"
+    inner.parent.mkdir(parents=True)
+    for path in (other, inner):
+        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    result = scan_directory(tmp_path)
+    assert {file.path for file in result.ready} == {other, inner}
+    assert any("missing-handler" in issue.message for issue in result.issues)
+    assert any(
+        "'other/sub'" in issue.message and "'other'" in issue.message for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["", "region/"])
+def test_scan_traversal_error_preserves_independent_nesting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    from os import walk as original_walk
+
+    from portolan_cli.scan.core import scan_directory
+    from portolan_core import stac_links
+
+    for directory in ("blocked", "other", "other/sub"):
+        source = tmp_path / f"{prefix}{directory}" / "data.geojson"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+
+    def walk(path: Path, *, onerror: Callable[[OSError], None]) -> Any:
+        if path == tmp_path / f"{prefix}blocked":
+            onerror(PermissionError(f"Cannot read {path}"))
+        return original_walk(path, onerror=onerror)
+
+    monkeypatch.setattr(stac_links, "walk", walk)
+    result = scan_directory(tmp_path)
+    assert any("Cannot read" in issue.message for issue in result.issues)
+    assert any(
+        f"'{prefix}other/sub'" in issue.message and f"'{prefix}other'" in issue.message
         for issue in result.issues
     )
 

@@ -1988,3 +1988,56 @@ async def test_nested_target_refused_before_discovery(
         )
     assert list(tmp_path.rglob("*.json")) == [collection]
     assert not (tmp_path / "outer" / ".portolan").exists()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reserved", [False, True])
+async def test_raw_imageserver_rejects_unsafe_destination_before_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reserved: bool
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    out.mkdir()
+    destination = out / ".portolan" if reserved else tmp_path / "external"
+    destination.mkdir()
+    (out / "tiles").symlink_to(destination, target_is_directory=True)
+    discover = AsyncMock(side_effect=AssertionError("Unexpected discovery"))
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor.discover_imageserver", discover
+    )
+    with pytest.raises(InputValidationError, match=r"reserved|outside"):
+        await extract_imageserver(
+            "https://example.com/ImageServer", out, config=ExtractionConfig(raw=True)
+        )
+    discover.assert_not_awaited()
+    assert list(destination.iterdir()) == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_raw_imageserver_rejects_off_tree_tile_before_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_extent_metadata: ImageServerMetadata
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    (out / "tiles").mkdir(parents=True)
+    external = tmp_path / "external"
+    external.mkdir()
+    (out / "tiles/tile_0_0").symlink_to(external, target_is_directory=True)
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor.discover_imageserver",
+        AsyncMock(return_value=small_extent_metadata),
+    )
+    fetch = AsyncMock(side_effect=AssertionError("Unexpected fetch"))
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor._extract_all_tiles", fetch
+    )
+    with pytest.raises(InputValidationError, match="outside"):
+        await extract_imageserver(
+            "https://example.com/ImageServer", out, config=ExtractionConfig(raw=True)
+        )
+    fetch.assert_not_awaited()
+    assert list(external.iterdir()) == []

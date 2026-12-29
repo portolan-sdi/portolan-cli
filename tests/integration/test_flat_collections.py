@@ -96,8 +96,9 @@ def test_scan_reports_prospective_nesting(tmp_path: Path, valid_points_geojson: 
     os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
     reason="Requires POSIX directory permissions and an unprivileged user",
 )
+@pytest.mark.parametrize("command", ["add", "add-external"])
 def test_add_unreadable_descendant_reports_refusal(
-    tmp_path: Path, valid_points_geojson: Path
+    tmp_path: Path, valid_points_geojson: Path, command: str
 ) -> None:
     init_catalog(tmp_path, license_id="CC-BY-4.0")
     source = _source(tmp_path, "col", valid_points_geojson)
@@ -107,8 +108,13 @@ def test_add_unreadable_descendant_reports_refusal(
     before = _snapshot(tmp_path)
     child.chmod(0)
     try:
+        args = (
+            [str(source)]
+            if command == "add"
+            else ["https://example.com/data.parquet", "--collection", "col", "--license", "CC0-1.0"]
+        )
         result = CliRunner().invoke(
-            cli, ["--format", "json", "add", "--portolan-dir", str(tmp_path), str(source)]
+            cli, [command, "--json", "--portolan-dir", str(tmp_path), *args]
         )
     finally:
         child.chmod(0o755)
@@ -371,6 +377,38 @@ def test_geospatial_table_beside_raster_is_a_new_target(
     assert _snapshot(tmp_path) == before
 
 
+@pytest.mark.parametrize("existing_host", [False, True])
+def test_plain_parquet_plugin_does_not_make_a_companion_a_collection(
+    tmp_path: Path, valid_rgb_cog: Path, register_plugin: Callable[..., None], existing_host: bool
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.hookspecs import hookimpl
+    from tests.unit.plugins.stub_handler import StubHandler
+
+    class ParquetPlugin:
+        @hookimpl
+        def portolan_formats(self) -> list[StubHandler]:
+            return [StubHandler("plain-parquet", frozenset({".parquet"}))]
+
+    register_plugin(ParquetPlugin())
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    raster = _source(tmp_path, "col/scene", valid_rgb_cog)
+    if existing_host:
+        assert run_add([raster], tmp_path, generate_thumbnails=False).added
+    table = raster.parent / "table.parquet"
+    pq.write_table(pa.table({"value": [1]}), table)
+    paths = [table] if existing_host else [raster, table]
+    assert not any(
+        i.issue_type.value == "nested_collection" for i in scan_directory(tmp_path).issues
+    )
+    result = run_add(paths, tmp_path, generate_thumbnails=False)
+    assert result.failures == []
+    assert {p.parent for p in tmp_path.rglob("collection.json")} == {tmp_path / "col"}
+    assert any(table.name in p.read_text() for p in raster.parent.glob("*.json"))
+
+
 @pytest.fixture
 def nested_csv(tmp_path: Path, valid_points_geojson: Path) -> Path:
     init_catalog(tmp_path, license_id="CC-BY-4.0")
@@ -427,16 +465,24 @@ def test_force_does_not_infer_geometry_from_unowned_parquet(
     assert _snapshot(tmp_path) == before
 
 
+@pytest.mark.parametrize("prefix", ["", "region/"])
 def test_failed_companion_host_cannot_create_a_nested_table(
-    tmp_path: Path, valid_points_geojson: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, valid_points_geojson: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
 ) -> None:
     from portolan_core.config import set_setting
 
     init_catalog(tmp_path, license_id="CC-BY-4.0")
     set_setting(tmp_path, "tabular.enabled", True)
     set_setting(tmp_path, "tabular.convert", True)
-    outer = _source(tmp_path, "col", valid_points_geojson)
+    outer = _source(tmp_path, f"{prefix}col", valid_points_geojson)
     assert run_add([outer], tmp_path, generate_thumbnails=False).added
+    updated = _source(tmp_path, f"{prefix}unrelated/theme/roads", valid_points_geojson)
+    assert run_add([updated], tmp_path, generate_thumbnails=False).added
+    for source in (outer, updated):
+        content = json.loads(source.read_text())
+        content["features"][0]["properties"]["changed"] = "new value"
+        source.write_text(json.dumps(content), encoding="utf-8")
+    fresh = _source(tmp_path, f"{prefix}unrelated/theme/places", valid_points_geojson)
     raster = outer.parent / "scene" / "scene.tif"
     raster.parent.mkdir()
     raster.write_bytes(b"not a raster")
@@ -448,6 +494,34 @@ def test_failed_companion_host_cannot_create_a_nested_table(
         pytest.fail("A refused table reached conversion")
 
     monkeypatch.setattr("portolan_cli.add.convert_tabular", no_tabular_conversion)
-    with pytest.raises(NestedCollectionError, match="outside 'col'"):
-        run_add([raster, table], tmp_path, generate_thumbnails=False)
+    with pytest.raises(NestedCollectionError, match=f"outside '{prefix}col'"):
+        run_add(
+            [outer, updated, fresh, raster, table],
+            tmp_path,
+            force=True,
+            reconvert=True,
+            generate_thumbnails=False,
+        )
+    assert not (table.parent / "collection.json").exists()
     assert _snapshot(tmp_path) == before
+
+
+def test_valid_companion_allows_independent_conversion(
+    tmp_path: Path, valid_rgb_cog: Path, valid_points_geojson: Path
+) -> None:
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "tabular.enabled", True)
+    raster = _source(tmp_path, "col/scene", valid_rgb_cog)
+    table = raster.with_suffix(".csv")
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    unrelated = _source(tmp_path, "other/roads", valid_points_geojson)
+    outcome = run_add([unrelated, raster, table], tmp_path, generate_thumbnails=False, workers=2)
+    assert outcome.failures == []
+    assert {p.parent for p in tmp_path.rglob("collection.json")} == {
+        tmp_path / "col",
+        unrelated.parent,
+    }
+    assert unrelated.with_suffix(".parquet").is_file()
+    assert any(table.name in p.read_text() for p in raster.parent.glob("*.json"))

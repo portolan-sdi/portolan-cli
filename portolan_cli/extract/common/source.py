@@ -25,6 +25,10 @@ from portolan_cli.extract.common.completeness import (
     IncompleteLayerError,
     RowCheck,
 )
+from portolan_cli.extract.common.orchestrator_base import (
+    validate_extraction_destination,
+    validate_extraction_state,
+)
 from portolan_cli.extract.common.report import source_options_digest
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.extract.redacted_logging import redacted_logs, still_redacted_logs
@@ -683,11 +687,14 @@ class _Run:
             if not sld.with_suffix(".json").exists()
             and (collection / "styles" / f"{sld.stem}.json").exists()
         ]
-        for path in sorted(staged.path.parent.rglob("*")):
-            if path.is_file():
-                target = collection / path.relative_to(staged.path.parent)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                path.replace(target)
+        files = [path for path in sorted(staged.path.parent.rglob("*")) if path.is_file()]
+        for path in files:
+            target = collection / path.relative_to(staged.path.parent)
+            validate_extraction_destination(self.output_dir, target.relative_to(self.output_dir))
+        for path in files:
+            target = collection / path.relative_to(staged.path.parent)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            path.replace(target)
         collection.mkdir(parents=True, exist_ok=True)
         return result
 
@@ -1132,9 +1139,13 @@ def _run_layers(
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)
         stage.set(layers=len(layers))
+    destinations = [Path(layer_path(layer)) for layer in layers if not layer.skip_reason]
+    for destination in destinations:
+        validate_extraction_destination(output_dir, destination.parent)
+        validate_extraction_destination(output_dir, destination)
+    validate_extraction_state(output_dir, "staging", "extraction-report.json")
     if not options.raw:
-        targets = (layer.path or slugify(layer.name) for layer in layers if not layer.skip_reason)
-        require_flat_collections(output_dir, targets)
+        require_flat_collections(output_dir, (path.parent.as_posix() for path in destinations))
     if options.dry_run:
         return build_report(discovery, [_pending(layer) for layer in layers])
     _warn_of_old_paths(layers, output_dir, on_message)

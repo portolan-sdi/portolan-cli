@@ -685,6 +685,61 @@ def test_refuses_nested_layer_collections_before_fetching(
     assert not (output / ".portolan").exists()
 
 
+def test_raw_refuses_an_off_tree_layer_directory(tmp_path: Path) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    output = tmp_path / "out"
+    external = tmp_path / "external"
+    output.mkdir()
+    external.mkdir()
+    target = external / "roads.parquet"
+    target.write_bytes(b"operator data")
+    (output / "roads").symlink_to(external, target_is_directory=True)
+    source = _FakeSource(_refs(["roads"]))
+    with pytest.raises(InputValidationError, match="outside"):
+        run_layer_extraction(source, "https://example.com", output, _options())
+    assert source.fetched == []
+    assert target.read_bytes() == b"operator data"
+    assert not (output / ".portolan").exists()
+
+
+@pytest.mark.parametrize("state_path", [".portolan", ".portolan/staging"])
+def test_raw_refuses_off_tree_extraction_state(tmp_path: Path, state_path: str) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    external = tmp_path / "external"
+    external.mkdir()
+    state = out / state_path
+    state.parent.mkdir(parents=True)
+    state.symlink_to(external, target_is_directory=True)
+    source = _FakeSource(_refs(["roads"]))
+    with pytest.raises(InputValidationError, match="outside"):
+        run_layer_extraction(source, "src", out, _options())
+    assert source.fetched == []
+    assert list(external.iterdir()) == []
+
+
+def test_style_promotion_cannot_follow_an_off_tree_directory(tmp_path: Path) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    class StyledSource(_FakeSource):
+        def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
+            styles = collection_dir / "styles"
+            styles.mkdir()
+            (styles / "default.json").write_text("{}")
+
+    output = tmp_path / "out"
+    external = tmp_path / "external"
+    (output / "roads").mkdir(parents=True)
+    external.mkdir()
+    (output / "roads/styles").symlink_to(external, target_is_directory=True)
+    with pytest.raises(InputValidationError, match="outside"):
+        run_layer_extraction(StyledSource(_refs(["roads"])), "src", output, _options())
+    assert list(external.iterdir()) == []
+    assert not (output / "roads/roads.parquet").exists()
+
+
 @pytest.mark.parametrize("source_name", ["FeatureServer", "MapServer", "wfs", "carto"])
 def test_builtin_source_refuses_before_fetch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_name: str
