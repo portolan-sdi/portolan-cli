@@ -136,7 +136,7 @@ def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: R
     _to_gdal_order(gone)
     _to_gdal_order(far)
     item = _strict_json(far)
-    item["assets"]["data"]["href"] = "https://example.invalid/far.tif?signature=a"
+    item["assets"]["data"]["href"] = "https://example.invalid/far.tif?v=2"
     far.write_text(json.dumps(item, indent=2), encoding="utf-8")
     pixels = [raster.read_bytes() for raster in rasters]
     for raster in rasters:
@@ -159,12 +159,15 @@ def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: R
     assert _strict_json(far)["properties"]["proj:transform"][0] == 30
 
 
-def test_check_fix_counts_an_item_with_one_raster_missing(catalog: Path, run_cli: RunCli) -> None:
+@pytest.mark.parametrize("href", ["https://example.invalid/far.tif?v=2", "https://[bad/far.tif"])
+def test_check_fix_counts_an_item_with_one_raster_missing(
+    catalog: Path, run_cli: RunCli, href: str
+) -> None:
     item_path, item = _added_item(catalog, run_cli)
     # A raster on another grid is local. The one that the transform describes is remote.
     item["properties"]["proj:transform"] = [0.0, 5.0, 0.0, 9.0, 0.0, -5.0]
     item["assets"]["far"] = {
-        "href": "https://example.invalid/far.tif?signature=a",
+        "href": href,
         "roles": ["data"],
     }
     item_path.write_text(json.dumps(item, indent=2), encoding="utf-8")
@@ -172,6 +175,10 @@ def test_check_fix_counts_an_item_with_one_raster_missing(catalog: Path, run_cli
     result = run_cli("check", str(catalog), "--fix", "--no-data", expect=None)
 
     assert "1 item has a proj:transform that was not checked" in result.output
+    # The catalog fixture checks the tree at teardown, so take the odd asset out.
+    item = _strict_json(item_path)
+    del item["assets"]["far"]
+    item_path.write_text(json.dumps(item, indent=2), encoding="utf-8")
 
 
 def test_a_south_up_raster_has_a_sorted_bbox(catalog: Path, run_cli: RunCli) -> None:
