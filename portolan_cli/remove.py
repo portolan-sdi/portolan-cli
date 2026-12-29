@@ -28,6 +28,7 @@ from portolan_core.stac_links import (
     catalog_collections,
     data_asset_key,
     local_file,
+    owned_asset_index,
     versioned_collections,
 )
 from portolan_core.versions import (
@@ -117,6 +118,14 @@ class _Removal:
         return [*self.named, *self.generated]
 
 
+def _references_to(file: Path, by_file: dict[Path, list[ItemFile]]) -> list[ItemFile]:
+    """Look up a resolved asset without following an unresolvable removal target."""
+    try:
+        return by_file.get(file.resolve(), [])
+    except (OSError, ValueError, RuntimeError):
+        return []
+
+
 def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Removal:
     """Find what goes with ``target``. This reads the catalog and changes nothing."""
     named = [target, *_gather_removable_files(target)] if _is_tree(target) else [target]
@@ -126,15 +135,23 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
             break
         above.append(directory)
     # An item that a data provider shipped is a data file. It stays as it is.
-    indexes = [ItemIndex(directory, owns=state.owns_item) for directory in above]
-    items = [item for index in indexes for item in index.items.values()]
-    primary_files = {file for index in indexes for file, _path in index.primary_files()}
+    by_file, by_id = owned_asset_index(state.owned_item_paths())
+    indexed = {item.path: item for item in by_id.values()}
+    indexed.update({item.path: item for references in by_file.values() for item in references})
     gone = set(named)
-    lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
-    kept = [item.path for item in items if item not in lost and item.path not in gone]
+    derived = _derived_files(target)
+    found = {path: item for path, item in indexed.items() if path.parent in above}
+    for file in gone | set(derived):
+        for item in _references_to(file, by_file):
+            found[item.path] = item
+    primary_files = {
+        primary for item in indexed.values() if (primary := item.primary_file()) is not None
+    }
+    lost = [item for item in found.values() if _loses_its_data(item, gone, primary_files)]
+    kept = [item.path for item in found.values() if item not in lost and item.path not in gone]
     successors = {
         item.path: _own_data(item, gone, primary_files)
-        for item in items
+        for item in found.values()
         if item.path in kept
         and item.primary is not None
         and item.primary not in _without(item.path.parent, item.assets, gone)
@@ -145,12 +162,19 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
         f for path in successors for f in _asset_files(path) if f != thumbnail_path_for(target)
     }
     generated = [item.path for item in lost]
-    generated += [f for f in _derived_files(target) if f not in used and f not in gone]
+    companions = {file for item in lost for file in _asset_files(item.path)}
+    # Other linked items may share the sidecars or companions of an item being removed.
+    used.update(
+        file
+        for file in companions | set(derived)
+        if any(item.path not in found for item in _references_to(file, by_file))
+    )
+    generated += [f for f in derived if f not in used and f not in gone]
     collections: set[Path] = set()
     for path in gone:
         collections.update(state.item_collections(path))
-    for item in items:
-        if _without(item.path.parent, item.assets, gone) != item.assets:
+    for item in found.values():
+        if _without(item.path.parent, item.assets, gone | set(generated)) != item.assets:
             collections.update(state.item_collections(item.path))
     for directory in above:
         if directory in collections:
@@ -161,9 +185,12 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
         collections.add(collection_dir)
     collection_paths = [directory / "collection.json" for directory in sorted(collections)]
     documents = [*kept, *collection_paths]
-    companions = {file for item in lost for file in _asset_files(item.path)}
-    collection_assets = {file for path in collection_paths for file in _asset_files(path)}
-    companions -= used | gone | set(generated) | collection_assets
+    companions -= (
+        used
+        | gone
+        | set(generated)
+        | {file for path in collection_paths for file in _asset_files(path)}
+    )
     return _Removal(named, generated, sorted(companions), documents, collections, successors)
 
 
@@ -377,7 +404,8 @@ def _own_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -> list
         asset
         for key, asset in _without(base_dir, item.assets, gone).items()
         if data_asset_key({key: asset}) is not None
-        and not primary_files & {file.resolve() for file in _local_files(base_dir, [asset])}
+        and (files := _local_files(base_dir, [asset]))
+        and not primary_files & {file.resolve() for file in files}
     ]
     return [
         local_file(base_dir, href)
@@ -406,8 +434,16 @@ def _local_files(base_dir: Path, assets: Iterable[Any]) -> set[Path]:
     """The local files that ``assets`` name, as written and decoded."""
     hrefs = [asset.get("href") for asset in assets if isinstance(asset, dict)]
     local = [href for href in hrefs if isinstance(href, str) and href and "://" not in href]
-    literal = {(base_dir / href).parent.resolve() / Path(href).name for href in local}
-    return literal | {local_file(base_dir, href) for href in local}
+    files: set[Path] = set()
+    for href in local:
+        try:
+            file = local_file(base_dir, href)
+            if not file.is_symlink():
+                file.resolve()
+            files.update({(base_dir / href).parent.resolve() / Path(href).name, file})
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Invalid asset href %r in %s", href, base_dir)
+    return files
 
 
 def _without(base_dir: Path, assets: dict[str, Any], gone: Iterable[Path]) -> dict[str, Any]:

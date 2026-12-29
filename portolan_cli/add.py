@@ -150,6 +150,7 @@ from portolan_core.errors import (
     CRSMismatchError,
     CRSTransformError,
     InvalidBboxError,
+    ItemFileTakenError,
     MissingLicenseError,
     NoGeometryError,
     PartitionCollisionError,
@@ -177,7 +178,6 @@ if TYPE_CHECKING:
     from portolan_cli.stac_parquet import MirrorReport
     from portolan_cli.viz.pmtiles import PMTilesOutcome, PMTilesReport
     from portolan_core.run_state import RunState
-    from portolan_core.stac_links import ItemFile
 
 
 logger = logging.getLogger(__name__)
@@ -534,55 +534,37 @@ def _recorded_preparation(item: _RecordedItem | None) -> _RecordedPreparation:
     return {"recorded_item": (item[0], item[2])} if item is not None else {}
 
 
-def _owned_asset_index(
-    state: RunState,
-) -> tuple[dict[Path, list[ItemFile]], dict[tuple[Path, str], ItemFile]]:
-    """Index the catalog's linked items by local asset path and directory/item ID."""
-    from portolan_core.stac_links import ItemFile, local_file
-
-    by_file: dict[Path, list[ItemFile]] = {}
-    by_id: dict[tuple[Path, str], ItemFile] = {}
-    for path in sorted(state.owned_item_paths()):
-        item = ItemFile.read_stac(path)
-        if item is not None:
-            files = {
-                local_file(path.parent, href).resolve()
-                for asset in item.assets.values()
-                if isinstance(asset, dict)
-                and isinstance(href := asset.get("href"), str)
-                and href
-                and "://" not in href
-            }
-            for file in files:
-                by_file.setdefault(file, []).append(item)
-            by_id[(path.parent, str(item.item.get("id") or path.stem))] = item
-    return by_file, by_id
-
-
 def _recorded_items(
     path: Path, state: RunState, *, item_id: str | None = None
 ) -> list[_RecordedItem]:
     """Every recorded item naming a file, with an explicit target first if present."""
-    from portolan_core.stac_links import ItemFile
+    from portolan_core.stac_links import owned_asset_index
 
     by_file, by_id = state.memo(
-        "owned.asset.index", state.catalog_root, lambda _: _owned_asset_index(state)
+        "owned.asset.index",
+        state.catalog_root,
+        lambda _: owned_asset_index(state.owned_item_paths()),
     )
     named = (
         [item for item in by_file.get(path.resolve(), ()) if item.keys_of(path)]
         if not _registered_collection_data(path, state)
         else []
     )
-    named.sort(key=lambda item: item.primary not in item.keys_of(path))
+    named.sort(
+        key=lambda item: (
+            item.path.parent != path.parent.resolve(),
+            item.primary not in item.keys_of(path),
+        )
+    )
     if item_id and "/" not in item_id and "\\" not in item_id and item_id not in {".", ".."}:
         explicit_path = path.parent / f"{item_id}.json"
-        explicit = ItemFile.read_stac(explicit_path) if state.owns_item(explicit_path) else None
-        if explicit is None:
-            explicit = by_id.get((path.parent.resolve(), item_id))
+        explicit = by_id.get((path.parent.resolve(), item_id))
         if explicit is None:
             explicit = next((item for item in named if item.item.get("id") == item_id), None)
         if explicit is not None:
             named = [explicit, *(item for item in named if item.path != explicit.path)]
+        elif explicit_path.exists() or explicit_path.is_symlink():
+            raise ItemFileTakenError(explicit_path.name)
     return [
         (
             item.path,
@@ -687,9 +669,16 @@ def _collect_files_for_add(
 
             # Determine collection ID (use full nested path)
             coll_id = collection_id
-            recorded = (
-                _recorded_items(file_path, state, item_id=item_id) if state is not None else []
-            )
+            try:
+                recorded = (
+                    _recorded_items(file_path, state, item_id=item_id) if state is not None else []
+                )
+            except ItemFileTakenError as err:
+                if failures is None:
+                    skip(file_path, str(err))
+                else:
+                    failures.append(AddFailure(file_path, str(err)))
+                continue
             if coll_id is None:
                 try:
                     coll_id = (
@@ -800,17 +789,26 @@ def _validate_add_destinations(
     """Refuse invalid version destinations and newly capturing another collection's asset."""
     from portolan_core.stac_links import ItemFile
 
-    for document, owner, _ in recorded:
+    destinations: list[tuple[Path | None, str]] = [
+        (document, owner) for document, owner, _ in recorded
+    ]
+    if not any(owner == collection_id for _, owner in destinations):
+        destinations.append((None, collection_id))
+    for document, owner in destinations:
         directory = state.collection_dir(owner)
         state.require_local_asset_key(path, directory)
-        if directory.resolve() != path.parent.resolve() and _registered_collection_asset(
+        if directory.resolve() == path.parent.resolve() or not _registered_collection_asset(
             path, state
         ):
-            item = state.memo("owned.item.file", document, ItemFile.read_stac)
-            if item is None or not item.keys_of(path):
-                other = path.parent.resolve().relative_to(state.catalog_root.resolve()).as_posix()
-                raise ValueError(f"{path.name} already belongs to collection '{other}'")
-    state.require_local_asset_key(path, state.collection_dir(collection_id))
+            continue
+        item = (
+            state.memo("owned.item.file", document, ItemFile.read_stac)
+            if document is not None
+            else None
+        )
+        if item is None or not item.keys_of(path):
+            other = path.parent.resolve().relative_to(state.catalog_root.resolve()).as_posix()
+            raise ValueError(f"{path.name} already belongs to collection '{other}'")
 
 
 def _candidate_unchanged(
@@ -911,6 +909,7 @@ def _prepare_multilayer_file(
     collection_dir = state.collection_dir(coll_id)
 
     def validate_output(output: Path) -> None:
+        state.require_local_asset_key(output, collection_dir)
         item_id, collection_level = _derive_item_id_and_asset_level(output, collection_dir, None)
         _item_document(
             output,
@@ -1656,11 +1655,11 @@ def _plan_deferred(
         try:
             if source_dir in source_to_item_dir:
                 item = source_to_item_dir[source_dir]
-                state.require_local_asset_key(file_path, state.collection_dir(item[1]))
+                _validate_add_destinations(file_path, item[1], [], state)
                 plan.item_companions.append((file_path, item))
             elif source_dir in source_to_collection_dir:
                 _, owner_id = source_to_collection_dir[source_dir]
-                state.require_local_asset_key(file_path, state.collection_dir(owner_id))
+                _validate_add_destinations(file_path, owner_id, [], state)
                 logger.info("Tracking %s as a collection-level companion asset", file_path)
                 plan.companions.setdefault(owner_id, []).append(CompanionAsset(file_path))
                 plan.companion_files.append(file_path)

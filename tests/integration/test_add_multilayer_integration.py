@@ -15,6 +15,16 @@ from portolan_cli.cli import cli
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures" / "multilayer"
 
 
+def _assert_add_refused_before_writes(
+    runner: CliRunner, root: Path, source: Path, message: str
+) -> None:
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    result = runner.invoke(cli, ["add", "--portolan-dir", str(root), str(source)])
+    assert result.exit_code == 1
+    assert message in result.output
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
+
 @pytest.fixture
 def runner() -> CliRunner:
     """Create a CLI test runner."""
@@ -49,16 +59,43 @@ class TestAddMultilayerIntegration:
         shutil.copy(FIXTURES_DIR / "multilayer.gpkg", source)
         provider = directory / "state=01.json"
         provider.write_text('{"provider": "keep"}', "utf-8")
-        before = {p: p.read_bytes() for p in initialized_catalog.rglob("*") if p.is_file()}
+        _assert_add_refused_before_writes(runner, initialized_catalog, source, "state=01.json")
 
-        result = runner.invoke(
-            cli, ["add", "--portolan-dir", str(initialized_catalog), str(source)]
+    @pytest.mark.integration
+    def test_version_key_conflict_refuses_all_layers_before_conversion(
+        self, runner: CliRunner, initialized_catalog: Path
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from portolan_core.versions import (
+            SPEC_VERSION,
+            Asset,
+            Version,
+            VersionsFile,
+            write_versions,
         )
 
-        assert result.exit_code == 1
-        assert "state=01.json" in result.output
-        assert {p: p.read_bytes() for p in before} == before
-        assert {p for p in initialized_catalog.rglob("*") if p.is_file()} == before.keys()
+        directory = initialized_catalog / "geodata"
+        directory.mkdir()
+        source = directory / "multilayer.gpkg"
+        shutil.copy(FIXTURES_DIR / "multilayer.gpkg", source)
+        key = "multilayer_polygons.parquet"
+        version = Version(
+            version="1.0.0",
+            created=datetime.now(UTC),
+            breaking=False,
+            assets={key: Asset(sha256="0" * 64, size_bytes=4, href="geodata/publisher.parquet")},
+            changes=[key],
+        )
+        write_versions(
+            directory / "versions.json",
+            VersionsFile(
+                spec_version=SPEC_VERSION,
+                current_version="1.0.0",
+                versions=[version],
+            ),
+        )
+        _assert_add_refused_before_writes(runner, initialized_catalog, source, "publisher.parquet")
 
     @pytest.mark.integration
     def test_a_layer_whose_asset_key_collides_is_a_skip(

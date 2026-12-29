@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import posixpath
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,9 @@ from urllib.parse import quote, unquote
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
     from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 #: Link order for a written catalog, collection, or item: the order the links
@@ -194,10 +198,15 @@ def _file_names(base_dir: Path, href: object) -> set[str]:
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
     """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
     # The name decides first, because only a match is worth a look at the disk.
-    if not isinstance(href, str) or file_path.name not in _file_names(base_dir, href):
+    if not isinstance(href, str) or "://" in href:
         return False
-    target = file_path.resolve()
-    return target in ((base_dir / href).resolve(), resolve_href(base_dir, href).resolve())
+    try:
+        if file_path.name not in _file_names(base_dir, href):
+            return False
+        target = file_path.resolve()
+        return target in ((base_dir / href).resolve(), resolve_href(base_dir, href).resolve())
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def data_asset_key(assets: dict[str, Any]) -> str | None:
@@ -235,7 +244,11 @@ class ItemFile:
         self.keys: dict[str, list[str]] = {}
         for key, asset in self.assets.items():
             href = asset.get("href") if isinstance(asset, dict) else None
-            for name in _file_names(path.parent, href):
+            try:
+                names = _file_names(path.parent, href)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            for name in names:
                 self.keys.setdefault(name, []).append(key)
 
     @classmethod
@@ -257,6 +270,17 @@ class ItemFile:
             return None
         return item
 
+    def primary_file(self) -> Path | None:
+        """The resolved local primary data file, when the item names one."""
+        href = self.assets[self.primary].get("href") if self.primary else None
+        if not isinstance(href, str) or not href or "://" in href:
+            return None
+        try:
+            return local_file(self.path.parent, href).resolve()
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Invalid asset href %r in %s", href, self.path)
+            return None
+
     def keys_of(self, file_path: Path) -> list[str]:
         """The keys of the assets that name ``file_path``."""
         return [
@@ -264,6 +288,33 @@ class ItemFile:
             for key in self.keys.get(file_path.name, ())
             if href_names(self.path.parent, self.assets[key]["href"], file_path)
         ]
+
+
+def owned_asset_index(
+    paths: Iterable[Path],
+) -> tuple[dict[Path, list[ItemFile]], dict[tuple[Path, str], ItemFile]]:
+    """Index the catalog's linked items by local asset path and directory/item ID."""
+    by_file: dict[Path, list[ItemFile]] = {}
+    by_id: dict[tuple[Path, str], ItemFile] = {}
+    for path in sorted(paths):
+        item = ItemFile.read_stac(path)
+        if item is None:
+            continue
+        files = set()
+        for asset in item.assets.values():
+            href = asset.get("href") if isinstance(asset, dict) else None
+            if not isinstance(href, str) or not href or "://" in href:
+                continue
+            try:
+                files.add(local_file(path.parent, href).resolve())
+            except (OSError, ValueError, RuntimeError):
+                logger.warning("Invalid asset href %r in %s", href, path)
+        for file in files:
+            by_file.setdefault(file, []).append(item)
+        item_id = item.item.get("id")
+        if isinstance(item_id, str) and item_id:
+            by_id[(path.parent, item_id)] = item
+    return by_file, by_id
 
 
 class ItemIndex:
@@ -289,9 +340,9 @@ class ItemIndex:
     def primary_files(self) -> Iterator[tuple[Path, Path]]:
         """Each local file that is the primary data of an item, with the path of that item."""
         for item in self.items.values():
-            href = item.assets[item.primary].get("href") if item.primary else None
-            if isinstance(href, str) and href and "://" not in href:
-                yield local_file(item.path.parent, href).resolve(), item.path
+            file = item.primary_file()
+            if file is not None:
+                yield file, item.path
 
 
 def _read_candidates(directory: Path, likely: list[Path]) -> Iterator[ItemFile]:
