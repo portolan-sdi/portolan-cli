@@ -89,6 +89,8 @@ def test_error_in_a_plain_group_has_the_full_name_and_a_value_is_no_flag() -> No
     assert json.loads(result.stdout)["command"] == "example fail"
     result = CliRunner().invoke(root, ["example", "--mode", "example", "fail", "--json"])
     assert json.loads(result.stdout)["command"] == "example fail"
+    odd = CliRunner().invoke(root, ["example", "--mode", "--", "fail"])
+    assert (odd.exit_code, "nowhere" in odd.output) == (1, True)
     text = CliRunner().invoke(root, ["example", "fail", "--", "--json"])
     assert text.exit_code == 1
     assert not text.stdout.startswith("{")

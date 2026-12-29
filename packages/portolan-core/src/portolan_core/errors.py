@@ -787,16 +787,6 @@ class LinkOutsideCatalogError(SyncError):
         )
 
 
-# Extract Errors (PRTLN-EXT*)
-class ArcGISAuthError(PortolanError):
-    """Raised when ArcGIS token resolution or authentication fails.
-
-    Error code: PRTLN-EXT002
-    """
-
-    code = "PRTLN-EXT002"
-
-
 class PushDriftError(SyncError):
     """Raised when a tracked asset changed on disk after the catalog recorded it.
 
@@ -813,3 +803,13 @@ class PushDriftError(SyncError):
             f"{', then '.join(repr(command) for command in commands)}. Then push again.",
             hrefs=hrefs,
         )
+
+
+# Extract Errors (PRTLN-EXT*)
+class ArcGISAuthError(PortolanError):
+    """Raised when ArcGIS token resolution or authentication fails.
+
+    Error code: PRTLN-EXT002
+    """
+
+    code = "PRTLN-EXT002"

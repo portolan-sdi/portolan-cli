@@ -136,8 +136,11 @@ class PluginGroup(click.Group):
             names.append(arguments[0])
             command = command.get_command(ctx, arguments[0])
             if isinstance(command, click.Group):
-                parser = command.make_parser(click.Context(command))
-                _, arguments, _ = parser.parse_args(arguments[1:])
+                # This parse only finds the names, so it must raise no usage error.
+                nested = click.Context(
+                    command, parent=ctx, resilient_parsing=True, **command.context_settings
+                )
+                _, arguments, _ = command.make_parser(nested).parse_args(arguments[1:])
         return names
 
     def _rows(self, ctx: click.Context) -> list[tuple[str, str | click.Command]]:
