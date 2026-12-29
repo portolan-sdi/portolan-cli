@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
+import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -206,12 +206,18 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
             _set_projjson_text(item)
         # parse_stac_items_to_arrow returns a RecordBatchReader
         table = stac_geoparquet.arrow.parse_stac_items_to_arrow(items).read_all()
-        with tempfile.NamedTemporaryFile(
-            prefix=".items-", suffix=".parquet", dir=collection_path, delete=False
-        ) as handle:
-            scratch = Path(handle.name)
         try:
+            old_mode = output_path.lstat().st_mode
+        except FileNotFoundError:
+            old_mode = 0
+        keep_mode = stat.S_ISREG(old_mode)
+        scratch = collection_path / f".items-{os.urandom(6).hex()}.parquet"
+        fd = os.open(scratch, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if keep_mode else 0o666)
+        try:
+            os.close(fd)
             stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), scratch)
+            if keep_mode:
+                scratch.chmod(stat.S_IMODE(old_mode))
             scratch.replace(output_path)
         finally:
             scratch.unlink(missing_ok=True)

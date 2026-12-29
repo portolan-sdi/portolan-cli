@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import UTC
 from typing import TYPE_CHECKING, cast
 
@@ -67,6 +69,62 @@ def test_mirror_replaces_a_symlink_without_overwriting_its_target(
     assert target.read_bytes() == b"other catalog data"
     assert not mirror.is_symlink()
     assert pq.read_table(mirror).num_rows == 5
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission modes")
+@pytest.mark.parametrize(
+    ("old_mode", "symlink"),
+    [(None, False), (0o644, False), (0o640, False), (0o444, False), (0o600, True)],
+)
+def test_mirror_replacement_permissions(
+    collection_with_items: Path, old_mode: int | None, *, symlink: bool
+) -> None:
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    mirror = collection_with_items / "items.parquet"
+    target = collection_with_items / "other.parquet" if symlink else mirror
+    if old_mode is not None:
+        target.write_bytes(b"old mirror")
+        target.chmod(old_mode)
+    if symlink:
+        mirror.symlink_to(target)
+
+    mask = os.umask(0o027)
+    try:
+        generate_items_parquet(collection_with_items)
+    finally:
+        os.umask(mask)
+
+    expected_mode = 0o640 if old_mode is None or symlink else old_mode
+    assert stat.S_IMODE(mirror.stat().st_mode) == expected_mode
+    if symlink:
+        assert target.read_bytes() == b"old mirror"
+        assert stat.S_IMODE(target.stat().st_mode) == old_mode
+
+
+@pytest.mark.unit
+def test_failed_mirror_write_preserves_previous_mirror(
+    collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stac_geoparquet.arrow
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    mirror = collection_with_items / "items.parquet"
+    mirror.write_bytes(b"old mirror")
+    before = set(collection_with_items.iterdir())
+
+    def partial_write(_table: object, path: Path) -> None:
+        path.write_bytes(b"partial mirror")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(stac_geoparquet.arrow, "to_parquet", partial_write)
+    with pytest.raises(OSError, match="write failed"):
+        generate_items_parquet(collection_with_items)
+
+    assert mirror.read_bytes() == b"old mirror"
+    assert set(collection_with_items.iterdir()) == before
 
 
 def _write_version_snapshot(collection_dir: Path, version: str) -> None:

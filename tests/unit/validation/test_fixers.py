@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -616,6 +617,60 @@ class TestLinksFixer:
             {"rel": rel, **(extra if carried else {}), **made} for rel in ("root", "parent")
         ]
         assert links == expected
+
+    @pytest.mark.parametrize("translated", [False, True])
+    def test_links_try_the_configured_base_after_a_dead_self_base(
+        self, tmp_path: Path, *, translated: bool
+    ) -> None:
+        _tiny_catalog(tmp_path)
+        if translated:
+            _add_translation(tmp_path)
+        root = tmp_path / "catalog.json"
+        data = _read_json(root)
+        data["links"].append({"rel": "self", "href": "https://host/catalog.json"})
+        _write_json(root, data)
+        folder = "ro/" if translated else ""
+        source = tmp_path / folder / "catalog.json"
+        data = _read_json(source)
+        before = {"rel": "via", "href": "https://example.org/source"}
+        after = {"rel": "license", "href": "https://example.org/license"}
+        child = {
+            "rel": "child",
+            "href": f"https://host/cat/{folder}roads/collection.json",
+            "title": "Authored title",
+            "auth:refs": ["oidc"],
+        }
+        data["links"].extend([before, child, after])
+        _write_json(source, data)
+        config = tmp_path / ".portolan" / "config.yaml"
+        config.parent.mkdir()
+        config.write_text("publish:\n  public_url: https://host/cat/catalog.json\n")
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(source)["links"]
+        assert links[-3:] == [
+            before,
+            {**child, "href": "./roads/collection.json", "type": "application/json"},
+            after,
+        ]
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows drive-letter casing")
+    def test_native_absolute_child_uses_case_insensitive_drive(self, tmp_path: Path) -> None:
+        collection = _tiny_catalog(tmp_path)
+        source = tmp_path / "catalog.json"
+        data = _read_json(source)
+        href = str(collection / "collection.json")
+        child = {"rel": "child", "href": href[0].swapcase() + href[1:], "title": "Authored"}
+        data["links"] = [child]
+        _write_json(source, data)
+
+        FIXERS["links"](tmp_path, False)
+
+        links = _read_json(source)["links"]
+        assert [link for link in links if link["rel"] == "child"] == [
+            {**child, "href": "./roads/collection.json", "type": "application/json"}
+        ]
 
     def test_non_structural_links_survive(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)
@@ -1276,6 +1331,56 @@ class TestRequiredFilesFixer:
 
         assert _snapshot(tmp_path) == before
         assert results != []
+
+    @pytest.mark.parametrize("symlink", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_readme_repair_excludes_off_tree_child_metadata(
+        self, tmp_path: Path, *, symlink: bool, nested: bool
+    ) -> None:
+        from portolan_cli.readme import generate_catalog_readme
+
+        root = tmp_path / "catalog"
+        _tiny_catalog(root)
+        private = _tiny_catalog(tmp_path / "private", collection="hidden")
+        data = _read_json(private / "collection.json")
+        data.update(
+            title="Private title", description="Private description", license="Private license"
+        )
+        data["extent"]["spatial"]["bbox"] = [[10.0, 20.0, 30.0, 40.0]]
+        _write_json(private / "collection.json", data)
+        directory = root / "group" if nested else root
+        if nested:
+            _write_json(directory / "catalog.json", {"type": "Catalog", "id": "group", "links": []})
+        if symlink:
+            (directory / "shortcut").symlink_to(private, target_is_directory=True)
+            href = "./shortcut/collection.json?rev=1"
+        else:
+            href = ("../" if nested else "") + "../private/hidden/collection.json?rev=1"
+        root_data = _read_json(root / "catalog.json")
+        root_data["links"] = [{"rel": "child", "href": "./roads/collection.json?rev=1"}]
+        if nested:
+            root_data["links"].append({"rel": "child", "href": "./group/catalog.json"})
+        _write_json(root / "catalog.json", root_data)
+        data = _read_json(directory / "catalog.json")
+        if nested:
+            data["links"].append({"rel": "child", "href": "../roads/collection.json?rev=1"})
+        data["links"].append({"rel": "child", "href": href})
+        _write_json(directory / "catalog.json", data)
+
+        assert "East: 30.0000" in generate_catalog_readme(root)
+        assert "Private title" in generate_catalog_readme(directory)
+
+        FIXERS["readme"](root, False)
+
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        assert "East: 1.0000" in readme
+        assert "[roads](roads/README.md)" in readme
+        child_readme = (directory / "README.md").read_text(encoding="utf-8")
+        if nested:
+            assert "[roads](../roads/README.md)" in child_readme
+        assert "Private title" not in child_readme
+        assert "Private description" not in child_readme
+        assert "Private license" not in child_readme
 
 
 class TestMarkdownLinkGapParity:

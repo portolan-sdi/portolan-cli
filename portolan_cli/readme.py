@@ -36,7 +36,7 @@ from portolan_core.extension_registry import field_map
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import ABSENT, is_url, summarize, table, table_cell, tidy
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import contained_path, iter_links
+from portolan_core.stac_links import contained_link_target, contained_path, iter_links
 from portolan_core.stac_links import visible_stac_files as _visible_stac_files
 
 if TYPE_CHECKING:
@@ -680,6 +680,7 @@ def generate_readme_for_collection(
     catalog_root: Path,
     *,
     state: ConfigSource | None = None,
+    contain_links: bool = False,
 ) -> str:
     """Generate README for a collection by loading STAC and metadata from disk."""
     stac = load_collection_stac(collection_path)
@@ -688,7 +689,9 @@ def generate_readme_for_collection(
     metadata = _merged_metadata(collection_path, catalog_root, state)
 
     site = Site.of(catalog_root, collection_path, state)
-    children = _child_objects(collection_path, stac, catalog_root, site, state)
+    children = _child_objects(
+        collection_path, stac, catalog_root, site, state, contain_links=contain_links
+    )
     return generate_readme(stac=stac, metadata=metadata, site=site, children=children)
 
 
@@ -703,16 +706,32 @@ class Child:
     href: str
 
 
+def _child_links(
+    data: dict[str, Any], directory: Path, boundary: Path | None
+) -> Iterator[tuple[dict[str, Any], str, Path]]:
+    """Follow child links within the repair boundary, retaining external URL references."""
+    for entry, href, path in iter_links(data, directory, ("child",)):
+        target = (
+            contained_link_target(boundary, directory, href)
+            if boundary is not None and not is_url(href)
+            else path
+        )
+        if target is not None:
+            yield entry, href, target
+
+
 def _child_objects(
     directory: Path,
     data: dict[str, Any],
     catalog_root: Path,
     site: Site,
     state: ConfigSource | None,
+    *,
+    contain_links: bool = False,
 ) -> list[Child]:
     """The children that ``data`` links, by title, each with a link to its own README."""
     children: dict[str, Child] = {}
-    for entry, href, path in iter_links(data, directory, ("child",)):
+    for entry, href, path in _child_links(data, directory, catalog_root if contain_links else None):
         if is_url(href):
             stac, metadata, target = {}, {}, href
         else:
@@ -741,7 +760,9 @@ def _child_objects(
     return sorted(children.values(), key=lambda child: (child.title.casefold(), child.href))
 
 
-def _descendant_collections(stac_json: Path, active: frozenset[Path]) -> Iterator[dict[str, Any]]:
+def _descendant_collections(
+    stac_json: Path, active: frozenset[Path], boundary: Path | None
+) -> Iterator[dict[str, Any]]:
     """Yield each collection below a catalog, along its ``child`` links."""
     key = stac_json.resolve()
     if key in active:
@@ -750,16 +771,18 @@ def _descendant_collections(stac_json: Path, active: frozenset[Path]) -> Iterato
     if data.get("type") == "Collection":
         yield data
         return
-    for _, href, path in iter_links(data, stac_json.parent, ("child",)):
+    for _, href, path in _child_links(data, stac_json.parent, boundary):
         if not is_url(href):
-            yield from _descendant_collections(path, active | {key})
+            yield from _descendant_collections(path, active | {key}, boundary)
 
 
-def aggregate_catalog_extent(catalog_path: Path) -> dict[str, Any]:
+def aggregate_catalog_extent(catalog_path: Path, *, boundary: Path | None = None) -> dict[str, Any]:
     """The bbox and the stated dates that cover every collection the catalog links."""
     from portolan_core.bbox import compute_bbox_union
 
-    collections = list(_descendant_collections(catalog_path / "catalog.json", frozenset()))
+    collections = list(
+        _descendant_collections(catalog_path / "catalog.json", frozenset(), boundary)
+    )
     bboxes = [bbox for data in collections if (bbox := extent_bbox(data)) is not None]
     intervals = [interval for data in collections if (interval := _interval(data)) is not None]
     # One child with a single stated bound leaves the other bound of the catalog unknown.
@@ -815,6 +838,7 @@ def generate_catalog_readme(
     *,
     catalog_root: Path | None = None,
     state: ConfigSource | None = None,
+    contain_links: bool = False,
 ) -> str:
     """Generate README for a catalog with aggregated collection info."""
     sections: list[str] = []
@@ -848,12 +872,17 @@ def generate_catalog_readme(
         sections.append("")
 
     # Aggregate from collections
-    aggregation = aggregate_catalog_extent(catalog_path)
+    root = catalog_root or catalog_path
+    aggregation = aggregate_catalog_extent(catalog_path, boundary=root if contain_links else None)
 
     # Child catalogs and collections
-    root = catalog_root or catalog_path
     children = _child_objects(
-        catalog_path, catalog, root, Site.of(root, catalog_path, state), state
+        catalog_path,
+        catalog,
+        root,
+        Site.of(root, catalog_path, state),
+        state,
+        contain_links=contain_links,
     )
     _add_children_sections(sections, children)
 
@@ -964,9 +993,13 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
             continue
         if not readme_path.exists():
             content = (
-                generate_readme_for_collection(directory, catalog_root, state=state)
+                generate_readme_for_collection(
+                    directory, catalog_root, state=state, contain_links=True
+                )
                 if stac_file.name == "collection.json"
-                else generate_catalog_readme(directory, catalog_root=catalog_root, state=state)
+                else generate_catalog_readme(
+                    directory, catalog_root=catalog_root, state=state, contain_links=True
+                )
             )
             # A README that did not exist backs no asset, so nothing to re-stamp.
             readme_path.write_text(content, encoding="utf-8", newline="\n")

@@ -89,23 +89,25 @@ class _Graph(CatalogGraph):
 
     def resolve_structural_link(self, node: Node, href: str) -> tuple[bool, Node | None]:
         root = self.root
-        native_href = href.replace("\\", "/")
-        prefix = f"{self.root_path.as_posix().rstrip('/')}/"
-        if native_href.startswith(prefix):
-            return True, self.resolve_link(root, native_href[len(prefix) :]) if root else None
+        native_href = Path(href.replace("\\", "/"))
+        if native_href.is_absolute() and native_href.is_relative_to(self.root_path):
+            relative = native_href.relative_to(self.root_path).as_posix()
+            return True, self.resolve_link(root, relative) if root else None
         local, target = super().resolve_structural_link(node, href)
-        if local or root is None:
+        if target is not None or not is_absolute_href(href) or root is None:
             return local, target
         for base in (self.published_base(), self.public_url):
             if not base:
                 continue
             prefix = base.removesuffix("/catalog.json").rstrip("/") + "/"
             if href.startswith(prefix):
+                local = True
                 target = self.resolve_link(root, href[len(prefix) :])
-                return True, target if target is not None and self.language_root_of(
-                    target
-                ) is self.language_root_of(node) else None
-        return False, None
+                if target is not None and self.language_root_of(target) is self.language_root_of(
+                    node
+                ):
+                    return True, target
+        return local, None
 
     def parent_of(self, node: Node) -> Node | None:
         parent = super().parent_of(node)
