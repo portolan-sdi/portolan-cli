@@ -100,7 +100,10 @@ def test_document_that_cannot_be_kept_stays_in_place(
     behind: Path, bucket: Bucket, run_cli: RunCli
 ) -> None:
     (behind / "imagery" / "README.md").write_text("my edit", encoding="utf-8")
-    (behind / ".portolan" / "replaced").write_text("a file blocks the directory", encoding="utf-8")
+    replaced = behind / ".portolan" / "replaced"
+    if replaced.exists():
+        replaced.rename(replaced.with_name("initial-replaced"))
+    replaced.write_text("a file blocks the directory", encoding="utf-8")
     arguments = ("pull", bucket.url, "--collection", "imagery", "--catalog", str(behind))
     assert run_cli(*arguments, expect=None).exit_code == 1
     assert (behind / "imagery" / "README.md").read_text() == "my edit"

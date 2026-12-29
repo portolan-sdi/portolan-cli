@@ -7,8 +7,10 @@ import json
 import posixpath
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from portolan_cli.sync.upload import _redact_endpoint
+from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
 from portolan_core.json_io import write_json_atomic, write_text_atomic
 
 if TYPE_CHECKING:
@@ -65,7 +67,25 @@ class RemoteRecord:
 
     def __init__(self, catalog_root: Path, remote_url: str, server: str = "") -> None:
         """Open the record of a URL on ``server``. Two servers can hold the same bucket name."""
-        self._remote = " ".join(filter(None, [remote_url.rstrip("/"), _redact_endpoint(server)]))
+        if remote_url.casefold().startswith(("http://", "https://")):
+            parts = urlsplit(remote_url)
+            query = "&".join(
+                part
+                for part in parts.query.split("&")
+                if unquote_plus(part.partition("=")[0]).casefold()
+                not in CREDENTIAL_QUERY_PARAMS | {"user", "username"}
+            )
+            remote_url = urlunsplit(
+                parts._replace(
+                    netloc=parts.netloc.rsplit("@", 1)[-1],
+                    path=parts.path.rstrip("/"),
+                    query=query,
+                    fragment="",
+                )
+            )
+        else:
+            remote_url = remote_url.rstrip("/")
+        self._remote = " ".join(filter(None, [remote_url, _redact_endpoint(server)]))
         name = hashlib.sha256(self._remote.encode()).hexdigest()[:16]
         self._root = catalog_root
         self._path = catalog_root / RECORD_DIR / f"{name}.json"

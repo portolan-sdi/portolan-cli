@@ -835,14 +835,16 @@ def collection_summaries(state: RunState) -> dict[str, CollectionSummary]:
         if state.backend(directory) != "file":
             continue
         versions = state.versions(directory, include_staged=False)
-        if versions.versions:
-            summaries[collection_id] = CollectionSummary.of(versions.versions[-1])
+        if (current := versions.current_snapshot) is not None:
+            summaries[collection_id] = CollectionSummary.of(current)
     return summaries
 
 
 def update_catalog_index(
     catalog_root: Path,
     summaries: dict[str, CollectionSummary] | Callable[[], dict[str, CollectionSummary]],
+    *,
+    write: Callable[[Path, Any], None] | None = None,
 ) -> bool:
     """Write the entries of several collections into the catalog-level versions.json."""
     versions_path = catalog_root / "versions.json"
@@ -878,7 +880,7 @@ def update_catalog_index(
                 return False
             content["collections"] = collections
             content["updated"] = now
-            write_json_atomic(versions_path, content)
+            (write or write_json_atomic)(versions_path, content)
             return True
         finally:
             _unlock_file(lock_file)

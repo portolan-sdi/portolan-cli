@@ -52,6 +52,7 @@ from portolan_cli.sync.report import Report, tell
 from portolan_cli.sync.upload import (
     ObjectStat,
     ObjectStore,
+    UnpublishedPathError,
     content_type_drifted,
     content_type_for,
     content_type_writer,
@@ -313,7 +314,9 @@ def _read_local_versions(catalog_root: Path, collection: str) -> dict[str, Any]:
 
     try:
         count("versions_json.reads")
-        data: dict[str, Any] = json.loads(versions_path.read_text(encoding="utf-8"))
+        data: dict[str, Any] = json.loads(
+            _source_path(catalog_root, versions_path).read_text(encoding="utf-8")
+        )
         return data
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON in versions.json: {e}") from e
@@ -553,7 +556,7 @@ def _resolve_local_asset(
     """Return the local file of an asset to upload, or None to skip it."""
     asset_path = catalog_root / href
     if asset_path.exists():
-        _refuse_outside_link(catalog_root.resolve(), asset_path, href)
+        _source_path(catalog_root, asset_path)
         # The key comes from the href. A link to another catalog file keeps its own name.
         return Path(os.path.normpath(asset_path))
     # The spec calls visual, thumbnail, style and collection-mirror optional derivatives.
@@ -1373,7 +1376,7 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
             put = put_object(
                 store,
                 target_key,
-                file_path,
+                _source_path(catalog_root, file_path),
                 max_concurrency=max_conc,
                 kept=kept,
                 **put_options(target_key),
@@ -1407,7 +1410,11 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
         start = time.perf_counter()
         with span("push.upload_file", key=target_key, bytes=size_bytes, multipart=False):
             put = await put_object_async(
-                store, target_key, asset_path.read_bytes(), kept=kept, **put_options(target_key)
+                store,
+                target_key,
+                _source_path(catalog_root, asset_path).read_bytes(),
+                kept=kept,
+                **put_options(target_key),
             )
         written[target_key] = etag_of(put)
         duration = time.perf_counter() - start
@@ -1487,7 +1494,7 @@ def _published_bytes(
     catalog_root: Path, destination: str, path: Path, *, report: Report | None = None
 ) -> bytes:
     """Return the bytes that push writes for one catalog file."""
-    content = path.read_bytes()
+    content = _source_path(catalog_root, path).read_bytes()
     if path.name != "collection.json":
         return content
     content, reference = reference_published_partitions(
@@ -1620,9 +1627,18 @@ async def _read_object(store: ObjectStore, key: str) -> bytes:
     return bytes(await (await obs.get_async(store, key)).bytes_async())
 
 
-def _refuse_outside_link(resolved_root: Path, path: Path, rel: str) -> None:
-    if not (target := path.resolve()).is_relative_to(resolved_root):
-        raise LinkOutsideCatalogError(rel, str(target))
+def _source_path(catalog_root: Path, path: Path) -> Path:
+    """The only local source of an upload: resolved and checked before its bytes are read."""
+    root = catalog_root.resolve()
+    rel = path.relative_to(catalog_root) if path.is_relative_to(catalog_root) else path
+    target = path.resolve()
+    if _security_excluded(rel) or (
+        target.is_relative_to(root) and _security_excluded(target.relative_to(root))
+    ):
+        raise UnpublishedPathError(rel.as_posix())
+    if not target.is_relative_to(root):
+        raise LinkOutsideCatalogError(rel.as_posix(), str(target))
+    return target
 
 
 async def _compare_files(
@@ -1648,17 +1664,18 @@ async def _compare_files(
         collection=collection,
     )
 
-    resolved_root = catalog_root.resolve()
-
     async def compare(path: Path) -> None:
         rel = path.relative_to(catalog_root).as_posix()
-        _refuse_outside_link(resolved_root, path, rel)
         async with semaphore:
             try:
                 content = _published_bytes(catalog_root, destination, path)
                 found.digests[rel] = document_digest(rel, content)
                 key = _target_key(catalog_root, prefix, path)
                 stale = await found.is_stale(store, rel, key, content)
+            except UnpublishedPathError:
+                return
+            except LinkOutsideCatalogError:
+                raise
             except Exception as error:
                 stale = True
                 missing = isinstance(error, FileNotFoundError) or _is_not_found(error)
@@ -1974,7 +1991,7 @@ async def _upload_metadata_files_async(
         async with semaphore:
             try:
                 rel_path = file_path.relative_to(catalog_root)
-                content = file_path.read_bytes()
+                content = _source_path(catalog_root, file_path).read_bytes()
                 key = _target_key(catalog_root, prefix, file_path)
                 put = await _put_file(store, key, content, found)
                 if put is not None:
@@ -2923,8 +2940,10 @@ async def _compare_root_files(
         def edited(path: Path) -> bool:
             """A document that equals the record is no conflict, so it needs no request."""
             rel = path.relative_to(catalog_root).as_posix()
-            _refuse_outside_link(catalog_root.resolve(), path, rel)
-            content = _published_bytes(catalog_root, destination, path)
+            try:
+                content = _published_bytes(catalog_root, destination, path)
+            except UnpublishedPathError:
+                return False
             digest, seen = document_digest(rel, content), found.record.get(rel)
             return seen is not None and seen != digest
 
@@ -2970,7 +2989,12 @@ async def _upload_root_files(
     async def put(path: Path) -> None:
         # The key is the catalog-relative path, not the basename. `_assets/brand.png`
         # must land under `_assets/` for the catalog's rel="icon" href to resolve.
-        await _put_file(store, _target_key(catalog_root, prefix, path), path.read_bytes(), found)
+        await _put_file(
+            store,
+            _target_key(catalog_root, prefix, path),
+            _source_path(catalog_root, path).read_bytes(),
+            found,
+        )
         uploaded.add(path.relative_to(catalog_root).as_posix())
         stats["total_files"] += 1
 
@@ -2999,7 +3023,7 @@ async def _upload_root_files(
     root_versions = catalog_root / "versions.json"
     if root_versions in stale:
         key = _target_key(catalog_root, prefix, root_versions)
-        content = root_versions.read_bytes()
+        content = _source_path(catalog_root, root_versions).read_bytes()
         if not force:
             with contextlib.suppress(FileNotFoundError):
                 content = merge_root_index(content, await _read_object(store, key))

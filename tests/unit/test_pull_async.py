@@ -123,12 +123,12 @@ async def test_pull_async_downloads_concurrently(
     download_events: list[tuple[str, str]] = []  # (filename, event_type)
 
     async def mock_download_file_async(
-        store: Any, key: str, path: Path, **_kwargs: Any
-    ) -> tuple[bool, int]:
+        store: Any, key: str, _writer: Any, rel: str, **_kwargs: Any
+    ) -> None:
         """Mock download that tracks concurrency."""
         nonlocal concurrent_count, max_concurrent
 
-        filename = path.name
+        filename = rel.rsplit("/", 1)[-1]
         concurrent_count += 1
         max_concurrent = max(max_concurrent, concurrent_count)
         download_events.append((filename, "start"))
@@ -138,7 +138,6 @@ async def test_pull_async_downloads_concurrently(
 
         download_events.append((filename, "end"))
         concurrent_count -= 1
-        return True, 1000
 
     with (
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
@@ -173,8 +172,8 @@ async def test_pull_async_respects_concurrency_limit(
     concurrency_limit = 3
 
     async def mock_download_file_async(
-        store: Any, key: str, path: Path, **_kwargs: Any
-    ) -> tuple[bool, int]:
+        store: Any, key: str, _writer: Any, rel: str, **_kwargs: Any
+    ) -> None:
         """Mock download that strictly checks concurrency."""
         nonlocal concurrent_count, max_concurrent
 
@@ -188,7 +187,6 @@ async def test_pull_async_respects_concurrency_limit(
         await asyncio.sleep(0.1)
 
         concurrent_count -= 1
-        return True, 1000
 
     with (
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
@@ -218,8 +216,8 @@ async def test_pull_async_handles_rate_limit(
     call_count = 0
 
     async def mock_download_with_rate_limit(
-        store: Any, key: str, path: Path, **_kwargs: Any
-    ) -> tuple[bool, int]:
+        store: Any, key: str, _writer: Any, rel: str, **_kwargs: Any
+    ) -> None:
         """Mock that returns rate limit errors initially."""
         nonlocal call_count
         call_count += 1
@@ -227,8 +225,6 @@ async def test_pull_async_handles_rate_limit(
         # First 2 calls get rate limited, then succeed
         if call_count <= 2:
             raise Exception("429 Too Many Requests")
-
-        return True, 1000
 
     with (
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,
@@ -279,8 +275,8 @@ async def test_pull_async_circuit_breaker_on_failures(
     call_count = 0
 
     async def mock_download_always_fails(
-        store: Any, key: str, path: Path, **_kwargs: Any
-    ) -> tuple[bool, int]:
+        store: Any, key: str, _writer: Any, rel: str, **_kwargs: Any
+    ) -> None:
         """Mock that always fails."""
         nonlocal call_count
         call_count += 1
@@ -349,9 +345,9 @@ async def test_pull_async_reports_progress(
     catalog_with_versions: Path,
 ) -> None:
     async def mock_download_file_async(
-        store: Any, key: str, path: Path, **_kwargs: Any
-    ) -> tuple[bool, int]:
-        return True, 1000
+        store: Any, key: str, _writer: Any, rel: str, **_kwargs: Any
+    ) -> None:
+        return
 
     with (
         patch("portolan_cli.sync.pull._fetch_remote_versions_async") as mock_fetch,

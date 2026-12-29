@@ -131,11 +131,12 @@ def test_pull_ends_a_conflict_and_keeps_the_local_copy(
     push(first)
     edit(second, rel, "Second edit")
 
+    replaced = second / ".portolan" / "replaced"
+    before = set(replaced.glob(f"*/{rel}"))
     assert rel in pull(second)
     assert "First edit" in (second / rel).read_text(encoding="utf-8")
-    kept = [path.read_text() for path in (second / ".portolan" / "replaced").glob(f"*/{rel}")]
-    assert len(kept) == 1
-    assert "Second edit" in kept[0]
+    (kept,) = set(replaced.glob(f"*/{rel}")) - before
+    assert "Second edit" in kept.read_text()
     push(second)
 
 
@@ -633,15 +634,15 @@ def test_pull_keeps_the_local_copy_of_a_style_that_two_items_name(
     ("rel", "bad"),
     [
         ("catalog.json", b"[]"),
-        ("catalog.json", b'{"links": [null]}'),
+        ("catalog.json", b'{"type": "Catalog", "links": [null]}'),
         ("imagery/collection.json", b"[]"),
         ("imagery/collection.json", b"{}"),
         ("imagery/collection.json", b'{"type": "Catalog", "links": []}'),
         ("catalog.json", b'{"type": "Collection", "links": []}'),
         ("imagery/scene-a/scene-a.json", b'{"type": "Collection", "links": []}'),
-        ("imagery/collection.json", b'{"assets": [1]}'),
-        ("imagery/collection.json", b'{"links": [{"rel": []}]}'),
-        ("imagery/scene-a/scene-a.json", b'{"assets": {"data": null}}'),
+        ("imagery/collection.json", b'{"type": "Collection", "assets": [1]}'),
+        ("imagery/collection.json", b'{"type": "Collection", "links": [{"rel": []}]}'),
+        ("imagery/scene-a/scene-a.json", b'{"type": "Feature", "assets": {"data": null}}'),
     ],
 )
 def test_pull_rejects_bad_document_shape_and_recovers(

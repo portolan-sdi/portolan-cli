@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
 
+import obstore
 import pytest
+from obstore.store import MemoryStore
 
 from tests.unit.conftest import no_document_refresh
 
@@ -198,248 +199,107 @@ class TestFindMissingFiles:
 # Tests for pull with restore=True
 
 
+@pytest.fixture
+def remote_store(
+    monkeypatch: pytest.MonkeyPatch, matching_remote_versions: dict[str, Any]
+) -> MemoryStore:
+    store = MemoryStore()
+    obstore.put(
+        store,
+        "catalog/test-collection/versions.json",
+        json.dumps(matching_remote_versions).encode(),
+    )
+    obstore.put(store, "catalog/test-collection/data.parquet", b"restored")
+    obstore.put(store, "catalog/test-collection/metadata.json", b"other metadata")
+    monkeypatch.setattr(
+        "portolan_cli.sync.pull._setup_store_and_kwargs", lambda *a, **kw: (store, {})
+    )
+    return store
+
+
 class TestPullRestore:
     """Tests for pull operation with restore flag."""
 
     @pytest.mark.unit
-    def test_restore_downloads_missing_files_when_versions_match(
+    @pytest.mark.parametrize(
+        ("missing", "restore", "force", "restored"),
+        [
+            (True, True, False, 1),
+            (True, False, False, 0),
+            (False, True, False, 0),
+            (True, True, True, 1),
+        ],
+    )
+    def test_restore_when_versions_match(
         self,
         catalog_with_matching_versions: Path,
-        matching_remote_versions: dict[str, Any],
+        remote_store: MemoryStore,
+        missing: bool,
+        restore: bool,
+        force: bool,
+        restored: int,
     ) -> None:
-        """restore=True should download missing files even when versions match."""
         from portolan_cli.sync.pull import pull
-        from portolan_core.versions import _parse_versions_file
 
-        catalog_root = catalog_with_matching_versions
-        collection = "test-collection"
-
-        # Delete the data file (simulating the issue scenario)
-        data_file = catalog_root / collection / "data.parquet"
-        data_file.unlink()
-
-        # Mock remote fetch to return matching versions
-        remote_versions = _parse_versions_file(matching_remote_versions)
-
-        # Track what files get downloaded
-        downloaded_files: list[str] = []
-
-        async def mock_download(*args: Any, **kwargs: Any) -> tuple[int, int]:
-            files_to_download = kwargs.get("files_to_download", [])
-            downloaded_files.extend(files_to_download)
-            # Simulate creating the files
-            for f in files_to_download:
-                (catalog_root / collection / f).write_bytes(b"restored")
-            return len(files_to_download), 0
-
-        with (
-            patch(
-                "portolan_cli.sync.pull._fetch_remote_versions_async",
-                new=AsyncMock(return_value=remote_versions),
-            ),
-            patch(
-                "portolan_cli.sync.pull._download_assets_async",
-                new=mock_download,
-            ),
-            patch(
-                "portolan_cli.sync.pull._setup_store_and_kwargs",
-                return_value=(AsyncMock(), {}),
-            ),
-        ):
-            result = pull(
-                remote_url="s3://test-bucket/catalog",
-                local_root=catalog_root,
-                collection=collection,
-                restore=True,
-            )
-
-        assert result.success is True
-        assert result.files_downloaded == 1
-        assert "data.parquet" in downloaded_files
-        # metadata.json should NOT be downloaded (it still exists)
-        assert "metadata.json" not in downloaded_files
-
-    @pytest.mark.unit
-    def test_restore_false_does_not_download_missing_files(
-        self,
-        catalog_with_matching_versions: Path,
-        matching_remote_versions: dict[str, Any],
-    ) -> None:
-        """Without restore=True, missing files are NOT downloaded (original behavior)."""
-        from portolan_cli.sync.pull import pull
-        from portolan_core.versions import _parse_versions_file
-
-        catalog_root = catalog_with_matching_versions
-        collection = "test-collection"
-
-        # Delete the data file
-        data_file = catalog_root / collection / "data.parquet"
-        data_file.unlink()
-
-        remote_versions = _parse_versions_file(matching_remote_versions)
-
-        with (
-            patch(
-                "portolan_cli.sync.pull._fetch_remote_versions_async",
-                new=AsyncMock(return_value=remote_versions),
-            ),
-            patch(
-                "portolan_cli.sync.pull._setup_store_and_kwargs",
-                return_value=(AsyncMock(), {}),
-            ),
-        ):
-            result = pull(
-                remote_url="s3://test-bucket/catalog",
-                local_root=catalog_root,
-                collection=collection,
-                restore=False,  # Default behavior
-            )
-
-        # Without restore, should say "up to date" (versions match)
-        assert result.success is True
-        assert result.up_to_date is True
-        assert result.files_downloaded == 0
-
-    @pytest.mark.unit
-    def test_restore_with_all_files_present_is_noop(
-        self,
-        catalog_with_matching_versions: Path,
-        matching_remote_versions: dict[str, Any],
-    ) -> None:
-        """restore=True with all files present should still be 'up to date'."""
-        from portolan_cli.sync.pull import pull
-        from portolan_core.versions import _parse_versions_file
-
-        catalog_root = catalog_with_matching_versions
-        collection = "test-collection"
-
-        # All files exist (fixture default)
-        remote_versions = _parse_versions_file(matching_remote_versions)
-
-        with (
-            patch(
-                "portolan_cli.sync.pull._fetch_remote_versions_async",
-                new=AsyncMock(return_value=remote_versions),
-            ),
-            patch(
-                "portolan_cli.sync.pull._setup_store_and_kwargs",
-                return_value=(AsyncMock(), {}),
-            ),
-        ):
-            result = pull(
-                remote_url="s3://test-bucket/catalog",
-                local_root=catalog_root,
-                collection=collection,
-                restore=True,
-            )
-
-        # With all files present, still up to date
-        assert result.success is True
-        assert result.up_to_date is True
-        assert result.files_downloaded == 0
+        root = catalog_with_matching_versions
+        data = root / "test-collection/data.parquet"
+        metadata = root / "test-collection/metadata.json"
+        if missing:
+            data.unlink()
+        result = pull(
+            "s3://test-bucket/catalog", root, "test-collection", restore=restore, force=force
+        )
+        assert result.success
+        assert result.files_downloaded == result.files_restored == restored
+        assert result.up_to_date == (restored == 0)
+        assert metadata.read_text() == '{"test": true}'
+        if restored:
+            assert data.read_bytes() == b"restored"
+        else:
+            assert data.exists() == (not missing)
 
     @pytest.mark.unit
     def test_restore_combined_with_version_update(
         self,
         catalog_with_matching_versions: Path,
+        remote_store: MemoryStore,
+        matching_remote_versions: dict[str, Any],
     ) -> None:
         from portolan_cli.sync.pull import pull
-        from portolan_core.versions import _parse_versions_file
 
-        catalog_root = catalog_with_matching_versions
-        collection = "test-collection"
-
-        # Delete one file AND have a newer remote version
-        (catalog_root / collection / "data.parquet").unlink()
-
-        # Remote has a newer version 1.1.0 with new_file.txt
-        remote_data = {
-            "spec_version": "1.0.0",
-            "current_version": "1.1.0",
-            "versions": [
-                {
-                    "version": "1.0.0",
-                    "created": "2024-01-15T10:00:00Z",
-                    "breaking": False,
-                    "message": "Initial version",
-                    "assets": {
-                        "data.parquet": {
-                            "sha256": "abc123def456",
-                            "size_bytes": 1000,
-                            "href": "test-collection/data.parquet",
-                        },
-                        "metadata.json": {
-                            "sha256": "meta789xyz",
-                            "size_bytes": 500,
-                            "href": "test-collection/metadata.json",
-                        },
-                    },
-                    "changes": ["data.parquet", "metadata.json"],
+        root = catalog_with_matching_versions
+        (root / "test-collection/data.parquet").unlink()
+        manifest = matching_remote_versions
+        old = manifest["versions"][0]
+        newer = {
+            **old,
+            "version": "1.1.0",
+            "assets": {
+                **old["assets"],
+                "data.parquet": {
+                    "sha256": "updated_checksum",
+                    "size_bytes": 1500,
+                    "href": "test-collection/data.parquet",
                 },
-                {
-                    "version": "1.1.0",
-                    "created": "2024-01-20T10:00:00Z",
-                    "breaking": False,
-                    "message": "Added new file",
-                    "assets": {
-                        "data.parquet": {
-                            "sha256": "updated_checksum",
-                            "size_bytes": 1500,
-                            "href": "test-collection/data.parquet",
-                        },
-                        "metadata.json": {
-                            "sha256": "meta789xyz",
-                            "size_bytes": 500,
-                            "href": "test-collection/metadata.json",
-                        },
-                        "new_file.txt": {
-                            "sha256": "new_file_checksum",
-                            "size_bytes": 200,
-                            "href": "test-collection/new_file.txt",
-                        },
-                    },
-                    "changes": ["data.parquet", "new_file.txt"],
+                "new_file.txt": {
+                    "sha256": "new_file_checksum",
+                    "size_bytes": 200,
+                    "href": "test-collection/new_file.txt",
                 },
-            ],
+            },
+            "changes": ["data.parquet", "new_file.txt"],
         }
-        remote_versions = _parse_versions_file(remote_data)
-
-        downloaded_files: list[str] = []
-
-        async def mock_download(*args: Any, **kwargs: Any) -> tuple[int, int]:
-            files_to_download = kwargs.get("files_to_download", [])
-            downloaded_files.extend(files_to_download)
-            for f in files_to_download:
-                (catalog_root / collection / f).write_bytes(b"restored")
-            return len(files_to_download), 0
-
-        with (
-            patch(
-                "portolan_cli.sync.pull._fetch_remote_versions_async",
-                new=AsyncMock(return_value=remote_versions),
-            ),
-            patch(
-                "portolan_cli.sync.pull._download_assets_async",
-                new=mock_download,
-            ),
-            patch(
-                "portolan_cli.sync.pull._setup_store_and_kwargs",
-                return_value=(AsyncMock(), {}),
-            ),
-        ):
-            result = pull(
-                remote_url="s3://test-bucket/catalog",
-                local_root=catalog_root,
-                collection=collection,
-                restore=True,
-                force=True,  # Required because deleted file is an uncommitted change
-            )
-
-        assert result.success is True
-        # Should download: data.parquet (changed checksum) + new_file.txt (new)
-        # restore doesn't change behavior here since diff already includes data.parquet
-        assert "data.parquet" in downloaded_files
-        assert "new_file.txt" in downloaded_files
+        manifest["versions"].append(newer)
+        manifest["current_version"] = "1.1.0"
+        obstore.put(
+            remote_store, "catalog/test-collection/versions.json", json.dumps(manifest).encode()
+        )
+        obstore.put(remote_store, "catalog/test-collection/new_file.txt", b"new")
+        result = pull("s3://test-bucket/catalog", root, "test-collection", restore=True, force=True)
+        assert result.success
+        assert result.files_downloaded == 2
+        assert (root / "test-collection/data.parquet").read_bytes() == b"restored"
+        assert (root / "test-collection/new_file.txt").read_bytes() == b"new"
 
 
 class TestPullRestoreDryRun:
@@ -471,62 +331,6 @@ class TestPullRestoreDryRun:
         # dry_run returns early with success=True per existing behavior
         assert result.dry_run is True
         assert result.success is True
-
-
-class TestPullRestoreAndForce:
-    """Tests for interaction between --restore and --force flags."""
-
-    @pytest.mark.unit
-    def test_restore_and_force_together(
-        self,
-        catalog_with_matching_versions: Path,
-        matching_remote_versions: dict[str, Any],
-    ) -> None:
-        """--restore and --force can be used together."""
-        from portolan_cli.sync.pull import pull
-        from portolan_core.versions import _parse_versions_file
-
-        catalog_root = catalog_with_matching_versions
-        collection = "test-collection"
-
-        # Delete file
-        (catalog_root / collection / "data.parquet").unlink()
-
-        remote_versions = _parse_versions_file(matching_remote_versions)
-
-        downloaded_files: list[str] = []
-
-        async def mock_download(*args: Any, **kwargs: Any) -> tuple[int, int]:
-            files_to_download = kwargs.get("files_to_download", [])
-            downloaded_files.extend(files_to_download)
-            for f in files_to_download:
-                (catalog_root / collection / f).write_bytes(b"restored")
-            return len(files_to_download), 0
-
-        with (
-            patch(
-                "portolan_cli.sync.pull._fetch_remote_versions_async",
-                new=AsyncMock(return_value=remote_versions),
-            ),
-            patch(
-                "portolan_cli.sync.pull._download_assets_async",
-                new=mock_download,
-            ),
-            patch(
-                "portolan_cli.sync.pull._setup_store_and_kwargs",
-                return_value=(AsyncMock(), {}),
-            ),
-        ):
-            result = pull(
-                remote_url="s3://test-bucket/catalog",
-                local_root=catalog_root,
-                collection=collection,
-                restore=True,
-                force=True,
-            )
-
-        assert result.success is True
-        assert "data.parquet" in downloaded_files
 
 
 # Tests for PullResult with restore

@@ -16,12 +16,14 @@ from portolan_cli.sync.pull import (
     PullError,
     PullResult,
     UnpublishedPathError,
+    _PullWriter,
     _validate_safe_path,
     _warn_refused,
     pull,
 )
+from portolan_cli.sync.remote_record import RemoteRecord
 from portolan_cli.sync.report import Report, silent
-from portolan_core.json_io import write_json_atomic
+from portolan_core.json_io import json_bytes
 from portolan_core.stac_links import validate_stac_document
 
 _MIN_URL_PARTS = 3
@@ -346,10 +348,10 @@ class CloneError(Exception):
     """Exception raised when clone fails."""
 
 
-def _drop_missing_child_links(local_path: Path, collections: list[str]) -> None:
+def _drop_missing_child_links(writer: _PullWriter, collections: list[str]) -> None:
     """Drop each child link of a cloned catalog.json that the clone cannot resolve."""
     ids = {"", *(i for coll in collections for i in intermediate_catalog_ids(coll))}
-    for path in (local_path / catalog_id / "catalog.json" for catalog_id in sorted(ids)):
+    for path in (writer.root / catalog_id / "catalog.json" for catalog_id in sorted(ids)):
         if not path.is_file():
             continue
         document = json.loads(path.read_text(encoding="utf-8"))
@@ -363,7 +365,8 @@ def _drop_missing_child_links(local_path: Path, collections: list[str]) -> None:
         ]
         if len(kept) != len(links):
             document["links"] = kept
-            write_json_atomic(path, document)
+            writer.write(path.relative_to(writer.root).as_posix(), json_bytes(document), "Catalog")
+    writer.finish()
 
 
 def _safe_collections(
@@ -525,7 +528,10 @@ def clone(  # noqa: PLR0915 - one ordered clone sequence
             continue
 
     _warn_refused(refused, report)
-    _drop_missing_child_links(local_path, collections_to_clone)
+    _drop_missing_child_links(
+        _PullWriter(local_path, remote_url, RemoteRecord(local_path, remote_url), report),
+        collections_to_clone,
+    )
 
     # Determine overall success
     if not collections_cloned:

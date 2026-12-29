@@ -67,6 +67,10 @@ class UploadResult:
 # URL Parsing
 
 
+class UnpublishedPathError(ValueError):
+    """A path reserved for local control state."""
+
+
 def parse_object_store_url(url: str) -> tuple[str, str]:
     """Parse object store URL into (bucket_url, prefix)."""
     if url.startswith("s3://"):

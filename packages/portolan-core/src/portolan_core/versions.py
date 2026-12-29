@@ -97,6 +97,14 @@ class VersionsFile:
     current_version: str | None
     versions: list[Version] = field(default_factory=list)
 
+    @property
+    def current_snapshot(self) -> Version | None:
+        """The version named as current, falling back to the last entry."""
+        return next(
+            (v for v in self.versions if v.version == self.current_version),
+            self.versions[-1] if self.versions else None,
+        )
+
 
 def read_versions(path: Path) -> VersionsFile:
     """Read and parse a versions.json file; raise ``FileNotFoundError`` or ``ValueError``."""

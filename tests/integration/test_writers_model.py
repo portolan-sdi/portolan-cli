@@ -28,7 +28,7 @@ from obstore.store import MemoryStore
 from portolan_cli.sync.core import sync
 from portolan_cli.sync.pull import pull_all_collections_async, pull_async
 from portolan_cli.sync.push import push_all_collections_async, push_async
-from portolan_cli.sync.remote_record import open_conflicts
+from portolan_cli.sync.remote_record import RemoteRecord, document_digest, open_conflicts
 from tests.unit.test_push_staleness import write_catalog, write_json, write_versions
 
 if TYPE_CHECKING:
@@ -416,6 +416,14 @@ CONFLICT = [EDIT, OTHER_EDIT, OTHER_PUSH, PULL]
 @example(steps=[("edit", "a", "roads/README.md"), ("push all", "a", None)])
 @example(steps=[OTHER_EDIT, OTHER_PUSH, ("no digests", None, None), FORGET, PUSH])
 @example(steps=[ADD, OTHER_EDIT, ("push during a push", "a", 1), PULL, PUSH])
+@example(
+    steps=[
+        ("edit", "a", "README.md"),
+        ("edit", "b", "README.md"),
+        ("push during a push", "a", 1),
+        PULL,
+    ]
+)
 def test_no_document_is_replaced_without_a_message(
     requests: list[World], steps: list[tuple[str, Any, Any]]
 ) -> None:
@@ -727,18 +735,25 @@ def test_push_ignores_refused_manifest_assets(
     assert manifest["versions"][-1]["assets"]["refused"]["href"] == ".env"
 
 
+@pytest.mark.parametrize("broken_group", [False, True])
+@pytest.mark.parametrize("filename", ["other.json", "other.dat"])
 def test_manifest_cannot_replace_an_item_with_a_noncanonical_name(
-    requests: list[World], tmp_path: Path
+    requests: list[World], tmp_path: Path, broken_group: bool, filename: str
 ) -> None:
     world = start(requests, tmp_path)
     world.add("b")
     world.push("b")
     root = tmp_path / "a"
-    rel = "roads/north/other.json"
+    rel = f"roads/north/{filename}"
     good = (root / "roads/north/north.json").read_bytes()
     (root / rel).write_bytes(good)
+    RemoteRecord(root, URL, "http://staging").save({rel: document_digest(rel, good)})
     document = json.loads((root / COLLECTION).read_text())
-    document["links"] = [{"rel": "item", "href": "./north/other.json"}]
+    document["links"] = [{"rel": "item", "href": f"./north/{filename}"}]
+    if broken_group:
+        document["links"].append({"rel": "child", "href": "./bad/catalog.json"})
+        (root / "roads/bad").mkdir()
+        (root / "roads/bad/catalog.json").write_bytes(b"[]")
     write_json(root / COLLECTION, document)
     key = f"catalog/{COLLECTION}"
     remote = json.loads(bytes(REAL["get"](world.server, key).bytes()))
@@ -757,3 +772,157 @@ def test_manifest_cannot_replace_an_item_with_a_noncanonical_name(
     assert output.startswith("failed")
     assert rel in output
     assert (root / rel).read_bytes() == good
+
+
+def test_pull_preserves_edited_asset_when_remote_changes_its_key(
+    requests: list[World], tmp_path: Path
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    assets = manifest["versions"][-1]["assets"]
+    assets["renamed"] = assets.pop("north/north.parquet")
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    rel = "roads/north/north.parquet"
+    root = tmp_path / "a"
+    (root / rel).write_bytes(b"local edit")
+    result = asyncio.run(pull_async(URL, root, "roads"))
+    assert not result.success
+    assert (root / rel).read_bytes() == b"local edit"
+    result = asyncio.run(pull_async(URL, root, "roads", force=True))
+    assert result.success
+    (copy,) = (root / ".portolan/replaced").glob(f"*/{rel}")
+    assert copy.read_bytes() == b"local edit"
+    assert (root / rel).read_bytes() == (tmp_path / "b" / rel).read_bytes()
+
+
+@pytest.mark.parametrize("rel", ["README.md", "roads/README.md", "roads/sub/README.md"])
+def test_push_refuses_documents_that_resolve_to_control_files(
+    requests: list[World], tmp_path: Path, rel: str
+) -> None:
+    world = start(requests, tmp_path)
+    root = tmp_path / "a"
+    old = world.remote(rel)
+    (root / ".ENV").write_text("local control secret")
+    (root / rel).unlink()
+    (root / rel).symlink_to(root / ".ENV")
+    output = world.run(
+        "a", lambda report: push_all_collections_async(root, URL, force=True, report=report)
+    )
+    assert not output.startswith("failed"), output
+    assert world.remote(rel) == old
+
+
+@pytest.mark.parametrize(
+    ("rel", "alias"),
+    [
+        ("roads/sub/versions.json", False),
+        ("roads/sub/collection.json", False),
+        ("roads/sub/versions.json", True),
+    ],
+)
+def test_pull_refuses_item_links_to_reserved_destinations(
+    requests: list[World], tmp_path: Path, rel: str, alias: bool
+) -> None:
+    world = start(requests, tmp_path)
+    root = tmp_path / "a"
+    before = (root / rel).read_bytes()
+    named = "roads/alias.json" if alias else rel
+    if alias:
+        (root / named).symlink_to(root / rel)
+    doc = json.loads(content(COLLECTION, "999"))
+    doc["links"].append({"rel": "item", "href": "../" + named})
+    REAL["put"](world.server, f"catalog/{COLLECTION}", json.dumps(doc).encode())
+    REAL["put"](
+        world.server, f"catalog/{named}", b'{"type":"Feature","id":"bad","links":[],"assets":{}}'
+    )
+    output = world.run(
+        "a", lambda report: pull_async(URL, root, "roads", force=True, report=report)
+    )
+    assert output.startswith("failed"), output
+    assert named in output
+    assert (root / rel).read_bytes() == before
+
+
+def test_restore_ignores_removed_refused_asset(refused_manifest: World, tmp_path: Path) -> None:
+    world = refused_manifest
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    newer = json.loads(json.dumps(manifest["versions"][-1]))
+    newer["version"] = "1.0.2"
+    newer["assets"].pop("refused")
+    manifest["versions"].append(newer)
+    manifest["current_version"] = newer["version"]
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    result = asyncio.run(pull_async(URL, tmp_path / "a", "roads", restore=True))
+    assert result.success
+    assert result.files_restored == 0
+    assert (
+        json.loads((tmp_path / "a/roads/versions.json").read_bytes())["current_version"] == "1.0.2"
+    )
+
+
+@pytest.mark.parametrize("failure_at", ["asset", "document"])
+def test_failed_restore_counts_only_successful_restorations(
+    requests: list[World], tmp_path: Path, failure_at: str
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    world.pull("a")
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    newer = json.loads(json.dumps(manifest["versions"][-1]))
+    newer["version"] = "1.0.2"
+    updated = b"new data"
+    newer["assets"]["north/north.parquet"].update(
+        sha256=hashlib.sha256(updated).hexdigest(), size_bytes=len(updated)
+    )
+    manifest["versions"].append(newer)
+    manifest["current_version"] = newer["version"]
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    REAL["put"](world.server, "catalog/roads/north/north.parquet", updated)
+    if failure_at == "asset":
+        REAL["delete"](world.server, f"catalog/{UNTRACKED}")
+    else:
+        REAL["put"](world.server, f"catalog/{COLLECTION}", b"[]")
+    restored = tmp_path / "a" / UNTRACKED
+    restored.unlink()
+    result = asyncio.run(pull_async(URL, tmp_path / "a", "roads", restore=True))
+    assert not result.success
+    assert result.files_restored == (1 if failure_at == "document" else 0)
+    assert restored.exists() == (failure_at == "document")
+    assert result.files_downloaded >= 1 + result.files_restored
+
+
+@pytest.mark.parametrize("already_latest", [False, True])
+def test_pull_indexes_the_selected_current_version(
+    requests: list[World], tmp_path: Path, already_latest: bool
+) -> None:
+    world = start(requests, tmp_path)
+    world.add("b")
+    world.push("b")
+    saved = {
+        rel: (tmp_path / "b" / rel).read_bytes() for rel in ("roads/north/north.parquet", UNTRACKED)
+    }
+    world.add("b")
+    world.push("b")
+    if already_latest:
+        world.pull("a")
+    key = "catalog/roads/versions.json"
+    manifest = json.loads(bytes(REAL["get"](world.server, key).bytes()))
+    manifest["current_version"] = "1.0.1"
+    REAL["put"](world.server, key, json.dumps(manifest).encode())
+    for rel, body in saved.items():
+        REAL["put"](world.server, f"catalog/{rel}", body)
+    assert asyncio.run(pull_async(URL, tmp_path / "a", "roads")).success
+    assert all((tmp_path / "a" / rel).read_bytes() == body for rel, body in saved.items())
+    index = json.loads((tmp_path / "a/versions.json").read_bytes())
+    assert index["collections"]["roads"]["current_version"] == "1.0.1"
+
+    from portolan_cli.catalog import collection_summaries
+    from portolan_core.run_state import RunState
+
+    assert collection_summaries(RunState.open(tmp_path / "a"))["roads"].current_version == "1.0.1"

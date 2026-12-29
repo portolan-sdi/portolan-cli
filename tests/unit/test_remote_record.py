@@ -181,3 +181,20 @@ def test_record_distinguishes_literal_prefixes(tmp_path: Path) -> None:
     assert [
         RemoteRecord(tmp_path, url, "https://example.org").get("README.md") for url in urls
     ] == ["one", "two"]
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_record_http_url_keeps_identity_when_credentials_rotate(
+    tmp_path: Path, scheme: str
+) -> None:
+    remote = f"{scheme}://reader:password@example.org/catalog?token=x'private&user=alice&view=one%2fother"
+    RemoteRecord(tmp_path, remote).save({"README.md": "old"})
+    (path,) = (tmp_path / ".portolan/remotes").glob("*.json")
+    clean = f"{scheme}://example.org/catalog?view=one%2fother"
+    assert json.loads(path.read_text())["remote"] == clean
+    rotated = f"{scheme}://other:changed@example.org/catalog?view=one%2fother&token=new&user=bob"
+    assert RemoteRecord(tmp_path, rotated).get("README.md") == "old"
+    assert (
+        RemoteRecord(tmp_path, clean.replace("view=one%2fother", "view=two")).get("README.md")
+        is None
+    )
