@@ -16,21 +16,18 @@ VECTOR_EXTENSIONS: frozenset[str] = _reg.extensions_where(routes_as="vector")
 
 RASTER_EXTENSIONS: frozenset[str] = _reg.extensions_where(routes_as="raster")
 
-_GEOJSON_TOKENS = tuple(
-    f'"type":{space}"{kind}"'
-    for kind in (
-        "FeatureCollection",
-        "Feature",
-        "Point",
-        "MultiPoint",
-        "LineString",
-        "MultiLineString",
-        "Polygon",
-        "MultiPolygon",
-        "GeometryCollection",
-    )
-    for space in ("", " ")
+GEOJSON_TYPES = (
+    "FeatureCollection",
+    "Feature",
+    "Point",
+    "MultiPoint",
+    "LineString",
+    "MultiLineString",
+    "Polygon",
+    "MultiPolygon",
+    "GeometryCollection",
 )
+_GEOJSON_TOKENS = tuple(f'"type":{space}"{kind}"' for kind in GEOJSON_TYPES for space in ("", " "))
 
 
 def detect_family(path: Path) -> str | None:

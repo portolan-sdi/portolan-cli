@@ -460,11 +460,14 @@ def test_one_check_fix_settles_an_item_that_its_collection_lists(scene: Path) ->
     item = _json(scene / "scene.json")
     del next(iter(item["assets"].values()))["file:checksum"]
     (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+    # Older releases list the item in the collection.
+    collection = _json(scene / "collection.json")
+    collection["assets"]["metadata"] = {"href": "./scene.json", "roles": ["metadata"]}
+    (scene / "collection.json").write_text(json.dumps(collection), encoding="utf-8")
 
     FIXERS["checksum"](root, False)
 
-    listed = _json(scene / "collection.json")["assets"].values()
-    [asset] = [asset for asset in listed if asset["href"].endswith("scene.json")]
+    asset = _json(scene / "collection.json")["assets"]["metadata"]
     assert asset["file:size"] == (scene / "scene.json").stat().st_size
     assert FIXERS["checksum"](root, False) == []
 

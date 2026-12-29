@@ -226,130 +226,6 @@ class TestGlobPatterns:
         assert build_glob_pattern("s2") == "./s2_cell=*/*.parquet"
         assert build_glob_pattern("quadkey") == "./quadkey=*/*.parquet"
 
-    @pytest.mark.unit
-    def test_build_remote_glob_creates_absolute_url(self) -> None:
-        """build_remote_glob creates full remote URL with glob pattern."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob("s3://bucket/catalog", "buildings", "kdtree")
-
-        assert result == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
-
-    @pytest.mark.unit
-    def test_build_remote_glob_handles_trailing_slash(self) -> None:
-        """build_remote_glob handles trailing slash in base URL."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob("s3://bucket/catalog/", "buildings", "kdtree")
-
-        assert result == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
-
-
-class TestGlobTransformation:
-    """Tests for partition:glob field transformation on push."""
-
-    @pytest.mark.unit
-    def test_transform_adds_glob_field_to_pattern_assets(self) -> None:
-        """_transform_collection_glob_assets adds partition:glob to glob-pattern assets."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "buildings",
-            "assets": {
-                "partitioned_data": {
-                    "href": "./kdtree_cell=*/*.parquet",
-                    "type": "application/vnd.apache.parquet",
-                    "roles": ["data"],
-                },
-                "thumbnail": {
-                    "href": "./thumbnail.png",
-                    "type": "image/png",
-                    "roles": ["thumbnail"],
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "buildings")
-        result_json = json.loads(result)
-
-        # Glob asset should have partition:glob added
-        partitioned = result_json["assets"]["partitioned_data"]
-        assert (
-            partitioned["partition:glob"] == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
-        )
-
-        # Non-glob asset should be unchanged
-        thumbnail = result_json["assets"]["thumbnail"]
-        assert "partition:glob" not in thumbnail
-
-    @pytest.mark.unit
-    def test_transform_overwrites_existing_glob_for_sync(self) -> None:
-        """_transform_collection_glob_assets overwrites existing globs to keep in sync."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "buildings",
-            "assets": {
-                "partitioned_data": {
-                    "href": "./kdtree_cell=*/*.parquet",
-                    "type": "application/vnd.apache.parquet",
-                    "partition:glob": "s3://old-bucket/old-path/*/*.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "buildings")
-        result_json = json.loads(result)
-
-        # Should overwrite with current remote URL to keep in sync
-        assert (
-            result_json["assets"]["partitioned_data"]["partition:glob"]
-            == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
-        )
-
-    @pytest.mark.unit
-    def test_transform_returns_unchanged_for_no_globs(self) -> None:
-        """_transform_collection_glob_assets returns unchanged content when no globs."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "buildings",
-            "assets": {
-                "data": {
-                    "href": "./data.parquet",
-                    "type": "application/vnd.apache.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "buildings")
-
-        # Content should be unchanged — verify semantically since no globs present
-        result_json = json.loads(result)
-        assert result_json == collection_json
-
-    @pytest.mark.unit
-    def test_transform_handles_invalid_json(self) -> None:
-        """_transform_collection_glob_assets returns unchanged for invalid JSON."""
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        content = b"not valid json {"
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "buildings")
-
-        assert result == content
-
 
 class TestPartitioningRollback:
     """Tests for partition failure rollback (atomicity)."""
@@ -672,135 +548,52 @@ class TestFinalizeItemPartitionWiring:
         assert EXTENSION_URLS["partition"] in (collection.stac_extensions or [])
 
 
-class TestGlobTransformationPartitionExtension:
-    """Only partition:glob survives the transition."""
+class TestPartitionMetadataNeedsFiles:
+    """``partition:`` fields follow the Parquet files, never the directory names alone."""
 
     @pytest.mark.unit
-    def test_transform_writes_only_the_spec_field(self) -> None:
-        """_transform_collection_glob_assets writes partition:glob and nothing else."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "buildings",
-            "assets": {
-                "partitioned_data": {
-                    "href": "./kdtree_cell=*/*.parquet",
-                    "type": "application/vnd.apache.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "buildings")
-        result_json = json.loads(result)
-
-        asset = result_json["assets"]["partitioned_data"]
-        expected_glob = "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
-
-        assert asset["partition:glob"] == expected_glob
-        assert "portolan:glob" not in asset
-
-    @pytest.mark.unit
-    def test_transform_drops_the_legacy_field_it_finds(self) -> None:
-        """A collection published by 0.8.0 loses portolan:glob on the next push."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "buildings",
-            "assets": {
-                "partitioned_data": {
-                    "href": "./kdtree_cell=*/*.parquet",
-                    "partition:glob": "s3://old-bucket/old-path/*/*.parquet",
-                    "portolan:glob": "s3://old-bucket/old-path/*/*.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "buildings")
-        result_json = json.loads(result)
-
-        asset = result_json["assets"]["partitioned_data"]
-        assert asset["partition:glob"] == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
-        assert "portolan:glob" not in asset
-
-
-class TestGlobAssetKeyCollision:
-    """Tests for glob asset insertion avoiding key collision."""
-
-    @pytest.mark.unit
-    def test_glob_asset_uses_alternate_key_when_target_occupied(self, tmp_path: Path) -> None:
+    def test_empty_partition_directories_declare_nothing(self, tmp_path: Path) -> None:
         import pystac
 
-        from portolan_cli.add import _ensure_partition_metadata
+        from portolan_cli.finalization import _ensure_partition_metadata
+        from portolan_cli.partitioning import detect_partitioning
 
-        # Create Hive partition structure
-        collection_dir = tmp_path / "collection"
-        (collection_dir / "year=2023").mkdir(parents=True)
-        (collection_dir / "year=2023" / "data.parquet").write_bytes(b"x")
+        (tmp_path / "year=2023").mkdir()
+        (tmp_path / "year=2024").mkdir()
+        collection = pystac.Collection(id="test", description="Test", extent=_world_extent())
 
-        # Create collection with existing non-glob asset at target key
-        collection = pystac.Collection(
-            id="test",
-            description="Test collection",
-            extent=_world_extent(),
-        )
-        # Add a non-glob asset at the target key "partitioned_data"
-        collection.assets["partitioned_data"] = pystac.Asset(
-            href="./existing_data.csv",  # Non-glob href
-            media_type="text/csv",
-            roles=["data"],
-            title="User-defined asset",
-        )
+        _ensure_partition_metadata(collection, tmp_path, items=[])
 
-        # Run _ensure_partition_metadata with empty items (auto-detection path)
-        _ensure_partition_metadata(collection, collection_dir, items=[])
-
-        # Original asset should NOT be clobbered
-        assert collection.assets["partitioned_data"].href == "./existing_data.csv"
-        assert collection.assets["partitioned_data"].title == "User-defined asset"
-
-        # Glob asset should be added at alternate key
-        assert "partitioned_data_glob" in collection.assets
-        assert "*" in collection.assets["partitioned_data_glob"].href
+        assert detect_partitioning(tmp_path) is None
+        assert not [key for key in collection.extra_fields if key.startswith("partition:")]
 
     @pytest.mark.unit
-    def test_glob_asset_reuses_key_when_already_glob(self, tmp_path: Path) -> None:
-        """When 'partitioned_data' key already has glob asset, skip adding."""
+    def test_an_empty_branch_adds_no_key(self, tmp_path: Path) -> None:
+        from portolan_cli.partitioning import detect_partitioning
+
+        (tmp_path / "year=2023").mkdir()
+        (tmp_path / "year=2023" / "data.parquet").write_bytes(b"x")
+        (tmp_path / "region=north").mkdir()
+
+        detected = detect_partitioning(tmp_path)
+
+        assert detected is not None
+        assert [key["name"] for key in detected["partition:keys"]] == ["year"]
+
+    @pytest.mark.unit
+    def test_detection_writes_no_glob_asset(self, tmp_path: Path) -> None:
         import pystac
 
-        from portolan_cli.add import _ensure_partition_metadata
+        from portolan_cli.finalization import _ensure_partition_metadata
 
-        # Create Hive partition structure
-        collection_dir = tmp_path / "collection"
-        (collection_dir / "year=2023").mkdir(parents=True)
-        (collection_dir / "year=2023" / "data.parquet").write_bytes(b"x")
+        (tmp_path / "year=2023").mkdir()
+        (tmp_path / "year=2023" / "data.parquet").write_bytes(b"x")
+        collection = pystac.Collection(id="test", description="Test", extent=_world_extent())
 
-        # Create collection with existing glob asset
-        collection = pystac.Collection(
-            id="test",
-            description="Test collection",
-            extent=_world_extent(),
-        )
-        collection.assets["existing_glob"] = pystac.Asset(
-            href="./year=*/*.parquet",  # Already a glob
-            media_type="application/vnd.apache.parquet",
-            roles=["data"],
-        )
+        _ensure_partition_metadata(collection, tmp_path, items=[])
 
-        # Run _ensure_partition_metadata with empty items (auto-detection path)
-        _ensure_partition_metadata(collection, collection_dir, items=[])
-
-        # No new glob asset should be added (one already exists)
-        assert "partitioned_data" not in collection.assets
-        assert "partitioned_data_glob" not in collection.assets
-        assert "existing_glob" in collection.assets
+        assert collection.extra_fields["partition:file_count"] == 1
+        assert collection.assets == {}
 
 
 def _init_catalog(path: Path, config: str = "") -> None:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
 from portolan_core.run_state import stat_matches
+from portolan_core.stac_links import ItemIndex, item_of
 from portolan_core.trace import count
 from portolan_core.versions import (
     VersionsFile,
@@ -41,6 +41,7 @@ class StoredMetadata:
     feature_count: int | None
     schema_fingerprint: str | None
     size_bytes: int | None = None
+    item_path: Path | None = None
 
 
 def current_assets(versions_file: VersionsFile) -> dict[str, dict[str, Any]]:
@@ -119,43 +120,18 @@ def stored_baseline_mtime(entry: dict[str, Any]) -> float | None:
     return baseline if isinstance(baseline, (int, float)) else None
 
 
-def registering_item(file_path: Path) -> tuple[Path, dict[str, Any]] | None:
-    """The STAC item beside ``file_path`` that registers it with its path, or None."""
-    named = file_path.parent / f"{file_path.stem}.json"
-    candidates = [named] if named.exists() else sorted(file_path.parent.glob("*.json"))
-    target = file_path.resolve()
-    for path in candidates:
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-            continue
-        if not isinstance(item, dict) or item.get("type") != "Feature":
-            continue
-        if path == named:
-            return path, item
-        assets = item.get("assets")
-        hrefs = (
-            [a.get("href") for a in assets.values() if isinstance(a, dict)]
-            if isinstance(assets, dict)
-            else []
-        )
-        if any(isinstance(h, str) and (path.parent / h).resolve() == target for h in hrefs):
-            return path, item
-    return None
-
-
 def get_stored_metadata(
     file_path: Path,
     collection_dir: Path,
     *,
     state: RunState | None = None,
+    items: ItemIndex | None = None,
 ) -> StoredMetadata | None:
     """Read existing STAC item and versions.json metadata."""
-    # Item JSON sits at {item_dir}/{item_id}.json; the flat sibling layout is reported as ORPHANED.
-    registered = registering_item(file_path)
+    registered = item_of(file_path, index=items)
     if registered is None:
         return None
-    _item_path, item_data = registered
+    item_data = registered[1]
 
     # Extract bbox from item (None if not explicitly provided)
     bbox = item_data.get("bbox")
@@ -184,6 +160,7 @@ def get_stored_metadata(
         feature_count=feature_count,
         schema_fingerprint=schema_fingerprint,
         size_bytes=size_bytes,
+        item_path=registered[0],
     )
 
 
@@ -362,13 +339,14 @@ def check_file_metadata(
     collection_dir: Path,
     *,
     state: RunState | None = None,
+    items: ItemIndex | None = None,
 ) -> MetadataCheckResult:
     """Check metadata status for a single geo-asset file."""
     if not file_path.exists():
         raise FileNotFoundError(f"File not found: {file_path}")
 
     # Get stored metadata
-    stored = get_stored_metadata(file_path, collection_dir, state=state)
+    stored = get_stored_metadata(file_path, collection_dir, state=state, items=items)
 
     if stored is None:
         return MetadataCheckResult(
@@ -435,6 +413,7 @@ def check_file_metadata(
             message="Schema has breaking changes",
             changes=changes,
             fix_hint="Run 'portolan fix --breaking' to handle schema changes",
+            item_path=stored.item_path,
         )
 
     return MetadataCheckResult(
@@ -443,6 +422,7 @@ def check_file_metadata(
         message=f"Metadata is stale: {', '.join(changes)}",
         changes=changes,
         fix_hint="Run 'portolan fix' to update STAC metadata",
+        item_path=stored.item_path,
     )
 
 

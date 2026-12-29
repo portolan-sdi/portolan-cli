@@ -76,7 +76,13 @@ against the filesystem (`run_fix_workflow`).
 `--fix` is **check → fix → re-check exactly once**, never a loop
 (`validation.workflow.run_check_workflow`). The first check's findings pick fixers:
 `validation.remediation` sorts each rule into AUTO / INSTRUCT / EXTERNAL, and
-only AUTO rows name a `fixer` key in `validation.fixers.FIXERS`. A fixer takes
+only AUTO rows name a `fixer` key in `validation.fixers.FIXERS`. One finding
+departs from its row: `remediation_of` marks a missing or relative
+`partition:glob` as INSTRUCT, because the bucket URL is not on disk. It still
+selects the `partition` fixer, which writes the URL when a remote is set.
+`validation.runner` points the data pass at the partition files on disk, so a
+`check` lists the bucket only when no local file matches the glob, or with
+`--live`. A fixer takes
 `(catalog_root, dry_run)` and sweeps the whole catalog, so findings decide
 *whether* it runs, never *where* it looks. `annotate_survivors` then marks any
 AUTO finding that outlived the re-check, which is what stops an agent from
@@ -117,6 +123,27 @@ remediation bucket: every finding is AUTO (a fixer owns it), INSTRUCT (the
 output tells the operator what to write), or EXTERNAL (an optional dependency or
 a hosting change). If you add a status or a fixer, preserve this, either make it
 fixable or label the residue clearly in both halves.
+
+## Find the item of a data file by href
+
+`stac_links.item_of(file)` returns the item beside a data file whose asset href
+is that file. `add`, the freshness check, and `--fix` all call it. Never build
+`{stem}.json` or `{dirname}.json` to find an item: a Hive partition holds
+`state=01/state=01.json` in one catalog and `state=01/01.json` in another, and a
+guess writes a second item for the same partition. `add` keeps the file name and
+the id of the item it finds.
+
+An asset href with `*` or `[` is a file pattern. The scan does not look for a
+file of that name. `partitioning.unmatched_patterns` lists the patterns that
+match no file. The `workflow` section of `check` keeps four gaps apart:
+`missing` (a registered file is gone), `no_metadata` (a file has no item),
+`unmatched_patterns`, and `duplicate_items` (two items have the same primary
+data file). `--fix` never deletes a duplicate, because only the publisher knows
+which item to keep.
+
+The scan reads the items of a directory once, into a `stac_links.ItemIndex`.
+Pass it to `item_of` in a loop over files: without it, each call reads the
+directory again, and `tests/perf/test_scan_scaling.py` fails.
 
 ## Collection-level assets are NOT items
 

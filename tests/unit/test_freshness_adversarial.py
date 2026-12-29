@@ -35,6 +35,8 @@ def test_repair_refreshes_content_record(
     path = collection / "scene" / "data.bin"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"old")
+    item = {"type": "Feature", "assets": {"data": {"href": "data.bin", "roles": ["data"]}}}
+    (path.parent / "scene.json").write_text(json.dumps(item), encoding="utf-8")
     versions_path = collection / "versions.json"
     write_versions(
         versions_path,

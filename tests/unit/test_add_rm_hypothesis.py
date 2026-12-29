@@ -859,8 +859,8 @@ class TestRemoveFilesEdgeCases:
     """Tests for edge cases in remove_files function."""
 
     @pytest.mark.unit
-    def test_remove_files_skips_symlinks_without_keep(self, tmp_path: Path) -> None:
-        """remove_files refuses to delete symlinks (security)."""
+    def test_remove_files_removes_a_symlink_and_not_its_target(self, tmp_path: Path) -> None:
+        """Only the link goes."""
         import json
 
         from portolan_cli.remove import remove_files
@@ -880,10 +880,9 @@ class TestRemoveFilesEdgeCases:
 
         # Create versions.json
         (collection / "versions.json").write_text(
-            json.dumps({"current_version": "1.0.0", "versions": []})
+            json.dumps({"spec_version": "1.0.0", "current_version": None, "versions": []})
         )
 
-        # Try to rm the symlink without --keep
         removed, skipped = remove_files(
             paths=[link],
             catalog_root=catalog,
@@ -891,10 +890,8 @@ class TestRemoveFilesEdgeCases:
             dry_run=False,
         )
 
-        # Symlink should be skipped (not deleted)
-        assert link in skipped
-        assert link not in removed
-        # Original file should still exist
+        assert (removed, skipped) == ([link], [])
+        assert not link.is_symlink()
         assert real_file.exists()
 
     @pytest.mark.unit
@@ -998,7 +995,7 @@ class TestRemoveFromVersionsEdgeCases:
         test_file = tmp_path / "test.parquet"
         versions_path = tmp_path / "versions.json"
 
-        assert _remove_from_versions(test_file, versions_path) is False
+        assert _remove_from_versions(test_file, versions_path, [test_file]) is False
         assert not versions_path.exists()
 
     @pytest.mark.unit
@@ -1013,7 +1010,7 @@ class TestRemoveFromVersionsEdgeCases:
         )
         before = versions_path.read_text()
 
-        assert _remove_from_versions(test_file, versions_path) is False
+        assert _remove_from_versions(test_file, versions_path, [test_file]) is False
         assert versions_path.read_text() == before
 
         # File unchanged

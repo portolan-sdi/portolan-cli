@@ -19,6 +19,7 @@ from portolan_cli.preparation import (
     wgs84_bbox,
 )
 from portolan_core.errors import AssetKeyCollisionError
+from portolan_core.stac_links import data_asset_key
 
 pytestmark = pytest.mark.unit
 
@@ -1344,3 +1345,28 @@ class TestBandStatisticsWriteNoSidecar:
 
         assert len(stats) == 3
         assert sorted(p.name for p in tmp_path.iterdir()) == ["rgb.tif"]
+
+
+@pytest.mark.unit
+def test_a_scan_skips_the_item_that_a_sibling_worker_writes(tmp_path: Path) -> None:
+    """The item of ``a`` is half written, so its content does not tell what it is."""
+    _write(tmp_path, "a.parquet", "b.parquet")
+    (tmp_path / "a.json").write_text('{"type": "Fea', encoding="utf-8")
+
+    _assets, files, _paths = _scan_item_assets(
+        item_dir=tmp_path,
+        item_id="b",
+        primary_file=tmp_path / "b.parquet",
+        collection_dir=tmp_path,
+        collection_id="land",
+        exclude_names=frozenset({"a.parquet", "b.parquet"}),
+    )
+
+    assert set(files) == {"b.parquet"}
+
+
+@pytest.mark.unit
+def test_a_role_that_is_no_list_makes_no_data_asset() -> None:
+    assets = {"meta": {"roles": "metadata"}, "other": {"roles": 1}}
+    assert data_asset_key(assets) is None
+    assert data_asset_key({**assets, "data": {"href": "./a.tif"}}) == "data"

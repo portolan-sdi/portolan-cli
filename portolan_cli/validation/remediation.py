@@ -155,11 +155,11 @@ RULE_REMEDIATION: dict[str, Remediation] = {
     "PTL-AST-010": _instruct(
         "Give the asset a title and a description that tell a reader what the file holds."
     ),
-    # A partitioned dataset needs an absolute partition:glob that clients can
-    # list, which a local catalog does not know before it is published.
-    "PTL-AST-012": _instruct(
+    # fixer `partition` drops a glob asset that repeats the partition reference
+    "PTL-AST-012": _auto(
+        "partition",
         "Link each data file in its own asset or item, or move the glob into an absolute "
-        "partition:glob URL. A data asset href names one file."
+        "partition:glob URL. A data asset href names one file.",
     ),
     # ---- conformance ----
     # fixer `schema_uri` wraps catalog.ensure_schema_uris
@@ -495,8 +495,25 @@ def remediation_for(rule_id: str) -> Remediation:
     return RULE_REMEDIATION.get(rule_id, DEFAULT_REMEDIATION)
 
 
+#: The bucket URL is not on disk. The fixer writes it only when a remote is
+#: configured, so a finding about it tells the operator what is missing.
+PARTITION_URL_REMEDIATION = Remediation(
+    Bucket.INSTRUCT,
+    "partition",
+    "partition:glob is the bucket URL of the partition files. A repair never overwrites another "
+    "URL, so delete one that clients cannot list. Then set PORTOLAN_REMOTE and run "
+    "`portolan check --fix`, or run `portolan push`, which writes it to the published copy. Add "
+    "--force when the collection has no new version.",
+)
+
+
 def remediation_of(finding: Any) -> Remediation:
     """How one finding is remediated: its rule's row, except an INFO is never AUTO."""
+    if finding.rule_id == "PTL-PRT-002" or (
+        finding.rule_id == "PTL-PRT-001"
+        and getattr(finding, "json_pointer", None) == "/partition:glob"
+    ):
+        return PARTITION_URL_REMEDIATION
     remediation = remediation_for(finding.rule_id)
     if remediation.bucket is Bucket.AUTO and finding.severity is Severity.INFO:
         return Remediation(Bucket.INSTRUCT, None, remediation.requirement)

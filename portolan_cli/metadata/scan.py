@@ -21,7 +21,10 @@ from portolan_cli.metadata.models import (
     MetadataReport,
     MetadataStatus,
 )
+from portolan_cli.partitioning import unmatched_patterns
+from portolan_cli.scan.detect import is_hive_partition_dir
 from portolan_core.run_state import RunState, stat_matches
+from portolan_core.stac_links import ItemIndex, is_glob_href, local_file
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -84,6 +87,7 @@ def _iter_significant_subdirs(directory: Path) -> Iterator[Path]:
 
 def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunState) -> None:
     registered: set[Path] = set()
+    claims: dict[Path, list[Path]] = {}
 
     collection = _safe_read_json(collection_dir / "collection.json") or {}
     for asset in (collection.get("assets") or {}).values():
@@ -93,7 +97,10 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
         if _is_non_local_asset(asset):
             # The asset is not a local file (scheme-qualified href or backend-managed media type).
             continue
-        asset_path = (collection_dir / href).resolve()
+        asset_path = local_file(collection_dir, href).resolve()
+        if is_glob_href(href) and not asset_path.exists():
+            # A file pattern names no single file; unmatched_patterns reports an empty one.
+            continue
         registered.add(asset_path)
         if not asset_path.exists():
             report.results.append(
@@ -111,8 +118,18 @@ def _scan_collection(collection_dir: Path, report: MetadataReport, state: RunSta
         if result is not None:
             report.results.append(result)
 
+    report.unmatched_patterns.extend(
+        (collection_dir / pattern)
+        for pattern in unmatched_patterns(
+            collection, collection_dir, collection_dir.relative_to(state.catalog_root).as_posix()
+        )
+    )
+
     for sub in _iter_significant_subdirs(collection_dir):
-        _scan_collection_child(sub, collection_dir, registered, report, state)
+        _scan_collection_child(sub, collection_dir, registered, claims, report, state)
+    for file_path, item_paths in claims.items():
+        if len(item_paths) > 1:
+            report.shared_files[file_path] = item_paths
 
     _emit_orphans(collection_dir, registered, report)
 
@@ -121,13 +138,14 @@ def _scan_collection_child(
     child: Path,
     collection_dir: Path,
     registered: set[Path],
+    claims: dict[Path, list[Path]],
     report: MetadataReport,
     state: RunState,
 ) -> None:
     if (child / "catalog.json").exists():
         # The collection stays the data-owning unit for versions.json and item assets.
         for grandchild in _iter_significant_subdirs(child):
-            _scan_collection_child(grandchild, collection_dir, registered, report, state)
+            _scan_collection_child(grandchild, collection_dir, registered, claims, report, state)
         _emit_orphans(child, registered, report)
         return
 
@@ -136,18 +154,32 @@ def _scan_collection_child(
         _scan_collection(child, report, state)
         return
 
+    items = ItemIndex(child)
+    for file_path, item_path in items.primary_files():
+        claims.setdefault(file_path, []).append(item_path)
+
     item_id = child.name
     item_json_path = child / f"{item_id}.json"
-    if item_json_path.exists():
-        _scan_item(item_json_path, child, collection_dir, registered, report, state)
+    # `add --item-id` names the item file after the id, so any STAC Item in the directory counts.
+    item_paths = [
+        entry.path
+        for entry in items.items.values()
+        if isinstance(entry.item.get("stac_version"), str)
+    ]
+    if item_json_path.exists() and item_json_path not in item_paths:
+        item_paths.append(item_json_path)
+    if item_paths:
+        checked: set[Path] = set()
+        for path in item_paths:
+            _scan_item(path, items, collection_dir, registered, checked, report, state)
+        registered |= checked
+        _emit_orphans(child, registered, report)
         return
 
-    # `add --item-id` names the item file after the id, so any STAC Item in the directory covers it.
-    named_items = _item_jsons_in(child)
-    if named_items:
-        for path in named_items:
-            _scan_item(path, child, collection_dir, registered, report, state)
-        return
+    if is_hive_partition_dir(child.name) is not None:
+        # A multi-level partition holds its items below: year=2024/month=01/.
+        for grandchild in _iter_significant_subdirs(child):
+            _scan_collection_child(grandchild, collection_dir, registered, claims, report, state)
 
     # A subdir needs an item JSON only if it holds a data file named like the dir; else its files are ORPHANED.
     data_files = [p for p in child.iterdir() if p.is_file() and _is_data_file(p)]
@@ -171,27 +203,16 @@ def _scan_collection_child(
     _emit_orphans(child, registered, report)
 
 
-def _item_jsons_in(directory: Path) -> list[Path]:
-    """Every STAC Item JSON directly inside ``directory``, in a stable order."""
-    found: list[Path] = []
-    for path in sorted(directory.glob("*.json")):
-        data = _safe_read_json(path)
-        if not isinstance(data, dict) or data.get("type") != "Feature":
-            continue
-        if isinstance(data.get("stac_version"), str):
-            found.append(path)
-    return found
-
-
 def _scan_item(
     item_json_path: Path,
-    item_dir: Path,
+    items: ItemIndex,
     collection_dir: Path,
     registered: set[Path],
+    checked: set[Path],
     report: MetadataReport,
     state: RunState,
 ) -> None:
-    registered.add(item_json_path.resolve())
+    item_dir = item_json_path.parent
     item = _safe_read_json(item_json_path)
     if item is None:
         return
@@ -204,9 +225,15 @@ def _scan_item(
             # Scheme-qualified or extension/backend-managed (e.g.
             # application/x-iceberg) asset: not a local file on disk.
             continue
-        asset_path = (item_dir / href).resolve()
-        registered.add(asset_path)
+        asset_path = local_file(item_dir, href)
+        if asset_path.resolve() in checked:
+            # Another item of the directory named the file, so it has its result.
+            continue
+        checked.add(asset_path.resolve())
         if not asset_path.exists():
+            if asset_path.resolve() in registered:
+                # The manifest that registered the file reported the gap.
+                continue
             report.results.append(
                 MetadataCheckResult(
                     file_path=asset_path,
@@ -219,9 +246,9 @@ def _scan_item(
         if not _is_freshness_checkable(asset_path):
             continue
         # Resolve versions.json and item JSON through `collection_dir`, even under a sub-catalog.
-        report.results.append(check_file_metadata(asset_path, collection_dir, state=state))
-
-    _emit_orphans(item_dir, registered, report)
+        report.results.append(
+            check_file_metadata(asset_path, collection_dir, state=state, items=items)
+        )
 
 
 def _emit_orphans(

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
+from portolan_core.stac_links import data_asset_key, href_names
 from portolan_core.versions import (
     Asset,
     read_versions,
@@ -60,12 +61,20 @@ def update_item_metadata(
     # title and all other assets untouched.
     assets: dict[str, Any] = item_data.get("assets") or {}
     item_data["assets"] = assets
-    named = _asset_key_naming(assets, file_path)
-    data_key = _find_data_asset_key(assets) or named or "data"
+    named = next(
+        (
+            key
+            for key, asset in assets.items()
+            if isinstance(asset, dict)
+            and href_names(item_path.parent, asset.get("href"), file_path)
+        ),
+        None,
+    )
+    data_key = data_asset_key(assets) or named or "data"
     key = named or data_key
     data_asset = assets.setdefault(key, {})
-    # Keep the href spelling when it already names this file.
-    if not _href_names(data_asset.get("href"), file_path):
+    # Keep the href spelling when an asset already names this file.
+    if named is None:
         data_asset["href"] = file_path.name
     # Keep the registered media type; the local map lacks the COG profile suffix (PORTO-CORE-026).
     if not data_asset.get("type"):
@@ -300,31 +309,6 @@ def _tracked_asset_key(
             return key
     for key, asset in assets.items():
         if asset.href and PurePath(asset.href).as_posix().endswith(relative):
-            return key
-    return None
-
-
-def _href_names(href: Any, file_path: Path) -> bool:
-    """Whether ``href`` already points at ``file_path``, whatever its spelling."""
-    if not isinstance(href, str) or not href:
-        return False
-    resolved = (file_path.parent / href).resolve()
-    return resolved == file_path.resolve()
-
-
-def _asset_key_naming(assets: dict[str, Any], file_path: Path) -> str | None:
-    """The key of the asset whose href names ``file_path``, or None."""
-    for key, asset in assets.items():
-        if isinstance(asset, dict) and _href_names(asset.get("href"), file_path):
-            return key
-    return None
-
-
-def _find_data_asset_key(assets: dict[str, Any]) -> str | None:
-    """The key of the first asset with the data role, or None."""
-    for key, asset in assets.items():
-        roles = asset.get("roles") if isinstance(asset, dict) else None
-        if isinstance(roles, list) and "data" in roles:
             return key
     return None
 
