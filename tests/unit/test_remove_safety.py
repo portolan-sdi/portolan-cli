@@ -162,15 +162,20 @@ def test_rm_of_a_missing_file_keeps_the_sidecar_of_another(tmp_path: Path, keep:
 
 def test_rm_of_the_root_takes_only_collections(tmp_path: Path) -> None:
     collection = _build(tmp_path, {"a.parquet", "notes"}, {"a.parquet": set()})
-    kept = [tmp_path / name for name in (".git/HEAD", "scripts/build.py", "LICENSE")]
+    names = (".git/HEAD", "scripts/build.py", "LICENSE", "tools/build.py")
+    kept = [tmp_path / name for name in names]
     for path in kept:
         path.parent.mkdir(exist_ok=True)
         path.write_text("x", encoding="utf-8")
+    nested = tmp_path / "tools" / "sample"
+    nested.mkdir()
+    (nested / "collection.json").write_text("{}", encoding="utf-8")
 
     result = remove_path(tmp_path, catalog_root=tmp_path, force=True)
 
     assert all(path.is_file() for path in kept)
     assert not collection.exists()
+    assert not nested.exists()
     assert result.untracked == [collection / "notes"]
 
 
@@ -199,9 +204,13 @@ def test_an_item_goes_when_its_only_data_is_a_link_of_another(tmp_path: Path) ->
     assert (collection / "b.json").exists()
 
 
-def test_a_broken_versions_file_does_not_hide_the_refusal(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [("versions.json", "{"), ("versions.json", "[]"), ("collection.json", "[]")],
+)
+def test_a_broken_document_does_not_hide_the_refusal(tmp_path: Path, name: str, text: str) -> None:
     collection = _build(tmp_path, {"a.parquet"}, {})
-    (collection / "versions.json").write_text("{", encoding="utf-8")
+    (collection / name).write_text(text, encoding="utf-8")
 
     result = CliRunner().invoke(
         cli, ["rm", "--json", "--portolan-dir", str(tmp_path), str(collection)]

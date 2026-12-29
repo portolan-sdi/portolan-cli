@@ -28,6 +28,7 @@ from portolan_cli.catalog import intermediate_catalog_ids
 from portolan_cli.derived_assets import is_optional_derivative
 from portolan_cli.logo import LOGO_ASSETS_DIRNAME
 from portolan_cli.partitioning import (
+    configured_remote,
     missing_partitions,
     reference_published_partitions,
     require_partitions,
@@ -41,7 +42,6 @@ from portolan_cli.sync.upload import (
     setup_store,
 )
 from portolan_core.checksums import compute_checksum
-from portolan_core.config import get_setting
 from portolan_core.errors import PushVerifyError
 from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
@@ -1384,9 +1384,7 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
                         file_path.parent,
                         rel_path.parent.as_posix(),
                         destination,
-                        remote=get_setting(
-                            "remote", catalog_path=catalog_root, collection_path=file_path.parent
-                        ),
+                        remote=configured_remote(catalog_root, file_path.parent),
                     )
                     for line in reference.messages():
                         tell(report, "info", line)

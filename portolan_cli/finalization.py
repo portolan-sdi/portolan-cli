@@ -1131,7 +1131,7 @@ def _finalize_collection(
     companions: list[CompanionAsset] | None = None,
 ) -> list[ItemInfo]:
     """Assemble and persist a single collection from its prepared items."""
-    from portolan_cli.partitioning import reference_partitions
+    from portolan_cli.partitioning import configured_remote, reference_partitions
 
     collection_dir = catalog_root / Path(*collection_id.split("/"))
 
@@ -1174,7 +1174,7 @@ def _finalize_collection(
 
     # Save collection.json ONCE for all items in this collection
     def finish(data: dict[str, Any]) -> None:
-        remote = state.setting("remote", collection_dir=collection_dir)
+        remote = configured_remote(catalog_root, collection_dir, state=state)
         reference = reference_partitions(data, collection_dir, collection_id, remote)
         for line in reference.messages():
             emit("info", line)

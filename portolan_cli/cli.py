@@ -2851,7 +2851,7 @@ def rm_cmd(
         root = catalog_path or find_catalog_root()
         try:
             untracked = untracked_files(path, root) if root is not None else []
-        except (ValueError, OSError):  # a broken document must not hide the refusal
+        except (ValueError, TypeError, OSError):  # a broken document must not hide the refusal
             untracked = []
         names = "".join(f"\n  {file}" for file in untracked)
         note = f" It would also delete files that Portolan does not track:{names}" if names else ""

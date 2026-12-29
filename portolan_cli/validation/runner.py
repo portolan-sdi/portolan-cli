@@ -12,7 +12,6 @@ from rashid_core.api import LocalOnlyReader, ValidationOptions, validate
 
 from portolan_cli.validation.config import load_public_url, load_rules_config
 from portolan_cli.validation.legacy import detect_legacy_notes
-from portolan_core.config import get_setting
 from portolan_core.errors import InvalidLiveUrlError
 from portolan_core.trace import span
 
@@ -66,12 +65,14 @@ def _tree_partition_reader(graph: CatalogGraph, *, root: Path, local: bool) -> A
     The metadata rules ran on the bucket URL before rashid asks for a reader.
     """
     from portolan_cli.catalog import find_catalog_root
-    from portolan_cli.partitioning import tree_pattern
+    from portolan_cli.partitioning import configured_remote, has_listable_glob, tree_pattern
 
     managed_root = find_catalog_root(root) or root
     for node in graph.iter("collection"):
+        if not has_listable_glob(node.data):
+            continue
         directory = node.abs_path.parent
-        remote = get_setting("remote", catalog_path=managed_root, collection_path=directory)
+        remote = configured_remote(managed_root, directory)
         pattern = tree_pattern(node.data, directory, node.path.parent.as_posix(), remote)
         if pattern is not None:
             node.data["partition:glob"] = f"./{pattern}"

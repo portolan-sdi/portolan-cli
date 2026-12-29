@@ -14,7 +14,9 @@ from hypothesis import strategies as st
 
 from portolan_cli.partitioning import (
     build_glob_pattern,
+    configured_remote,
     detect_partitioning,
+    item_file_count,
     missing_partitions,
     reference_partitions,
     reference_published_partitions,
@@ -123,6 +125,54 @@ def test_a_push_moves_only_the_glob_that_add_built(
     )
 
     assert json.loads(content)["partition:glob"] == expected
+
+
+def test_a_push_to_the_parent_of_the_remote_moves_the_glob(tmp_path: Path) -> None:
+    document = {
+        "type": "Collection",
+        "partition:keys": [{"name": "s", "type": "string"}],
+        "partition:scheme": "hive",
+        "partition:glob": "s3://bucket/staging/blocks/s=*/*.parquet",
+    }
+
+    content, _reference = reference_published_partitions(
+        json.dumps(document).encode(),
+        tmp_path,
+        "blocks",
+        "s3://bucket",
+        remote="s3://bucket/staging",
+    )
+
+    assert json.loads(content)["partition:glob"] == "s3://bucket/blocks/s=*/*.parquet"
+
+
+def test_a_refused_remote_counts_as_none(tmp_path: Path) -> None:
+    """Portolan refuses ``remote`` in ``config.yaml``. A push names its destination then."""
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text("remote: s3://b/c\n", encoding="utf-8")
+
+    assert configured_remote(tmp_path, tmp_path / "blocks") is None
+
+
+def test_a_partition_with_an_encoded_name_counts_once(tmp_path: Path) -> None:
+    directory = tmp_path / "s=01"
+    directory.mkdir()
+    (directory / "a b.parquet").write_bytes(b"x")
+    assets = {"data": {"href": "./a%20b.parquet", "roles": ["data"]}}
+    (directory / "i.json").write_text(json.dumps({"type": "Feature", "assets": assets}))
+    document: dict[str, Any] = {
+        "type": "Collection",
+        "links": [{"rel": "item", "href": "./s=01/i.json"}],
+        "partition:file_count": 1,
+        "partition:keys": [{"name": "s", "type": "string"}],
+        "partition:scheme": "hive",
+        "assets": {"all": {"href": "./*/*.parquet", "roles": ["data"]}},
+    }
+    (tmp_path / "collection.json").write_text(json.dumps(document), encoding="utf-8")
+
+    assert item_file_count(tmp_path) == 1
+    reference_partitions(document, tmp_path, "blocks", "s3://bucket")
+    assert "all" not in document["assets"]
 
 
 def test_a_partial_checkout_keeps_a_narrow_glob(tmp_path: Path) -> None:

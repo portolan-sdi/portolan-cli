@@ -676,7 +676,34 @@ def test_check_reads_no_local_file_for_a_glob_outside_the_remote(tmp_path: Path)
         "partition:glob": "s3://other/archive/blocks/s=*/*.parquet",
     }
     assert tree_pattern(document, tmp_path, "blocks", "s3://bucket/cat") is None
-    assert tree_pattern(document, tmp_path, "blocks", "s3://other/archive") == "s=*/*.parquet"
+    for remote in ("s3://other/archive", "https://example.org/cat", None):
+        assert tree_pattern(document, tmp_path, "blocks", remote) == "s=*/*.parquet"
+
+
+def test_a_remote_in_the_config_file_stops_no_command(plain: Path, run_cli: RunCli) -> None:
+    root = plain.parent
+    (root / ".portolan" / "config.yaml").write_text("remote: s3://b/other\n", encoding="utf-8")
+
+    run_cli("add", "--portolan-dir", str(root), "--force", str(plain))
+    result = run_cli("check", str(root), "--fix", expect=1)
+    assert "set PORTOLAN_REMOTE and run this again" in result.output
+    with memory_remote() as store:
+        run_cli("push", REMOTE, "--catalog", str(root), "--collection", "blocks")
+        published = stored_json(store, "catalog/blocks/collection.json")
+
+    assert published["partition:glob"].startswith(f"{REMOTE}/blocks/")
+
+
+def test_a_flat_collection_keeps_its_counts_after_rm(tmp_path: Path, run_cli: RunCli) -> None:
+    """The items hold the data, so the collection has no asset to count."""
+    flat = _build_flat(tmp_path / "catalog", run_cli)
+    before = _load(flat / "collection.json")
+    run_cli("rm", "--portolan-dir", str(flat.parent), "--force", str(flat / "a.parquet"))
+    after = _load(flat / "collection.json")
+
+    assert {k for k in before if k.startswith("table:")} == {
+        k for k in after if k.startswith("table:")
+    }
 
 
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:

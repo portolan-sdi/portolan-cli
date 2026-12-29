@@ -669,9 +669,13 @@ def _populate_partition_fields(node: Node) -> bool:
 def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Populate the partition: fields, and drop a glob asset that repeats them."""
     from portolan_cli.catalog import find_catalog_root
-    from portolan_cli.partitioning import authored_glob, has_listable_glob, reference_partitions
+    from portolan_cli.partitioning import (
+        authored_glob,
+        configured_remote,
+        has_listable_glob,
+        reference_partitions,
+    )
     from portolan_cli.report import emit
-    from portolan_core.config import get_setting
 
     # A check can start in a sub-catalog. The remote holds the tree of the managed root.
     publish_root = find_catalog_root(root) or root.resolve()
@@ -685,7 +689,7 @@ def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) ->
             node.data,
             collection_dir,
             collection_dir.relative_to(publish_root.resolve()).as_posix(),
-            get_setting("remote", catalog_path=publish_root, collection_path=collection_dir),
+            configured_remote(publish_root, collection_dir),
         )
         notes = reference.messages(dry_run=dry_run)
         for note in notes:

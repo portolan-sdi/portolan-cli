@@ -161,11 +161,13 @@ def _derived_files(target: Path) -> list[Path]:
 
 
 def _trees_of(target: Path, root: Path) -> list[Path]:
-    """The directories that ``rm`` of a directory takes. For the root, those that hold a collection."""
+    """The directories that ``rm`` of a directory takes. For the root, the collections."""
     if target != root:
         return [target] if _is_tree(target) and target.is_relative_to(root) else []
     collections = [*catalog_collections(root), *versioned_collections(root)]
-    return sorted({root / name.split("/")[0] for name in collections})
+    found = sorted({root / name for name in collections})
+    # A collection below another one goes with it.
+    return [path for path in found if not set(path.parents) & set(found)]
 
 
 def _remove_target(
@@ -297,7 +299,8 @@ def _is_thumbnail(asset: object) -> bool:
 
 def _assets_of(path: Path) -> dict[str, Any]:
     """The assets of the STAC document at ``path``, or nothing without a document."""
-    assets = json.loads(path.read_text(encoding="utf-8")).get("assets") if path.is_file() else None
+    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    assets = document.get("assets") if isinstance(document, dict) else None
     return assets if isinstance(assets, dict) else {}
 
 

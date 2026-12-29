@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from portolan_core.config import get_setting
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
     is_glob_href,
@@ -106,7 +107,6 @@ def find_large_partition_candidates(
     state: ConfigSource | None = None,
 ) -> PartitionPromptDecision:
     """Read partition config and scan paths for files that would be partitioned."""
-    from portolan_core.config import get_setting
 
     def _setting(key: str) -> Any:
         if state is not None:
@@ -377,11 +377,11 @@ def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
             item_paths.append(path)
         elif path.name == "catalog.json" and path.is_file():
             item_paths.extend(item for _href, item in owned_item_hrefs(path))
+    # One file for each asset: the one on disk, else the decoded name.
     return {
-        root / name
+        next((root / name for name in names if (root / name).is_file()), root / names[-1])
         for path in item_paths
         for names in _partition_files_of(path, root)
-        for name in names
     }
 
 
@@ -490,6 +490,19 @@ def _pattern_below(glob: object, base: str | None) -> str | None:
     return None if outside else pattern or None
 
 
+def configured_remote(
+    catalog_root: Path, collection_dir: Path, *, state: ConfigSource | None = None
+) -> str | None:
+    """The remote setting of a collection. None for one in ``config.yaml``, which Portolan refuses."""
+    try:
+        remote = get_setting(
+            "remote", catalog_path=catalog_root, collection_path=collection_dir, state=state
+        )
+    except ValueError:
+        return None
+    return str(remote) if remote else None
+
+
 def reference_published_partitions(
     content: bytes,
     collection_dir: Path,
@@ -510,11 +523,8 @@ def reference_published_partitions(
     if not isinstance(document, dict):
         return content, unchanged
     own = f"{str(remote).rstrip('/')}/{collection_path}/{_layout_pattern(document)}"
-    if (
-        remote
-        and document.get("partition:glob") == own
-        and not own.startswith(f"{destination.rstrip('/')}/")
-    ):
+    base = f"{destination.rstrip('/')}/{collection_path}/"
+    if remote and document.get("partition:glob") == own and not own.startswith(base):
         document["partition:glob"] = None
     reference = reference_partitions(document, collection_dir, collection_path, destination)
     if reference.changed:
@@ -531,7 +541,8 @@ def tree_pattern(
     """
     if not has_listable_glob(document):
         return None
-    if remote and not document["partition:glob"].startswith(f"{str(remote).rstrip('/')}/"):
+    listable = str(remote).startswith(_LISTABLE_SCHEMES)
+    if listable and not document["partition:glob"].startswith(f"{str(remote).rstrip('/')}/"):
         return None
     pattern = _pattern_in(collection_path, document["partition:glob"])
     return pattern if pattern and _matches(collection_dir, pattern) else None
@@ -881,7 +892,6 @@ def _directory_setting(
 ) -> Any:
     """Resolve a setting for the config hierarchy of ``directory``."""
     from portolan_cli.conversion_config import partition_override
-    from portolan_core.config import get_setting
 
     override = partition_override(directory)
     if override is not None and key in override.values:
@@ -993,8 +1003,6 @@ def partition_file(
 ) -> PartitionPreview | PartitionOutcome:
     """Partition a GeoParquet file into ``output_dir``, or preview the partition."""
     if preview:
-        from portolan_core.config import get_setting
-
         threshold_gb = get_setting("partitioning.threshold_gb") or 2.0
         enabled = get_setting("partitioning.enabled")
         return PartitionPreview(
