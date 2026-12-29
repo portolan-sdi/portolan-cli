@@ -154,7 +154,20 @@ def test_sync_fix_converts_a_tracked_raster_and_pushes_it(
     ) as target:
         target.write(np.full((1, 700, 700), 7, dtype="uint8"))
 
-    run_cli("sync", bucket.url, "--fix", "--collection", "imagery", "--catalog", str(fault_catalog))
+    command = ("sync", bucket.url, "--fix", "--collection", "imagery")
+    preview = run_cli(*command, "--dry-run", "--catalog", str(fault_catalog))
+    assert scene.name in preview.output
+
+    # Another changed file, which the conversion does not record, still stops the preview.
+    thumbnail = next((fault_catalog / "imagery").rglob("*.thumb.jpg"))
+    drawn = thumbnail.read_bytes()
+    thumbnail.write_bytes(drawn + b"x")
+    refused = run_cli(*command, "--dry-run", "--catalog", str(fault_catalog), expect=None)
+    assert refused.exit_code == 1
+    assert thumbnail.name in refused.output
+    thumbnail.write_bytes(drawn)
+
+    run_cli(*command, "--catalog", str(fault_catalog))
 
     item = json.loads(body(bucket, ITEM))
     sizes = [asset["file:size"] for asset in item["assets"].values() if "tif" in asset["href"]]

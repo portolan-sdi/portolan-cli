@@ -11,11 +11,13 @@ from portolan_cli.catalog import (
     detect_state,
     init_catalog,
 )
+from portolan_cli.formats import CloudNativeStatus
 from portolan_cli.scan.check import CheckReport, check_directory
 from portolan_cli.scan.core import ScanResult, scan_directory
 from portolan_cli.sync.pull import PullError, PullResult, pull
 from portolan_cli.sync.push import PushConflictError, PushResult, push_async
 from portolan_cli.sync.report import Level, Report, silent
+from portolan_core.errors import PushDriftError
 from portolan_core.trace import span
 
 if TYPE_CHECKING:
@@ -192,25 +194,30 @@ def _step_check(
                 catalog_root, fix=fix, dry_run=dry_run, catalog_path=catalog_root
             )
 
-        conversion = check_result.conversion_report
+        # A dry run lists each planned conversion as a success.
+        conversion = None if dry_run else check_result.conversion_report
         written = [
             result.output
             for result in (conversion.results if conversion else [])
             if result.status is ConversionStatus.SUCCESS and result.output is not None
         ]
-        if fix and not dry_run and written:
+        if written:
             # A conversion in place leaves the old size and checksum in the STAC documents.
             for repair in repair_written_items(catalog_root, written, dry_run=False):
                 if not repair.success:
                     report("error", f"{repair.file_path}: {repair.message}")
 
+        for result in conversion.results if conversion else []:
+            if result.status in {ConversionStatus.FAILED, ConversionStatus.INVALID}:
+                report("error", f"Cannot convert {result.source}: {result.error}")
+        if written:
+            report("success", f"Converted {len(written)} file(s) to cloud-native format")
+
         if check_result.convertible_count > 0:
-            if fix:
-                report(
-                    "success",
-                    f"Converted {check_result.convertible_count} file(s) to cloud-native format",
-                )
-            else:
+            if fix and dry_run:
+                count = check_result.convertible_count
+                report("info", f"[DRY RUN] Would convert {count} file(s) to cloud-native format")
+            elif not fix:
                 report(
                     "warn",
                     f"{check_result.convertible_count} file(s) can be converted "
@@ -235,8 +242,12 @@ def _step_push(  # noqa: PLR0917 - each push option is an argument
     region: str | None,
     report: Report = silent,
     show_progress: bool = False,
+    to_convert: frozenset[str] = frozenset(),
 ) -> tuple[PushResult | None, str | None]:
-    """Execute push step. Returns (push_result, error_msg)."""
+    """Execute push step. Returns (push_result, error_msg).
+
+    ``to_convert`` holds the hrefs that a dry run did not convert and record.
+    """
     report("info", f"Pushing to {destination}...")
     try:
         push_result = asyncio.run(
@@ -273,6 +284,11 @@ def _step_push(  # noqa: PLR0917 - each push option is an argument
 
         return push_result, None
 
+    except PushDriftError as e:
+        if not to_convert.issuperset(e.hrefs):
+            return None, f"Push failed: {e}"
+        report("info", f"[DRY RUN] Would record the new bytes of: {', '.join(e.hrefs)}")
+        return None, None
     except PushConflictError as e:
         return None, f"Push conflict: {e}"
     except Exception as e:
@@ -373,6 +389,17 @@ def sync(
         )
 
     # Step 5: Push
+    to_convert = (
+        frozenset(
+            status.path.relative_to(catalog_root).as_posix()
+            for status in check_result.files
+            if status.status is CloudNativeStatus.CONVERTIBLE
+            # Only a raster converts in place.
+            and status.path.suffix.lower() in {".tif", ".tiff"}
+        )
+        if check_result is not None and fix and dry_run
+        else frozenset()
+    )
     with span("sync.push"):
         push_result, push_error = _step_push(
             catalog_root,
@@ -384,6 +411,7 @@ def sync(
             region,
             report,
             show_progress,
+            to_convert,
         )
     if push_error:
         report("error", push_error)

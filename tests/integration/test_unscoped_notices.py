@@ -85,3 +85,23 @@ def test_rm_warns_about_a_corrupted_index_under_quiet(mirrored: Path) -> None:
             f"(char 1). File: {mirrored / 'versions.json'}. Fix manually or delete to reinitialize."
         )
     ]
+
+
+def test_sync_check_reports_what_the_conversion_did(tmp_path: Path) -> None:
+    """A dry run and a failed conversion do not read as a converted file."""
+    from portolan_cli.sync.core import _step_check
+
+    (tmp_path / "roads.geojson").write_text('{"type": "FeatureCollection", "features": [{]}')
+
+    def check(dry_run: bool) -> list[tuple[str, str]]:
+        lines: list[tuple[str, str]] = []
+        _step_check(tmp_path, True, dry_run, report=lambda lv, t: lines.append((lv, t)))
+        return lines[1:]
+
+    assert check(dry_run=True) == [
+        ("info", "[DRY RUN] Would convert 1 file(s) to cloud-native format")
+    ]
+    failed = check(dry_run=False)
+    assert [level for level, _ in failed] == ["error"]
+    assert "Cannot convert" in failed[0][1]
+    assert "roads.geojson" in failed[0][1]
