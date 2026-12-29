@@ -1551,7 +1551,7 @@ class _Comparison:
         if self.conflicts:
             newer = (
                 f". The remote also has a newer copy of {', '.join(sorted(self.behind))}, "
-                "which --force replaces"
+                "which --force would replace"
                 if self.behind
                 else ""
             )
@@ -1559,7 +1559,7 @@ class _Comparison:
                 "These files changed here and on the remote: "
                 f"{', '.join(sorted(self.conflicts))}. Run 'portolan pull'. It keeps both copies "
                 "and prints their paths. Merge them as it says, and push again. --force uploads your copies "
-                f"without a merge{newer}"
+                f"without a merge, and replaces each newer remote file{newer}"
             )
         if self.behind:
             tell(
@@ -1579,9 +1579,10 @@ class _Comparison:
 
     def finish(self, uploaded: set[str]) -> None:
         """Record what the remote holds after the push."""
-        self.record.save(
-            {rel: d for rel, d in self.digests.items() if rel in self.current or rel in uploaded}
-        )
+        held = {rel: d for rel, d in self.digests.items() if rel in self.current or rel in uploaded}
+        self.record.save(held)
+        if self.force:
+            self.record.settle(held)
 
 
 async def _read_object(store: ObjectStore, key: str) -> bytes:
@@ -2746,8 +2747,6 @@ def _discover_intermediate_catalog_files(
     seen: set[str] = set()
     for collection in collections:
         seen.update(intermediate_catalog_ids(collection))
-    # A collection that holds another one uploads its own files.
-    seen -= set(collections)
 
     ctx = _ExcludeContext(
         exclude_patterns=_get_effective_exclude_patterns(catalog_root, None),
@@ -2774,7 +2773,12 @@ def _discover_intermediate_catalog_files(
             and not _should_exclude_from_push(item, catalog_root, ctx)
         ]
         files.extend(_named_only(catalog_root, listed, [f"{sub}/catalog.json"], report=report))
-    return files
+    # A collection that holds another one uploads its own files, but not its catalog.json.
+    own: set[Path] = set()
+    for collection in seen.intersection(collections):
+        own |= {catalog_root / collection / "README.md"}
+        own.update(_discover_catalog_files(catalog_root, collection))
+    return [path for path in files if path not in own]
 
 
 def _root_upload_skip_reason(

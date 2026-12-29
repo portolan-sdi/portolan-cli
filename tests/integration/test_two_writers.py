@@ -350,7 +350,7 @@ def test_forced_push_after_a_conflict_names_every_newer_remote_file(
 
     refusal = push(second, *scope, expect=1)
     assert f"The remote also has a newer copy of {other}" in refusal
-    assert "--force replaces" in refusal
+    assert "--force would replace" in refusal
     forced = push(second, *scope, "--force")
     assert "Replacing 2" in forced
     assert other in forced
@@ -397,6 +397,31 @@ def test_conflict_in_a_checkout_with_an_unpushed_version_ends_without_force(
     copy.unlink()
     push(second)
     assert "Both edits" in text(bucket, rel)
+
+
+def test_push_works_when_one_collection_holds_another(
+    push: Callable[..., str],
+    run_cli: RunCli,
+    bucket: Bucket,
+    valid_points_geojson: Path,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "nested"
+    (root / "col" / "sub").mkdir(parents=True)
+    run_cli("init", "--auto", "--license", "CC-BY-4.0", str(root))
+    for rel in ("col/d.geojson", "col/sub/e.geojson"):
+        shutil.copy(valid_points_geojson, root / rel)
+    run_cli("add", ".", cwd=root)
+    push(root)
+    assert text(bucket, "versions.json")
+    for number in range(2):
+        edit(root, "col/README.md", f"Edit {number}")
+        push(root)
+        assert f"Edit {number}" in text(bucket, "col/README.md")
+    published = sorted(path.relative_to(root).as_posix() for path in root.rglob("catalog.json"))
+    assert "col/catalog.json" in published
+    for rel in published:
+        assert text(bucket, rel)
 
 
 def test_first_push_of_one_collection_links_only_that_one(

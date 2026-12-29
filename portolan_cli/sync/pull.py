@@ -1246,6 +1246,8 @@ class _DocumentRefresh:
     def finish(self, report: Report) -> None:
         """Save the record, and list the documents that changed on both sides."""
         self.record.save(self.seen)
+        if self.force:
+            self.record.settle(self.seen)
         if self.replaced:
             report(
                 "warn",

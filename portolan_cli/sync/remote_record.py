@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from portolan_core.json_io import write_json_atomic, write_text_atomic
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 Side = Literal["same", "local", "remote", "both", "unknown"]
 
@@ -66,6 +66,7 @@ class RemoteRecord:
         """Open the record of a URL on ``server``. Two servers can hold the same bucket name."""
         self._remote = " ".join(filter(None, [remote_url.rstrip("/"), server]))
         name = hashlib.sha256(self._remote.encode()).hexdigest()[:16]
+        self._root = catalog_root
         self._path = catalog_root / RECORD_DIR / f"{name}.json"
         self._documents, self._sent = self._read()
 
@@ -95,6 +96,17 @@ class RemoteRecord:
         documents, sent = self._read()
         documents.update(digests)
         self._write(documents, {rel: some for rel, some in sent.items() if rel not in digests})
+
+    def settle(self, rels: Iterable[str]) -> None:
+        """Close the open conflicts of ``rels`` after ``--force`` chose a side. The copies stay."""
+        chosen = set(rels)
+        for conflict in open_conflicts(self._root):
+            if conflict["file"] in chosen:
+                make_local_dir(self._root / REPLACED_DIR)
+                copy = self._root / conflict["remote_copy"]
+                kept = self._root / REPLACED_DIR / copy.relative_to(self._root / INCOMING_DIR)
+                kept.parent.mkdir(parents=True, exist_ok=True)
+                copy.replace(kept)
 
     def _write(self, documents: dict[str, str], sent: dict[str, list[str]]) -> None:
         if (documents, sent) == self._read() and self._path.exists():

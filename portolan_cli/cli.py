@@ -3287,7 +3287,7 @@ def _report(level: str, message: str) -> None:
 
 def _output_pull_human(result: PullResult, *, dry_run: bool) -> None:
     """Output human-readable pull result (reduces complexity in main command)."""
-    if result.conflicts and not result.files_downloaded:
+    if result.success and result.conflicts and not result.files_downloaded:
         # The pull warned about the conflicts.
         return
     if result.up_to_date:

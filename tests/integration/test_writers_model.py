@@ -437,17 +437,31 @@ def test_conflict_of_an_unpushed_version_stops_each_push_until_the_copy_is_gone(
     assert world.remote(COLLECTION) == world.local("a", COLLECTION) != mine
 
 
-def test_force_uploads_the_local_file_of_an_open_conflict(
-    requests: list[World], tmp_path: Path
+@pytest.mark.parametrize("command", ["push", "push all", "pull"])
+def test_force_settles_an_open_conflict(
+    requests: list[World], tmp_path: Path, command: str
 ) -> None:
     world = start(requests, tmp_path)
     world.add("a")
     world.edit("b", COLLECTION)
     world.push("b")
     world.pull("a")
-    root = tmp_path / "a"
-    world.run("a", lambda report: push_async(root, "roads", URL, force=True, report=report))
-    assert world.remote(COLLECTION) == world.local("a", COLLECTION)
+    mine, theirs, root = world.local("a", COLLECTION), world.remote(COLLECTION), tmp_path / "a"
+    forced: dict[str, Callable[..., Any]] = {
+        "push": partial(push_async, root, "roads", URL),
+        "push all": partial(push_all_collections_async, root, URL),
+        "pull": partial(pull_async, URL, root, "roads"),
+    }
+    output = world.run("a", lambda report: forced[command](force=True, report=report))
+    assert "delete the remote copy" not in output
+    kept = theirs if command == "pull" else mine
+    assert world.remote(COLLECTION) == world.local("a", COLLECTION) == kept
+    copies = (root / ".portolan" / "replaced").glob(f"*/{COLLECTION}")
+    texts = {text_of(COLLECTION, copy.read_bytes()) for copy in copies}
+    assert texts == ({mine, theirs} if command == "pull" else {theirs})
+    output = world.run("a", lambda report: push_async(root, "roads", URL, report=report))
+    assert not output.startswith("failed"), output
+    assert not open_conflicts(root)
 
 
 def test_push_all_works_when_one_collection_holds_another(

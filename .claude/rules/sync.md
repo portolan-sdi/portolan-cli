@@ -107,7 +107,7 @@ object, and that record:
 
 Each file below `.portolan/incoming/` is an open conflict (`open_conflicts`). Push, and the
 push step of `sync`, raise `PushConflictError` before any request until the user merges and
-deletes it. A pull lists the open conflicts, also in its JSON output.
+deletes it. A forced push or pull moves the copy to `.portolan/replaced/`. A pull lists the open conflicts, also in its JSON output.
 
 `--force` takes the side of the command. The child links of the root
 `catalog.json` and the entries of the root `versions.json` never conflict, because
