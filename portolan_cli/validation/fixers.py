@@ -199,7 +199,7 @@ def _with_own_hrefs(
     made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
 ) -> list[dict[str, Any]]:
     """Without a published base, match an absolute link to an unlinked own object by its path."""
-    if graph.published_base() is not None:
+    if _has_published_base(graph.language_root_of(node)):
         return existing
     linked = {
         (link.get("rel"), _target(graph, node, href))
@@ -229,6 +229,17 @@ def _with_own_hrefs(
                 continue
         localized.append(link)
     return localized
+
+
+def _has_published_base(root: Node | None) -> bool:
+    """Whether the self link of a language root names the URL of its file."""
+    return root is not None and any(
+        link.get("rel") == "self"
+        and isinstance(href := link.get("href"), str)
+        and is_absolute_href(href)
+        and _url_path(href).endswith(f"/{root.path.name}")
+        for link in links_of(root)
+    )
 
 
 def _url_path(href: str) -> str:
