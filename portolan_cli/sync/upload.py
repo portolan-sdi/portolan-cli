@@ -838,6 +838,7 @@ async def copy_object_async(store: ObjectStore, src: str, dst: str, size: int | 
 
 # A copy that replaces the metadata drops each of these unless the request repeats it.
 _KEPT_FIELDS = (
+    "BucketKeyEnabled",
     "CacheControl",
     "ContentDisposition",
     "ContentEncoding",
@@ -899,6 +900,8 @@ def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], 
         if _has_custom_acl(client, bucket, key):
             raise ValueError("the copy would drop the ACL of the object")
         head = client.head_object(Bucket=bucket, Key=key, IfMatch=stat.etag)
+        if head.get("ObjectLockMode") or head.get("ObjectLockLegalHoldStatus") == "ON":
+            raise ValueError("the copy would drop the Object Lock of the object")
         client.copy_object(
             **{name: head[name] for name in _KEPT_FIELDS if head.get(name)},
             Bucket=bucket,

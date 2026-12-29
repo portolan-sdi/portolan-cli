@@ -513,14 +513,17 @@ async def _repair_content_types_async(
     if not wrong:
         return
     named = ", ".join(f"{href} ({current[href].content_type})" for href in sorted(wrong))
-    write = content_type_writer(store)
+    needs = "Push can correct that without an upload only on S3, with 'portolan-cli[aws]' installed"
+    try:
+        write = content_type_writer(store)
+    except Exception as e:  # a bad endpoint or a failing credential provider
+        write, needs = None, f"The S3 client did not start: {e}"
     if write is None:
         counts.type_unfixed = len(wrong)
         tell(
             report,
             "warn",
-            f"{len(wrong)} object(s) are served with a wrong Content-Type: {named}. Push can "
-            "correct that without an upload only on S3, with 'portolan-cli[aws]' installed.",
+            f"{len(wrong)} object(s) are served with a wrong Content-Type: {named}. {needs}.",
         )
         return
 

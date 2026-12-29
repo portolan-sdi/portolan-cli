@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sys
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -93,6 +95,8 @@ def mislabeled(scene: Path, fault_catalog: Path, bucket: Bucket) -> str:
         Tagging="team=survey",
         ContentType="application/octet-stream",
         CacheControl="max-age=60",
+        ServerSideEncryption="aws:kms",
+        BucketKeyEnabled=True,
         Metadata={**published["Metadata"], "owner": "survey"},
     )
     return key
@@ -114,11 +118,63 @@ def test_wrong_content_type_is_corrected_without_an_upload(
     assert mislabeled not in fault_store.keys()[calls:]
     after = read(bucket, mislabeled)
     assert after["ContentType"] == "image/tiff; application=geotiff; profile=cloud-optimized"
-    for field in ("Body", "CacheControl", "Metadata"):
+    for field in ("Body", "CacheControl", "Metadata", "ServerSideEncryption", "BucketKeyEnabled"):
         assert after[field] == before[field]
     tags = bucket.client.get_object_tagging(Bucket=bucket.name, Key=mislabeled)["TagSet"]
     assert tags == [{"Key": "team", "Value": "survey"}]
     assert verify(run_cli, bucket, fault_catalog)["type_fixed"] == 0
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        {
+            "ObjectLockMode": "GOVERNANCE",
+            "ObjectLockRetainUntilDate": datetime(2099, 1, 1, tzinfo=UTC),
+        },
+        {"ObjectLockLegalHoldStatus": "ON"},
+    ],
+    ids=["retention", "legal-hold"],
+)
+def test_correction_leaves_a_locked_object(bucket: Bucket, lock: dict[str, Any]) -> None:
+    """The copy is a new object version, and S3 gives it no lock."""
+    from obstore.store import S3Store
+
+    from portolan_cli.sync.upload import content_type_writer, stat_object_async
+
+    name = f"{bucket.name}-locked"
+    bucket.client.create_bucket(Bucket=name, ObjectLockEnabledForBucket=True)
+    bucket.client.put_object(Bucket=name, Key="a.tif", Body=b"a", ContentType="wrong/type", **lock)
+    store = S3Store(
+        name,
+        endpoint=bucket.client.meta.endpoint_url,
+        region="us-east-1",
+        access_key_id="testing",
+        secret_access_key="testing",
+        client_options={"allow_http": True},
+        virtual_hosted_style_request=False,
+    )
+    write = content_type_writer(store)
+    assert write is not None
+    with pytest.raises(ValueError, match="Object Lock"):
+        write("a.tif", "image/tiff", asyncio.run(stat_object_async(store, "a.tif")))
+    assert bucket.client.head_object(Bucket=name, Key="a.tif")["ContentType"] == "wrong/type"
+
+
+def test_client_that_cannot_start_is_a_warning(
+    mislabeled: str,
+    fault_catalog: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_client(_store: Any) -> Any:
+        raise ValueError("Invalid endpoint: nowhere")
+
+    monkeypatch.setattr("portolan_cli.sync.upload._s3_client", no_client)
+    result = run_cli("push", bucket.url, "--catalog", str(fault_catalog), "--verify")
+    assert "Invalid endpoint: nowhere" in result.output
+    assert bucket.relative(mislabeled) in result.output
 
 
 def test_without_boto3_the_wrong_type_is_named_and_nothing_uploads(
