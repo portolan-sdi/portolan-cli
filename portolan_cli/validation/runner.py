@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -58,8 +59,8 @@ class CheckOutcome:
     workflow_notice: WorkflowNotice | None = None
 
 
-def _tree_partition_reader(graph: CatalogGraph) -> Any:
-    """The default rashid reader, with each partition pattern pointed at files on disk.
+def _tree_partition_reader(graph: CatalogGraph, *, local: bool) -> Any:
+    """A rashid reader, after each partition pattern is pointed at the files on disk.
 
     The metadata rules ran on the bucket URL before rashid asks for a reader.
     """
@@ -69,14 +70,14 @@ def _tree_partition_reader(graph: CatalogGraph) -> Any:
         pattern = tree_pattern(node.data, node.abs_path.parent, node.path.parent.as_posix())
         if pattern is not None:
             node.data["partition:glob"] = f"./{pattern}"
-    return LocalOnlyReader(graph)._inner
+    reader = LocalOnlyReader(graph)
+    return reader if local else reader._inner
 
 
 def _reader(data_scope: str, *, live: bool) -> Any:
     """The rashid reader of the data pass. None is rashid's own default."""
-    if data_scope == "local":
-        return LocalOnlyReader
-    return None if live else _tree_partition_reader
+    local = data_scope == "local"
+    return None if live and not local else partial(_tree_partition_reader, local=local)
 
 
 def _resolve_root(path: Path) -> Path:

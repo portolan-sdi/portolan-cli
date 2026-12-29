@@ -273,7 +273,10 @@ def test_check_lists_no_bucket_for_partitions_on_disk(
     assert ("s3.amazonaws.com" in hosts) is listed
 
 
-def test_check_compares_the_partition_schemas_on_disk(plain: Path, run_cli: RunCli) -> None:
+@pytest.mark.parametrize("scope", ["all", "local"])
+def test_check_compares_the_partition_schemas_on_disk(
+    plain: Path, run_cli: RunCli, scope: str
+) -> None:
     """The bucket URL does not stop the comparison, which reads the local files."""
     collection = _load(plain / "collection.json")
     collection["partition:glob"] = f"{REMOTE}/blocks/state_fips=*/*.parquet"
@@ -283,7 +286,7 @@ def test_check_compares_the_partition_schemas_on_disk(plain: Path, run_cli: RunC
     frame = geopandas.read_parquet(path)
     frame.assign(value=frame["value"].astype(str)).to_parquet(path)
 
-    result = run_cli("check", str(plain.parent), "--json", expect=None)
+    result = run_cli("check", str(plain.parent), "--data-scope", scope, "--json", expect=None)
 
     path.write_bytes(before)
     rules = {finding["rule_id"] for finding in json.loads(result.stdout)["data"]["findings"]}

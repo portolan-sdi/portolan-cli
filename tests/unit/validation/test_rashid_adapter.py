@@ -272,12 +272,13 @@ class TestDataScope:
         assert located.is_remote
 
     def test_scope_local_uses_the_local_only_reader(self, tmp_path: Path, monkeypatch: Any) -> None:
-        from rashid_core.api import LocalOnlyReader
+        from rashid_core.api import CatalogGraph, LocalOnlyReader
 
         _minimal_catalog(tmp_path)
         captured = _capture_options(monkeypatch)
         run_check(tmp_path, data=True, data_scope="local", geo_assets=False)
-        assert captured["data_reader_factory"] is LocalOnlyReader
+        reader = captured["data_reader_factory"](CatalogGraph.load(tmp_path))
+        assert isinstance(reader, LocalOnlyReader)
 
 
 class TestLiveHint:
