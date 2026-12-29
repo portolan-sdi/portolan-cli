@@ -6,9 +6,11 @@ import json
 import os
 import shutil
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import geopandas
+import pystac
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
@@ -347,6 +349,47 @@ def test_any_partition_value_survives_repair_and_a_forced_add(
     assert set(_items(blocks)) == {f"name={value}/name={value}.json" for value in values}
     assert _tree_dirs(blocks) == {f"name={value}" for value in values}
     run.verify()
+
+
+def test_a_saved_collection_keeps_the_encoded_links_of_a_sub_catalog(tmp_path: Path) -> None:
+    """The collection links a sub-catalog that links an item, and both names need encoding."""
+    from portolan_cli.finalization import _load_collection, _save_collection_with_links
+
+    root = tmp_path / "catalog"
+    blocks = root / "blocks"
+    sub = blocks / "año 1"
+    (sub / "scene b").mkdir(parents=True)
+    links = {
+        sub: [{"rel": "item", "href": "./scene%20b/scene%20b.json"}],
+        blocks: [{"rel": "child", "href": "./a%C3%B1o%201/catalog.json"}],
+        root: [{"rel": "child", "href": "./blocks/collection.json"}],
+    }
+    head = {"stac_version": "1.1.0", "description": "Scenes"}
+    _dump(root / "catalog.json", {**head, "type": "Catalog", "id": "root", "links": links[root]})
+    _dump(sub / "catalog.json", {**head, "type": "Catalog", "id": "sub", "links": links[sub]})
+    extent = {"spatial": {"bbox": [[0, 0, 1, 1]]}, "temporal": {"interval": [[None, None]]}}
+    _dump(
+        blocks / "collection.json",
+        {
+            **head,
+            "type": "Collection",
+            "id": "blocks",
+            "license": "CC-BY-4.0",
+            "extent": extent,
+            "links": links[blocks],
+        },
+    )
+    item = pystac.Item("scene b", None, None, datetime(2020, 4, 1, tzinfo=UTC), {})
+    _dump(sub / "scene b" / "scene b.json", item.to_dict())
+
+    collection = _load_collection(blocks / "collection.json")
+    assert [found.id for found in collection.get_items(recursive=True)] == ["scene b"]
+    _save_collection_with_links(collection, blocks, root, "blocks")
+
+    for directory, name in ((sub, "catalog.json"), (blocks, "collection.json")):
+        saved = _load(directory / name)["links"]
+        tree = [link["href"] for link in saved if link["rel"] in ("item", "child")]
+        assert tree == [link["href"] for link in links[directory]]
 
 
 class TestPushPreflight:

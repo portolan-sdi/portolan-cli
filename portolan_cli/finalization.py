@@ -109,6 +109,13 @@ def _set_structural_link(
     links.append({"rel": rel, "href": href, "type": media_type})
 
 
+def _encode_tree_links(document: dict[str, Any], base: Path) -> None:
+    """Percent-encode each item and child link that PySTAC wrote as a file path."""
+    for link, href, _path in iter_links(document, base, ("item", "child")):
+        if "://" not in href and (base / href).is_file():
+            link["href"] = file_href(href)
+
+
 def _set_collection_links(
     collection_data: dict[str, Any],
     catalog_root: Path,
@@ -122,15 +129,14 @@ def _set_collection_links(
         links, "parent", relative_href(collection_dir, collection_dir.parent / "catalog.json")
     )
 
+    _encode_tree_links(collection_data, collection_dir)
+
     # Deduplicate item links (can occur when add is called multiple times)
     seen_item_hrefs: set[str] = set()
     deduped_links: list[dict[str, Any]] = []
     for link in collection_data.get("links", []):
         if link.get("rel") == "item":
             href = link.get("href", "")
-            # PySTAC writes the file path. An href holds its encoded form.
-            if "://" not in href and (collection_dir / href).is_file():
-                link["href"] = href = file_href(href)
             if href in seen_item_hrefs:
                 continue
             seen_item_hrefs.add(href)
@@ -220,6 +226,8 @@ class _HoldCollectionIO(DefaultStacIO):
         if href is not None and Path(href).resolve() == self._target:
             self.held = json_dict
             return
+        if href is not None:
+            _encode_tree_links(json_dict, Path(href).parent)
         super().save_json(dest, json_dict, *args, **kwargs)
 
 
