@@ -348,12 +348,14 @@ def discover_styles(collection_path: Path) -> list[StyleInfo]:
             continue
 
         name = path.stem
+        # Beside ``default.sld``, the file ``default.sld.json`` keeps its suffix in the key.
+        shared = name.endswith(".sld") and (styles_dir / name).exists()
         title = style_data.get("name", name)
         description = style_data.get("description", "")
 
         styles.append(
             StyleInfo(
-                key=f"styles/{name}",
+                key=f"styles/{path.name if shared else name}",
                 href=f"./styles/{path.name}",
                 title=title,
                 description=description,

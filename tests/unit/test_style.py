@@ -1275,6 +1275,25 @@ class TestRegisterStyleAssets:
         assets = json.loads((tmp_path / "collection.json").read_text())["assets"]
         assert list(assets) == ["styles/default"]
 
+    @pytest.mark.unit
+    def test_a_style_and_an_sld_do_not_share_a_key(self, tmp_path: Path) -> None:
+        import json
+
+        from portolan_cli.viz.style import discover_styles, register_style_assets
+
+        (tmp_path / "collection.json").write_text(json.dumps({"id": "roads", "assets": {}}))
+        (tmp_path / "styles").mkdir()
+        (tmp_path / "styles" / "default.sld.json").write_text(json.dumps({"version": 8}))
+        (tmp_path / "styles" / "default.sld").write_text("<StyledLayerDescriptor/>")
+
+        register_style_assets(tmp_path, discover_styles(tmp_path))
+
+        assets = json.loads((tmp_path / "collection.json").read_text())["assets"]
+        assert {key: (asset["href"], asset["roles"]) for key, asset in assets.items()} == {
+            "styles/default.sld.json": ("./styles/default.sld.json", ["style", "default"]),
+            "styles/default.sld": ("./styles/default.sld", ["source"]),
+        }
+
 
 class TestLegendInfo:
     """Tests for LegendInfo dataclass."""

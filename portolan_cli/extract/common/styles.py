@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# An element of a WMS or an OWS error, with or without a namespace prefix.
+_ERROR_PAGE = re.compile(r"<(?:[\w.-]+:)?(?:Service)?Exception(?:Report)?[\s/>]")
 
 
 class StyleExtractionError(Exception):
@@ -166,7 +170,7 @@ def _fetch_wms_style(url: str, timeout: float = 30.0) -> bytes:
         content_type = response.headers.get("content-type", "")
 
         # A server can send an error page as XML, so look for the error first.
-        if "ServiceException" in response.text:
+        if _ERROR_PAGE.search(response.text):
             # An error page can quote the request URL with its key.
             raise StyleExtractionError(
                 redact_credentials(f"WMS GetStyles returned error: {response.text[:200]}")

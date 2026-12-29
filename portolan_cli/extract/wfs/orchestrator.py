@@ -195,12 +195,16 @@ class WFSLayerSource:
         )
         if style:
             logger.debug("Extracted style for %s: %s", layer.name, style.path)
-        legend = extract_wms_legend(
-            wfs_url=source, layer_name=layer.name, collection_path=collection_dir
-        )
+        warnings = list(style.warnings) if style else []
+        try:
+            legend = extract_wms_legend(
+                wfs_url=source, layer_name=layer.name, collection_path=collection_dir
+            )
+        except OSError as error:
+            return [*warnings, f"The legend is not written: {error}"]
         if legend:
             logger.debug("Extracted legend for %s: %s", layer.name, legend.path)
-        return style.warnings if style else []
+        return warnings
 
     def source_link(self, source: str, layer: LayerRef) -> SourceLink:
         """Link to a GetFeature request for the layer."""

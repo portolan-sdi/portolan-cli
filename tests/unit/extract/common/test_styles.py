@@ -549,10 +549,24 @@ class TestSourceSLD:
         ]
         assert [path.name for path in (tmp_path / "styles").iterdir()] == ["default.sld"]
 
-    def test_an_xml_error_page_is_not_a_style(
+    def test_an_sld_can_name_an_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        page = b"<?xml version='1.0'?><ServiceExceptionReport><ServiceException/></ServiceExceptionReport>"
+        sld = document(rule("<Title>ServiceException</Title>" + line("#ff0000")))
+
+        assert self._extract(tmp_path, sld.encode(), monkeypatch).path is not None
+
+    @pytest.mark.parametrize(
+        "page",
+        [
+            b"<ServiceExceptionReport><ServiceException/></ServiceExceptionReport>",
+            b"<ogc:ServiceExceptionReport/>",
+            b'<ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows"/>',
+        ],
+    )
+    def test_an_xml_error_page_is_not_a_style(
+        self, page: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(
             "portolan_cli.extract.common.styles._guarded_get",
             lambda url, timeout: httpx.Response(
