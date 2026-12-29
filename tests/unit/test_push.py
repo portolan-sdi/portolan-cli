@@ -15,7 +15,13 @@ from obstore.store import MemoryStore
 
 from portolan_cli.sync.push import UploadMetrics
 from tests.conftest import cleared_environ
-from tests.memory_remote import memory_remote, record_puts, stored_json, stored_keys
+from tests.memory_remote import (
+    memory_remote,
+    record_local_bytes,
+    record_puts,
+    stored_json,
+    stored_keys,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -115,6 +121,7 @@ def local_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
@@ -627,6 +634,7 @@ def _add_version(catalog: Path, data: bytes, new_file: bytes) -> None:
     versions["versions"].append({"version": "1.2.0", "created": "2024-02-01", "assets": assets})
     versions["current_version"] = "1.2.0"
     (catalog / "test" / "versions.json").write_text(json.dumps(versions))
+    record_local_bytes(catalog, "test")
 
 
 def _stored_bytes(store: MemoryStore, key: str) -> bytes:
@@ -1214,6 +1222,7 @@ class TestForceFlag:
         item_dir = versions_dir / "data"
         item_dir.mkdir(parents=True)
         (item_dir / "data.parquet").write_bytes(b"x" * 1024)
+        record_local_bytes(catalog_dir, "test")
         return catalog_dir
 
     @pytest.mark.unit

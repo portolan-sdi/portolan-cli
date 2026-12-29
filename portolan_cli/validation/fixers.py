@@ -907,6 +907,41 @@ def repair_written_items(
     return results
 
 
+def record_replaced_files(state: RunState, *, dry_run: bool) -> list[FixResult]:
+    """Record the new bytes of each tracked file that ``add`` does not process, such as a thumbnail.
+
+    A changed source keeps its old record, because only ``add`` converts it again.
+    """
+    from portolan_cli.derived_assets import is_optional_derivative
+    from portolan_cli.finalization import stage_rewritten
+    from portolan_cli.scan.classify import SIDECAR_EXTENSIONS
+    from portolan_core.constants import GEOSPATIAL_EXTENSIONS, TABULAR_EXTENSIONS
+    from portolan_core.run_state import stat_matches
+
+    root = state.catalog_root
+    data_suffixes = GEOSPATIAL_EXTENSIONS | TABULAR_EXTENSIONS | SIDECAR_EXTENSIONS
+    replaced: list[Path] = []
+    for document in sorted(root.rglob("collection.json")):
+        for asset in state.tracked_assets(document.parent).values():
+            path = root / asset.href
+            if "://" in asset.href or not path.is_file():
+                continue
+            if stat_matches(path.stat(), asset.mtime, asset.size_bytes):
+                continue
+            if path.suffix.lower() in data_suffixes and not is_optional_derivative(
+                root, asset.href
+            ):
+                continue
+            if state.checksum(path) != asset.sha256:
+                replaced.append(path)
+    if not dry_run:
+        stage_rewritten(state, replaced)
+    return [
+        FixResult(path, FixAction.UPDATED, True, "Recorded the new size and checksum")
+        for path in replaced
+    ]
+
+
 def _refresh_collection_fields(
     root: Path, changed: Iterable[Path], *, dry_run: bool, state: RunState | None
 ) -> list[FixResult]:

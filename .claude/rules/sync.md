@@ -41,7 +41,9 @@ flowchart TD
         P7 --> P8[update versions.json if changed]
     end
     subgraph PUSH["push_async"]
-        PA[read local versions.json] --> PB{dry_run?}
+        PA[read local versions.json] --> PX{local file differs from its record?}
+        PX -->|yes| PY[raise PushDriftError, NO network]
+        PX -->|no| PB{dry_run?}
         PB -->|yes| PC[list files, return, NO network]
         PB -->|no| PD[setup_store + fetch remote]
         PD --> PE{conflict and not force?}
@@ -103,6 +105,23 @@ new version, without one, and with `--force`.
   one, and a change raises `PushConflictError`.
 - A metadata file or a README that fails to upload fails the push. With a new
   version, the version stays live (`landed`).
+
+## A changed local file stops the push
+
+`sync/drift.py` compares each file of the local current snapshot with the size
+and sha256 in `versions.json`, and with `file:size` and `file:checksum` in the
+collection and its items. Any difference raises `PushDriftError` before the
+first request. No flag turns this off.
+
+- A push of the whole catalog checks every collection first. One changed file
+  refuses all of them.
+- A file whose size and mtime match `versions.json` is not hashed. A pull or a
+  clone does not restore the mtime, and the next push then hashes all data.
+- An absent file, a remote href, and an entry with no recorded value do not
+  count. A `file:checksum` in another hash than SHA-256 is not compared.
+- `check --fix` records a replaced thumbnail, style, or other file that `add`
+  does not process (`fixers.record_replaced_files`). It leaves a changed source
+  file alone, because only `add` converts it again.
 
 ## `push` diffs against the remote, it does not re-upload everything
 

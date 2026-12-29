@@ -716,7 +716,7 @@ class TestRepairSafety:
     @pytest.mark.unit
     def test_edited_local_file_aborts_before_any_upload(self, tmp_path: Path) -> None:
         """Preflight checks every flagged file, including a same-size local edit."""
-        from portolan_core.errors import PushVerifyError
+        from portolan_core.errors import PushDriftError
 
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"one", "b.parquet": b"two"}))
         root = tmp_path / "catalog"
@@ -727,7 +727,7 @@ class TestRepairSafety:
 
         with (
             patch("portolan_cli.sync.push.put_object_async") as upload,
-            pytest.raises(PushVerifyError, match=r"b.parquet.*checksum"),
+            pytest.raises(PushDriftError, match=r"b.parquet"),
         ):
             TestPushAsyncVerify._push(root, store, verify=True)
 

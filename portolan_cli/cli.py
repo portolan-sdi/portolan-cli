@@ -1017,7 +1017,8 @@ def _output_check_json(payload: dict[str, Any], *, failed: bool) -> None:
     "--fix",
     is_flag=True,
     help="Fix issues: convert geo-assets to cloud-native, rewrite the data files that a "
-    "finding names, update stale metadata",
+    "finding names, update stale metadata, "
+    "record a replaced thumbnail or other asset file",
 )
 @click.option(
     "--dry-run",
@@ -2911,7 +2912,7 @@ def _warn_push_footprint(
 def _report_push_error(err: Exception, *, collection: str | None, use_json: bool) -> bool:
     """Report an error that a push raised."""
     from portolan_cli.sync.push import PushConflictError
-    from portolan_core.errors import ProfileCredentialsError, PushVerifyError
+    from portolan_core.errors import ProfileCredentialsError, SyncError
 
     if isinstance(err, PushConflictError):
         if use_json:
@@ -2924,7 +2925,7 @@ def _report_push_error(err: Exception, *, collection: str | None, use_json: bool
             error(f"Push conflict: {err}")
             info_output("Use --force to overwrite, or pull remote changes first")
         return True
-    known = (ProfileCredentialsError, PushVerifyError, FileNotFoundError, NotImplementedError)
+    known = (ProfileCredentialsError, SyncError, FileNotFoundError, NotImplementedError)
     if collection is not None and not isinstance(err, known):
         if not isinstance(err, ValueError):
             return False
@@ -3117,6 +3118,15 @@ def push(
     Push compares each STAC file, README, style, thumbnail, and other metadata
     file with the store. It uploads each one that differs, with or without a
     new version.
+
+    Push first compares each tracked file on disk with the size and checksum
+    that the catalog records. When one differs, push names each such file,
+    uploads nothing, and exits with an error. Run `portolan add` on changed
+    data. Run `portolan check --fix` for any other file, such as a thumbnail.
+    Then push again. Push does not read a file whose size and modification
+    time match versions.json. It hashes each other file, so the first push
+    after a clone or a pull reads all local data. A file that is not on disk
+    is not compared. With --dry-run, push reports the same files.
 
     Push skips an asset when the remote manifest records the same sha256.
     Push does not read the object for that decision. Use --verify to check

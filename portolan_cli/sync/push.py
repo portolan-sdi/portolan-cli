@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import fnmatch  # Module-level import for performance (used in hot path)
 import json
@@ -27,6 +28,7 @@ from portolan_cli.async_utils import (
 from portolan_cli.catalog import intermediate_catalog_ids
 from portolan_cli.derived_assets import is_optional_derivative
 from portolan_cli.logo import LOGO_ASSETS_DIRNAME
+from portolan_cli.sync.drift import drifted_assets
 from portolan_cli.sync.report import Report, tell
 from portolan_cli.sync.upload import (
     ObjectStore,
@@ -37,7 +39,8 @@ from portolan_cli.sync.upload import (
 )
 from portolan_core.checksums import compute_checksum
 from portolan_core.constants import LEGACY_GLOB_FIELD
-from portolan_core.errors import PushVerifyError
+from portolan_core.errors import PushDriftError, PushVerifyError
+from portolan_core.run_state import RunState
 from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
 
@@ -448,6 +451,16 @@ async def _verify_skipped_assets_async(
         f"{counts.mismatched} missing or with another size",
     )
     return mismatched, counts
+
+
+def _drifted_assets(catalog_root: Path, collection: str, state: RunState) -> list[str]:
+    """Return the drifted assets of the local current version. One run checks a collection once."""
+
+    def check(_versions_path: Path) -> list[str]:
+        snapshot = _current_snapshot(_read_local_versions(catalog_root, collection))
+        return drifted_assets(catalog_root, collection, _snapshot_entries(snapshot), state)
+
+    return state.memo("push.drift", catalog_root / collection / "versions.json", check)
 
 
 def _resolve_local_asset(
@@ -2072,6 +2085,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
     verify: bool = False,
     verbose: bool = False,
     report: Report | None = None,
+    state: RunState | None = None,
 ) -> PushResult:
     """Push local catalog changes to cloud object storage (async version)."""
     from portolan_cli.async_utils import get_default_chunk_concurrency
@@ -2091,11 +2105,17 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         v.get("version") for v in local_data.get("versions", []) if v.get("version") is not None
     ]
 
+    drifted = _drifted_assets(catalog_root, collection, state or RunState.open(catalog_root))
+
     # Dry-run: return early without network I/O
     if dry_run:
-        return _handle_push_dry_run(
+        plan = _handle_push_dry_run(
             catalog_root, collection, local_data, local_versions, verify=verify, report=report
         )
+        if not drifted:
+            return plan
+    if drifted:
+        raise PushDriftError(drifted)
 
     if _run_notices.get() is None:
         _run_notices.set(set())
@@ -2611,6 +2631,35 @@ async def _push_all_upload_root_files(
         return False
 
 
+def _refuse_drift(catalog_root: Path, collections: list[str], state: RunState) -> None:
+    """Raise when any collection holds a drifted asset. An unreadable one fails in its own push."""
+    drifted: list[str] = []
+    for collection in collections:
+        with contextlib.suppress(OSError, ValueError):
+            drifted += _drifted_assets(catalog_root, collection, state)
+    if drifted:
+        raise PushDriftError(drifted)
+
+
+async def _read_root_etags(
+    catalog_root: Path,
+    destination: str,
+    profile: str | None,
+    region: str | None,
+    *,
+    report: Report | None = None,
+) -> dict[str, str | None] | None:
+    """Read the ETags of the root documents, or return None when the store setup fails."""
+    try:
+        store, prefix = setup_store(destination, profile=profile, region=region, report=report)
+    except Exception:
+        # The root upload sets up the store again and reports the error.
+        return None
+    local = [catalog_root / name for name in _ROOT_DOCUMENTS]
+    keys = [_target_key(catalog_root, prefix, p) for p in local if p.exists()]
+    return await _root_etags(store, prefix, keys, report=report)
+
+
 async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each transport option is threaded through each layer
     catalog_root: Path,
     destination: str,
@@ -2652,19 +2701,19 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
     tell(report, "info", f"Found {total} collection(s) to push")
     _run_notices.set(set())
 
+    # One drifted asset refuses the whole push, before any collection uploads.
+    # A dry run reports the drift of each collection beside its plan.
+    state = RunState.open(catalog_root)
+    if not dry_run:
+        _refuse_drift(catalog_root, collections, state)
+
     # The root document writes are conditional on the ETags read here, before
     # any collection writes.
     root_etags = None
     if not dry_run and (catalog_root / "catalog.json").exists():
-        try:
-            store, prefix = setup_store(destination, profile=profile, region=region, report=report)
-        except Exception:
-            # The root upload sets up the store again and reports the error.
-            root_etags = None
-        else:
-            local = [catalog_root / name for name in _ROOT_DOCUMENTS]
-            keys = [_target_key(catalog_root, prefix, p) for p in local if p.exists()]
-            root_etags = await _root_etags(store, prefix, keys, report=report)
+        root_etags = await _read_root_etags(
+            catalog_root, destination, profile, region, report=report
+        )
 
     # A dry run sends no HEAD, so it has no verify counts.
     stats = _new_push_stats(VerifyReport() if verify and not dry_run else None)
@@ -2698,6 +2747,7 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
                     verify=verify,
                     verbose=verbose,
                     report=report,
+                    state=state,
                 )
                 return (collection, result, None)
             except Exception as e:

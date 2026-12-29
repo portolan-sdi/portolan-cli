@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.memory_remote import record_local_bytes
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
@@ -923,6 +925,7 @@ class TestDryRunNetworkIsolation:
         }
         (catalog_dir / "catalog.json").write_text(json.dumps(catalog_json, indent=2))
 
+        record_local_bytes(catalog_dir, "test-collection")
         return catalog_dir
 
     @pytest.mark.unit

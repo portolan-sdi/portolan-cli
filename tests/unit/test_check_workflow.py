@@ -173,3 +173,71 @@ class TestRunFixWorkflow:
 
         assert outcome.has_failures is True
         assert outcome.metadata_fix_report is fix_report
+
+
+class TestReplacedFiles:
+    """`check --fix` records a tracked file that `add` does not process."""
+
+    @pytest.fixture
+    def catalog(self, tmp_path: Path) -> Path:
+        from tests.memory_remote import record_local_bytes
+
+        _init_catalog(tmp_path)
+        roads = tmp_path / "roads"
+        roads.mkdir()
+        roles = {"thumb.png": "thumbnail", "a.geojson": "source"}
+        assets = {name: {"href": f"./{name}", "roles": [role]} for name, role in roles.items()}
+        (roads / "collection.json").write_text(json.dumps({"id": "roads", "assets": assets}))
+        for name in assets:
+            (roads / name).write_text(f"old {name}")
+        version = {
+            "version": "1.0.0",
+            "created": "2026-01-01T00:00:00Z",
+            "breaking": False,
+            "changes": [],
+            "assets": {
+                name: {"href": f"roads/{name}", "sha256": "", "size_bytes": 0} for name in assets
+            },
+        }
+        (roads / "versions.json").write_text(
+            json.dumps({"spec_version": "1.0.0", "current_version": "1.0.0", "versions": [version]})
+        )
+        record_local_bytes(tmp_path, "roads")
+        return tmp_path
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_new_thumbnail_is_recorded_and_changed_source_is_not(
+        self, catalog: Path, dry_run: bool
+    ) -> None:
+        """Only `add` converts a changed source again, so its old record must stay."""
+        from portolan_cli.sync.drift import drifted_assets
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+        from portolan_core.run_state import RunState
+
+        for name in ("thumb.png", "a.geojson"):
+            (catalog / "roads" / name).write_text(f"new {name}")
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=dry_run)
+
+        assert [result.file_path.name for result in results] == ["thumb.png"]
+        versions = json.loads((catalog / "roads" / "versions.json").read_text())["versions"]
+        assert len(versions) == (1 if dry_run else 2)
+        drifted = drifted_assets(
+            catalog,
+            "roads",
+            {asset["href"]: asset for asset in versions[-1]["assets"].values()},
+            RunState.open(catalog),
+        )
+        assert drifted == ["roads/a.geojson", *(["roads/thumb.png"] if dry_run else [])]
+
+    @pytest.mark.unit
+    def test_unchanged_files_make_no_version(self, catalog: Path) -> None:
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        before = (catalog / "roads" / "versions.json").read_bytes()
+        with owned_run(catalog) as state:
+            assert record_replaced_files(state, dry_run=False) == []
+        assert (catalog / "roads" / "versions.json").read_bytes() == before

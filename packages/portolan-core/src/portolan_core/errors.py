@@ -769,6 +769,24 @@ class PushVerifyError(SyncError):
         )
 
 
+class PushDriftError(SyncError):
+    """Raised when a tracked asset changed on disk after the catalog recorded it.
+
+    Push stops before the first upload, so the remote stays as it was.
+    """
+
+    code = "PRTLN-SYN002"
+    hrefs: list[str]
+
+    def __init__(self, hrefs: list[str]) -> None:
+        super().__init__(
+            f"{len(hrefs)} tracked asset(s) differ from the recorded size or checksum: "
+            f"{', '.join(hrefs)}. Run 'portolan add' on the changed data, or run "
+            "'portolan check --fix', then push again.",
+            hrefs=hrefs,
+        )
+
+
 # Extract Errors (PRTLN-EXT*)
 class ArcGISAuthError(PortolanError):
     """Raised when ArcGIS token resolution or authentication fails.

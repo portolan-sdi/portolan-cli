@@ -18,7 +18,7 @@ from portolan_cli.async_utils import (
     CircuitBreakerError,
     get_default_concurrency,
 )
-from tests.memory_remote import memory_remote, record_puts, stored_keys
+from tests.memory_remote import memory_remote, record_local_bytes, record_puts, stored_keys
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -108,6 +108,7 @@ def async_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
@@ -186,6 +187,7 @@ def many_files_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 

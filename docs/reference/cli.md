@@ -282,7 +282,7 @@ portolan check [OPTIONS] [PATH]
 | ---- | ---- | ----------- | ------- |
 | `--json` | boolean | Output results as JSON | `False` |
 | `--verbose`, `-v` | boolean | Show all validation rules, not just failures. For log messages, use the root flag: portolan -v check. | `False` |
-| `--fix` | boolean | Fix issues: convert geo-assets to cloud-native, rewrite the data files that a finding names, update stale metadata | `False` |
+| `--fix` | boolean | Fix issues: convert geo-assets to cloud-native, rewrite the data files that a finding names, update stale metadata, record a replaced thumbnail or other asset file | `False` |
 | `--dry-run` | boolean | Preview what would be fixed (use with --fix) | `False` |
 | `--remove-legacy` | boolean | Remove source files after successful conversion (use with --fix) | `False` |
 | `--force` | boolean | Re-optimize every valid COG by re-applying current COG settings, also the COGs that no finding names (use with --fix; rasters only) | `False` |
@@ -1274,6 +1274,15 @@ If --collection is omitted, pushes all collections in the catalog.
 Push compares each STAC file, README, style, thumbnail, and other metadata
 file with the store. It uploads each one that differs, with or without a
 new version.
+
+Push first compares each tracked file on disk with the size and checksum
+that the catalog records. When one differs, push names each such file,
+uploads nothing, and exits with an error. Run `portolan add` on changed
+data. Run `portolan check --fix` for any other file, such as a thumbnail.
+Then push again. Push does not read a file whose size and modification
+time match versions.json. It hashes each other file, so the first push
+after a clone or a pull reads all local data. A file that is not on disk
+is not compared. With --dry-run, push reports the same files.
 
 Push skips an asset when the remote manifest records the same sha256.
 Push does not read the object for that decision. Use --verify to check
