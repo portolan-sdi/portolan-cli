@@ -241,6 +241,24 @@ def test_a_removal_leaves_the_facts_of_a_plain_table(tmp_path: Path) -> None:
     assert not [key for key in stac if key.startswith("geoparquet:")]
 
 
+def test_a_removal_keeps_the_facts_of_a_partitioned_collection(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    paths = [root / "v" / f"{name}.parquet" for name in CODES]
+    for path in paths:
+        _write_vector(path)
+    _add(root, *paths)
+    # The partition files are not collection assets, so the counts cover more than the assets.
+    stac = {**_collection(root), "partition:keys": [{"name": "s"}], "table:row_count": 500}
+    stac["geoparquet:feature_count"] = 500
+    (root / "v" / "collection.json").write_text(json.dumps(stac), encoding="utf-8")
+
+    remove_files(paths=[paths[0]], catalog_root=root)
+
+    after = _collection(root)
+    assert paths[0].stem not in after["assets"]
+    assert (after["table:row_count"], after["geoparquet:feature_count"]) == (500, 500)
+
+
 def test_a_removal_beside_an_absent_file_keeps_the_facts(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     paths = [root / "v" / f"{name}.parquet" for name in CODES]
@@ -465,6 +483,27 @@ def test_a_forced_add_keeps_the_source_of_a_converted_raster(tmp_path: Path) -> 
     versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
     tracked = versions["versions"][-1]["assets"]
     assert tracked["s1/s1_nir.tif"]["source_path"] == "s1/s1_nir.jp2"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_the_source_of_a_converted_raster_follows_the_file(tmp_path: Path, replaced: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    (item / "s1_nir.tif").rename(item / "s1_nir.tiff")
+    _add(root, item)
+    if replaced:
+        # The new s1_nir.tif does not come from s1_nir.tiff.
+        _scene(root, 700)
+        _add(root, item / "s1_nir.tif")
+    else:
+        (item / "s1_nir.tiff").unlink()
+        _scene(root, None, 800)
+        _add(root, item / "s1_red.tif")
+
+    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
+    tracked = versions["versions"][-1]["assets"]
+    source = "s1/s1_nir.tif" if replaced else "s1/s1_nir.tiff"
+    assert tracked["s1/s1_nir.tif"]["source_path"] == source
 
 
 def test_two_rasters_with_one_stem_share_a_worker(tmp_path: Path) -> None:
