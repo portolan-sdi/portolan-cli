@@ -471,48 +471,65 @@ def _move_displaced_aside(
     return restored
 
 
+# WKT and a URN are not codes. IAU_2015:39900 and IGNF:ATIGBONNE.BOURD are.
+_AUTHORITY_CODE = re.compile(r"[A-Za-z]\w*:[\w.]+")
+
+
+def projjson_of(crs: object) -> dict[str, Any] | None:
+    """The PROJJSON of a CRS that a file gives as PROJJSON or text, or None when it is unknown."""
+    from pyproj import CRS
+    from pyproj.exceptions import CRSError
+
+    if isinstance(crs, dict):
+        return crs
+    if not isinstance(crs, str):
+        return None
+    try:
+        return CRS.from_user_input(crs).to_json_dict()
+    except CRSError:
+        return None
+
+
+def proj_code(metadata: object) -> str | None:
+    """The ``proj:code`` that the metadata of one file gives, or None for an unnamed CRS."""
+    epsg = _get_stac_properties(metadata).get("proj:epsg")
+    if epsg is not None:
+        return f"EPSG:{epsg}"
+    crs = getattr(metadata, "crs", None)
+    if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs):
+        return crs
+    projjson = projjson_of(crs)
+    return None if projjson is None else _projjson_code(projjson)
+
+
 def add_collection_properties_from_metadata(
     collection: pystac.Collection,
     metadata: object,
     asset_keys: Iterable[str] | None = None,
 ) -> None:
-    """Add STAC properties from metadata to a collection."""
-    if not hasattr(metadata, "to_stac_properties"):
-        return
-
-    props = metadata.to_stac_properties()
+    """Add STAC properties from metadata to a collection, and its CRS to ``asset_keys``."""
+    props = dict(_get_stac_properties(metadata))
     if not props:
         return
 
-    # proj:epsg is the extractors' internal CRS handoff; it never lands in
-    # published STAC. Translate to proj:code on the data asset below.
-    epsg = props.pop("proj:epsg", None)
-
-    for key, value in props.items():
-        collection.extra_fields[key] = value
+    # proj:epsg is the extractors' internal CRS handoff; it never lands in published STAC.
+    props.pop("proj:epsg", None)
+    collection.extra_fields.update(props)
 
     # Migration: older catalogs carried proj:epsg on the collection top level.
     collection.extra_fields.pop("proj:epsg", None)
 
-    if epsg is None:
-        return
+    code = proj_code(metadata)
+    for key in collection.assets if asset_keys is None else asset_keys:
+        asset = collection.assets.get(key)
+        if code is not None and asset is not None and "data" in (asset.roles or []):
+            asset.extra_fields["proj:code"] = code
 
-    if asset_keys is None:
-        targets = list(collection.assets.keys())
-    else:
-        targets = [key for key in asset_keys if key in collection.assets]
-
-    wrote_proj_code = False
-    for key in targets:
-        asset = collection.assets[key]
-        if "data" in (asset.roles or []):
-            asset.extra_fields["proj:code"] = f"EPSG:{epsg}"
-            wrote_proj_code = True
-
-    if wrote_proj_code:
-        proj_ext_url = EXTENSION_URLS["projection"]
-        if proj_ext_url not in collection.stac_extensions:
-            collection.stac_extensions.append(proj_ext_url)
+    proj_ext_url = EXTENSION_URLS["projection"]
+    if proj_ext_url not in collection.stac_extensions and any(
+        "proj:code" in asset.extra_fields for asset in collection.assets.values()
+    ):
+        collection.stac_extensions.append(proj_ext_url)
 
 
 def apply_human_titles(collection: pystac.Collection, metadata: object) -> None:
@@ -822,6 +839,20 @@ def add_table_extension(
         collection.stac_extensions.append(ext_url)
 
 
+def add_geoparquet_facts(
+    collection: pystac.Collection, metadata_list: Sequence[GeoParquetMetadata]
+) -> None:
+    """Make the ``geoparquet:*`` fields cover every GeoParquet file of a collection."""
+    # The rows of a plain Parquet table are not features.
+    spatial = [m for m in metadata_list if m.has_geo]
+    if not spatial:
+        return
+    collection.extra_fields["geoparquet:feature_count"] = sum(m.feature_count for m in spatial)
+    types = [name for m in spatial for name in geometry_type_list(m.geometry_type)]
+    if types:
+        collection.extra_fields["geoparquet:geometry_type"] = list(dict.fromkeys(types))
+
+
 def document_tabular_table(
     collection_data: dict[str, Any],
     asset_key: str,
@@ -919,7 +950,8 @@ def _canonicalize_crs(crs: object) -> str | None:
     if isinstance(crs, dict):
         # PROJJSON - convert to stable JSON string
         return json.dumps(crs, sort_keys=True)
-    return str(crs)
+    # Both name WGS 84 in longitude and latitude in GeoParquet.
+    return "EPSG:4326" if crs == "OGC:CRS84" else str(crs)
 
 
 def _warn_on_mismatches(metadata_list: Sequence[object]) -> None:
@@ -958,6 +990,20 @@ def _warn_on_mismatches(metadata_list: Sequence[object]) -> None:
         )
 
 
+def summarize_tables(metadata_list: Sequence[GeoParquetMetadata]) -> GeoParquetMetadata:
+    """The rows, columns, and geometry column of files that need no bbox, such as plain tables."""
+    from portolan_cli.metadata.geoparquet import GeoParquetMetadata
+
+    return GeoParquetMetadata(
+        bbox=None,
+        crs=None,
+        geometry_type=None,
+        geometry_column=next((m.geometry_column for m in metadata_list if m.has_geo), None),
+        feature_count=sum(m.feature_count for m in metadata_list),
+        schema=_merge_schemas(metadata_list)[0],
+    )
+
+
 def aggregate_table_metadata(metadata_list: Sequence[object]) -> GeoParquetMetadata:
     """Aggregate table metadata from multiple vector items for collection-level extension."""
     import warnings
@@ -980,7 +1026,8 @@ def aggregate_table_metadata(metadata_list: Sequence[object]) -> GeoParquetMetad
     union_bbox = _compute_bbox_union(metadata_list)
     _warn_on_mismatches(metadata_list)
 
-    first = metadata_list[0]
+    # A plain Parquet table names no geometry column and no CRS.
+    first = next((m for m in metadata_list if getattr(m, "has_geo", True)), metadata_list[0])
     return GeoParquetMetadata(
         bbox=union_bbox,
         crs=getattr(first, "crs", None) or "EPSG:4326",

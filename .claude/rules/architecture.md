@@ -24,7 +24,7 @@ Click shell and the geospatial stack). `packages/portolan-core` is
 `json_io`, `bbox`, `models`, `query`, `status`, `catalog_list`, `agents_md`,
 `run_state`, `config`, `constants`, `errors`, `extension_registry`,
 `format_families`, `stac_links`, `checksums` (once `sync.checksums`), `trace`,
-and `licensing`. Import them from `portolan_core.<name>`. `portolan_cli` keeps
+`licensing`, `markdown`, and `collection_facts`. Import them from `portolan_core.<name>`. `portolan_cli` keeps
 no shim, so a patch target names the `portolan_core` path. `portolan_cli.api`
 still re-exports the plugin names. A function that needs a dependency of
 `portolan-cli` stays in `portolan_cli`: `load_dotenv_from_catalog` (python-dotenv)
@@ -134,8 +134,8 @@ subsystem table below and the path-scoped rules for each.
 - Import contracts (`uv run lint-imports`): `cli` must not import `backends`.
 - Three layer contracts. `layer-read` keeps the read modules
   (`portolan_core.versions`, `json_io`, `bbox`, `models`, `query`, `status`,
-  `catalog_list`, `agents_md`, `run_state`) free of Click, rasterio, `cli`, and
-  the write modules.
+  `catalog_list`, `agents_md`, `collection_facts`, `markdown`, `run_state`) free
+  of Click, rasterio, `cli`, and the write modules.
   `layer-manage` keeps every module outside the CLI layer free of Click.
   `layer-cli` lets only the CLI layer (`cli`, `cli_types`, `emit`,
   `add_progress`, `scan.progress`) import a CLI module. Each contract follows

@@ -494,3 +494,53 @@ class TestLoadAndValidate:
         assert metadata == {}
         # Should still report missing required fields
         assert len(errors) > 0
+
+
+class TestQuickStartWindow:
+    """``quick_start.bbox`` sets the window of the raster examples."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("value", [None, {}, {"bbox": [103.6, 12.4, 104.6, 13.2]}])
+    def test_valid(self, value: object) -> None:
+        from portolan_core.collection_facts import quick_start_errors
+
+        assert quick_start_errors({"quick_start": value}) == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            ("x", "Field 'quick_start' must be a mapping"),
+            (
+                {"bbox": [1, 2, 3]},
+                "Field 'quick_start.bbox' must be four numbers: [west, south, east, north]",
+            ),
+            (
+                {"bbox": [1, 2, "3", 4]},
+                "Field 'quick_start.bbox' must be four numbers: [west, south, east, north]",
+            ),
+            (
+                {"bbox": [3, 2, 1, 4]},
+                "Field 'quick_start.bbox' must be [west, south, east, north] in WGS 84 degrees",
+            ),
+            (
+                {"bbox": [500000, 2, 500001, 4]},
+                "Field 'quick_start.bbox' must be [west, south, east, north] in WGS 84 degrees",
+            ),
+        ],
+    )
+    def test_invalid_is_reported_and_leaves_the_default_window(
+        self, value: object, message: str
+    ) -> None:
+        from portolan_cli.metadata_yaml import validate_metadata
+        from portolan_core.collection_facts import quick_start_window
+
+        metadata = {
+            "contact": {"name": "A", "email": "a@b.org"},
+            "license": "MIT",
+            "quick_start": value,
+        }
+
+        [error] = validate_metadata(metadata)
+        assert error == message
+        assert quick_start_window(metadata) is None

@@ -168,22 +168,31 @@ class TestMissingCRSWarning:
         return file_path
 
     @pytest.mark.unit
-    def test_missing_crs_returns_none(self, geoparquet_no_crs: Path) -> None:
-        """Missing CRS should result in None crs field."""
+    def test_a_missing_crs_key_means_crs84(self, geoparquet_no_crs: Path) -> None:
+        """GeoParquet gives a file without the key a CRS, so nothing is missing."""
         from portolan_cli.metadata.geoparquet import extract_schema_from_geoparquet
 
-        schema = extract_schema_from_geoparquet(geoparquet_no_crs)
+        schema, warnings = extract_schema_from_geoparquet(geoparquet_no_crs, return_warnings=True)
 
-        columns_by_name = {c.name: c for c in _columns(schema)}
-        assert columns_by_name["geometry"].crs is None
+        assert {c.name: c for c in _columns(schema)}["geometry"].crs == "OGC:CRS84"
+        assert not warnings
 
     @pytest.mark.unit
-    def test_missing_crs_returns_warning(self, geoparquet_no_crs: Path) -> None:
-        """Missing CRS should return a warning when requested."""
+    def test_a_null_crs_returns_a_warning(self, geoparquet_no_crs: Path) -> None:
+        import json
+
+        import pyarrow.parquet as pq
+
         from portolan_cli.metadata.geoparquet import extract_schema_from_geoparquet
 
-        _schema, warnings = extract_schema_from_geoparquet(geoparquet_no_crs, return_warnings=True)
+        table = pq.read_table(geoparquet_no_crs)
+        geo = json.loads(table.schema.metadata[b"geo"])
+        geo["columns"]["geometry"]["crs"] = None
+        pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), geoparquet_no_crs)
 
+        schema, warnings = extract_schema_from_geoparquet(geoparquet_no_crs, return_warnings=True)
+
+        assert {c.name: c for c in _columns(schema)}["geometry"].crs is None
         assert any("crs" in w.lower() for w in warnings)
 
 

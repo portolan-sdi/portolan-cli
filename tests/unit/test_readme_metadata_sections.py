@@ -9,7 +9,6 @@ from urllib.parse import urlsplit
 import pytest
 
 from portolan_cli.readme import (
-    MAX_KEYWORD_BADGES,
     _add_attribution_section,
     _add_keywords_section,
     _add_processing_section,
@@ -67,7 +66,7 @@ class TestProcessingSection:
         _add_processing_section(sections, metadata)
 
         output = "\n".join(sections)
-        assert "## Processing Notes" in output
+        assert "## Processing notes" in output
         assert "Reprojected to EPSG:4326" in output
 
     @pytest.mark.unit
@@ -143,15 +142,14 @@ class TestKeywordsSection:
         assert "land" in sections[0].lower()
 
     @pytest.mark.unit
-    def test_truncates_long_curated_list(self) -> None:
+    def test_renders_every_keyword_of_a_long_curated_list(self) -> None:
         sections: list[str] = []
-        # 20 clean, meaningful keywords (ratio 0.0).
-        metadata = {"keywords": [f"Theme{chr(65 + i)}" for i in range(20)]}
+        names = ("roads", "rivers", "parcels", "trees", "schools", "parks", "zones", "wells")
+        keywords = [*names, *(f"{name} survey" for name in names)]
 
-        _add_keywords_section(sections, metadata)
+        _add_keywords_section(sections, {"keywords": keywords})
 
-        output = "\n".join(sections)
-        assert output.count("shields.io") == MAX_KEYWORD_BADGES
+        assert "\n".join(sections).count("shields.io") == 16
 
     @pytest.mark.unit
     def test_omits_when_mostly_technical(self) -> None:
@@ -177,18 +175,6 @@ class TestKeywordsSection:
         assert "![census]" in output
         assert "![demographics]" in output
         assert "AP010" not in output
-
-    @pytest.mark.unit
-    def test_caps_badge_count(self) -> None:
-        """No more than MAX_KEYWORD_BADGES badges are rendered."""
-        sections: list[str] = []
-        # 14 distinct meaningful keywords: under the dump threshold, over the cap.
-        metadata = {"keywords": [f"Theme{chr(65 + i)}" for i in range(14)]}
-
-        _add_keywords_section(sections, metadata)
-
-        output = "\n".join(sections)
-        assert output.count("shields.io") == MAX_KEYWORD_BADGES
 
     @pytest.mark.unit
     def test_omits_when_all_junk(self) -> None:
@@ -285,7 +271,7 @@ class TestGenerateReadmeWithMetadataFields:
 
         assert "## Source" in readme
         assert "https://example.com/data" in readme
-        assert "## Processing Notes" in readme
+        assert "## Processing notes" in readme
         assert "Cleaned and validated" in readme
         assert "![test]" in readme  # keyword badge
         assert "## Attribution" in readme
