@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import zipfile
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -145,7 +146,7 @@ def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: R
     result = run_cli("check", str(catalog), "--fix", "--no-data", expect=None)
 
     # The transform of "ok" is in STAC order by its shape, so it needs no raster.
-    assert "2 items have a proj:transform that was not checked" in result.output
+    assert "2 items have raster metadata that was not checked" in result.output
 
     # The raster is back, so the next run repairs the item, and the catalog is whole again.
     for raster, content in zip(rasters, pixels, strict=True):
@@ -154,7 +155,6 @@ def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: R
     far.write_text(json.dumps(item, indent=2), encoding="utf-8")
     result = run_cli("check", str(catalog), "--fix", expect=None)
     assert "was not checked" not in result.output
-    assert "have a proj:transform" not in result.output
     assert _strict_json(gone)["properties"]["proj:transform"][0] == 30
     assert _strict_json(far)["properties"]["proj:transform"][0] == 30
 
@@ -174,7 +174,7 @@ def test_check_fix_counts_an_item_with_one_raster_missing(
 
     result = run_cli("check", str(catalog), "--fix", "--no-data", expect=None)
 
-    assert "1 item has a proj:transform that was not checked" in result.output
+    assert "1 item has raster metadata that was not checked" in result.output
     # The catalog fixture checks the tree at teardown, so take the odd asset out.
     item = _strict_json(item_path)
     del item["assets"]["far"]
@@ -191,3 +191,82 @@ def test_a_south_up_raster_has_a_sorted_bbox(catalog: Path, run_cli: RunCli) -> 
     assert items[0]["bbox"] == pytest.approx(items[1]["bbox"])
     assert items[1]["properties"]["proj:bbox"] == [500_000, 4_400_000, 501_920, 4_401_440]
     assert items[1]["properties"]["raster:spatial_resolution"] == 30
+
+
+@pytest.fixture
+def old_catalog(tmp_path: Path, fixtures_dir: Path, run_cli: RunCli) -> Path:
+    """A catalog that release 0.10.0 wrote, with each fact that it recorded wrongly.
+
+    ``run_cli`` is here so that its teardown checks the repaired tree.
+    """
+    with zipfile.ZipFile(fixtures_dir / "catalog_written_by_0_10_0.zip") as archive:
+        archive.extractall(tmp_path)
+    return tmp_path / "catalog"
+
+
+def _stac_files(root: Path) -> dict[str, bytes]:
+    paths = [*root.rglob("*.json"), *root.rglob("*.parquet")]
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in paths}
+
+
+def test_check_fix_repairs_null_nodata(old_catalog: Path, run_cli: RunCli) -> None:
+    item_path = old_catalog / "grid" / "nan" / "nan.json"
+    bands = _strict_json(item_path)["assets"]["data"]["bands"]
+    assert [band["nodata"] for band in bands] == [None, None]
+
+    run_cli("check", str(old_catalog), "--fix", expect=None)
+
+    repaired = _strict_json(item_path)["assets"]["data"]["bands"]
+    assert repaired == [band | {"nodata": "nan"} for band in bands]
+    rows = {row["id"]: row for row in pq.read_table(old_catalog / "grid/items.parquet").to_pylist()}
+    assert all(math.isnan(band["nodata"]) for band in rows["nan"]["assets"]["data"]["bands"])
+
+
+def test_check_fix_repairs_a_list_of_geometry_types(old_catalog: Path, run_cli: RunCli) -> None:
+    one, mixed = (old_catalog / name / "collection.json" for name in ("one", "mixed"))
+    assert _strict_json(one)["geoparquet:geometry_type"] == ["Polygon"]
+    assert _strict_json(mixed)["geoparquet:geometry_type"] == ["LineString", "Point"]
+
+    run_cli("check", str(old_catalog), "--fix", expect=None)
+
+    assert _strict_json(one)["geoparquet:geometry_type"] == "Polygon"
+    repaired = _strict_json(mixed)
+    assert repaired["geoparquet:geometry_types"] == ["LineString", "Point"]
+    assert "geoparquet:geometry_type" not in repaired
+
+
+def test_check_fix_repairs_the_cell_size_of_a_rotated_raster(
+    old_catalog: Path, run_cli: RunCli
+) -> None:
+    item_path = old_catalog / "grid" / "rot" / "rot.json"
+    assert _strict_json(item_path)["properties"]["raster:spatial_resolution"] < 26
+
+    run_cli("check", str(old_catalog), "--fix", expect=None)
+
+    size = _strict_json(item_path)["properties"]["raster:spatial_resolution"]
+    assert size == pytest.approx(30)
+    summaries = _strict_json(old_catalog / "grid" / "collection.json")["summaries"]
+    assert summaries["raster:spatial_resolution"] == pytest.approx([30])
+
+
+def test_check_fix_sorts_the_bbox_of_a_south_up_raster(old_catalog: Path, run_cli: RunCli) -> None:
+    item_path = old_catalog / "grid" / "south" / "south.json"
+    west, north, east, south = _strict_json(item_path)["properties"]["proj:bbox"]
+    assert south < north
+
+    run_cli("check", str(old_catalog), "--fix", expect=None)
+
+    assert _strict_json(item_path)["properties"]["proj:bbox"] == [west, south, east, north]
+
+
+def test_check_fix_of_an_old_catalog_is_dry_and_settles(old_catalog: Path, run_cli: RunCli) -> None:
+    before = _stac_files(old_catalog)
+    run_cli("check", str(old_catalog), "--fix", "--dry-run", expect=None)
+    assert _stac_files(old_catalog) == before
+
+    run_cli("check", str(old_catalog), "--fix", expect=None)
+    repaired = _stac_files(old_catalog)
+    assert repaired != before
+
+    run_cli("check", str(old_catalog), "--fix", expect=None)
+    assert _stac_files(old_catalog) == repaired

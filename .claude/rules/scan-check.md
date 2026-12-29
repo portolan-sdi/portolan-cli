@@ -158,11 +158,13 @@ them, `--fix` publishes items with no structural links, no checksums, and a
 stale mirror, so the finding count goes **up**. Any new pass that writes
 an item JSON takes one of these two paths.
 
-`fixers.repair_raster_transforms` runs on every `check --fix`, with no finding.
-An older Portolan wrote `proj:transform` in GDAL order, and no rashid rule
-reports that. The sweep reads the header of the local raster and rewrites a
-transform only when it equals the GDAL order of that header. Leave any other
-transform alone. One warning counts the items it could not check.
+`fixers.repair_header_facts` runs on every `check --fix`, with no finding. It
+corrects facts that an older Portolan recorded wrongly and that no rashid rule
+reports: `proj:transform` in GDAL order, a cell size that ignores rotation, an
+unsorted `proj:bbox`, a null `nodata`, and a list under
+`geoparquet:geometry_type`. It reads the header of the local raster and changes
+a value only when it equals what the older code wrote for that header. Leave any
+other value alone. One warning counts the items it could not check.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened

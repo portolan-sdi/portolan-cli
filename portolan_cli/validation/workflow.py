@@ -213,7 +213,7 @@ def _run_fix_and_repairs(
     from portolan_cli.validation import build_fix_payload
 
     # Before the registry, so that a mirror it generates holds the repaired items.
-    transforms = _repair_transforms(state, dry_run) if run_metadata else []
+    header_facts = _repair_header_facts(state, dry_run) if run_metadata else []
     fixer_report, applied, selected, skip_reasons = _run_fixer_registry(
         findings=findings,
         run_metadata=run_metadata,
@@ -237,8 +237,10 @@ def _run_fix_and_repairs(
             state=state,
         )
         legacy_data, legacy_failed, written_items = _legacy_fix_result(outcome, on_fix_report)
-    written_items.extend(result.file_path for result in transforms)
-    fixer_report = FixReport(results=[*transforms, *fixer_report.results])
+    written_items.extend(
+        result.file_path for result in header_facts if result.file_path.name != "collection.json"
+    )
+    fixer_report = FixReport(results=[*header_facts, *fixer_report.results])
     # The mirror writer rebuilds a named items.parquet, under the mirror rules.
     written_items.extend(mirrors)
 
@@ -268,12 +270,12 @@ def _run_fix_and_repairs(
     return fix_data, legacy_failed or fixer_report.failure_count > 0
 
 
-def _repair_transforms(state: RunState, dry_run: bool) -> list[FixResult]:
-    """Run the ``proj:transform`` sweep, which no rashid finding asks for."""
-    from portolan_cli.validation.fixers import repair_raster_transforms
+def _repair_header_facts(state: RunState, dry_run: bool) -> list[FixResult]:
+    """Correct the facts of a file header that no rashid finding names."""
+    from portolan_cli.validation.fixers import repair_header_facts
 
-    with span("check.fix.transforms"):
-        return repair_raster_transforms(state.catalog_root, dry_run, state)
+    with span("check.fix.header_facts"):
+        return repair_header_facts(state.catalog_root, dry_run, state)
 
 
 #: The largest internal COG tile that PTL-DAT-013 allows.

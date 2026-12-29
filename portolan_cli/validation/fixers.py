@@ -29,6 +29,7 @@ from portolan_cli.validation.remediation import Bucket, remediation_of
 from portolan_core.stac_links import carry_link_fields
 
 if TYPE_CHECKING:
+    from portolan_cli.metadata.cog import COGMetadata
     from portolan_core.run_state import RunState
 
 
@@ -59,8 +60,9 @@ _STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 _PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 _MIRROR_ROLE = "collection-mirror"
 _MIRROR_FILENAME = "items.parquet"
-#: STAC also allows the nine numbers of a 3x3 matrix, which GDAL order never had.
+#: STAC also allows the nine numbers of a 3x3 matrix. The first six are the same.
 _AFFINE_LEN = 6
+_BBOX_LEN = 4
 
 
 # --- shared plumbing ---
@@ -311,16 +313,18 @@ def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list
     return results
 
 
-# --- proj:transform: no rashid rule, so check --fix runs it on every catalog ---
+# --- facts of a file header: no rashid rule, so check --fix runs these on every catalog ---
 
 
-def _raster_transforms(node: Node, state: RunState | None) -> tuple[list[tuple[float, ...]], bool]:
-    """The transform in each raster header of an item, and whether every raster was read."""
+def _raster_headers(
+    node: Node, state: RunState | None
+) -> tuple[dict[str, COGMetadata], frozenset[str]]:
+    """The header of each raster asset of an item, and the keys of the rasters that were not read."""
     from portolan_cli.metadata.cog import extract_cog_metadata
 
-    found: list[tuple[float, ...]] = []
-    complete = True
-    for asset in _assets_of(node).values():
+    headers: dict[str, COGMetadata] = {}
+    unread: set[str] = set()
+    for key, asset in _assets_of(node).items():
         href = str(asset.get("href"))
         # urlsplit raises on a malformed URL, and one bad href must not stop the repair.
         name = href.partition("?")[0].partition("#")[0] if is_absolute_href(href) else href
@@ -328,66 +332,180 @@ def _raster_transforms(node: Node, state: RunState | None) -> tuple[list[tuple[f
             continue
         path = _local_asset_path(node, asset)
         if path is None:
-            complete = False
+            unread.add(key)
             continue
         try:
-            metadata = (
+            headers[key] = (
                 extract_cog_metadata(path)
                 if state is None
                 else state.memo("cog.metadata", path, extract_cog_metadata)
             )
         except Exception as exc:  # any reader failure means the header is unknown
-            logger.warning("Cannot read the transform of %s: %s", path.name, exc)
-            complete = False
-            continue
-        if metadata.transform is not None:
-            found.append(metadata.transform)
-    return found, complete
+            logger.warning("Cannot read the header of %s: %s", path.name, exc)
+            unread.add(key)
+    return headers, frozenset(unread)
 
 
-def _same_numbers(stored: list[Any], expected: Sequence[float]) -> bool:
-    return all(
-        isinstance(value, (int, float)) and math.isclose(value, other, rel_tol=1e-9, abs_tol=1e-12)
-        for value, other in zip(stored, expected, strict=True)
+def _same_numbers(stored: object, expected: Sequence[float]) -> bool:
+    return (
+        isinstance(stored, list)
+        and len(stored) == len(expected)
+        and all(
+            isinstance(value, (int, float))
+            and math.isclose(value, other, rel_tol=1e-9, abs_tol=1e-12)
+            for value, other in zip(stored, expected, strict=True)
+        )
     )
 
 
-def _is_north_up(stored: list[Any]) -> bool:
-    """Whether a transform is plainly in STAC order: a pixel width and height, and no rotation."""
-    a, b, _, d, e, _ = stored
+def _repair_transform(properties: dict[str, Any], header: COGMetadata) -> str | None:
+    """Put a transform that is in GDAL order into STAC order."""
+    if header.transform is None:
+        return None
+    a, b, c, d, e, f = header.transform
+    if not _same_numbers(properties.get("proj:transform"), (c, a, b, f, d, e)):
+        return None
+    properties["proj:transform"] = [a, b, c, d, e, f]
+    return "proj:transform is in STAC order"
+
+
+def _repair_cell_size(properties: dict[str, Any], header: COGMetadata) -> str | None:
+    """Replace a cell size that ignores the rotation of the raster."""
+    if header.transform is None:
+        return None
+    a, _, _, _, e, _ = header.transform
+    stored, true_size = properties.get("raster:spatial_resolution"), sum(header.resolution) / 2
+    if not _same_numbers([stored], [(abs(a) + abs(e)) / 2]) or _same_numbers([stored], [true_size]):
+        return None
+    properties["raster:spatial_resolution"] = true_size
+    return "raster:spatial_resolution is the length of a pixel side"
+
+
+def _repair_native_bbox(properties: dict[str, Any], header: COGMetadata) -> str | None:
+    """Sort the ``proj:bbox`` of a raster whose rows or columns run the other way."""
+    west, south, east, north = header.bbox
+    stored = properties.get("proj:bbox")
+    if _same_numbers(stored, header.bbox) or not any(
+        _same_numbers(stored, box)
+        for box in ((west, north, east, south), (east, south, west, north), (east, north, west, south))
+    ):  # fmt: skip
+        return None
+    properties["proj:bbox"] = list(header.bbox)
+    return "proj:bbox is sorted"
+
+
+def _null_nodata_bands(asset: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    """The bands with a null nodata, which STAC does not allow, and their positions."""
+    bands = asset.get("bands")
+    return [
+        (index, band)
+        for index, band in enumerate(bands if isinstance(bands, list) else [])
+        if isinstance(band, dict) and "nodata" in band and band["nodata"] is None
+    ]
+
+
+def _repair_nodata(asset: dict[str, Any], header: COGMetadata) -> str | None:
+    """Replace each null nodata with the value in the raster header, when it has one."""
+    recorded = header.to_stac_properties()["bands"]
+    if not isinstance(asset.get("bands"), list) or len(asset["bands"]) != len(recorded):
+        return None
+    repaired = [
+        (band, recorded[index]["nodata"])
+        for index, band in _null_nodata_bands(asset)
+        if recorded[index].get("nodata") is not None
+    ]
+    for band, nodata in repaired:
+        band["nodata"] = nodata
+    return "nodata comes from the raster header" if repaired else None
+
+
+def _grid_is_plain(properties: dict[str, Any]) -> bool:
+    """Whether the grid fields are right for any raster: STAC order, no rotation, a sorted bbox."""
+    stored, box = properties.get("proj:transform"), properties.get("proj:bbox")
+    if isinstance(box, list) and len(box) == _BBOX_LEN and _same_numbers(box, box):
+        west, south, east, north = box
+        if west > east or south > north:
+            return False
+    if not isinstance(stored, list) or len(stored) < _AFFINE_LEN:
+        return "raster:spatial_resolution" not in properties
+    a, b, _, d, e, _ = stored[:_AFFINE_LEN]
     return bool(a and e) and b == 0 and d == 0
 
 
-def repair_raster_transforms(
+def _describes(header: COGMetadata, properties: dict[str, Any]) -> bool:
+    """Whether the grid fields of an item, once repaired, are those of this raster."""
+    stored = properties.get("proj:transform")
+    if stored is not None and header.transform is not None:
+        return _same_numbers(stored, header.transform)
+    return _same_numbers(
+        [properties.get("raster:spatial_resolution")], [sum(header.resolution) / 2]
+    )
+
+
+def _repair_raster_item(node: Node, state: RunState | None) -> tuple[list[str], bool]:
+    """Repair the raster facts of an item in place: the changes, and whether each was checked."""
+    properties = node.data.get("properties")
+    if not isinstance(properties, dict):
+        return [], True
+    assets = _assets_of(node)
+    fields = ("proj:transform", "proj:bbox", "raster:spatial_resolution")
+    holds_null = any(_null_nodata_bands(asset) for asset in assets.values())
+    if not holds_null and not any(name in properties for name in fields):
+        return [], True
+
+    headers, unread = _raster_headers(node, state)
+    changes = [_repair_nodata(assets[key], header) for key, header in headers.items()]
+    for header in headers.values():
+        changes += [
+            repair(properties, header)
+            for repair in (_repair_transform, _repair_cell_size, _repair_native_bbox)
+        ]
+    grid_checked = (
+        _grid_is_plain(properties)
+        or bool(headers and not unread)
+        or any(_describes(header, properties) for header in headers.values())
+    )
+    nodata_checked = not any(_null_nodata_bands(assets[key]) for key in unread)
+    done = list(dict.fromkeys(change for change in changes if change))
+    return done, grid_checked and nodata_checked
+
+
+def _repair_geometry_type(node: Node) -> list[str]:
+    """Give a list of geometry types its own key. A collection holds the fields at its top level."""
+    from portolan_cli.stac import one_geometry_type_key
+
+    holder = node.data if node.kind == "collection" else node.data.get("properties")
+    if not isinstance(holder, dict):
+        return []
+    repaired = one_geometry_type_key(holder)
+    if repaired == holder:
+        return []
+    holder.clear()
+    holder.update(repaired)
+    return ["the geometry types are under the key for their number"]
+
+
+def repair_header_facts(
     root: Path, dry_run: bool, state: RunState | None = None
 ) -> list[FixResult]:
-    """Put each ``proj:transform`` that is in GDAL order into STAC order, from the raster header.
-
-    A transform that is neither order of a header stays, because its origin is unknown.
-    """
+    """Correct the file facts that Portolan recorded wrongly. A value it did not write stays."""
     results: list[FixResult] = []
     unchecked = 0
-    for node in _graph(root).iter("item"):
-        properties = node.data.get("properties")
-        stored = properties.get("proj:transform") if isinstance(properties, dict) else None
-        if not isinstance(stored, list) or len(stored) != _AFFINE_LEN:
-            continue
-        headers, complete = _raster_transforms(node, state)
-        if any(_same_numbers(stored, header) for header in headers):
-            continue
-        for a, b, c, d, e, f in headers:
-            if _same_numbers(stored, (c, a, b, f, d, e)):
-                node.data["properties"]["proj:transform"] = [a, b, c, d, e, f]
-                _write_node(node, dry_run=dry_run)
-                results.append(_updated(node, "Put proj:transform in STAC order"))
-                break
-        else:
-            unchecked += not (headers and complete) and not _is_north_up(stored)
+    graph = _graph(root)
+    for node in graph.iter("item", "collection"):
+        changes = _repair_geometry_type(node)
+        if node.kind == "item":
+            raster_changes, checked = _repair_raster_item(node, state)
+            changes += raster_changes
+            unchecked += not checked
+        if changes:
+            _write_node(node, dry_run=dry_run)
+            results.append(_updated(node, "Corrected: " + "; ".join(changes)))
     if unchecked:
         items = "1 item has" if unchecked == 1 else f"{unchecked} items have"
         emit(
             "warn",
-            f"{items} a proj:transform that was not checked, "
+            f"{items} raster metadata that was not checked, "
             "because the raster is not in the catalog tree or does not open.",
         )
     return results

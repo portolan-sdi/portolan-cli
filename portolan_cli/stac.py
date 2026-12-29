@@ -1241,12 +1241,12 @@ def _summary_values(value: object) -> list[object]:
     return [value]
 
 
-def _one_geometry_type_key(props: Mapping[str, Any]) -> dict[str, Any]:
+def one_geometry_type_key(props: Mapping[str, Any]) -> dict[str, Any]:
     """Move a list under ``geoparquet:geometry_type`` to the plural key. Published items can hold one."""
     from portolan_cli.metadata.geoparquet import geometry_type_properties
 
     declared = props.get("geoparquet:geometry_type")
-    if not isinstance(declared, list):
+    if not (isinstance(declared, list) and declared and all(isinstance(t, str) for t in declared)):
         return dict(props)
     rest = {key: value for key, value in props.items() if key != "geoparquet:geometry_type"}
     return rest | geometry_type_properties(declared)
@@ -1259,7 +1259,7 @@ def summarize_properties(properties: Iterable[Mapping[str, Any]]) -> dict[str, A
     distinct: dict[str, dict[str, object]] = {}
     ranges: dict[str, list[float]] = {}
     for props in properties:
-        for key, value in _one_geometry_type_key(props).items():
+        for key, value in one_geometry_type_key(props).items():
             if value is None or not _is_summarized(key) or key in _PER_ITEM_GRID_FIELDS:
                 continue
             if key in _RANGE_FIELDS:
