@@ -477,12 +477,12 @@ def projjson_of(crs: object) -> dict[str, Any] | None:
 
 def proj_code(metadata: object) -> str | None:
     """The ``proj:code`` that the metadata of one file gives, or None for an unnamed CRS."""
+    crs = getattr(metadata, "crs", None)
+    if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs):
+        return crs.upper() if crs.upper().startswith("EPSG:") else crs
     epsg = _get_stac_properties(metadata).get("proj:epsg")
     if epsg is not None:
         return f"EPSG:{epsg}"
-    crs = getattr(metadata, "crs", None)
-    if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs):
-        return crs
     projjson = projjson_of(crs)
     return None if projjson is None else _projjson_code(projjson)
 
@@ -1071,23 +1071,10 @@ def projection_properties(metadata: object) -> dict[str, Any]:
     if not hasattr(metadata, "crs") or metadata.crs is None:
         return {}
 
-    fields: dict[str, Any] = {}
-    crs_str = metadata.crs
-    if isinstance(crs_str, str):
-        # Normalize EPSG codes
-        if crs_str.upper().startswith("EPSG:"):
-            fields["proj:code"] = crs_str.upper()
-        else:
-            # WKT or other format - store as-is
-            fields["proj:code"] = crs_str
-    elif isinstance(crs_str, dict):
-        # PROJJSON format (used by some GeoParquet files). A CRS with no code
-        # to name goes in proj:projjson (projection v2.0.0), not proj:code.
-        code = _projjson_code(crs_str)
-        if code is None:
-            fields["proj:projjson"] = crs_str
-        else:
-            fields["proj:code"] = code
+    fields: dict[str, Any] = {"proj:code": proj_code(metadata)}
+    # A CRS that no code names goes in proj:projjson (projection v2.0.0).
+    if fields["proj:code"] is None and (projjson := projjson_of(metadata.crs)) is not None:
+        fields["proj:projjson"] = projjson
 
     # Set proj:bbox (native CRS bbox)
     if hasattr(metadata, "bbox") and metadata.bbox is not None:

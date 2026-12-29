@@ -349,7 +349,7 @@ class TestProjectionExtension:
         properties = item.to_dict(include_self_link=False, transform_hrefs=False)["properties"]
 
         assert properties["proj:projjson"] == projjson
-        assert "proj:code" not in properties
+        assert properties["proj:code"] is None
 
     @pytest.mark.unit
     def test_add_projection_extension_replaces_the_other_crs_field(self) -> None:
@@ -376,7 +376,7 @@ class TestProjectionExtension:
 
         add_projection_extension(item, metadata("EPSG:32612"))
         add_projection_extension(item, metadata(projjson))
-        assert "proj:code" not in item.properties
+        assert item.properties["proj:code"] is None
         assert item.properties["proj:projjson"] == projjson
 
         add_projection_extension(item, metadata("EPSG:32612"))

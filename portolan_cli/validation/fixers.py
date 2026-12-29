@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from rashid_core.api import (
@@ -353,6 +354,22 @@ def _same_numbers(stored: object, expected: Sequence[float]) -> bool:
     )
 
 
+def _repair_code(holder: dict[str, Any]) -> str | None:
+    """Replace a WKT string under ``proj:code`` with the code of that CRS, or with its PROJJSON."""
+    from portolan_cli.stac import projection_properties
+
+    stored = holder.get("proj:code")
+    if not isinstance(stored, str) or "[" not in stored:
+        return None
+    fields = projection_properties(SimpleNamespace(crs=stored))
+    if fields.keys() == {"proj:code"} and fields["proj:code"] is None:
+        # The text is no CRS that this machine can read.
+        return None
+    holder.pop("proj:projjson", None)
+    holder.update(fields)
+    return "proj:code is a code, not WKT"
+
+
 def _repair_transform(properties: dict[str, Any], header: COGMetadata) -> str | None:
     """Put a transform that is in GDAL order into STAC order."""
     if header.transform is None:
@@ -496,9 +513,9 @@ def _repair_raster_item(node: Node, root: Path, state: RunState | None) -> tuple
     properties = node.data.get("properties")
     if not isinstance(properties, dict):
         return [], True
-    changes: list[str | None] = []
-    checked = True
     assets = _assets_of(node)
+    changes = [_repair_code(holder) for holder in (properties, *assets.values())]
+    checked = True
     for asset in assets.values():
         if not _is_raster(asset) or not _null_nodata_bands(asset):
             continue
