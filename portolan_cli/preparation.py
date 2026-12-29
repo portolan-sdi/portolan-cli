@@ -187,8 +187,8 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
-def is_item_document(path: Path, collection_dir: Path) -> bool:
-    """Whether a JSON file is an item that Portolan wrote, and not one of a data provider."""
+def is_item_document(path: Path, collection_dir: Path, state: RunState) -> bool:
+    """Whether a JSON file is an item of this catalog, and not one that a data provider shipped."""
     if path.suffix.lower() != ".json" or not path.is_file():
         return False
     with path.open("rb") as file:
@@ -196,34 +196,32 @@ def is_item_document(path: Path, collection_dir: Path) -> bool:
         if b'"stac_version"' not in file.read(4096):
             return False
     item = read_object(path) or {}
-    if item.get("type") != "Feature" or "stac_version" not in item or item.get("id") != path.stem:
-        return False
-    assets = item.get("assets")
-    hrefs = [
-        asset["href"].removeprefix("./")
-        for asset in (assets.values() if isinstance(assets, dict) else ())
-        if isinstance(asset, dict) and isinstance(asset.get("href"), str)
-    ]
-    # The file itself can be gone, because portolan rm leaves the item of a flat raster.
-    if not any(href and "/" not in href for href in hrefs):
+    if item.get("type") != "Feature" or "stac_version" not in item:
         return False
     directory = path.resolve().parent
-    return (
-        directory == collection_dir.resolve()
-        or path.stem == directory.name
-        or _is_linked_item(path, item)
-    )
-
-
-def _is_linked_item(path: Path, item: dict[str, Any]) -> bool:
-    """Whether the collection that an item names links back to it, as with ``--item-id``."""
+    if directory != collection_dir.resolve() and path.stem == directory.name:
+        return True
+    # No collection links to an item yet while the batch that writes it runs.
+    if state.memo(_WRITTEN_ITEM, path, lambda _path: False):
+        return True
+    # The item can belong to a collection above this one.
+    named = [target for _link, _href, target in iter_links(item, path.parent, ("collection",))]
+    entry = (path.name, path.resolve())
     return any(
-        linked.name == path.name and linked.resolve() == path.resolve()
-        for _link, _href, collection in iter_links(item, path.parent, ("collection",))
-        for _item_link, _item_href, linked in iter_links(
-            read_object(collection) or {}, collection.parent, ("item",)
-        )
+        entry in state.memo("stac.item_links", document, _linked_items)
+        for document in (collection_dir / "collection.json", *named)
+        if document.is_file()
     )
+
+
+#: The memo kind that marks an item that this run wrote.
+_WRITTEN_ITEM = "stac.written_item"
+
+
+def _linked_items(document: Path) -> frozenset[tuple[str, Path]]:
+    """The name and the real path of each item that a STAC document links to."""
+    links = iter_links(read_object(document) or {}, document.parent, ("item",))
+    return frozenset((target.name, target.resolve()) for _link, _href, target in links)
 
 
 def _scan_item_assets(
@@ -261,7 +259,7 @@ def _scan_item_assets(
         if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
             continue
         # A later pass writes the item of another collection again, so no size stays right.
-        if is_item_document(file_path, collection_dir):
+        if is_item_document(file_path, collection_dir, state or RunState.open(collection_dir)):
             continue
         # The primary is the file this add publishes. The input filter already
         # accepted its source, so a pattern never drops it here.
@@ -1115,7 +1113,7 @@ def _item_bbox(
         raise
 
 
-def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
+def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one sequence
     *,
     path: Path,
     catalog_root: Path,
@@ -1284,6 +1282,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         item_dir=item_dir,
     )
 
+    state.remember(_WRITTEN_ITEM, item_json_path, True)
     return PreparedItem(
         item_id=item_id_resolved,
         collection_id=collection_id,

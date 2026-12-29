@@ -8,6 +8,7 @@ import time
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import geopandas
 import numpy as np
@@ -18,6 +19,7 @@ import rasterio
 import rasterio.shutil
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from obstore.store import MemoryStore
 from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
@@ -30,6 +32,7 @@ from portolan_cli.metadata.scan import scan_catalog_metadata
 from portolan_cli.preparation import prepare_item
 from portolan_cli.readme import generate_readmes
 from portolan_cli.remove import remove_files
+from portolan_cli.sync.push import push
 from portolan_core.collection_facts import spatial_lines
 from portolan_core.run_state import RunState
 
@@ -447,11 +450,14 @@ def test_a_raster_and_a_vector_in_one_directory_record_the_files_on_disk(
     assert _assert_records_match_the_disk(root) >= 6
 
 
+_ITEM = {"type": "Feature", "stac_version": "1.1.0"}
+
+
 @pytest.mark.parametrize(
     "document",
     [
-        {"type": "Feature", "stac_version": "1.1.0", "id": "example", "assets": {}},
-        {"type": "Feature", "stac_version": "1.1.0", "id": "x", "assets": {"d": {"href": "b.tif"}}},
+        {**_ITEM, "id": "example", "assets": {}},
+        {**_ITEM, "id": "example", "assets": {"data": {"href": "./dutch.parquet"}}},
         {"type": "Collection", "stac_version": "1.1.0", "id": "example"},
         {"note": "The files follow this version.", "stac_version": "1.1.0"},
     ],
@@ -460,48 +466,61 @@ def test_a_published_json_file_stays_an_asset(tmp_path: Path, document: dict[str
     root = _catalog(tmp_path / "c")
     _write_vector(root / "v" / "dutch.parquet")
     (root / "v" / "example.json").write_text(json.dumps(document), encoding="utf-8")
-    _add(root, root / "v" / "dutch.parquet")
 
-    _write_vector(root / "v" / "utm.parquet")
-    _add(root, root / "v" / "utm.parquet")
+    # The second add reads a collection that lists the file already.
+    for name in ("dutch", "utm"):
+        _write_vector(root / "v" / f"{name}.parquet")
+        _add(root, root / "v" / f"{name}.parquet", force=True)
 
-    hrefs = {Path(asset["href"]).name for asset in _collection(root)["assets"].values()}
-    assert "example.json" in hrefs
-    versions = json.loads((root / "v" / "versions.json").read_text("utf-8"))
-    assert "example.json" in versions["versions"][-1]["assets"]
+        assert "example.json" in _pushed(root, "v")
+        hrefs = {Path(asset["href"]).name for asset in _collection(root)["assets"].values()}
+        assert "example.json" in hrefs
+
+
+def _pushed(root: Path, collection: str) -> set[str]:
+    """The files of a collection in an empty bucket after a push. Each is in versions.json."""
+    store = MemoryStore()
+    with patch("portolan_cli.sync.upload.S3Store", return_value=store):
+        assert push(root, collection, "s3://bucket/c", force=True).success
+    prefix = f"c/{collection}/"
+    paths = {str(meta["path"]).removeprefix(prefix) for batch in store.list() for meta in batch}
+    versions = json.loads((root / collection / "versions.json").read_text("utf-8"))["versions"]
+    recorded = set(versions[-1]["assets"])
+    assert recorded <= paths
+    return recorded
 
 
 @pytest.mark.parametrize("older", [False, True])
-def test_the_item_of_a_data_provider_stays_an_asset(tmp_path: Path, older: bool) -> None:
+@pytest.mark.parametrize("flat", [False, True])
+def test_the_item_of_a_data_provider_stays_an_asset(
+    tmp_path: Path, older: bool, flat: bool
+) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100)
-    (item / "s1_nir.tif").rename(item / "LC08.tif")
-    assets = {"data": {"href": "./LC08.tif"}}
-    document: dict[str, Any] = {
-        "type": "Feature",
-        "stac_version": "1.1.0",
-        "id": "LC08",
-        "assets": assets,
-    }
-    document["links"] = [{"rel": "collection", "href": "../collection.json"}]
-    (item / "LC08.json").write_text(json.dumps(document), encoding="utf-8")
-    _add(root, item)
-    collection = root / "scenes" / "collection.json"
+    raster = (item / "s1_nir.tif").rename((root / "scenes" if flat else item) / "LC08.tif")
+    provider = raster.with_name("LC08_MTL.json" if flat else "LC08.json")
+    document: dict[str, Any] = {**_ITEM, "id": provider.stem}
+    document["assets"] = {"data": {"href": "./LC08.tif"}}
+    link = "./collection.json" if flat else "../collection.json"
+    document["links"] = [{"rel": "collection", "href": link}]
+    provider.write_text(json.dumps(document), encoding="utf-8")
+    shipped = provider.read_bytes()
+    _add(root, raster, collection_id="scenes")
+    key = provider.relative_to(root / "scenes").as_posix()
     if older:
         # A collection can list a file of an item directory itself.
-        stac = json.loads(collection.read_text("utf-8"))
-        stac.setdefault("assets", {})["provider"] = {
-            "href": "./s1/LC08.json",
-            "roles": ["metadata"],
-        }
-        collection.write_text(json.dumps(stac), encoding="utf-8")
-        _add(root, item, force=True)
-        assert "provider" in json.loads(collection.read_text("utf-8"))["assets"]
+        path = root / "scenes" / "collection.json"
+        stac = json.loads(path.read_text("utf-8"))
+        stac.setdefault("assets", {})["provider"] = {"href": f"./{key}", "roles": ["metadata"]}
+        path.write_text(json.dumps(stac), encoding="utf-8")
+        _add(root, raster, collection_id="scenes", force=True)
+        assert "provider" in json.loads(path.read_text("utf-8"))["assets"]
 
-    listed = json.loads((item / "s1.json").read_text("utf-8"))["assets"].values()
-    assert "LC08.json" in {Path(asset["href"]).name for asset in listed}
-    versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))
-    assert "s1/LC08.json" in versions["versions"][-1]["assets"]
+    own = raster.with_name("LC08.json" if flat else "s1.json")
+    listed = json.loads(own.read_text("utf-8"))["assets"].values()
+    assert provider.name in {Path(asset["href"]).name for asset in listed}
+    assert provider.read_bytes() == shipped
+    assert key in _pushed(root, "scenes")
     _assert_records_match_the_disk(root)
 
 
@@ -572,7 +591,7 @@ def test_the_item_of_a_removed_raster_is_no_asset(tmp_path: Path) -> None:
     paths = [path.rename(flat / path.name) for path in sorted(item.glob("*.tif"))]
     item.rmdir()
     _add(root, *paths, collection_id="scenes")
-    remove_files(paths=[paths[0]], catalog_root=root)
+    paths[0].unlink()
     assert (flat / "s1_nir.json").is_file()
 
     _add(root, paths[1], collection_id="scenes", force=True)

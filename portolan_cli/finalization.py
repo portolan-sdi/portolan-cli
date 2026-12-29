@@ -553,7 +553,7 @@ def _drop_item_documents(
 
     for key, asset in list(collection.assets.items()):
         path = collection_dir / asset.href
-        if "://" not in asset.href and is_item_document(path, collection_dir):
+        if "://" not in asset.href and is_item_document(path, collection_dir, state):
             del collection.assets[key]
             state.stage(collection_id, removed={versions_asset_key(path, collection_dir)})
 
