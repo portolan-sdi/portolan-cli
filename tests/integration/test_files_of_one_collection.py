@@ -854,6 +854,7 @@ def test_an_item_describes_the_next_raster_after_a_removal(tmp_path: Path) -> No
     assert thumbnail.name in path.read_text("utf-8")
     document["properties"]["note"] = "Written by a person."
     document["assets"]["s1_red"]["title"] = "The red band"
+    document["assets"]["s1_red"]["bands"][0].update(name="red", description="Reflectance")
     path.write_text(json.dumps(document), encoding="utf-8")
 
     # No add has seen this file.
@@ -868,6 +869,8 @@ def test_an_item_describes_the_next_raster_after_a_removal(tmp_path: Path) -> No
     assert names == {red.name, thumbnail_path_for(red).name}
     assert after["assets"]["data"]["href"].endswith(red.name)
     assert after["assets"]["data"]["title"] == "The red band"
+    band = after["assets"]["data"]["bands"][0]
+    assert (band["name"], band["description"]) == ("red", "Reflectance")
     assert after["bbox"] == pytest.approx([7, 51, 9, 53])
     assert after["properties"]["proj:transform"][1] == pytest.approx(0.002)
     assert after["properties"]["note"] == "Written by a person."
@@ -902,8 +905,16 @@ def test_an_item_describes_the_next_partition_file_after_a_removal(tmp_path: Pat
     _assert_records_match_the_disk(root)
 
 
-def test_a_removal_keeps_the_item_of_a_data_provider(tmp_path: Path) -> None:
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("on_disk", [True, False])
+def test_a_removal_keeps_the_item_of_a_data_provider(
+    tmp_path: Path, known: bool, on_disk: bool
+) -> None:
     root = _catalog(tmp_path / "c")
+    if not known:
+        (root / ".portolan" / "config.yaml").write_text(
+            "ignored_files: ['example.json']\n", encoding="utf-8"
+        )
     paths = [root / "v" / f"{name}.parquet" for name in ("dutch", "utm")]
     for path in paths:
         _write_vector(path)
@@ -911,12 +922,14 @@ def test_a_removal_keeps_the_item_of_a_data_provider(tmp_path: Path) -> None:
     document = {**_ITEM, "id": "example", "assets": {"data": {"href": "./dutch.parquet"}}}
     provider.write_text(json.dumps(document), encoding="utf-8")
     _add(root, *paths)
+    if not on_disk:
+        paths[0].unlink()
 
     gone, _skipped = remove_files(paths=[paths[0]], catalog_root=root)
 
     assert gone == [paths[0]]
     assert json.loads(provider.read_text("utf-8"))["assets"] == document["assets"]
-    assert "example.json" in _pushed(root, "v")
+    assert ("example.json" in _pushed(root, "v")) is known
 
 
 def test_an_item_stays_when_a_provider_describes_its_next_raster(tmp_path: Path) -> None:
@@ -930,3 +943,102 @@ def test_an_item_stays_when_a_provider_describes_its_next_raster(tmp_path: Path)
 
     assert _data_file(item) == "s1_red.tif"
     assert "s1/red.json" in _pushed(root, "scenes")
+
+
+@pytest.mark.parametrize("companion", ["raster", "geojson"])
+def test_a_removal_converts_no_companion(tmp_path: Path, companion: str) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000 if companion == "raster" else None)
+    if companion == "geojson":
+        frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+        frame.to_file(item / "zones.geojson")
+    nir = item / "s1_nir.tif"
+    # Only the first raster is added, so the companion is in its source form.
+    _add(root, nir)
+    before = {p.name: p.read_bytes() for p in item.iterdir() if p.suffix in (".tif", ".geojson")}
+    del before[nir.name]
+    assert len(before) == 1
+
+    remove_files(paths=[nir], catalog_root=root)
+
+    left = {p.name: p.read_bytes() for p in item.iterdir() if p.suffix != ".json"}
+    assert left == before
+    _assert_records_match_the_disk(root)
+
+
+def test_a_later_vector_file_updates_the_item_beside_it(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    zones = item / "zones.parquet"
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(zones)
+    size = zones.stat().st_size
+    _add(root, item / "s1_nir.tif")
+
+    # This add writes the bbox column.
+    _add(root, zones, force=True)
+
+    assert zones.stat().st_size != size
+    recorded = json.loads((item / "s1.json").read_text("utf-8"))["assets"]["zones"]
+    assert recorded["file:size"] == zones.stat().st_size
+
+
+def test_a_refresh_keeps_the_band_names_of_another_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    _add(root, item / "s1_nir.tif", item_id="nir")
+    path = item / "nir.json"
+    document = json.loads(path.read_text("utf-8"))
+    document["assets"]["s1_red"]["bands"][0].update(name="red", description="Reflectance")
+    path.write_text(json.dumps(document), encoding="utf-8")
+    _scene(root, None, 800)
+
+    _add(root, item / "s1_red.tif", item_id="red", force=True)
+
+    band = json.loads(path.read_text("utf-8"))["assets"]["s1_red"]["bands"][0]
+    assert (band["name"], band["description"]) == ("red", "Reflectance")
+    assert band["statistics"]["maximum"] == 800
+    _assert_records_match_the_disk(root)
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_an_item_written_over_a_loose_file_is_no_asset(tmp_path: Path, flat: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    raster = item / "s1_nir.tif"
+    if flat:
+        raster = raster.rename(root / "scenes" / raster.name)
+    # The vector file is ready before the raster. In s1/ it is in a collection of its own.
+    zones = raster.with_name("areas.parquet")
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(zones)
+    # An add that stopped early leaves an item that no collection links to.
+    loose = raster.with_name("s1_nir.json" if flat else "s1.json")
+    document = {**_ITEM, "id": loose.stem, "assets": {"data": {"href": f"./{raster.name}"}}}
+    loose.write_text(json.dumps(document), encoding="utf-8")
+
+    _add(root, zones, raster, workers=1)
+
+    versions = json.loads((zones.parent / "versions.json").read_text("utf-8"))
+    assert zones.name in versions["versions"][-1]["assets"]
+    assert loose.name not in versions["versions"][-1]["assets"]
+    _assert_records_match_the_disk(root)
+
+
+def test_an_item_of_a_catalog_below_the_collection_is_used_again(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    county = root / "v" / "state=01" / "county=001"
+    county.mkdir(parents=True)
+    path = county / "001.parquet"
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(path)
+    _add(root, path, item_id="001")
+    collection = root / "v" / "collection.json"
+    stac = json.loads(collection.read_text("utf-8"))
+    stac["links"] = [link for link in stac["links"] if link["rel"] != "item"]
+    stac["links"].append({"rel": "child", "href": "./state=01/catalog.json"})
+    collection.write_text(json.dumps(stac), encoding="utf-8")
+    below = {"type": "Catalog", "id": "01", "stac_version": "1.1.0", "description": "d"}
+    links = [{"rel": "item", "href": "./county=001/001.json"}]
+    (county.parent / "catalog.json").write_text(json.dumps({**below, "links": links}), "utf-8")
+
+    _add(root, path, force=True)
+
+    assert [p.name for p in county.glob("*.json")] == ["001.json"]

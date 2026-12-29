@@ -78,7 +78,7 @@ def update_item_metadata(
     if not data_asset.get("type"):
         data_asset["type"] = _get_media_type(file_path)
     data_asset.setdefault("roles", ["data"])
-    _refresh_raster_bands(data_asset, file_path, state)
+    refresh_raster_bands(data_asset, file_path, state)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -86,7 +86,7 @@ def update_item_metadata(
     return ItemModel.from_dict(item_data)
 
 
-def _refresh_raster_bands(
+def refresh_raster_bands(
     data_asset: dict[str, Any], file_path: Path, state: ConfigSource | None
 ) -> None:
     """Refresh raster band metadata on the asset."""

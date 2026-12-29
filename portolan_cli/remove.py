@@ -126,22 +126,18 @@ def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Re
         above.append(directory)
         if directory == collection_dir:
             break
-    items = [item for directory in above for item in ItemIndex(directory).items.values()]
-    # An item that a data provider shipped is an asset itself. It stays as it is.
-    published = _asset_files(collection_dir / "collection.json")
-    published |= {file for item in items for file in _asset_files(item.path)}
+    # An item that a data provider shipped is a data file. It stays as it is.
     state = RunState.open(catalog_root)
+    indexes = [ItemIndex(directory) for directory in above]
     items = [
         item
-        for item in items
-        if item.path not in published or is_item_document(item.path, collection_dir, state)
+        for index in indexes
+        for item in index.items.values()
+        if is_item_document(item.path, collection_dir, state)
     ]
     own = {item.path for item in items}
     primary_files = {
-        file
-        for directory in above
-        for file, item_path in ItemIndex(directory).primary_files()
-        if item_path in own
+        file for index in indexes for file, path in index.primary_files() if path in own
     }
     gone = set(named)
     lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
@@ -469,10 +465,18 @@ def untracked_files(target: Path, catalog_root: Path) -> list[Path]:
 
 
 def _untracked(target: Path, root: Path) -> list[Path]:
+    from portolan_cli.preparation import is_item_document
+
     files = [f for f in _gather_removable_files(target) if PORTOLAN_DIR not in f.parts]
     owner = _resolve_collection_dir(target, root)
     documents = {f for f in files if f.name in ("catalog.json", "collection.json")}
-    documents |= {i.path for d in {f.parent for f in files} for i in ItemIndex(d).items.values()}
+    state = RunState.open(root)
+    documents |= {
+        item.path
+        for directory in {f.parent for f in files}
+        for item in ItemIndex(directory).items.values()
+        if is_item_document(item.path, owner or directory, state)
+    }
     known = set(documents) | {f for f in files if f.name in _GENERATED_NAMES}
     if owner is not None:
         documents.add(owner / "collection.json")

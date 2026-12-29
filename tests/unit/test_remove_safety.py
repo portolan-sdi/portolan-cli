@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -51,9 +52,18 @@ def _build(root: Path, files: set[str], items: dict[str, set[str]]) -> Path:
             href: {"href": f"./{href}", "roles": ["metadata" if n else "data"]}
             for n, href in enumerate(dict.fromkeys(hrefs))
         }
-        document = {"type": "Feature", "id": path.name, "assets": assets}
-        path.with_name(f"item-{path.name}.json").write_text(json.dumps(document), encoding="utf-8")
+        _write_item(collection, path.with_name(f"item-{path.name}.json"), assets)
     return collection
+
+
+def _write_item(collection: Path, path: Path, assets: dict[str, Any]) -> None:
+    """Write an item that the collection links to."""
+    document = {"type": "Feature", "stac_version": "1.1.0", "id": path.stem, "assets": assets}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    stac = json.loads((collection / "collection.json").read_text(encoding="utf-8"))
+    href = f"./{path.relative_to(collection).as_posix()}"
+    stac["links"].append({"rel": "item", "href": href})
+    (collection / "collection.json").write_text(json.dumps(stac), encoding="utf-8")
 
 
 @given(data=st.data(), files=FILES, on_disk=st.booleans(), keep=st.booleans())
@@ -121,6 +131,8 @@ def test_rm_of_a_directory_takes_what_is_below_it(files: set[str]) -> None:
             for p in root.rglob("*")
             if p.is_file() and not p.is_relative_to(target)
         }
+        # The collection loses the link to the item.
+        del outside[collection / "collection.json"]
         below = {p for p in target.rglob("*") if p.is_file()}
         untracked = set(untracked_files(target, root))
 
@@ -129,7 +141,9 @@ def test_rm_of_a_directory_takes_what_is_below_it(files: set[str]) -> None:
 
         assert set(previewed) == set(removed) == below
         assert not target.exists()
-        assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == outside
+        after = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        assert b"item-a" not in after.pop(collection / "collection.json")
+        assert after == outside
         assert untracked == below - {target / "a.parquet", target / "item-a.parquet.json"}
 
 
@@ -195,8 +209,7 @@ def test_an_item_goes_when_its_only_data_is_a_link_of_another(tmp_path: Path) ->
     (collection / "b.parquet").symlink_to(collection / "real")
     for name, hrefs in {"a": ["a", "b"], "b": ["b"]}.items():
         assets = {h: {"href": f"./{h}.parquet", "roles": ["data"]} for h in hrefs}
-        document = {"type": "Feature", "id": name, "assets": assets}
-        (collection / f"{name}.json").write_text(json.dumps(document), encoding="utf-8")
+        _write_item(collection, collection / f"{name}.json", assets)
 
     remove_files(paths=[collection / "a.parquet"], catalog_root=tmp_path)
 

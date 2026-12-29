@@ -93,7 +93,6 @@ from portolan_core.checksums import (
     compute_dir_size,
     file_fields_from,
 )
-from portolan_core.collection_facts import read_object
 from portolan_core.config import get_ignored_files, get_setting
 from portolan_core.constants import ROLE_SOURCE, ROLE_VISUAL
 from portolan_core.errors import (
@@ -114,7 +113,7 @@ from portolan_core.format_families import (
 )
 from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links, owned_item_hrefs
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -230,9 +229,12 @@ _WRITTEN_ITEM = "stac.written_item"
 
 
 def _linked_items(document: Path) -> frozenset[tuple[str, Path]]:
-    """The name and the real path of each item that a STAC document links to."""
-    links = iter_links(read_object(document) or {}, document.parent, ("item",))
-    return frozenset((target.name, target.resolve()) for _link, _href, target in links)
+    """The name and the real path of each item below a collection, as its links give them."""
+    try:
+        owned = owned_item_hrefs(document)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return frozenset()
+    return frozenset((target.name, target.resolve()) for _href, target in owned)
 
 
 def _scan_item_assets(
@@ -683,9 +685,12 @@ def _convert_and_extract_metadata(
     catalog_root: Path | None = None,
     force: bool = False,
     reconvert: bool = False,
+    as_it_is: bool = False,
     state: RunState | None = None,
 ) -> tuple[Path, AllMetadata]:
     """Convert with the format handler and read the metadata."""
+    if as_it_is:
+        return path, cast("AllMetadata", handler.read_metadata(path))
     if target is None:
         target = claim_output(path, handler.output_path(path, item_dir), state=state)
     in_place = target.resolve() == path.resolve()
@@ -944,6 +949,7 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
     """
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
+        _drop_written_items(prepared, catalog_root, state)
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
@@ -980,24 +986,34 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
             # Every copy lists all files, so every copy needs their sources.
             prepared.source_paths = sources
     changed: dict[Path, dict[str, tuple[Path, str, int]]] = {}
-    for path, group in groups.items():
-        for prepared, _item in group:
-            changed.setdefault(path.parent, {}).update(prepared.asset_files)
+    for prepared in items:
+        for name, measured_file in prepared.asset_files.items():
+            changed.setdefault(measured_file[0].parent, {})[name] = measured_file
     for directory, measured in changed.items():
         collection_dir = catalog_root / Path(*items[0].collection_id.split("/"))
         for other in _items_in(directory, state):
             if other.path not in groups and is_item_document(other.path, collection_dir, state):
-                _record_again(other, measured, catalog_root, collection_dir, state)
+                _record_again(other, measured, state)
+
+
+def _drop_written_items(prepared: PreparedItem, catalog_root: Path, state: RunState) -> None:
+    """Drop each asset that this batch replaced with an item after the scan of ``prepared``."""
+    collection_dir = catalog_root / Path(*prepared.collection_id.split("/"))
+    item = prepared.stac_item
+    assets = (item.assets if item is not None else prepared.stac_assets) or {}
+    for name, (file, _checksum, _size) in list(prepared.asset_files.items()):
+        if is_item_document(file, collection_dir, state):
+            del prepared.asset_files[name]
+            for key in [k for k, a in assets.items() if PurePosixPath(a.href).name == name]:
+                del assets[key]
 
 
 def _record_again(
-    item: ItemFile,
-    measured: dict[str, tuple[Path, str, int]],
-    catalog_root: Path,
-    collection_dir: Path,
-    state: RunState,
+    item: ItemFile, measured: dict[str, tuple[Path, str, int]], state: RunState
 ) -> None:
     """Update the assets of an item outside the batch that name a file of the batch."""
+    from portolan_cli.metadata.update import refresh_raster_bands
+
     document = copy.deepcopy(item.item)
     for name in item.keys.keys() & measured.keys():
         file, checksum, size = measured[name]
@@ -1008,7 +1024,7 @@ def _record_again(
                 continue
             asset.update(fields)
             if "bands" in asset:
-                asset["bands"] = _read_bands(file, catalog_root, collection_dir, state)
+                refresh_raster_bands(asset, file, state)
     if document != item.item:
         write_json_atomic(item.path, document)
 
@@ -1023,6 +1039,7 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
             catalog_root=root,
             collection_id=collection_dir.relative_to(root).as_posix(),
             item_id=item_path.stem,
+            as_it_is=True,
             state=state,
         )
         complete_items([prepared], root, state)
@@ -1039,7 +1056,10 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, root:
     described = {}
     for key, asset in after["assets"].items():
         for old in keys.get(PurePosixPath(asset["href"]).name, ()):
-            described[key] = {**assets.pop(old, {}), **asset}
+            stated_asset = assets.pop(old, {})
+            # The file is the same, so its bands are too, and a person can have named them.
+            bands = {k: v for k, v in stated_asset.items() if k == "bands"}
+            described[key] = {**stated_asset, **asset, **bands}
     stated = before.get("properties") or {}
     document = {
         **before,
@@ -1381,9 +1401,13 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
     force: bool = False,
     reconvert: bool = False,
     exclude_sibling_names: frozenset[str] = frozenset(),
+    as_it_is: bool = False,
     state: RunState | None = None,
 ) -> PreparedItem:
-    """Prepare files for addition (convert, extract metadata, create STAC item)."""
+    """Prepare files for addition (convert, extract metadata, create STAC item).
+
+    With ``as_it_is``, the file is read without a conversion, and no file but the item changes.
+    """
     # Step 1: Validate inputs
     _validate_collection_id(collection_id)
 
@@ -1420,7 +1444,8 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
 
     # Step 3: Convert and extract metadata. The output never replaces a file
     # that the source did not make (claim_output).
-    target = claim_output(path, handler.output_path(path, item_dir), state=state)
+    output = path if as_it_is else handler.output_path(path, item_dir)
+    target = claim_output(path, output, state=state)
     item_json_path, item_id_resolved = _item_document(
         target,
         item_dir,
@@ -1440,6 +1465,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
             catalog_root=catalog_root,
             force=force,
             reconvert=reconvert,
+            as_it_is=as_it_is,
             state=state,
         )
     created_output = created_output and output_path == target
