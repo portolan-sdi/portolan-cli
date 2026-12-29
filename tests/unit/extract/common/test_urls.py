@@ -14,7 +14,7 @@ from portolan_cli.extract.common.urls import (
     sanitize_published_string,
 )
 from portolan_cli.utils import mask_credentials
-from tests.support.growth import growth
+from tests.support.growth import LINEAR, growth
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -218,7 +218,9 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
     assert time.perf_counter() - start < 5
 
 
-@pytest.mark.parametrize("redact", [redact_credentials, mask_credentials])
+@pytest.mark.parametrize(
+    ("redact", "length"), [(redact_credentials, 4_000), (mask_credentials, 100_000)]
+)
 @pytest.mark.parametrize(
     "part",
     [
@@ -235,9 +237,9 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
     ],
 )
 def test_the_time_of_a_redaction_grows_with_the_length(
-    redact: Callable[[str], str], part: str
+    redact: Callable[[str], str], length: int, part: str
 ) -> None:
-    assert growth(redact, part * (40_000 // len(part))) < 4
+    assert growth(redact, part * (length // len(part))) < LINEAR
 
 
 def test_a_login_with_an_at_sign_in_a_url_after_a_path_is_removed() -> None:

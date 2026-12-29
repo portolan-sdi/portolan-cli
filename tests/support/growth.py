@@ -2,26 +2,24 @@
 
 from __future__ import annotations
 
-import time
+from functools import partial
+from timeit import repeat
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+#: Ten times the length takes 10 times as long in linear time and 100 times in quadratic time.
+LINEAR = 30
+
 
 def growth(function: Callable[[str], object], text: str) -> float:
-    """Return the time per character for 16 times ``text`` over that for ``text``.
+    """Return the time for ten times ``text`` over the time for ``text``.
 
-    It is about 1 for linear time and 16 for quadratic time, so 4 separates them.
+    ``repeat`` turns off the garbage collection, whose time depends on the other tests.
     """
-
-    def seconds(value: str) -> float:
-        times = []
-        for _ in range(3):
-            start = time.perf_counter()
-            function(value)
-            times.append(time.perf_counter() - start)
-        return min(times)
-
-    # A millisecond of slack keeps a very fast function away from the clock's noise.
-    return seconds(text * 16) / 16 / (seconds(text) + 0.001)
+    short, long = (
+        min(repeat(partial(function, value), number=1, repeat=5)) for value in (text, text * 10)
+    )
+    # A millisecond of slack keeps a very fast function away from the noise of the clock.
+    return long / (short + 0.001)

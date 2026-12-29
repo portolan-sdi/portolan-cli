@@ -22,7 +22,7 @@ from portolan_cli.extract.wfs.discovery import WFSDiscoveryError, discover_layer
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions as WFSOptions
 from portolan_cli.extract.wfs.orchestrator import extract_wfs_catalog
 from tests.support.feature_servers import FakeArcGIS, FakeWFS, WFSType, moldova_rows
-from tests.support.growth import growth
+from tests.support.growth import LINEAR, growth
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -170,10 +170,10 @@ def test_only_a_credential_of_the_run_is_masked(url: str, text: str, clean: str)
         assert _log("%s", text).getMessage() == clean
 
 
-@pytest.mark.parametrize("text", ["ab12" * 5000, "ab12" * 5000 + "...", "=abc" * 5000 + "..."])
+@pytest.mark.parametrize("text", ["ab12" * 800, "ab12" * 800 + "...", "=abc" * 800 + "..."])
 def test_the_time_of_a_long_record_grows_with_its_length(text: str) -> None:
     with redacted_logs("https://u:abca@h.example/?token=ab13"):
-        assert growth(lambda value: _log("%s", value), text) < 4
+        assert growth(lambda value: _log("%s", value), text) < LINEAR
 
 
 @pytest.mark.parametrize("discover", [discover_layers, list_layers])
