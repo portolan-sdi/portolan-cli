@@ -51,7 +51,6 @@ if TYPE_CHECKING:
 
     from portolan_cli.plugins.formats import FormatHandler
     from portolan_core.run_state import RunState
-    from portolan_core.versions import Asset
 
 _RGB_BAND_COUNT = 3
 _DBF_HEADER_MIN_BYTES = 32
@@ -580,88 +579,6 @@ def _produced_by(output: Path, source: Path, state: RunState | None) -> bool | N
     return True if same else (False if recorded is not None else None)
 
 
-def _is_tracked_second_output(
-    output: Path, source: Path, first: Path, state: RunState | None
-) -> bool:
-    """Report whether ``output`` is an unchanged, plain copy of ``source`` that the catalog tracks.
-
-    Only a plain table can lack the source record. A GeoParquet output always has it.
-    """
-    if state is None or not _is_plain_table(output):
-        return False
-    tracked = {
-        (state.catalog_root / asset.href).resolve(): asset.sha256
-        for asset in _tracked_beside(source, state)
-    }
-
-    def unchanged(path: Path) -> bool:
-        recorded = tracked.get(path.resolve())
-        return recorded is not None and path.is_file() and recorded == state.checksum(path)
-
-    if source.resolve() not in tracked or not unchanged(output):
-        return False
-    # The first output keeps the header that the source had before an edit.
-    earlier = first if unchanged(first) and _is_plain_table(first) else None
-    return _has_the_columns_of(output, source, earlier)
-
-
-def _keep_copy(output: Path, state: RunState) -> None:
-    """Copy a table with no source record aside, because it can be the work of the user."""
-    root = state.catalog_root.resolve()
-    kept = Path(".portolan", "replaced", state.checksum(output)[:16])
-    target = root / kept / output.resolve().relative_to(root)
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(f"{target.name}.part")
-        shutil.copy2(output, partial)
-        partial.replace(target)
-        emit("info", f"add replaces {output.name}. The old file is in {kept.as_posix()}/")
-
-
-def _columns(table: Path) -> list[str]:
-    import pyarrow.parquet as pq
-
-    count("parquet.opens")
-    return list(pq.read_schema(table).names)
-
-
-def _has_the_columns_of(output: Path, source: Path, earlier: Path | None) -> bool:
-    """Report whether ``output`` has the columns of a CSV or TSV ``source``, or of ``earlier``."""
-    import csv
-
-    if source.suffix.lower() not in {".csv", ".tsv"}:
-        return False
-    names = _columns(output)
-    if earlier is not None and _columns(earlier) == names:
-        return True
-    with source.open(encoding="utf-8-sig", errors="replace", newline="") as lines:
-        header = lines.readline()
-    return any(next(csv.reader([header], delimiter=d), None) == names for d in ",\t;|")
-
-
-def _is_plain_table(output: Path) -> bool:
-    """Report whether ``output`` is a Parquet file with no geometry and no source record."""
-    import pyarrow.parquet as pq
-
-    count("parquet.opens")
-    try:
-        metadata = pq.read_metadata(output).metadata or {}
-    except Exception:  # an unreadable file is no output of ours
-        return False
-    return b"geo" not in metadata and PROVENANCE_KEY.encode() not in metadata
-
-
-def _tracked_beside(path: Path, state: RunState) -> list[Asset]:
-    """The assets of the collection that holds ``path``."""
-    root = state.catalog_root.resolve()
-    for directory in path.resolve().parents:
-        if directory == root:
-            break
-        if (directory / "versions.json").is_file():
-            return list(state.tracked_assets(directory).values())
-    return []
-
-
 def distinct_output_path(source: Path, output: Path) -> Path:
     """The output name ``claim_output`` falls back to: ``<stem>-<ext><suffix>``."""
     extension = source.suffix.lstrip(".").lower()
@@ -680,16 +597,9 @@ def claim_output(source: Path, output: Path, *, state: RunState | None = None) -
             or candidate.resolve() == source.resolve()
             or _produced_by(candidate, source, state)
         )
-        guessed = (
-            not available
-            and candidate != output
-            and _is_tracked_second_output(candidate, source, output, state)
-        )
-        if (available or guessed) and (state is None or state.reserve_output(source, candidate)):
-            if guessed and state is not None:
-                _keep_copy(candidate, state)
+        if available and (state is None or state.reserve_output(source, candidate)):
             return candidate
-    raise OutputExistsError(source.name, output.name)
+    raise OutputExistsError(source.name, output.name, distinct_output_path(source, output).name)
 
 
 def _batch_has_output_inputs(paths: list[Path], catalog_root: Path, state: RunState | None) -> bool:

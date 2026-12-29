@@ -113,28 +113,27 @@ def test_changed_table(
     assert parquet_rows(table) == {"t.parquet": 4}
 
 
-@pytest.mark.parametrize("text", [MORE_ROWS, "a,b,c\n1,2,3\n"], ids=["rows", "columns"])
-@pytest.mark.parametrize("follow_with", ["advice", "check"])
 def test_changed_table_beside_a_stray_second_output(
-    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]], follow_with: str, text: str
+    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]]
 ) -> None:
     """A published catalog can hold ``t-csv.parquet``, and neither file then names its source."""
     directory = table / "tab"
-    shutil.copy(directory / "t.parquet", directory / "t-csv.parquet")
-    run_cli("add", "--portolan-dir", str(table), str(directory / "t-csv.parquet"))
+    stray = directory / "t-csv.parquet"
+    shutil.copy(directory / "t.parquet", stray)
+    run_cli("add", "--portolan-dir", str(table), str(stray))
     for path in directory.glob("*.parquet"):
         pq.write_table(pq.read_table(path).replace_schema_metadata(None), path)
     run_cli("add", "--portolan-dir", str(table), str(directory))
-    old = (directory / "t-csv.parquet").read_bytes()
-    (directory / "t.csv").write_text(text, encoding="utf-8")
-    if follow_with == "check":
-        run_cli("check", "--fix", str(table), expect=None)
+    old = stray.read_bytes()
+    (directory / "t.csv").write_text(MORE_ROWS, encoding="utf-8")
+
+    refusal = run_cli("add", "--portolan-dir", str(table), str(directory / "t.csv"), expect=1)
+    assert "wrote t-csv.parquet, delete it" in " ".join(refusal.output.split())
+    assert stray.read_bytes() == old
+    stray.unlink()
 
     follow(table)
-    assert parquet_rows(table)["t-csv.parquet"] == len(text.splitlines()) - 1
-    # No record proves that add wrote the old file, so a copy stays.
-    (kept,) = (table / ".portolan" / "replaced").rglob("t-csv.parquet")
-    assert kept.read_bytes() == old
+    assert parquet_rows(table)["t-csv.parquet"] == len(MORE_ROWS.splitlines()) - 1
 
 
 @pytest.mark.parametrize("name", ["t.parquet", "README.md", "AGENTS.md"])
