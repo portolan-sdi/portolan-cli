@@ -7,10 +7,12 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from portolan_cli.remove import remove_files, untracked_files
+from portolan_cli.cli import cli
+from portolan_cli.remove import remove_files, remove_path, untracked_files
 from portolan_core.constants import SIDECAR_PATTERNS
 
 pytestmark = pytest.mark.unit
@@ -129,3 +131,80 @@ def test_rm_of_a_directory_takes_what_is_below_it(files: set[str]) -> None:
         assert not target.exists()
         assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == outside
         assert untracked == below - {target / "a.parquet", target / "item-a.parquet.json"}
+
+
+def _track(root: Path, *names: str) -> None:
+    assets = {name: {"href": f"c/{name}", "sha256": "0" * 64, "size_bytes": 1} for name in names}
+    version = {
+        "version": "1.0.0",
+        "created": "2020-01-01T00:00:00Z",
+        "breaking": False,
+        "assets": assets,
+        "changes": list(names),
+    }
+    document = {"spec_version": "1.0.0", "current_version": "1.0.0", "versions": [version]}
+    (root / "c" / "versions.json").write_text(json.dumps(document), encoding="utf-8")
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_rm_of_a_missing_file_keeps_the_sidecar_of_another(tmp_path: Path, keep: bool) -> None:
+    collection = _build(tmp_path, {"a.shp", "a.tif", "a.xml"}, {"a.tif": {"a.xml"}})
+    _track(tmp_path, "a.shp", "a.tif", "a.xml")
+    (collection / "a.shp").unlink()
+
+    remove_files(paths=[collection / "a.shp"], catalog_root=tmp_path, keep=keep)
+
+    versions = json.loads((collection / "versions.json").read_text(encoding="utf-8"))
+    assert set(versions["versions"][-1]["assets"]) == {"a.tif", "a.xml"}
+    item = json.loads((collection / "item-a.tif.json").read_text(encoding="utf-8"))
+    assert set(item["assets"]) == {"a.tif", "a.xml"}
+
+
+def test_rm_of_the_root_takes_only_collections(tmp_path: Path) -> None:
+    collection = _build(tmp_path, {"a.parquet", "notes"}, {"a.parquet": set()})
+    kept = [tmp_path / name for name in (".git/HEAD", "scripts/build.py", "LICENSE")]
+    for path in kept:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+
+    result = remove_path(tmp_path, catalog_root=tmp_path, force=True)
+
+    assert all(path.is_file() for path in kept)
+    assert not collection.exists()
+    assert result.untracked == [collection / "notes"]
+
+
+def test_a_directory_outside_the_catalog_is_not_reported(tmp_path: Path) -> None:
+    root = tmp_path / "catalog"
+    root.mkdir()
+    _build(root, {"a.parquet"}, {})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x").write_text("x", encoding="utf-8")
+
+    assert untracked_files(outside, root) == []
+
+
+def test_an_item_goes_when_its_only_data_is_a_link_of_another(tmp_path: Path) -> None:
+    collection = _build(tmp_path, {"a.parquet", "real"}, {"a.parquet": set()})
+    (collection / "b.parquet").symlink_to(collection / "real")
+    for name, hrefs in {"a": ["a", "b"], "b": ["b"]}.items():
+        assets = {h: {"href": f"./{h}.parquet", "roles": ["data"]} for h in hrefs}
+        document = {"type": "Feature", "id": name, "assets": assets}
+        (collection / f"{name}.json").write_text(json.dumps(document), encoding="utf-8")
+
+    remove_files(paths=[collection / "a.parquet"], catalog_root=tmp_path)
+
+    assert not (collection / "a.json").exists()
+    assert (collection / "b.json").exists()
+
+
+def test_a_broken_versions_file_does_not_hide_the_refusal(tmp_path: Path) -> None:
+    collection = _build(tmp_path, {"a.parquet"}, {})
+    (collection / "versions.json").write_text("{", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli, ["rm", "--json", "--portolan-dir", str(tmp_path), str(collection)]
+    )
+
+    assert json.loads(result.stdout)["errors"][0]["type"] == "SafetyError"

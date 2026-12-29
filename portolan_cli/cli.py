@@ -2838,7 +2838,10 @@ def rm_cmd(
         require_force(keep=keep, dry_run=dry_run, force=force)
     except SafetyError as err:
         root = catalog_path or find_catalog_root()
-        untracked = untracked_files(path, root) if root is not None else []
+        try:
+            untracked = untracked_files(path, root) if root is not None else []
+        except (ValueError, OSError):  # a broken document must not hide the refusal
+            untracked = []
         names = "".join(f"\n  {file}" for file in untracked)
         note = f" It would also delete files that Portolan does not track:{names}" if names else ""
         emit_error("rm", "SafetyError", f"{err}{note}", use_json=use_json)

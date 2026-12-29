@@ -20,7 +20,14 @@ from portolan_core.constants import (
     SIDECAR_PATTERNS,
 )
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import ItemFile, ItemIndex, data_asset_key, local_file
+from portolan_core.stac_links import (
+    ItemFile,
+    ItemIndex,
+    catalog_collections,
+    data_asset_key,
+    local_file,
+    versioned_collections,
+)
 from portolan_core.versions import (
     Version,
     read_versions,
@@ -153,6 +160,14 @@ def _derived_files(target: Path) -> list[Path]:
     return found
 
 
+def _trees_of(target: Path, root: Path) -> list[Path]:
+    """The directories that ``rm`` of a directory takes. For the root, those that hold a collection."""
+    if target != root:
+        return [target] if _is_tree(target) and target.is_relative_to(root) else []
+    collections = [*catalog_collections(root), *versioned_collections(root)]
+    return sorted({root / name.split("/")[0] for name in collections})
+
+
 def _remove_target(
     target: Path, *, catalog_root: Path, keep: bool, dry_run: bool
 ) -> tuple[list[Path], list[Path]]:
@@ -161,11 +176,9 @@ def _remove_target(
     target = _identity(target)
     parts = target.relative_to(root).parts if target.is_relative_to(root) else ()
     if not parts and target == root:
-        # The catalog itself is no target, so its collections go one by one.
-        children = [d for d in sorted(root.iterdir()) if _is_tree(d) and d.name != PORTOLAN_DIR]
         results = [
             _remove_target(child, catalog_root=root, keep=keep, dry_run=dry_run)
-            for child in children
+            for child in _trees_of(target, root)
         ]
         return [f for done, _ in results for f in done], [f for _, no in results for f in no]
     if not parts or (len(parts) == 1 and not _is_tree(target)):
@@ -232,7 +245,8 @@ def _forget_missing_file(
     collection_path = collection_dir / "collection.json"
     documents = [collection_path] if keep else plan.documents
     # A sidecar can hold data of its own, so one that outlives its file stays on disk.
-    generated = [] if keep else [f for f in plan.generated if f not in get_sidecars(target)]
+    sidecars = [f for f in get_sidecars(target) if f in plan.generated]
+    generated = [] if keep else [f for f in plan.generated if f not in sidecars]
     named = [path for path in plan.documents if path != collection_path] + [
         path for path in plan.generated if path.suffix == ".json"
     ]
@@ -245,7 +259,7 @@ def _forget_missing_file(
     if not known:
         return [], [target]
     if not dry_run:
-        gone = [target, *get_sidecars(target), *generated]
+        gone = [target, *sidecars, *generated]
         _untrack(target, collection_dir, gone if keep else [*gone, *plan.untracked])
         for path in documents:
             _drop_assets(path, gone)
@@ -272,7 +286,7 @@ def _loses_its_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -
     own = {
         key: asset
         for key, asset in left.items()
-        if not primary_files & _local_files(base_dir, [asset])
+        if not primary_files & {file.resolve() for file in _local_files(base_dir, [asset])}
     }
     return data_asset_key(own) is None
 
@@ -371,11 +385,12 @@ class RemoveResult:
 
 
 def untracked_files(target: Path, catalog_root: Path) -> list[Path]:
-    """The files below a directory that no version and no STAC document names."""
-    if not _is_tree(target):
-        return []
+    """The files that ``rm`` of a directory takes and that no version or STAC document names."""
     root = catalog_root.resolve()
-    target = _identity(target)
+    return [file for tree in _trees_of(_identity(target), root) for file in _untracked(tree, root)]
+
+
+def _untracked(target: Path, root: Path) -> list[Path]:
     files = [f for f in _gather_removable_files(target) if PORTOLAN_DIR not in f.parts]
     owner = _resolve_collection_dir(target, root)
     documents = {f for f in files if f.name in ("catalog.json", "collection.json")}
