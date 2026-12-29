@@ -162,25 +162,47 @@ def test_correction_leaves_a_locked_object(bucket: Bucket, lock: dict[str, Any])
 
 
 @pytest.mark.parametrize(
-    ("code", "locked"),
-    [("NoSuchObjectLockConfiguration", False), ("InvalidRequest", False), ("AccessDenied", None)],
+    ("retention", "hold", "copied"),
+    [
+        ("NoSuchObjectLockConfiguration", "InvalidRequest", True),
+        ("AccessDenied", "NoSuchObjectLockConfiguration", False),
+        ("NoSuchObjectLockConfiguration", "AccessDenied", False),
+        ("NoSuchObjectLockConfiguration", {"LegalHold": {"Status": "ON"}}, False),
+        ({"Retention": {"Mode": "COMPLIANCE"}}, "NoSuchObjectLockConfiguration", False),
+    ],
 )
-def test_lock_that_cannot_be_read_stops_the_correction(code: str, locked: bool | None) -> None:
+def test_versioned_object_is_corrected_only_when_s3_says_that_it_has_no_lock(
+    monkeypatch: pytest.MonkeyPatch, retention: Any, hold: Any, copied: bool
+) -> None:
+    """The HEAD shows no lock, because the caller may not read one."""
     from unittest.mock import Mock
 
     from botocore.exceptions import ClientError
+    from obstore.store import S3Store
 
-    from portolan_cli.sync.upload import _is_locked
+    from portolan_cli.sync.upload import ObjectStat, content_type_writer
 
-    error = ClientError({"Error": {"Code": code}}, "GetObjectRetention")
+    def answer(given: Any) -> Mock:
+        if isinstance(given, dict):
+            return Mock(return_value=given)
+        return Mock(side_effect=ClientError({"Error": {"Code": given}}, "GetObjectRetention"))
+
     client = Mock(
-        get_object_retention=Mock(side_effect=error), get_object_legal_hold=Mock(side_effect=error)
+        get_object_acl=Mock(return_value={}),
+        head_object=Mock(return_value={"VersionId": "v1"}),
+        get_object_retention=answer(retention),
+        get_object_legal_hold=answer(hold),
     )
-    if locked is None:
-        with pytest.raises(ClientError, match="AccessDenied"):
-            _is_locked(client, "b", "k")
+    monkeypatch.setattr("portolan_cli.sync.upload._s3_client", lambda _store: client)
+    write = content_type_writer(S3Store("b", region="us-east-1"))
+    assert write is not None
+    stat = ObjectStat(size=1, etag="e", sha256=None, content_type=None)
+    if copied:
+        write("k", "image/tiff", stat)
     else:
-        assert _is_locked(client, "b", "k") is locked
+        with pytest.raises((ValueError, ClientError)):
+            write("k", "image/tiff", stat)
+    assert client.copy_object.called is copied
 
 
 def test_client_that_cannot_start_is_a_warning(

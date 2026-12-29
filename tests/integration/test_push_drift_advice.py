@@ -112,9 +112,10 @@ def test_changed_table(
     assert parquet_rows(table) == {"t.parquet": 4}
 
 
+@pytest.mark.parametrize("text", [MORE_ROWS, "a,b,c\n1,2,3\n"], ids=["rows", "columns"])
 @pytest.mark.parametrize("follow_with", ["advice", "check"])
 def test_changed_table_beside_a_stray_second_output(
-    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]], follow_with: str
+    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]], follow_with: str, text: str
 ) -> None:
     """A published catalog can hold ``t-csv.parquet``, and neither file then names its source."""
     directory = table / "tab"
@@ -123,12 +124,12 @@ def test_changed_table_beside_a_stray_second_output(
     for path in directory.glob("*.parquet"):
         pq.write_table(pq.read_table(path).replace_schema_metadata(None), path)
     run_cli("add", "--portolan-dir", str(table), str(directory))
-    (directory / "t.csv").write_text(MORE_ROWS, encoding="utf-8")
+    (directory / "t.csv").write_text(text, encoding="utf-8")
     if follow_with == "check":
         run_cli("check", "--fix", str(table), expect=None)
 
     follow(table)
-    assert parquet_rows(table)["t-csv.parquet"] == 4
+    assert parquet_rows(table)["t-csv.parquet"] == len(text.splitlines()) - 1
 
 
 @pytest.mark.parametrize("name", ["t.parquet", "README.md", "AGENTS.md"])

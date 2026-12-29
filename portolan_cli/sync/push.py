@@ -1464,9 +1464,10 @@ class _Comparison:
     force: bool = False
     stale: set[Path] = field(default_factory=set)
     behind: list[str] = field(default_factory=list)
-    #: The files with no known origin, and the ones that another writer changed.
+    #: The files with no known origin, that another writer changed, and that no request could read.
     replaced: list[str] = field(default_factory=list)
     overwritten: list[str] = field(default_factory=list)
+    uncompared: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     digests: dict[str, str] = field(default_factory=dict)
     current: set[str] = field(default_factory=set)
@@ -1548,9 +1549,10 @@ class _Comparison:
             (self.overwritten, "Another writer changed them"),
             (
                 self.replaced,
-                "They differed or could not be compared, and this checkout has no record of the "
-                "remote that tells which copy is newer",
+                "They differed, and this checkout has no record of the remote that tells which "
+                "copy is newer",
             ),
+            (self.uncompared, "Push could not compare them with the local ones"),
         ):
             if names := sorted(uploaded.intersection(files)):
                 message = f"Replaced {len(names)} remote file(s): {', '.join(names)}. {reason}"
@@ -1589,9 +1591,9 @@ async def _compare_files(
             except Exception as error:
                 stale = True
                 missing = isinstance(error, FileNotFoundError) or _is_not_found(error)
-                if not missing and found.record.get(rel) is None:
-                    found.replaced.append(rel)
-                elif not missing and not force:
+                if not missing and (force or found.record.get(rel) is None):
+                    found.uncompared.append(rel)
+                elif not missing:
                     # The object was there, so it can hold the edit of another writer.
                     raise PushConflictError(
                         f"Could not compare {rel} with the remote: {error}. Push again, or use "
@@ -2622,6 +2624,8 @@ def _push_all_process_result(
                 f"would push up to {v} version(s), {f} file(s)",
             )
             stats["total_would_push_files"] += f
+            if result.errors:
+                stats["errors"][coll] = result.errors
             stats["total_would_push_versions"] += v
         else:
             v = result.versions_pushed

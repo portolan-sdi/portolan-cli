@@ -299,7 +299,8 @@ def test_document_that_cannot_be_compared_stops_the_push(
     monkeypatch.setattr("portolan_cli.sync.push.stat_object_async", stat)
     before = text(bucket, "imagery/README.md")
     output = push(second, *flags, expect=0 if flags else 1)
-    assert flags or ("imagery/README.md" in output and "503 Slow Down" in output)
+    assert "imagery/README.md" in output
+    assert ("Replaced 1" if flags else "503 Slow Down") in output
     assert (text(bucket, "imagery/README.md") == before) is not bool(flags)
 
 

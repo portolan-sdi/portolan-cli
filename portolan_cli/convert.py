@@ -579,7 +579,9 @@ def _produced_by(output: Path, source: Path, state: RunState | None) -> bool | N
     return True if same else (False if recorded is not None else None)
 
 
-def _is_tracked_second_output(output: Path, source: Path, state: RunState | None) -> bool:
+def _is_tracked_second_output(
+    output: Path, source: Path, first: Path, state: RunState | None
+) -> bool:
     """Report whether ``output`` is an unchanged, plain copy of ``source`` that the catalog tracks.
 
     Only a plain table can lack the source record. A GeoParquet output always has it.
@@ -594,12 +596,15 @@ def _is_tracked_second_output(output: Path, source: Path, state: RunState | None
     return (
         source.resolve() in tracked
         and recorded == state.checksum(output)
-        and _has_the_columns_of(output, source)
+        and _has_the_columns_of(output, source, first)
     )
 
 
-def _has_the_columns_of(output: Path, source: Path) -> bool:
-    """Report whether a Parquet file has the column names of a CSV or TSV file, in order."""
+def _has_the_columns_of(output: Path, source: Path, first: Path) -> bool:
+    """Report whether ``output`` has the columns of ``source``, a CSV or TSV file, or of ``first``.
+
+    ``first`` is the earlier output. It keeps the header that ``source`` had before an edit.
+    """
     import csv
 
     import pyarrow.parquet as pq
@@ -607,6 +612,8 @@ def _has_the_columns_of(output: Path, source: Path) -> bool:
     if source.suffix.lower() not in {".csv", ".tsv"}:
         return False
     names = pq.read_schema(output).names
+    if _is_plain_table(first) and pq.read_schema(first).names == names:
+        return True
     with source.open(encoding="utf-8-sig", errors="replace", newline="") as lines:
         header = lines.readline()
     return any(next(csv.reader([header], delimiter=d), None) == names for d in ",\t;|")
@@ -652,7 +659,7 @@ def claim_output(source: Path, output: Path, *, state: RunState | None = None) -
             not candidate.exists()
             or candidate.resolve() == source.resolve()
             or _produced_by(candidate, source, state)
-            or (candidate != output and _is_tracked_second_output(candidate, source, state))
+            or (candidate != output and _is_tracked_second_output(candidate, source, output, state))
         )
         if available and (state is None or state.reserve_output(source, candidate)):
             return candidate

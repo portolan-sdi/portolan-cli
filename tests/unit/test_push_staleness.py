@@ -605,3 +605,5 @@ def test_dry_run_lists_each_document_that_the_push_sends(
 def test_dry_run_without_a_collection_json_returns_the_error(catalog: Path) -> None:
     (catalog / "roads" / "collection.json").unlink()
     assert "collection.json not found" in push_one(catalog, dry_run=True).errors[0]
+    errors = push_all(catalog, dry_run=True).collection_errors
+    assert "collection.json not found" in errors["roads"][0]
