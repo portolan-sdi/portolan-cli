@@ -141,3 +141,39 @@ def test_fix_repairs_the_rule_and_a_second_fix_is_a_no_op(
         before = _tree(root)
         run("check", str(root), "--fix", "--data-scope", "local", expect=None)
         assert _changed(before, root) == set()
+
+
+@settings(max_examples=EXAMPLES)
+@given(
+    hosts=st.lists(
+        st.sampled_from(["https://other.example", "s3://foreign"]), min_size=1, max_size=4
+    )
+)
+def test_fix_preserves_external_links_with_local_suffixes(base: Base, hosts: list[str]) -> None:
+    source, _ = base("core")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "catalog"
+        shutil.copytree(source, root)
+        path = root / "imagery" / "collection.json"
+        collection = json.loads(path.read_text())
+        local = [link for link in collection["links"] if link["rel"] == "item"]
+        external = [
+            {
+                "rel": "item",
+                "href": f"{host}/elsewhere/imagery/scene-b/scene-b.json?rev={i}#part",
+                "title": f"Foreign scene {i}",
+                "type": "application/json",
+                "x:label": i,
+            }
+            for i, host in enumerate(hosts)
+        ]
+        collection["links"] = [
+            link for link in collection["links"] if link["rel"] not in {"item", "parent"}
+        ] + [*external, local[0]]
+        path.write_text(json.dumps(collection))
+
+        CliHarness(Path(tmp))("check", str(root), "--fix", "--metadata", "--no-data", expect=None)
+
+        items = [link for link in json.loads(path.read_text())["links"] if link["rel"] == "item"]
+        assert items[: len(external) + 1] == [*external, local[0]]
+        assert items[-1]["href"] == "./scene-b/scene-b.json"

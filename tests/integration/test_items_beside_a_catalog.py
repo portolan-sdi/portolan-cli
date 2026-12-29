@@ -86,11 +86,25 @@ def test_check_fix_keeps_the_order_and_an_external_item(group: Path, run_cli: Ru
 
     assert _all_hrefs(path, "parent") == ["../catalog.json"]
     assert _all_hrefs(path, "item") == ["./b/b.json", external["href"], "./a/a.json"]
-    assert external | {"type": "application/geo+json"} in _json(path)["links"]
+    assert external in _json(path)["links"]
 
 
-def test_an_absolute_link_to_an_own_item_gives_one_link(group: Path, run_cli: RunCli) -> None:
-    """The root has no self link, so nothing says that the host is the one of the catalog."""
+@pytest.mark.parametrize("identity", ["self", "config", "flag"])
+def test_an_absolute_link_to_an_own_item_gives_one_link(
+    group: Path, run_cli: RunCli, identity: str
+) -> None:
+    root = group.parent
+    url = "https://host.example/cat/catalog.json"
+    args = []
+    if identity == "self":
+        catalog = _json(root / "catalog.json")
+        catalog["links"].append({"rel": "self", "href": url})
+        (root / "catalog.json").write_text(json.dumps(catalog))
+    elif identity == "config":
+        config = root / ".portolan" / "config.yaml"
+        config.write_text(config.read_text() + f"\npublish:\n  public_url: {url}\n")
+    else:
+        args = ["--url", url]
     path = group / "collection.json"
     collection = _json(path)
     for link in collection["links"]:
@@ -100,7 +114,7 @@ def test_an_absolute_link_to_an_own_item_gives_one_link(group: Path, run_cli: Ru
     collection["links"].reverse()
     path.write_text(json.dumps(collection), encoding="utf-8")
 
-    run_cli("check", str(group.parent), "--fix", expect=None)
+    run_cli("check", str(group.parent), "--fix", "--no-data", *args, expect=None)
 
     assert _all_hrefs(path, "item") == ["./b/b.json", "./a/a.json"]
     assert "Scene B" in [link.get("title") for link in _json(path)["links"]]

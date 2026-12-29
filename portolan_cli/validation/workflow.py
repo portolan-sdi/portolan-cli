@@ -109,6 +109,7 @@ def run_check_workflow(
                     on_progress=on_progress,
                     on_fix_report=on_fix_report,
                     state=state,
+                    public_url=public_url,
                 )
 
     if fix and dry_run and pre_outcome is not None:
@@ -208,6 +209,7 @@ def _run_fix_and_repairs(
     on_progress: Callable[[ConversionResult], None] | None = None,
     on_fix_report: FixReportCallback | None = None,
     state: RunState,
+    public_url: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Apply the fixer registry, then the metadata/geo-asset fix workflow."""
     from portolan_cli.metadata.fix import FixReport
@@ -222,6 +224,7 @@ def _run_fix_and_repairs(
         run_geo_assets=run_geo_assets,
         dry_run=dry_run,
         state=state,
+        public_url=public_url,
     )
 
     rewrites, mirrors = _reoptimize_targets(state.catalog_root, findings, state)
@@ -252,7 +255,11 @@ def _run_fix_and_repairs(
 
         with span("check.fix.repair", items=len(written_items)):
             repairs = repair_written_items(
-                state.catalog_root, written_items, dry_run=dry_run, state=state
+                state.catalog_root,
+                written_items,
+                dry_run=dry_run,
+                state=state,
+                public_url=public_url,
             )
         if repairs:
             fixer_report = FixReport(results=[*fixer_report.results, *repairs])
@@ -353,6 +360,7 @@ def _run_fixer_registry(
     run_geo_assets: bool,
     dry_run: bool,
     state: RunState,
+    public_url: str | None = None,
 ) -> tuple[FixReport, list[str], list[str], dict[str, list[str]]]:
     """Run the title sweep and the fixers that the AUTO findings call for."""
     from portolan_cli.catalog import apply_catalog_human_titles
@@ -379,7 +387,9 @@ def _run_fixer_registry(
         return FixReport(results=title_results), [], [], {}
     skip = {"convert"} if run_geo_assets else set()
     with span("check.fix.fixers", findings=len(findings)):
-        run = apply_fixers(catalog_root, findings, dry_run=dry_run, skip=skip, state=state)
+        run = apply_fixers(
+            catalog_root, findings, dry_run=dry_run, skip=skip, state=state, public_url=public_url
+        )
     # The report holds what the fixers did, not what the findings asked for. A
     # fixer that ran and changed nothing is a skip with a reason.
     report = FixReport(results=[*title_results, *run.report.results])

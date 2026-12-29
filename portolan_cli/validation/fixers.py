@@ -11,8 +11,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import unquote, urlsplit
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -28,7 +27,7 @@ from rashid_core.api import (
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
 from portolan_cli.report import emit
 from portolan_cli.validation.remediation import remediation_of
-from portolan_core.stac_links import carry_link_fields, local_file
+from portolan_core.stac_links import carry_link_fields, in_link_order, local_file
 
 if TYPE_CHECKING:
     from portolan_cli.metadata.cog import COGMetadata
@@ -80,6 +79,29 @@ class _Graph(CatalogGraph):
 
     rashid gives such items to the catalog, so their collection would lose the links.
     """
+
+    public_url: str | None = None
+
+    def resolve_structural_link(self, node: Node, href: str) -> tuple[bool, Node | None]:
+        local, target = super().resolve_structural_link(node, href)
+        if not is_absolute_href(href):
+            return local, target
+        if target is not None:
+            return True, target
+        root = self.root
+        if root is not None:
+            bases = (self.published_base(), self.public_url, f"{self.root_path.as_posix()}/")
+            for base in bases:
+                if not base:
+                    continue
+                prefix = base.removesuffix("/catalog.json").rstrip("/") + "/"
+                if href.startswith(prefix):
+                    target = self.resolve_link(root, href[len(prefix) :])
+                    if target is not None and self.language_root_of(
+                        target
+                    ) is self.language_root_of(node):
+                        return True, target
+        return False, None
 
     def parent_of(self, node: Node) -> Node | None:
         parent = super().parent_of(node)
@@ -175,7 +197,7 @@ def _rebuilt_rels() -> frozenset[str]:
 
 
 def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
-    """The link block ``node`` should carry: structural first, everything else after."""
+    """The structural links of ``node``, with its existing external links."""
     made: list[dict[str, Any]] = []
     for expected in expected_links(graph, node):
         rel, target = expected.rel, expected.target
@@ -188,91 +210,45 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
             if isinstance(title, str) and title:
                 link["title"] = title
         made.append(link)
-    existing = _with_own_hrefs(made, links_of(node), node, graph)
+    existing = links_of(node)
     made = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
-    rebuilt = _in_the_old_order(made, existing, node, graph)
-    rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
-    return rebuilt
-
-
-def _with_own_hrefs(
-    made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
-) -> list[dict[str, Any]]:
-    """Match an absolute link to an unlinked own object by its path, unless a base shows its host."""
-    if _has_published_base(graph.language_root_of(node)):
-        return existing
-    # A translation without a self link is under the base of the main root.
-    base = (graph.published_base() or "").rstrip("/")
-    prefix = f"{base}/" if base else ""
-    linked = {
-        (link.get("rel"), _target(graph, node, href))
-        for link in existing
-        if isinstance(href := link.get("href"), str)
-    }
-    unlinked = {
-        (link["rel"], target.as_posix()): link["href"]
-        for link in made
-        if link["rel"] in _CONTAINED
-        and (target := _target(graph, node, link["href"])) is not None
-        and (link["rel"], target) not in linked
-    }
-    localized = []
-    for link in existing:
-        rel, href = link.get("rel"), link.get("href")
-        if (
-            rel in _CONTAINED
-            and isinstance(href, str)
-            and href.startswith(prefix)
-            and not graph.resolve_structural_link(node, href)[0]
-        ):
-            parts = _url_path(href).split("/")
-            keys = ((rel, "/".join(parts[start:])) for start in range(1, len(parts)))
-            own = next((key for key in keys if key in unlinked), None)
-            if own is not None:
-                localized.append({**link, "href": unlinked.pop(own)})
-                continue
-        localized.append(link)
-    return localized
-
-
-def _has_published_base(root: Node | None) -> bool:
-    """Whether the self link of a language root names the URL of its file."""
-    return root is not None and any(
-        link.get("rel") == "self"
-        and isinstance(href := link.get("href"), str)
-        and is_absolute_href(href)
-        and _url_path(href).endswith(f"/{root.path.name}")
-        for link in links_of(root)
-    )
-
-
-def _url_path(href: str) -> str:
-    """The decoded path of a URL, or an empty one when the URL is malformed."""
-    try:
-        return unquote(urlsplit(href).path)
-    except ValueError:
-        return ""
+    return _in_the_old_order(made, existing, node, graph)
 
 
 def _in_the_old_order(
     made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
 ) -> list[dict[str, Any]]:
-    """Put the child and item links in the order of the old ones, with each external one."""
-    contained = {
-        (link["rel"], _target(graph, node, link["href"])): link
-        for link in made
-        if link["rel"] in _CONTAINED
-    }
-    ordered = [link for link in made if link["rel"] not in _CONTAINED]
+    """Retain surviving links in their old order and insert missing structural links."""
+    pending = {(link["rel"], _target(graph, node, link["href"])): link for link in made}
+    ordered = []
     for link in existing:
         rel, href = link.get("rel"), link.get("href")
-        if rel not in _CONTAINED or not isinstance(href, str):
+        if rel not in _rebuilt_rels():
+            ordered.append(link)
+        elif rel == "self" or not isinstance(href, str):
             continue
-        if not graph.resolve_structural_link(node, href)[0]:
-            ordered.append({**link, "type": _CONTAINED[rel]})
-        elif (known := contained.pop((rel, _target(graph, node, href)), None)) is not None:
+        elif not graph.resolve_structural_link(node, href)[0]:
+            ordered.append(link)
+        elif (known := pending.pop((rel, _target(graph, node, href)), None)) is not None:
             ordered.append(known)
-    return [*ordered, *contained.values()]
+    for rel in ("root", "parent", "collection", "child", "item"):
+        missing = [link for link in pending.values() if link["rel"] == rel]
+        if missing:
+            index = next(
+                (
+                    i
+                    for i, old in enumerate(ordered)
+                    if in_link_order([old, missing[0]])[0] is missing[0]
+                ),
+                len(ordered),
+            )
+            if rel in _CONTAINED:
+                index = max(
+                    (i + 1 for i, old in enumerate(ordered) if old.get("rel") in _CONTAINED),
+                    default=index,
+                )
+            ordered[index:index] = missing
+    return ordered
 
 
 def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
@@ -281,10 +257,15 @@ def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
     return target.path if target is not None else None
 
 
-def _fix_links(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+def _fix_links(
+    root: Path, dry_run: bool, state: RunState | None = None, *, public_url: str | None = None
+) -> list[FixResult]:
     """Drop self links, backfill and repoint the structural block, relativize hrefs."""
     results: list[FixResult] = []
-    graph = _graph(root)
+    from portolan_cli.validation.config import load_public_url
+
+    graph = cast("_Graph", _Graph.load(root))
+    graph.public_url = public_url or load_public_url(root, state=state)
     # The root self link names the published base, so every match runs before a write drops it.
     plans = [
         (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
@@ -1370,13 +1351,18 @@ def repair_written_items(
     *,
     dry_run: bool,
     state: RunState | None = None,
+    public_url: str | None = None,
 ) -> list[FixResult]:
     """Bring items a freshness pass just wrote up to the same standard as the rest."""
     changed = list(changed)
     results: list[FixResult] = []
     for key in POST_ITEM_WRITE_FIXERS:
         try:
-            results.extend(FIXERS[key](root, dry_run, state))
+            results.extend(
+                _fix_links(root, dry_run, state, public_url=public_url)
+                if key == "links" and public_url
+                else FIXERS[key](root, dry_run, state)
+            )
         except Exception as exc:  # one bad fixer must not strand the rest
             results.append(
                 FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")
@@ -1434,6 +1420,7 @@ def apply_fixers(
     dry_run: bool,
     skip: Sequence[str] | set[str] = (),
     state: RunState | None = None,
+    public_url: str | None = None,
 ) -> FixerRun:
     """Run every fixer the AUTO findings call for, once each, over ``root``."""
     selected = [key for key in auto_fixer_keys(findings) if key not in skip]
@@ -1442,7 +1429,11 @@ def apply_fixers(
     skip_reasons: dict[str, list[str]] = {}
     for key in selected:
         try:
-            outcome = FIXERS[key](root, dry_run, state)
+            outcome = (
+                _fix_links(root, dry_run, state, public_url=public_url)
+                if key == "links" and public_url
+                else FIXERS[key](root, dry_run, state)
+            )
         except Exception as exc:  # one bad fixer must not strand the rest
             outcome = [FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")]
         results.extend(outcome)

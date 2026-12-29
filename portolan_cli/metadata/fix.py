@@ -233,7 +233,7 @@ def repair_titles_and_links(
 
     # Backfill child/item link titles from their (now-titled) targets.
     if not dry_run:
-        ensure_link_titles(catalog_root)
+        ensure_link_titles(catalog_root, repair=True)
 
     return results
 

@@ -599,9 +599,13 @@ class TestLinksFixer:
 
         links = _read_json(collection / "collection.json")["links"]
         made = {"href": "../catalog.json", "type": "application/json"}
-        assert links == [
+        expected = [
             {"rel": rel, **(extra if carried else {}), **made} for rel in ("root", "parent")
         ]
+        if not carried:
+            expected[0:0] = [{"rel": "root", "href": href, **extra}]
+            expected[2:2] = [{"rel": "parent", "href": href, **extra}]
+        assert links == expected
 
     def test_non_structural_links_survive(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)
@@ -711,11 +715,16 @@ class TestLinksFixerAgreesWithRashid:
         assert _link_and_file_findings_after_fix(tmp_path) == []
 
     @pytest.mark.parametrize(
-        ("has_own_base", "host", "is_external"),
-        [(True, "other", True), (False, "other", True), (False, "mine", False)],
+        ("has_own_base", "host", "prefix", "is_external"),
+        [
+            (True, "other", "", True),
+            (False, "other", "", True),
+            (False, "mine", "", False),
+            (False, "mine", "elsewhere/", True),
+        ],
     )
     def test_a_translation_reads_the_base_of_its_own_root(
-        self, tmp_path: Path, has_own_base: bool, host: str, is_external: bool
+        self, tmp_path: Path, has_own_base: bool, host: str, prefix: str, is_external: bool
     ) -> None:
         """A translation without a self link takes the base of the main root."""
         _tiny_catalog(tmp_path)
@@ -726,7 +735,7 @@ class TestLinksFixerAgreesWithRashid:
         href = f"{base}{root.relative_to(tmp_path).as_posix()}"
         data["links"].append({"rel": "self", "href": href, "type": "application/json"})
         _write_json(root, data)
-        child = f"https://{host}.example/cat/ro/roads/collection.json"
+        child = f"https://{host}.example/cat/{prefix}ro/roads/collection.json"
         translated = _read_json(tmp_path / "ro" / "catalog.json")
         translated["links"].append({"rel": "child", "href": child, "title": "Roads"})
         _write_json(tmp_path / "ro" / "catalog.json", translated)
