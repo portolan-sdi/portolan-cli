@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.stac_parquet import count_items
-from portolan_core.stac_links import catalog_collections
+from portolan_core.stac_links import catalog_collections, contained_path
 from portolan_core.versions import read_versions
 
 if TYPE_CHECKING:
@@ -320,9 +320,9 @@ def inspect_collection(
     # Count items the collection owns, descending organizing catalogs (core.md:168-170)
     from portolan_cli.catalog import find_catalog_root
 
-    item_count = count_items(
-        collection_path, catalog_root=catalog_root or find_catalog_root(collection_path)
-    )
+    if catalog_root is None or contained_path(catalog_root, collection_path) is None:
+        catalog_root = find_catalog_root(collection_path)
+    item_count = count_items(collection_path, catalog_root=catalog_root)
 
     # Calculate total size from versions.json
     total_size = 0

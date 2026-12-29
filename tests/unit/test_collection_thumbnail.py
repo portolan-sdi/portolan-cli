@@ -272,9 +272,9 @@ class TestRasterCollections:
     """Rasters reference the item sidecar that add already generates."""
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("damaged_organizer", [False, True])
+    @pytest.mark.parametrize("organizer_kind", ["none", "damaged", "alias", "alias_outside_asset"])
     def test_references_an_item_thumbnail_without_rendering(
-        self, tmp_path: Path, *, damaged_organizer: bool
+        self, tmp_path: Path, organizer_kind: str
     ) -> None:
         from portolan_cli.collection_thumbnail import would_generate_thumbnail
 
@@ -304,19 +304,40 @@ class TestRasterCollections:
         _write_collection(collection_dir)
         data = json.loads((collection_dir / "collection.json").read_text(encoding="utf-8"))
         data["links"] = [{"rel": "item", "href": "./scene1/scene1.json"}]
-        if damaged_organizer:
+        if organizer_kind == "damaged":
             organizer = collection_dir / "broken/catalog.json"
             organizer.parent.mkdir()
             organizer.write_text('{"type": "Catalog", "links": null}')
             data["links"].insert(0, {"rel": "child", "href": "broken/catalog.json"})
+        elif organizer_kind.startswith("alias"):
+            provider = tmp_path / "other.json"
+            provider.write_text(
+                json.dumps(
+                    {"type": "Catalog", "links": [{"rel": "item", "href": "../scene1/scene1.json"}]}
+                )
+            )
+            organizer = collection_dir / "2024/catalog.json"
+            organizer.parent.mkdir()
+            organizer.symlink_to(provider)
+            data["links"] = [{"rel": "child", "href": "2024/catalog.json"}]
+            if organizer_kind == "alias_outside_asset":
+                thumbnail = item_dir / "scene1.thumb.jpg"
+                target = tmp_path / "outside.jpg"
+                thumbnail.rename(target)
+                thumbnail.symlink_to(target)
         (collection_dir / "collection.json").write_text(json.dumps(data), encoding="utf-8")
 
-        assert would_generate_thumbnail(collection_dir, tmp_path, generate=True)
+        expected = organizer_kind != "alias_outside_asset"
+        assert would_generate_thumbnail(collection_dir, tmp_path, generate=True) is expected
         with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail") as render:
             ensure_collection_thumbnails(tmp_path, {"imagery"})
 
         render.assert_not_called()
-        assert _read_assets(collection_dir)["thumbnail"]["href"] == "./scene1/scene1.thumb.jpg"
+        assets = _read_assets(collection_dir)
+        if expected:
+            assert assets["thumbnail"]["href"] == "./scene1/scene1.thumb.jpg"
+        else:
+            assert "thumbnail" not in assets
 
 
 class TestVectorRendering:

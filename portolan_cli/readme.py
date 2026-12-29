@@ -724,10 +724,16 @@ def _child_links(
             )
         if target is None:
             continue
+        # A contained external alias needs its published location for navigation.
+        navigation = target
+        if not target.absolute().is_relative_to(catalog_root.absolute()):
+            physical = contained_path(catalog_root, target)
+            if physical is not None:
+                navigation = catalog_root / physical.relative_to(catalog_root.resolve())
         try:
-            relative = Path(os.path.relpath(target, directory)).as_posix()
+            relative = Path(os.path.relpath(navigation, directory)).as_posix()
         except ValueError:
-            relative = target.as_posix()
+            relative = navigation.as_posix()
         yield entry, file_href(relative), target
 
 
@@ -970,7 +976,7 @@ def _href_targets_readme(directory: Path, href: str) -> bool:
 
 def _ensure_readme_link(directory: Path, data: dict[str, Any]) -> bool:
     """Insert or normalize the README's ``rel="describedby"`` link. True when changed."""
-    links = data.setdefault("links", [])
+    links = data.get("links")
     if not isinstance(links, list):
         return False
     expected = _build_readme_link()
@@ -1005,7 +1011,7 @@ def write_readme(readme_path: Path, content: str, *, catalog_root: Path | None =
 
 def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> bool:
     """Scaffold README.md and its ``describedby`` link across a catalog tree."""
-    from portolan_cli.stac_parquet import restamp_collection_assets
+    from portolan_cli.stac_parquet import _restamp_collection_assets
 
     changed_any = False
     created: set[Path] = set()
@@ -1042,8 +1048,10 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
             changed_any = True
 
     if created:
+        selection = {path.resolve() for path in created}
+        regenerated: set[Path] = set()
         for directory in collections:
-            if not restamp_collection_assets(directory, only=created, guide_root=catalog_root):
+            if not _restamp_collection_assets(directory, only=selection, guide_root=catalog_root):
                 continue
             readme_path = directory / README_FILENAME
             if readme_path in created:
@@ -1052,6 +1060,11 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
                 )
                 if readme_path.read_text(encoding="utf-8") != content:
                     write_readme(readme_path, content, catalog_root=catalog_root)
+                    regenerated.add(readme_path.resolve())
+        if regenerated:
+            # Stamp references to the final guide bytes in one pass, including cycles.
+            for directory in collections:
+                _restamp_collection_assets(directory, only=regenerated, guide_root=catalog_root)
     return changed_any
 
 

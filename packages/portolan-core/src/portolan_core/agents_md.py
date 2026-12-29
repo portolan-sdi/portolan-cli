@@ -258,7 +258,7 @@ def ensure_agents_md(
     if target is None:
         return changed
     # 2. Ensure a well-formed rel="agents" link is present in the STAC JSON.
-    links = data.setdefault("links", [])
+    links = data.get("links")
     if not isinstance(links, list):
         return changed
     link = find_agents_link(links)

@@ -167,13 +167,15 @@ def _find_adoptable_image(
     return candidates[0] if candidates else None
 
 
-def _item_paths(collection_path: Path) -> list[Path]:
+def _item_paths(collection_path: Path, catalog_root: Path) -> list[Path]:
     """The local item documents of a collection."""
     try:
         return [
             path
             for _href, path in owned_item_hrefs(
-                collection_path / "collection.json", tolerate_invalid=True
+                collection_path / "collection.json",
+                catalog_root=catalog_root,
+                tolerate_invalid=True,
             )
             if path.is_file()
         ]
@@ -181,9 +183,9 @@ def _item_paths(collection_path: Path) -> list[Path]:
         return []
 
 
-def _item_files(collection_path: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+def _item_files(collection_path: Path, catalog_root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Each asset file on disk of the collection's items, with its asset."""
-    for item_json in _item_paths(collection_path):
+    for item_json in _item_paths(collection_path, catalog_root):
         try:
             item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -196,9 +198,9 @@ def _item_files(collection_path: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
                 yield candidate, asset
 
 
-def _find_item_thumbnail(collection_path: Path) -> Path | None:
+def _find_item_thumbnail(collection_path: Path, catalog_root: Path) -> Path | None:
     """The sidecar `add` already writes beside a converted COG."""
-    for candidate, asset in _item_files(collection_path):
+    for candidate, asset in _item_files(collection_path, catalog_root):
         if ROLE_THUMBNAIL in asset.get("roles", []):
             return candidate
     return None
@@ -219,18 +221,20 @@ def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list
     return paths
 
 
-def _find_geoparquet(collection_path: Path, data: dict[str, Any]) -> Path | None:
+def _find_geoparquet(
+    collection_path: Path, catalog_root: Path, data: dict[str, Any]
+) -> Path | None:
     """The GeoParquet to draw, preferring a collection-level asset over an item."""
     for path in _collection_data_assets(collection_path, data):
         if path.suffix.lower() == ".parquet" and is_geoparquet(path):
             return path
-    for candidate, _asset in _item_files(collection_path):
+    for candidate, _asset in _item_files(collection_path, catalog_root):
         if candidate.suffix.lower() == ".parquet" and is_geoparquet(candidate):
             return candidate
     return None
 
 
-def _is_geospatial(collection_path: Path, data: dict[str, Any]) -> bool:
+def _is_geospatial(collection_path: Path, catalog_root: Path, data: dict[str, Any]) -> bool:
     """Mirror rashid's positive-signal test, cheaply and from disk."""
     for path in _collection_data_assets(collection_path, data):
         suffix = path.suffix.lower()
@@ -239,7 +243,7 @@ def _is_geospatial(collection_path: Path, data: dict[str, Any]) -> bool:
                 return True
         elif suffix in _SPATIAL_SUFFIXES:
             return True
-    for item_json in _item_paths(collection_path):
+    for item_json in _item_paths(collection_path, catalog_root):
         try:
             item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -250,18 +254,18 @@ def _is_geospatial(collection_path: Path, data: dict[str, Any]) -> bool:
 
 
 def _find_source(
-    collection_path: Path, data: dict[str, Any], *, force: bool = False
+    collection_path: Path, catalog_root: Path, data: dict[str, Any], *, force: bool = False
 ) -> tuple[Path, str] | None:
     """Pick the thumbnail source without drawing anything."""
     adopted = _find_adoptable_image(collection_path, data, skip_generated=force)
     if adopted is not None:
         return adopted, "adopt"
 
-    item_thumb = _find_item_thumbnail(collection_path)
+    item_thumb = _find_item_thumbnail(collection_path, catalog_root)
     if item_thumb is not None:
         return item_thumb, "item"
 
-    geoparquet = _find_geoparquet(collection_path, data)
+    geoparquet = _find_geoparquet(collection_path, catalog_root, data)
     if (
         geoparquet is None
         or contained_path(collection_path, thumbnail_path_for(geoparquet)) is None
@@ -279,7 +283,7 @@ def _resolve_for_collection(
     state: ConfigSource | None = None,
 ) -> tuple[Path, bool] | None:
     """Return (thumbnail path, was_rendered), or None when there is nothing to do."""
-    source = _find_source(collection_path, data, force=force)
+    source = _find_source(collection_path, catalog_root, data, force=force)
     if source is None:
         return None
     path, kind = source
@@ -332,9 +336,9 @@ def would_generate_thumbnail(
     data = _repairable_collection(collection_path, catalog_root)
     if data is None or _has_thumbnail_asset(data):
         return False
-    if not _is_geospatial(collection_path, data):
+    if not _is_geospatial(collection_path, catalog_root, data):
         return False
-    return _find_source(collection_path, data) is not None
+    return _find_source(collection_path, catalog_root, data) is not None
 
 
 def ensure_collection_thumbnail(
@@ -354,7 +358,7 @@ def ensure_collection_thumbnail(
         return None
     if _has_thumbnail_asset(data) and not force:
         return None
-    if not _is_geospatial(collection_path, data):
+    if not _is_geospatial(collection_path, catalog_root, data):
         return None
 
     try:

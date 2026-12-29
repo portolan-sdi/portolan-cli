@@ -329,6 +329,73 @@ class TestInfoCommandCollection:
         assert data["success"] is True
         assert "collection_id" in data["data"]
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("managed", [True, False])
+    def test_info_absolute_collection_from_outside_catalog(
+        self,
+        cli_runner: CliRunner,
+        catalog_with_tracked_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        managed: bool,
+    ) -> None:
+        from portolan_cli.cli import cli
+
+        root = catalog_with_tracked_file
+        collection = root / "demographics"
+        if not managed:
+            (root / ".portolan/config.yaml").unlink()
+        else:
+            document = collection / "collection.json"
+            data = json.loads(document.read_text())
+            item = data["links"].pop()
+            item["href"] = "../census/census.json"
+            organizer = root / "other.json"
+            organizer.write_text(json.dumps({"type": "Catalog", "links": [item]}))
+            alias = collection / "2024/catalog.json"
+            alias.parent.mkdir()
+            alias.symlink_to(organizer)
+            data["links"].append({"rel": "child", "href": "2024/catalog.json"})
+            document.write_text(json.dumps(data))
+        elsewhere = root.parent / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+
+        result = cli_runner.invoke(cli, ["info", str(collection), "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["data"]["item_count"] == 1
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("links", [None, [{"rel": "item", "href": None}]])
+    def test_info_invalid_collection_links_json_error(
+        self, cli_runner: CliRunner, catalog_with_tracked_file: Path, links: object
+    ) -> None:
+        from portolan_cli.cli import cli
+        from portolan_core.errors import InvalidStacObjectError
+
+        collection = catalog_with_tracked_file / "demographics"
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["links"] = links
+        document.write_text(json.dumps(data))
+
+        result = cli_runner.invoke(
+            cli, ["info", str(collection), "--catalog", str(catalog_with_tracked_file), "--json"]
+        )
+
+        assert result.exit_code == 1
+        envelope = json.loads(result.output)
+        assert envelope["success"] is False
+        reason = "expected a links array" if links is None else "invalid STAC link"
+        assert envelope["errors"] == [
+            {
+                "type": "InvalidStacObjectError",
+                "message": str(InvalidStacObjectError(str(document), reason)),
+                "code": InvalidStacObjectError.code,
+            }
+        ]
+
 
 # Test: Catalog Info Command (no argument)
 

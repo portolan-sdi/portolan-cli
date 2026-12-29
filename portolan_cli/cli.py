@@ -891,11 +891,15 @@ def info_cmd(
         portolan info demographics/census.parquet --json  # JSON output
     """
     from portolan_cli.inspect import inspect_target
+    from portolan_core.errors import InvalidStacObjectError
 
     use_json = should_output_json(ctx, json_output)
 
     try:
         result = inspect_target(target, catalog_root=catalog_path)
+    except InvalidStacObjectError as err:
+        emit_error("info", type(err).__name__, str(err), use_json=use_json, code=err.code)
+        raise SystemExit(1) from err
     except FileNotFoundError as err:
         emit_error("info", "FileNotFoundError", str(err), use_json=use_json)
         raise SystemExit(1) from err

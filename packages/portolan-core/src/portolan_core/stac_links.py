@@ -504,11 +504,12 @@ def item_of(
 # The link walkers read only the documents that the links name. They do not
 # use rashid's CatalogGraph.load, because it parses every JSON file in the tree.
 def _valid_link(link: object) -> TypeGuard[dict[str, Any]]:
-    """Whether a link has a relation and a nonempty href."""
+    """Whether a link has a nonempty, unpadded relation and a nonempty href."""
     return (
         isinstance(link, dict)
         and isinstance(link.get("rel"), str)
         and bool(link["rel"])
+        and link["rel"] == link["rel"].strip()
         and isinstance(link.get("href"), str)
         and bool(link["href"])
     )

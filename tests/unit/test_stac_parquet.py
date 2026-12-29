@@ -63,14 +63,19 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
         "array",
         "wrong_type",
         "no_links",
+        "no_links_readme",
+        "no_links_agents",
         "bad_links",
         "invalid_rel",
         "empty_rel",
+        "blank_rel",
+        "padded_rel",
         "invalid_href",
         "loop",
         "nul",
         "nul_tail",
         "starting_null_href",
+        "starting_padded_rel",
         "organizer_nul_item",
     ],
 )
@@ -119,8 +124,10 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
             "broken/%00/catalog.json" if damage == "nul" else "broken/catalog.json%00"
         )
         document.write_text(json.dumps(data))
-    elif damage == "starting_null_href":
-        data["links"][-1]["href"] = None
+    elif damage.startswith("starting_"):
+        data["links"][-1].update(
+            {"starting_null_href": {"href": None}, "starting_padded_rel": {"rel": " item"}}[damage]
+        )
         document.write_text(json.dumps(data))
     elif damage == "organizer_nul_item":
         organizer_data = json.loads(bad.read_text())
@@ -133,9 +140,13 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
                 "array": "[]",
                 "wrong_type": '{"type": "Collection", "links": []}',
                 "no_links": '{"type": "Catalog"}',
+                "no_links_readme": '{"type": "Catalog"}',
+                "no_links_agents": '{"type": "Catalog"}',
                 "bad_links": '{"type": "Catalog", "links": null}',
                 "invalid_rel": '{"type": "Catalog", "links": [{"rel": [], "href": "item.json"}]}',
                 "empty_rel": '{"type": "Catalog", "links": [{"rel": "", "href": "item.json"}]}',
+                "blank_rel": '{"type": "Catalog", "links": [{"rel": "  ", "href": "item.json"}]}',
+                "padded_rel": '{"type": "Catalog", "links": [{"rel": "item ", "href": "../scene-004/scene-004.json"}]}',
                 "invalid_href": '{"type": "Catalog", "links": [{"rel": "item", "href": null}]}',
             }[damage],
             encoding="utf-8",
@@ -143,20 +154,38 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
 
     readme = generate_readme_for_collection(collection, collection.parent)
 
-    missing = 3 if damage == "starting_null_href" else 4
+    missing = 3 if damage.startswith("starting_") else 4
     for index in range(5):
         asset = f"scene-{index:03d}/scene-{index:03d}.tif"
         assert (f"[{asset}]({asset})" in readme) == (index != missing)
     from portolan_core.errors import InvalidStacObjectError
 
+    _scaffold_damaged_organizer(damage, collection.parent, bad)
+
     match = {
         "malformed": "Expecting property name",
         "starting_null_href": r"collection\.json",
+        "starting_padded_rel": r"collection\.json",
         "organizer_nul_item": r"%00",
     }.get(damage, r"broken[/\\].*catalog\.json")
     with pytest.raises((ValueError, FileNotFoundError, InvalidStacObjectError), match=match):
         generate_items_parquet(collection)
     assert mirror.read_bytes() == before
+    if damage.startswith("no_links"):
+        assert json.loads(bad.read_text()) == {"type": "Catalog"}
+
+
+def _scaffold_damaged_organizer(damage: str, root: Path, organizer: Path) -> None:
+    if damage == "no_links_readme":
+        from portolan_cli.readme import ensure_readmes
+
+        assert ensure_readmes(root)
+        assert (organizer.parent / "README.md").is_file()
+    elif damage == "no_links_agents":
+        from portolan_core.agents_md import ensure_agents_md_tree
+
+        assert ensure_agents_md_tree(root)
+        assert (organizer.parent / "AGENTS.md").is_file()
 
 
 @pytest.mark.unit
@@ -247,6 +276,50 @@ def test_scaffold_restamps_organizer_readme_for_owning_collection(
     asset = json.loads(item.read_text())["assets"]["documentation"]
     assert file_fields(readme).items() <= asset.items()
     assert generate_readmes(collection.parent, check=True).stale == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("referrer_first", "cycle"), [(True, False), (False, False), (True, True)])
+def test_scaffold_restamps_cross_collection_readmes_after_regeneration(
+    tmp_path: Path, *, referrer_first: bool, cycle: bool
+) -> None:
+    from portolan_cli.readme import ensure_readmes
+    from portolan_core.checksums import file_fields
+
+    referrer, target = ("a", "b") if referrer_first else ("b", "a")
+    root = tmp_path / "catalog"
+    organizer = root / target / "2024/catalog.json"
+    organizer.parent.mkdir(parents=True)
+    organizer.write_text(json.dumps({"type": "Catalog", "id": "2024", "links": []}))
+    for name, href in ((referrer, f"../{target}/README.md"), (target, "2024/README.md")):
+        document = root / name / "collection.json"
+        document.parent.mkdir(parents=True, exist_ok=True)
+        assets = {
+            "documentation": {"href": href, "file:size": 1},
+            "self": {"href": "README.md", "file:size": 1},
+        }
+        if name == target and cycle:
+            assets["cycle"] = {"href": f"../{referrer}/README.md", "file:size": 1}
+        document.write_text(
+            json.dumps(
+                {
+                    "type": "Collection",
+                    "id": name,
+                    "links": [],
+                    "assets": assets,
+                }
+            )
+        )
+
+    assert ensure_readmes(root)
+
+    for name, href in ((referrer, f"../{target}/README.md"), (target, "2024/README.md")):
+        directory = root / name
+        assets = json.loads((directory / "collection.json").read_text())["assets"]
+        assert file_fields(directory / href).items() <= assets["documentation"].items()
+        assert file_fields(directory / "README.md").items() <= assets["self"].items()
+        if name == target and cycle:
+            assert file_fields(root / referrer / "README.md").items() <= assets["cycle"].items()
 
 
 @pytest.mark.unit

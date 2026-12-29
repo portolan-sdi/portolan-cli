@@ -419,6 +419,14 @@ def restamp_collection_assets(
 
     With ``guide_root``, use the same tolerant logical traversal as the guide writer.
     """
+    selection = None if only is None else {path.resolve() for path in only}
+    return _restamp_collection_assets(collection_dir, only=selection, guide_root=guide_root)
+
+
+def _restamp_collection_assets(
+    collection_dir: Path, *, only: AbstractSet[Path] | None, guide_root: Path | None
+) -> bool:
+    """Restamp assets using an already resolved selection of physical file paths."""
     collection_json = collection_dir / "collection.json"
     root = guide_root or collection_dir
     if contained_path(root, collection_json) is None or not collection_json.is_file():
@@ -428,8 +436,6 @@ def restamp_collection_assets(
         if guide_root is None
         else guide_item_hrefs(collection_json, guide_root)
     )
-    if only is not None:
-        only = {path.resolve() for path in only}
     linked: dict[Path, list[Path]] = {}
     writable = set()
     for _href, path in owned:
