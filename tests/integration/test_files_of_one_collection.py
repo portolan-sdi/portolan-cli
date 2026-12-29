@@ -9,6 +9,7 @@ from typing import Any
 
 import geopandas
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import rasterio
@@ -82,6 +83,36 @@ def test_each_file_keeps_its_own_crs_in_any_order(order: list[str], together: bo
     assert sorted(listed.split(", ")) == sorted(CODES[name] for name in order)
 
 
+def test_a_flatgeobuf_sibling_keeps_its_crs(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nconversion:\n  extensions:\n    preserve: [fgb]\n", encoding="utf-8"
+    )
+    dutch = root / "v" / "dutch.fgb"
+    dutch.parent.mkdir()
+    line = LineString([(155000, 463000), (155900, 463900)])
+    geopandas.GeoDataFrame(geometry=[line], crs="EPSG:28992").to_file(dutch)
+    _add(root, dutch)
+    _write_vector(root / "v" / "none.parquet")
+    _add(root, root / "v" / "none.parquet")
+
+    codes = {Path(a["href"]).name: a.get("proj:code") for a in _collection(root)["assets"].values()}
+
+    assert codes["dutch.fgb"] == "EPSG:28992"
+    assert codes["none.parquet"] == "OGC:CRS84"
+
+
+def test_a_damaged_sibling_does_not_stop_an_add(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    good = root / "v" / "dutch.parquet"
+    _write_vector(good)
+    (root / "v" / "bad.parquet").write_bytes(b"PAR1 not a file")
+
+    _add(root, good)
+
+    assert _collection(root)["assets"]["dutch"]["proj:code"] == "EPSG:28992"
+
+
 def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     points, line = root / "v" / "points.parquet", root / "v" / "line.parquet"
@@ -93,11 +124,15 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     geopandas.GeoDataFrame(geometry=[LineString([(5, 52), (6, 53)])], crs="EPSG:4326").to_parquet(
         line
     )
-    _add(root, line)
+    pq.write_table(pa.table({"code": [1, 2, 3, 4]}), root / "v" / "lookup.parquet")
+    _add(root, line, root / "v" / "lookup.parquet")
+    geopandas.read_parquet(line).to_parquet(root / "v" / "line2.parquet")
+    _add(root, root / "v" / "line2.parquet")
 
     stac = _collection(root)
 
-    assert stac["geoparquet:feature_count"] == stac["table:row_count"] == 3
+    assert "lookup" in stac["assets"]
+    assert stac["geoparquet:feature_count"] == 4
     assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
 
 

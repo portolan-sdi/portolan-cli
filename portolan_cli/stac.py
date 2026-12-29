@@ -811,15 +811,24 @@ def add_table_extension(
             merge_strategy,
         )
 
-    # The fields that one file set must describe every file, like the row count above.
-    for key, value in _get_stac_properties(metadata).items():
-        if key.startswith("geoparquet:") and key in collection.extra_fields:
-            collection.extra_fields[key] = value
-
     # Update stac_extensions if not already present
     ext_url = EXTENSION_URLS["table"]
     if ext_url not in collection.stac_extensions:
         collection.stac_extensions.append(ext_url)
+
+
+def add_geoparquet_facts(
+    collection: pystac.Collection, metadata_list: Sequence[GeoParquetMetadata]
+) -> None:
+    """Make the ``geoparquet:*`` fields cover every GeoParquet file of a collection."""
+    # A plain Parquet table has no geometry column, and its rows are not features.
+    spatial = [m for m in metadata_list if m.geometry_column in (m.schema or {})]
+    if not spatial:
+        return
+    collection.extra_fields["geoparquet:feature_count"] = sum(m.feature_count for m in spatial)
+    types = [name for m in spatial for name in geometry_type_list(m.geometry_type)]
+    if types:
+        collection.extra_fields["geoparquet:geometry_type"] = list(dict.fromkeys(types))
 
 
 def document_tabular_table(

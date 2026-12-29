@@ -25,6 +25,7 @@ from portolan_cli.stac import (
     MergeStrategy,
     add_asset_to_collection,
     add_collection_properties_from_metadata,
+    add_geoparquet_facts,
     add_item_to_collection,
     add_partition_metadata_to_collection,
     add_table_extension,
@@ -1035,6 +1036,7 @@ def aggregate_table_extension(
     if all_parquet_metadata:
         aggregated = aggregate_table_metadata(all_parquet_metadata)
         add_table_extension(collection, aggregated, merge_strategy=context.merge_strategy)
+        add_geoparquet_facts(collection, all_parquet_metadata)
 
 
 def _emit_partition_warnings(

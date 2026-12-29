@@ -379,6 +379,12 @@ def test_every_crs_of_a_mixed_collection_is_listed() -> None:
     assert spatial_lines(stac) == ["- **Native CRS**: EPSG:32631, EPSG:32632 (the files differ)"]
 
 
+def test_two_names_of_wgs84_are_no_difference() -> None:
+    stac = {"summaries": {"proj:code": ["OGC:CRS84", "EPSG:4326"]}}
+
+    assert spatial_lines(stac) == ["- **Native CRS**: OGC:CRS84, EPSG:4326"]
+
+
 def test_a_vector_collection_without_a_recorded_crs_says_so() -> None:
     assert "- **Native CRS**: not stated" in spatial_lines({"table:primary_geometry": "geom"})
 

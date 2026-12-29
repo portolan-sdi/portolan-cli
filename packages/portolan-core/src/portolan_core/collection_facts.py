@@ -348,7 +348,8 @@ def spatial_lines(stac: dict[str, Any]) -> list[str]:
     codes = _crs_codes(stac)
     if codes or geometry:
         text = ", ".join(codes) or _NOT_STATED
-        if len(codes) > 1:
+        # In GeoParquet, both of these codes mean longitude, then latitude on WGS 84.
+        if set(codes) - {"OGC:CRS84", "EPSG:4326"} and len(codes) > 1:
             text += " (the files differ)"
         facts.append(("Native CRS", text))
     native = [found for a in _data_assets(stac) if (found := stac_bbox(a.get("proj:bbox")))]
