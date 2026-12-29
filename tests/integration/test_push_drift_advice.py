@@ -227,19 +227,21 @@ def test_changed_companion_that_add_ignores(
     assert follow(table) == ["check --fix"]
 
 
-@pytest.mark.parametrize("geometry", [False, True], ids=["changed-table", "geoparquet"])
+@pytest.mark.parametrize("own_file", ["changed-table", "other-columns", "geoparquet"])
 def test_add_never_replaces_a_file_that_portolan_may_not_have_written(
-    table: Path, valid_points_parquet: Path, run_cli: RunCli, geometry: bool
+    table: Path, valid_points_parquet: Path, run_cli: RunCli, own_file: str
 ) -> None:
     """The name ``t-csv.parquet`` alone does not make a file the output of ``t.csv``."""
     directory = table / "tab"
     clean = {path: path.read_bytes() for path in directory.iterdir()}
     own = directory / "t-csv.parquet"
     pq.write_table(pq.read_table(directory / "t.parquet").replace_schema_metadata(None), own)
-    if geometry:
+    if own_file == "geoparquet":
         shutil.copy(valid_points_parquet, own)
+    if own_file == "other-columns":
+        pq.write_table(pa.table({"mine": [1]}), own)
     track(own)
-    if not geometry:
+    if own_file == "changed-table":
         pq.write_table(pa.table({"mine": [1]}), own)
     pq.write_table(
         pq.read_table(directory / "t.parquet").replace_schema_metadata(None),

@@ -580,7 +580,7 @@ def _produced_by(output: Path, source: Path, state: RunState | None) -> bool | N
 
 
 def _is_tracked_second_output(output: Path, source: Path, state: RunState | None) -> bool:
-    """Report whether ``output`` is an unchanged, plain table that the catalog tracks with ``source``.
+    """Report whether ``output`` is an unchanged, plain copy of ``source`` that the catalog tracks.
 
     Only a plain table can lack the source record. A GeoParquet output always has it.
     """
@@ -591,7 +591,25 @@ def _is_tracked_second_output(output: Path, source: Path, state: RunState | None
         for asset in _tracked_beside(source, state)
     }
     recorded = tracked.get(output.resolve())
-    return source.resolve() in tracked and recorded == state.checksum(output)
+    return (
+        source.resolve() in tracked
+        and recorded == state.checksum(output)
+        and _has_the_columns_of(output, source)
+    )
+
+
+def _has_the_columns_of(output: Path, source: Path) -> bool:
+    """Report whether a Parquet file has the column names of a CSV or TSV file, in order."""
+    import csv
+
+    import pyarrow.parquet as pq
+
+    if source.suffix.lower() not in {".csv", ".tsv"}:
+        return False
+    names = pq.read_schema(output).names
+    with source.open(encoding="utf-8-sig", errors="replace", newline="") as lines:
+        header = lines.readline()
+    return any(next(csv.reader([header], delimiter=d), None) == names for d in ",\t;|")
 
 
 def _is_plain_table(output: Path) -> bool:
