@@ -198,7 +198,9 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
 def _with_own_hrefs(
     made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
 ) -> list[dict[str, Any]]:
-    """Point each absolute link that ends in the path of an unlinked own object at that object."""
+    """Without a published base, match an absolute link to an unlinked own object by its path."""
+    if graph.published_base() is not None:
+        return existing
     linked = {
         (link.get("rel"), _target(graph, node, href))
         for link in existing
@@ -214,8 +216,12 @@ def _with_own_hrefs(
     localized = []
     for link in existing:
         rel, href = link.get("rel"), link.get("href")
-        if isinstance(href, str) and not graph.resolve_structural_link(node, href)[0]:
-            parts = unquote(urlsplit(href).path).split("/")
+        if (
+            rel in _CONTAINED
+            and isinstance(href, str)
+            and not graph.resolve_structural_link(node, href)[0]
+        ):
+            parts = _url_path(href).split("/")
             keys = ((rel, "/".join(parts[start:])) for start in range(1, len(parts)))
             own = next((key for key in keys if key in unlinked), None)
             if own is not None:
@@ -223,6 +229,14 @@ def _with_own_hrefs(
                 continue
         localized.append(link)
     return localized
+
+
+def _url_path(href: str) -> str:
+    """The decoded path of a URL, or an empty one when the URL is malformed."""
+    try:
+        return unquote(urlsplit(href).path)
+    except ValueError:
+        return ""
 
 
 def _in_the_old_order(
@@ -984,7 +998,9 @@ def _write_mirror(collection_dir: Path, root: Path, state: RunState | None) -> N
 
 def _unwritten_mirror(path: Path, collection_dir: Path, root: Path, exc: Exception) -> FixResult:
     """Say which mirror was not written, and why."""
-    mirror = (collection_dir / _MIRROR_FILENAME).resolve().relative_to(root.resolve())
+    mirror, top = (collection_dir / _MIRROR_FILENAME).resolve(), root.resolve()
+    if mirror.is_relative_to(top):
+        mirror = mirror.relative_to(top)
     return FixResult(
         path,
         FixAction.SKIPPED,

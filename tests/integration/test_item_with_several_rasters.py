@@ -625,7 +625,8 @@ def test_the_terminal_names_each_mirror_that_is_not_written(
     ]
 
 
-def test_the_terminal_says_why_a_restored_item_gets_no_mirror(scene: Path) -> None:
+def test_the_terminal_says_once_why_a_restored_item_gets_no_mirror(scene: Path) -> None:
+    """The fixer of the mirror and the restore of the item both try to write it."""
     root = scene.parents[1]
     _add(scene, UTM, UTM)
     lost = scene.parent / "lost"
@@ -633,13 +634,40 @@ def test_the_terminal_says_why_a_restored_item_gets_no_mirror(scene: Path) -> No
     _raster(lost / "lost.tif", UTM)
     _portolan("add", str(lost), "--portolan-dir", str(root))
     (lost / "lost.json").unlink()
+    collection = _json(scene.parent / "collection.json")
+    collection["assets"] = {}
+    (scene.parent / "collection.json").write_text(json.dumps(collection), encoding="utf-8")
+    (scene.parent / "items.parquet").unlink(missing_ok=True)
     broken = _json(scene / "scene.json") | {"geometry": None}
     (scene / "scene.json").write_text(json.dumps(broken), encoding="utf-8")
 
     result = CliRunner().invoke(cli, ["check", str(root), "--fix"])
 
     assert (lost / "lost.json").exists()
-    assert "grid/items.parquet was not written" in " ".join(result.output.split())
+    assert " ".join(result.output.split()).count("grid/items.parquet was not written") == 1
+
+
+def test_a_collection_outside_the_root_gives_a_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A symlink puts the collection in the catalog."""
+    root, real = tmp_path / "cat", tmp_path / "real"
+    (real / "a").mkdir(parents=True)
+    root.mkdir()
+    for path in (real / "collection.json", real / "a" / "a.json", root / "catalog.json"):
+        path.write_text("{}", encoding="utf-8")
+    (real / "items.parquet").touch()
+    (root / "linked").symlink_to(real, target_is_directory=True)
+
+    def refuse(*_args: Any) -> None:
+        raise ValueError("outside")
+
+    monkeypatch.setattr(fixers, "_write_mirror", refuse)
+    results = repair_written_items(root, [root / "linked" / "a" / "a.json"], dry_run=False)
+
+    assert [result.reason for result in results if result.reason] == [
+        f"{(real / 'items.parquet').as_posix()} was not written: outside"
+    ]
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:

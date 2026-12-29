@@ -207,8 +207,10 @@ links keep the order of the old ones and each `item` or `child` link to another
 host.
 
 A dry run writes nothing. It gives `owned_run` an open state, because that block
-otherwise commits and rewrites the root `versions.json`. A fixer that leaves a file
-alone sets `FixResult.reason`, and the terminal prints it.
+otherwise commits and rewrites the root `versions.json`. When
+`items.parquet` cannot be written, `FixResult.reason` says why and the terminal
+always prints it. Other skips show only with `--verbose`, or when their fixer
+changed nothing.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened

@@ -106,6 +106,41 @@ def test_an_absolute_link_to_an_own_item_gives_one_link(group: Path, run_cli: Ru
     assert "Scene B" in [link.get("title") for link in _json(path)["links"]]
 
 
+def test_a_link_to_another_host_stays_when_the_base_is_known(group: Path, run_cli: RunCli) -> None:
+    """The path of the external link ends in the path of an own item that has no link."""
+    root = _json(group.parent / "catalog.json")
+    root["links"].append({"rel": "self", "href": "https://mine.example/cat/catalog.json"})
+    (group.parent / "catalog.json").write_text(json.dumps(root), encoding="utf-8")
+    path = group / "collection.json"
+    collection = _json(path)
+    collection["links"] = [link for link in collection["links"] if link["href"] != "./b/b.json"]
+    external = "https://other.example/g/b/b.json"
+    collection["links"].append({"rel": "item", "href": external, "title": "Theirs"})
+    path.write_text(json.dumps(collection), encoding="utf-8")
+
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    assert _all_hrefs(path, "item") == ["./a/a.json", external, "./b/b.json"]
+
+
+@pytest.mark.parametrize("rel", ["license", "item"])
+def test_a_malformed_href_does_not_stop_the_repair(group: Path, run_cli: RunCli, rel: str) -> None:
+    path = group / "collection.json"
+    collection = _json(path)
+    collection["links"] = [link for link in collection["links"] if link["href"] != "./b/b.json"]
+    collection["links"].append({"rel": rel, "href": "https://[bad/x.json"})
+    path.write_text(json.dumps(collection), encoding="utf-8")
+
+    run_cli("check", str(group.parent), "--fix", expect=None)
+
+    assert "./b/b.json" in _all_hrefs(path, "item")
+    assert "https://[bad/x.json" in _all_hrefs(path, rel)
+    # The invariant check at teardown cannot parse the malformed href.
+    fixed = _json(path)
+    fixed["links"] = [link for link in fixed["links"] if "[bad" not in link["href"]]
+    path.write_text(json.dumps(fixed), encoding="utf-8")
+
+
 @pytest.mark.parametrize("has_collection_below", [False, True])
 def test_an_item_of_an_organizing_catalog_keeps_its_collection(
     group: Path, run_cli: RunCli, has_collection_below: bool

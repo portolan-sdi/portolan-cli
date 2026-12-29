@@ -1208,12 +1208,15 @@ def check(
     def show_conversion_progress(result: ConversionResult) -> None:
         info_output(f"Converting: {result.source.name}")
 
+    told: set[str] = set()
+
     def show_fix_report(report: FixReport | None, conversion: Any) -> None:
         _output_fix_human(
             metadata_fix_report=report,
             format_fix_report=conversion,
             verbose=verbose,
             dry_run=dry_run,
+            told=told,
         )
 
     from portolan_cli.extract.common.cli_helpers import print_message
@@ -1282,8 +1285,9 @@ def _output_fix_human(
     format_fix_report: Any,
     verbose: bool,
     dry_run: bool,
+    told: set[str],
 ) -> None:
-    """Output combined fix results in human-readable format."""
+    """Output combined fix results. ``told`` holds the reasons that an earlier report gave."""
     from portolan_cli.metadata.fix import FixReport
 
     # Output metadata fix results
@@ -1303,8 +1307,10 @@ def _output_fix_human(
             error(f"Failed to fix {metadata_fix_report.failure_count} metadata items")
 
         _print_corrections(metadata_fix_report, dry_run=dry_run)
-        for reason in filter(None, (result.reason for result in metadata_fix_report.results)):
-            warn(reason)
+        for result in metadata_fix_report.results:
+            if result.reason and result.reason not in told:
+                told.add(result.reason)
+                warn(result.reason)
 
         # Show details if verbose or failures
         if verbose or metadata_fix_report.failure_count > 0:
