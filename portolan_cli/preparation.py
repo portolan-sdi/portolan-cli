@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import functools
+import json
 import logging
 import shutil
 from dataclasses import dataclass, field
@@ -375,6 +376,8 @@ class PreparedItem:
     # Versions.json source_path of each output, by output path: its source key, or its own key
     # if added as is. convert.claim_output reads it to tell a 0.8.0 output (no field) from an operator file.
     source_paths: dict[Path, str] = field(default_factory=dict)
+    #: The file of the ``data`` asset in the item that this preparation replaced.
+    earlier_data: Path | None = None
 
 
 def _pre_validate_geometry(path: Path) -> None:
@@ -693,8 +696,8 @@ def _create_and_save_item(
     describe: Callable[[pystac.Item], None],
     metadata: AllMetadata,
     item_dir: Path,
-) -> tuple[pystac.Item, Path]:
-    """Create a STAC item, let the format handler describe it, and save it."""
+) -> tuple[pystac.Item, Path, Path | None]:
+    """Create, describe, and save a STAC item. The last value is the data file of the item it replaced."""
     item = create_item(
         item_id=item_id,
         bbox=bbox,
@@ -711,9 +714,10 @@ def _create_and_save_item(
 
     item_json_path = item_dir / f"{item_id}.json"
     item.set_self_href(str(item_json_path))
+    earlier_data = _data_file_of(item_json_path)
     item.save_object()
 
-    return item, item_json_path
+    return item, item_json_path, earlier_data
 
 
 def _apply_nodata_defaults_to_bands(
@@ -798,16 +802,19 @@ def describe_raster_item(
 def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:
     """Describe every file of each item, once all of its files are converted.
 
-    ``prepare_item`` runs per file, and collection.json keeps the first item that has an ID.
+    ``prepare_item`` runs per file, so each file has its own copy of the item. All get one item.
     """
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
-        first, item = group[0]
+        # Workers finish in any order, and the data asset must not depend on it.
+        group.sort(key=lambda entry: min(entry[0].source_paths, default=path))
+        lead = _earlier_lead(group, catalog_root, state)
+        first, item = lead or group[0]
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
-        if len(group) > 1 and first.source_paths:
+        if (len(group) > 1 or lead) and first.source_paths:
             files = _rescan_assets(item, path.parent, first, collection_dir, catalog_root, state)
             for prepared, _item in group:
                 prepared.asset_files.update(
@@ -827,6 +834,48 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
                 bands = bands or _read_bands(file, catalog_root, collection_dir, state)
                 if bands:
                     asset.extra_fields["bands"] = bands
+        for prepared, _item in group:
+            prepared.stac_item = item
+
+
+def _earlier_lead(
+    group: list[tuple[PreparedItem, pystac.Item]], catalog_root: Path, state: RunState
+) -> tuple[PreparedItem, pystac.Item] | None:
+    """Prepare the earlier data file of an item when this batch holds only its other files."""
+    batch = {path for prepared, _item in group for path in prepared.source_paths}
+    earlier = {
+        prepared.earlier_data
+        for prepared, _item in group
+        if prepared.earlier_data is not None and prepared.earlier_data not in batch
+    }
+    first, item = group[0]
+    for path in sorted(earlier):
+        try:
+            lead = prepare_item(
+                path=path,
+                catalog_root=catalog_root,
+                collection_id=first.collection_id,
+                item_id=first.item_id,
+                item_datetime=item.datetime,
+                state=state,
+            )
+        except Exception:
+            logger.warning("Cannot read %s again; it is no longer the data asset", path)
+            logger.debug("Preparation failed", exc_info=True)
+            continue
+        if lead.stac_item is not None:
+            return lead, lead.stac_item
+    return None
+
+
+def _data_file_of(item_json_path: Path) -> Path | None:
+    """The file of the ``data`` asset of a saved item, when both exist."""
+    try:
+        href = json.loads(item_json_path.read_text(encoding="utf-8"))["assets"]["data"]["href"]
+        path = item_json_path.parent / PurePosixPath(href).name
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return path if path.is_file() else None
 
 
 def _rescan_assets(
@@ -1106,7 +1155,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         )
 
     # Item-level: create STAC item and save item.json
-    item, item_json_path = _create_and_save_item(
+    item, item_json_path, earlier_data = _create_and_save_item(
         item_id=item_id_resolved,
         bbox=bbox,
         item_datetime=effective_datetime,
@@ -1141,6 +1190,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         format_name=handler.name,
         created_output=created_output,
         source_paths=source_paths,
+        earlier_data=earlier_data,
     )
 
 

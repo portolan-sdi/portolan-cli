@@ -54,8 +54,8 @@ def _write_vector(path: Path) -> None:
         frame.to_crs(CODES[path.stem]).to_parquet(path)
 
 
-def _add(root: Path, *paths: Path) -> None:
-    _added, _skipped, failures = add_files(paths=list(paths), catalog_root=root)
+def _add(root: Path, *paths: Path, **options: Any) -> None:
+    _added, _skipped, failures = add_files(paths=list(paths), catalog_root=root, **options)
     assert not failures
 
 
@@ -141,11 +141,13 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
 
 
-def _scene(root: Path, *highest: int) -> Path:
+def _scene(root: Path, *highest: int | None) -> Path:
     """Write rasters of one item. One pixel, which a sample can miss, has the highest value."""
     item = root / "scenes" / "s1"
     item.mkdir(parents=True, exist_ok=True)
     for name, value in zip(("nir", "red", "tir"), highest, strict=False):
+        if value is None:
+            continue
         pixels = np.random.default_rng(1).integers(0, 50, (1, 1000, 1000), dtype="int16")
         pixels[0, 777, 333] = value
         with rasterio.open(
@@ -233,19 +235,44 @@ def test_versions_json_records_the_published_bytes_in_any_worker_order(tmp_path:
     assert red["sha256"] == sha256((item / "s1_red.tif").read_bytes()).hexdigest()
 
 
-def test_a_raster_from_an_earlier_add_keeps_its_bands(tmp_path: Path) -> None:
-    root = _catalog(tmp_path / "c")
-    item = _scene(root, 100, 9000)
-    _add(root, item)
-    _scene(root, 200)
-
-    _add(root, item)
-
+def _highest(item: Path) -> dict[str, float]:
     assets = _raster_assets(item)
-    assert {n: a["bands"][0]["statistics"]["maximum"] for n, a in assets.items()} == {
-        "s1_nir.tif": 200,
-        "s1_red.tif": 9000,
-    }
+    return {name: a["bands"][0]["statistics"]["maximum"] for name, a in sorted(assets.items())}
+
+
+def _data_file(item: Path) -> str:
+    asset = json.loads((item / "s1.json").read_text("utf-8"))["assets"]["data"]
+    return Path(asset["href"]).name
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize(
+    ("changed", "force"),
+    [
+        ((None, None, None), True),
+        ((200, None, None), False),
+        ((None, 800, None), False),
+        ((200, 800, None), False),
+        ((None, 800, 700), False),
+    ],
+)
+def test_a_second_add_describes_every_raster(
+    tmp_path: Path, workers: int, changed: tuple[int | None, ...], force: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000, 300)
+    _add(root, item, workers=workers)
+    assert _highest(item) == {"s1_nir.tif": 100, "s1_red.tif": 9000, "s1_tir.tif": 300}
+    _scene(root, *changed)
+
+    _add(root, item, workers=workers, force=force)
+
+    expected = [new or old for new, old in zip(changed, (100, 9000, 300), strict=True)]
+    names = ["s1_nir.tif", "s1_red.tif", "s1_tir.tif"]
+    assert _highest(item) == dict(zip(names, expected, strict=True))
+    assert _data_file(item) == "s1_nir.tif"
+    for name, asset in _raster_assets(item).items():
+        assert asset["file:checksum"].endswith(sha256((item / name).read_bytes()).hexdigest())
 
 
 def test_the_collection_setting_turns_off_the_statistics_of_each_raster(tmp_path: Path) -> None:
