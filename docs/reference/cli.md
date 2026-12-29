@@ -1216,9 +1216,10 @@ REMOTE_URL is the remote catalog URL (e.g., s3://bucket/catalog).
 If --collection is specified, pulls that collection only. If --collection
 is omitted, pulls all collections in the catalog.
 
-A new version also replaces the STAC files, README, AGENTS.md, and styles
-of the collection. When a local one differs, pull names it and keeps the
-old file in a directory of this pull below .portolan/replaced/.
+Pull also brings the STAC files, README, AGENTS.md, and styles, with or
+without a new version. It keeps a file that only you changed. When both
+sides changed a file, pull takes the remote one, names it, and keeps your
+file in a directory of this pull below .portolan/replaced/.
 
 ```text
 Examples:
@@ -1278,6 +1279,13 @@ If --collection is omitted, pushes all collections in the catalog.
 Push compares each STAC file, README, style, thumbnail, and other metadata
 file with the store. It uploads each one that differs in its bytes or its
 Content-Type, with or without a new version.
+
+Push remembers what it last saw on the remote. When another writer
+changed one of these files and you did not, push leaves it and tells you
+to run `portolan pull`. When both of you changed the same file, push
+uploads nothing and names it. --force uploads your copy. A checkout that
+never read the remote, such as a new CI checkout, has no such memory:
+push uploads its files and lists the ones that it replaced.
 
 Push stores the SHA-256 of each uploaded file in the object metadata
 (x-amz-meta-sha256 on S3).

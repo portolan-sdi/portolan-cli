@@ -12,12 +12,13 @@ from portolan_cli.sync.pull import (
     PullResult,
     pull_all_collections,
 )
+from tests.unit.conftest import no_document_refresh
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 # Mark all tests in this module as unit tests
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures(no_document_refresh.__name__)]
 
 
 def _setup_valid_catalog(catalog_root: Path) -> None:

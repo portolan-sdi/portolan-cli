@@ -553,7 +553,7 @@ def test_root_readme_keeps_the_bytes_of_another_writer(
     pushed: Path, bucket: Bucket, run_cli: RunCli, fault_store: PutFaults
 ) -> None:
     """Another writer changes the root README.md during the push.
-    The README write is conditional on the ETag. On a mismatch the remote bytes stay and push warns."""
+    The remote bytes stay, and the push fails with the name of the file."""
     readme_key = bucket.key("README.md")
     (pushed / "README.md").write_text("# Local edit\n", encoding="utf-8")
     other_bytes = b"# Other writer\n"
@@ -564,11 +564,11 @@ def test_root_readme_keeps_the_bytes_of_another_writer(
     fault_store.arm(1, when=_is_scene, action=other_push)
 
     second = _push(run_cli, pushed, bucket)
+    assert second.exit_code == 1, second.output
 
-    assert second.exit_code == 0, second.output
     remote = bucket.client.get_object(Bucket=bucket.name, Key=readme_key)["Body"].read()
     assert remote == other_bytes
-    assert f"Another writer changed {readme_key} during the push" in second.output
+    assert "These files changed here and on the remote: README.md" in second.output
 
 
 # S3 refuses a CopyObject source above 5 GB and moto does not, so

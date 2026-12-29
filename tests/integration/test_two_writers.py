@@ -1,0 +1,230 @@
+"""Two checkouts of one catalog publish without reverting each other."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from tests.catalog_invariants import RunCli
+    from tests.integration.conftest import Bucket
+
+pytestmark = pytest.mark.integration
+
+EDITED = [
+    "README.md",
+    "catalog.json",
+    "imagery/README.md",
+    "imagery/collection.json",
+    "imagery/scene-a/scene-a.json",
+]
+
+
+def edit(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    if path.suffix != ".json":
+        path.write_text(f"# {text}", encoding="utf-8")
+        return
+    document = json.loads(path.read_text(encoding="utf-8"))
+    target = document["properties"] if document["type"] == "Feature" else document
+    target["description"] = text
+    path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+
+@pytest.fixture
+def push(bucket: Bucket, run_cli: RunCli) -> Callable[..., str]:
+    """Push a checkout and return the output. ``expect`` is the exit code."""
+
+    def _push(root: Path, *arguments: str, expect: int = 0) -> str:
+        result = run_cli("push", bucket.url, "--catalog", str(root), *arguments, expect=expect)
+        return str(result.output)
+
+    return _push
+
+
+@pytest.fixture
+def pull(bucket: Bucket, run_cli: RunCli) -> Callable[..., str]:
+    def _pull(root: Path, *arguments: str, expect: int = 0) -> str:
+        result = run_cli("pull", bucket.url, "--catalog", str(root), *arguments, expect=expect)
+        return str(result.output)
+
+    return _pull
+
+
+@pytest.fixture
+def first(fault_catalog: Path, push: Callable[..., str]) -> Path:
+    """The checkout that published the catalog."""
+    push(fault_catalog)
+    return fault_catalog
+
+
+@pytest.fixture
+def second(first: Path, bucket: Bucket, run_cli: RunCli, tmp_path: Path) -> Path:
+    """A clone of the published catalog."""
+    clone = tmp_path / "second"
+    run_cli("clone", bucket.url, str(clone))
+    return clone
+
+
+def text(bucket: Bucket, rel: str) -> str:
+    response = bucket.client.get_object(Bucket=bucket.name, Key=bucket.key(rel))
+    return str(response["Body"].read().decode())
+
+
+@pytest.mark.parametrize("scope", [(), ("--collection", "imagery")], ids=["catalog", "collection"])
+def test_push_without_an_edit_keeps_the_edits_of_another_writer(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    push: Callable[..., str],
+    pull: Callable[..., str],
+    scope: tuple[str, ...],
+) -> None:
+    for rel in EDITED:
+        edit(first, rel, "First edit")
+    push(first)
+
+    output = push(second, *scope)
+    for rel in EDITED:
+        assert "First edit" in text(bucket, rel), rel
+        assert rel in output
+    assert "portolan pull" in output
+
+    pull(second, *scope)
+    for rel in EDITED:
+        assert "First edit" in (second / rel).read_text(encoding="utf-8"), rel
+    assert "newer" not in push(second, *scope)
+
+
+@pytest.mark.parametrize("rel", EDITED)
+def test_document_that_both_writers_changed_stops_the_push(
+    first: Path, second: Path, bucket: Bucket, push: Callable[..., str], rel: str
+) -> None:
+    edit(first, rel, "First edit")
+    push(first)
+    edit(second, rel, "Second edit")
+    puts = bucket.keys()
+
+    output = push(second, expect=1)
+    assert rel in output
+    assert "--force" in output
+    assert "First edit" in text(bucket, rel)
+    assert bucket.keys() == puts
+
+    push(second, "--force")
+    assert "Second edit" in text(bucket, rel)
+    push(second)
+
+
+@pytest.mark.parametrize("rel", EDITED)
+def test_pull_ends_a_conflict_and_keeps_the_local_copy(
+    first: Path, second: Path, push: Callable[..., str], pull: Callable[..., str], rel: str
+) -> None:
+    edit(first, rel, "First edit")
+    push(first)
+    edit(second, rel, "Second edit")
+
+    assert rel in pull(second)
+    assert "First edit" in (second / rel).read_text(encoding="utf-8")
+    kept = [path.read_text() for path in (second / ".portolan" / "replaced").glob(f"*/{rel}")]
+    assert len(kept) == 1
+    assert "Second edit" in kept[0]
+    push(second)
+
+
+def test_pull_keeps_an_edit_that_only_this_checkout_made(
+    second: Path, bucket: Bucket, push: Callable[..., str], pull: Callable[..., str]
+) -> None:
+    for rel in EDITED:
+        edit(second, rel, "Second edit")
+    assert "Already up to date" in pull(second)
+    for rel in EDITED:
+        assert "Second edit" in (second / rel).read_text(encoding="utf-8")
+    assert "replaced" not in push(second)
+    for rel in EDITED:
+        assert "Second edit" in text(bucket, rel)
+
+
+def test_checkout_without_a_record_uploads_and_lists_what_it_replaces(
+    first: Path, second: Path, bucket: Bucket, push: Callable[..., str]
+) -> None:
+    """A CI job has a fresh checkout, so it cannot tell which side is newer."""
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+    shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
+
+    output = push(second)
+    assert "Replaced 1" in output
+    assert "imagery/README.md" in output
+    assert "First edit" not in text(bucket, "imagery/README.md")
+
+
+def test_record_of_the_remote_stays_out_of_git_and_out_of_the_bucket(
+    second: Path, bucket: Bucket, push: Callable[..., str]
+) -> None:
+    push(second)
+    record = second / ".portolan" / "remotes"
+    assert (record / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert len(list(record.glob("*.json"))) == 1
+    assert not any("remotes" in key for key in sorted(bucket.keys()))
+
+
+@pytest.mark.parametrize("verify", [(), ("--verify",)], ids=["plain", "verify"])
+def test_same_version_with_other_data_is_a_conflict(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    change_scenes: Callable[[Path], None],
+    push: Callable[..., str],
+    pull: Callable[..., str],
+    verify: tuple[str, ...],
+) -> None:
+    """Both writers made version 1.0.1 from 1.0.0, each with its own data."""
+    change_scenes(first)
+    push(first)
+    scenes = second / "imagery"
+    shutil.copy(*(next((scenes / name).glob("*.tif")) for name in ("scene-b", "scene-a")))
+    run_cli("add", "--portolan-dir", str(second), str(next((scenes / "scene-a").glob("*.tif"))))
+    before = {
+        rel: text(bucket, rel) for rel in ("imagery/collection.json", "imagery/versions.json")
+    }
+
+    output = push(second, *verify, expect=1)
+    assert "1.0.1" in output
+    assert "imagery/scene-a/" in output
+    assert {rel: text(bucket, rel) for rel in before} == before
+
+    assert "pull --force" in output
+    pull(second, expect=1)
+    pull(second, "--force")
+    for rel in ("versions.json", "scene-a/scene-a.json"):
+        assert json.loads((second / "imagery" / rel).read_text()) == json.loads(
+            (first / "imagery" / rel).read_text()
+        )
+    push(second)
+
+
+def test_push_keeps_the_root_index_entries_of_another_writer(
+    first: Path,
+    second: Path,
+    bucket: Bucket,
+    change_scenes: Callable[[Path], None],
+    push: Callable[..., str],
+    pull: Callable[..., str],
+) -> None:
+    change_scenes(first)
+    push(first)
+    pull(second)
+    entry = json.loads((second / "versions.json").read_text())["collections"]["imagery"]
+    assert entry["current_version"] == "1.0.1"
+
+    published = text(bucket, "versions.json")
+    push(second)
+    assert text(bucket, "versions.json") == published

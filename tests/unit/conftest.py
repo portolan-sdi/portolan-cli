@@ -58,7 +58,7 @@ def write_snapshot() -> Callable[[Path, dict[str, Asset]], None]:
 def no_document_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     """Skip the documents of a pull, for a test whose fake store holds assets only."""
 
-    async def refreshed(*_args: object, **_kwargs: object) -> bool:
-        return True
+    async def refreshed(*_args: object, **_kwargs: object) -> tuple[bool, int]:
+        return True, 0
 
     monkeypatch.setattr("portolan_cli.sync.pull._refresh_documents", refreshed)

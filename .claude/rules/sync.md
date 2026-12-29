@@ -85,11 +85,28 @@ uploaded.
 
 ## One rule decides which documents are stale
 
-`_stale_files` in `push.py` is the only test for a file that `versions.json`
+`_compare_files` in `push.py` is the only test for a file that `versions.json`
 does not track: each STAC document, `README.md`, `AGENTS.md`, style, thumbnail,
 and `items.parquet`. A file is stale when its object is missing, holds other
 bytes than push would write, or is served with another Content-Type. Push uploads the stale files and no others, with a
 new version, without one, and with `--force`.
+
+A stale file is not always ours to send. `remote_record.py` keeps the SHA-256 of
+each document as this checkout last saw it on one remote, in
+`.portolan/remotes/`. Push, pull, and clone write it. It is local: git ignores
+it and push never uploads it. `changed_side` compares the local file, the remote
+object, and that record:
+
+| Changed since the record | `push` | `pull` |
+|---|---|---|
+| only here | uploads it | keeps it |
+| only on the remote | leaves it, and says to run `pull` | takes it |
+| on both sides | `PushConflictError` before any upload | takes it, and keeps the old file in `.portolan/replaced/` |
+| no record, for example in CI | uploads it, and lists what it replaced | keeps it, and warns |
+
+`--force` takes the side of the command. The child links of the root
+`catalog.json` and the entries of the root `versions.json` never conflict, because
+push merges them.
 
 - The comparison uses the published bytes. `collection.json` gets its
   `partition:glob`, and the root `catalog.json` gets the child links of other
@@ -226,11 +243,14 @@ The dry-run summary counts must match the files it lists, no "Would push N" then
 
 ## Pull must never destroy the last good local copy
 
-- A pull of a new version also brings the documents of the collection
-  (`_refresh_documents`): `collection.json`, the items, and the side files they
-  name. Without that, the next push reverts the documents of the other writer.
-  A local document that differs goes to `.portolan/replaced/<time of the pull>/`,
-  and pull names it. A later pull never touches a kept file. `versions.json` moves last, so a failed pull repeats.
+- A pull also brings the documents (`_refresh_documents`): the root and
+  intermediate `catalog.json`, `collection.json`, the items, and the side files
+  they name. It does so without a new version too, because documents change
+  without one. The table above decides each file. A replaced local edit goes to
+  `.portolan/replaced/<time of the pull>/`, and a later pull never touches it.
+  `versions.json` moves last, so a failed pull repeats.
+- One version number with other data on the two sides is a divergence
+  (`_holds_other_data`). Push and pull both stop on it without `--force`.
 - Download to a **temp file** and `os.replace()` only on success. Never `unlink`
   the existing target before the new bytes are durably written, a transient
   network failure otherwise deletes good data.

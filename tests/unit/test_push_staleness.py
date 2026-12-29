@@ -220,7 +220,10 @@ def test_root_catalog_with_merged_child_links_is_not_stale(
         push_all(catalog)
         remote = stored_json(store, "catalog/catalog.json")
         remote["links"].append(other)
-        obs.put(store, "catalog/catalog.json", json.dumps(remote, indent=2).encode())
+        body = json.dumps(remote, indent=2).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        kind: Any = {"Content-Type": "application/json", "sha256": digest}
+        obs.put(store, "catalog/catalog.json", body, attributes=kind)
         puts = record_puts(monkeypatch)
 
         push_all(catalog)
@@ -329,12 +332,16 @@ def test_new_version_uploads_only_the_stale_documents(
 def test_push_converges_for_any_mix_of_stale_documents(
     tmp_path_factory: pytest.TempPathFactory, edits: dict[str, str], push: Any
 ) -> None:
-    """After one push, each remote document holds the local bytes, and the next push sends none."""
+    """One push sends each local edit, the next one sends none, and a forced one sends the rest.
+
+    A document that only the remote changed can be the edit of another writer, so it stays.
+    """
     root = write_catalog(tmp_path_factory.mktemp("push") / "catalog")
     with memory_remote() as store, pytest.MonkeyPatch.context() as patcher:
         assert push(root).success
         expected = {key: stored(store, key) for key in DOCUMENTS}
         changed = set()
+        rewritten: dict[str, bytes] = {}
         for key, action in edits.items():
             if action == "edit":
                 path = root / key
@@ -343,20 +350,25 @@ def test_push_converges_for_any_mix_of_stale_documents(
             elif action == "delete":
                 obs.delete(store, f"catalog/{key}")
             elif key == "catalog.json":
-                # The root catalog.json merges with the remote one, so it stays parseable.
-                obs.put(store, f"catalog/{key}", b"{}")
+                # Push adds the local child links to it, whichever side is newer.
+                continue
             else:
-                obs.put(store, f"catalog/{key}", expected[key][::-1])
+                rewritten[key] = expected[key][::-1]
+                obs.put(store, f"catalog/{key}", rewritten[key])
+                continue
             changed.add(f"catalog/{key}")
         puts = record_puts(patcher)
 
         assert push(root).success
         assert set(puts) == changed
-        assert {key: stored(store, key) for key in DOCUMENTS} == expected
+        assert {key: stored(store, key) for key in DOCUMENTS} == {**expected, **rewritten}
 
         puts.clear()
         assert push(root).success
         assert puts == []
+
+        assert push(root, force=True).success
+        assert {key: stored(store, key) for key in DOCUMENTS} == expected
 
 
 def test_push_without_a_collection_json_fails(catalog: Path) -> None:
@@ -528,7 +540,7 @@ def test_published_document_with_an_old_content_type_uploads_again(
 
 
 @pytest.mark.parametrize("same_bytes", [True, False])
-def test_object_without_a_digest_is_compared_by_its_bytes(
+def test_object_without_a_digest_uploads_once_unless_another_writer_changed_it(
     catalog: Path, monkeypatch: pytest.MonkeyPatch, same_bytes: bool
 ) -> None:
     """An older portolan recorded no digest."""
@@ -544,7 +556,8 @@ def test_object_without_a_digest_is_compared_by_its_bytes(
         )
         puts = record_puts(monkeypatch)
         push_one(catalog)
-    assert puts == ([] if same_bytes else ["catalog/roads/thumbnail.png"])
+        push_one(catalog)
+    assert puts == (["catalog/roads/thumbnail.png"] if same_bytes else [])
 
 
 def test_document_with_a_digest_is_not_downloaded(
@@ -562,4 +575,4 @@ def test_document_with_a_digest_is_not_downloaded(
         push_one(catalog)
         monkeypatch.setattr(obs, "get_async", get)
         push_one(catalog)
-    assert sorted(downloads) == ["catalog/catalog.json", "catalog/roads/versions.json"]
+    assert sorted(downloads) == ["catalog/roads/versions.json"]

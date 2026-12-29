@@ -1,0 +1,134 @@
+"""The record of the last remote state decides which side of a document is newer."""
+
+from __future__ import annotations
+
+import itertools
+import json
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from portolan_cli.sync.remote_record import (
+    RemoteRecord,
+    changed_side,
+    document_digest,
+    merge_root_catalog,
+    merge_root_index,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+STEPS = st.lists(
+    st.tuples(st.sampled_from("ab"), st.sampled_from(["edit", "push", "pull"])), max_size=25
+)
+
+
+@given(steps=STEPS)
+def test_no_sequence_of_two_writers_loses_an_edit(steps: list[tuple[str, str]]) -> None:
+    """Each edit is published, kept in replaced/, still local, or edited again by its writer."""
+    texts = (str(number) for number in itertools.count())
+    remote = next(texts)
+    local = dict.fromkeys("ab", remote)
+    seen = dict.fromkeys("ab", remote)
+    published = {remote}
+    edits: set[str] = set()
+    kept: set[str] = set()
+    edited_again: set[str] = set()
+    for writer, step in steps:
+        side = changed_side(local[writer], remote, seen[writer])
+        if step == "edit":
+            edited_again.add(local[writer])
+            local[writer] = next(texts)
+            edits.add(local[writer])
+        elif step == "push" and side == "local":
+            # Nobody published since this writer last looked.
+            assert remote == seen[writer]
+            remote = seen[writer] = local[writer]
+            published.add(remote)
+        elif step == "pull" and side in {"remote", "both"}:
+            if side == "both":
+                kept.add(local[writer])
+            local[writer] = seen[writer] = remote
+    assert edits <= published | kept | edited_again | set(local.values())
+
+
+@given(local=st.text(max_size=2), remote=st.text(max_size=2), seen=st.text(max_size=2))
+def test_sides_are_symmetric(local: str, remote: str, seen: str) -> None:
+    swapped = {"local": "remote", "remote": "local"}
+    side = changed_side(local, remote, seen)
+    assert changed_side(remote, local, seen) == swapped.get(side, side)
+    assert (side == "same") == (local == remote)
+    assert changed_side(local, remote, None) in {"same", "unknown"}
+
+
+def test_record_keeps_the_entries_of_another_collection(tmp_path: Path) -> None:
+    first, second = (RemoteRecord(tmp_path, "s3://bucket/cat") for _ in range(2))
+    first.save({"a/README.md": "1"})
+    second.save({"b/README.md": "2"})
+    after = RemoteRecord(tmp_path, "s3://bucket/cat/")
+    assert (after.get("a/README.md"), after.get("b/README.md")) == ("1", "2")
+    assert RemoteRecord(tmp_path, "s3://other/cat").get("a/README.md") is None
+
+
+@pytest.mark.parametrize("content", ["", "{", "[]", '{"documents": null}', '{"documents": [1]}'])
+def test_unreadable_record_counts_as_no_record(tmp_path: Path, content: str) -> None:
+    record = RemoteRecord(tmp_path, "s3://bucket/cat")
+    record.save({"README.md": "1"})
+    next((tmp_path / ".portolan" / "remotes").glob("*.json")).write_text(content)
+    assert RemoteRecord(tmp_path, "s3://bucket/cat").get("README.md") is None
+
+
+def catalog_json(title: str, children: set[str]) -> bytes:
+    links: list[dict[str, Any]] = [{"rel": "root", "href": "./catalog.json"}]
+    links += [{"rel": "child", "href": f"./{name}/collection.json"} for name in sorted(children)]
+    return json.dumps({"type": "Catalog", "title": title, "links": links}).encode()
+
+
+NAMES = st.sets(st.sampled_from("abcd"))
+TITLES = st.sampled_from(["old", "new", "other"])
+
+
+@given(ours=NAMES, theirs=NAMES, local=TITLES, remote=TITLES, seen=TITLES)
+def test_root_catalog_keeps_the_child_links_of_both_and_the_newer_text(
+    ours: set[str], theirs: set[str], local: str, remote: str, seen: str
+) -> None:
+    left, right = catalog_json(local, ours), catalog_json(remote, theirs)
+    base = document_digest("catalog.json", catalog_json(seen, set()))
+    merged = json.loads(merge_root_catalog(left, right, base))
+    children = [link["href"] for link in merged["links"] if link["rel"] == "child"]
+    assert sorted(children) == [f"./{name}/collection.json" for name in sorted(ours | theirs)]
+    assert merged["title"] == (remote if local == seen else local)
+
+
+ENTRIES = st.dictionaries(
+    st.sampled_from("abc"),
+    st.builds(
+        lambda number, day: {"updated": f"2026-01-0{day}", "current_version": f"1.0.{number}"},
+        st.integers(0, 2),
+        st.integers(1, 5),
+    ),
+)
+
+
+@given(ours=ENTRIES, theirs=ENTRIES)
+def test_root_index_keeps_the_newer_entry_of_each_collection(
+    ours: dict[str, Any], theirs: dict[str, Any]
+) -> None:
+    local, remote = (json.dumps({"collections": side}).encode() for side in (ours, theirs))
+    merged = merge_root_index(local, remote)
+    entries = json.loads(merged)["collections"]
+    assert set(entries) == set(ours) | set(theirs)
+    for name, entry in entries.items():
+        dates = [side[name]["updated"] for side in (ours, theirs) if name in side]
+        versions = {side[name]["current_version"] for side in (ours, theirs) if name in side}
+        assert entry in (ours.get(name), theirs.get(name))
+        if len(versions) == 2:
+            assert entry["updated"] == max(dates)
+    # A second push of either side has nothing to add.
+    assert merge_root_index(merged, merged) == merged
+    assert merge_root_index(remote, merged) == merged
