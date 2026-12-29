@@ -268,6 +268,11 @@ def get_config_path(catalog_path: Path) -> Path:
     return catalog_path / ".portolan" / CONFIG_FILENAME
 
 
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+# A text key needs no conversion, and PyYAML has no value for the key `=`.
+_TEXT_TAGS = frozenset({"tag:yaml.org,2002:str", "tag:yaml.org,2002:value"})
+
+
 def _reject_repeated_keys(document: yaml.Node | None, value_of: Callable[[Any], Any]) -> None:
     """Check every mapping as it is written, before a ``<<`` merge adds keys to one.
 
@@ -276,24 +281,26 @@ def _reject_repeated_keys(document: yaml.Node | None, value_of: Callable[[Any], 
     pending, seen = [document], set[int]()
     while pending:
         node = pending.pop()
-        if id(node) in seen:
+        if node is None or id(node) in seen:
             continue
         seen.add(id(node))
-        if isinstance(node, yaml.SequenceNode):
-            pending.extend(node.value)
-        elif isinstance(node, yaml.MappingNode):
-            keys = set[Any]()
-            for key, value in node.value:
-                pending += (key, value)
-                if isinstance(key, yaml.ScalarNode):
-                    # PyYAML has no value for the keys `<<` and `=`.
-                    bare = {"tag:yaml.org,2002:merge": (key.value,), "tag:yaml.org,2002:value": "="}
-                    name = bare[key.tag] if key.tag in bare else value_of(key)
-                    if name in keys:
-                        raise yaml.constructor.ConstructorError(
-                            problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
-                        )
-                    keys.add(name)
+        names = set[Any]()
+        for item in node.value if isinstance(node, yaml.CollectionNode) else ():
+            key, value = item if isinstance(node, yaml.MappingNode) else (None, item)
+            if not isinstance(value, yaml.ScalarNode):
+                pending.append(value)
+            if not isinstance(key, yaml.ScalarNode):
+                pending.append(key)
+                continue
+            tag = key.tag
+            name = (
+                key.value if tag in _TEXT_TAGS else (tag,) if tag == _MERGE_TAG else value_of(key)
+            )
+            if name in names:
+                raise yaml.constructor.ConstructorError(
+                    problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
+                )
+            names.add(name)
 
 
 @lru_cache
