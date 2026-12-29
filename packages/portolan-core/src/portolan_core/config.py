@@ -266,12 +266,49 @@ def get_config_path(catalog_path: Path) -> Path:
     return catalog_path / ".portolan" / CONFIG_FILENAME
 
 
+def _reject_repeated_keys(document: yaml.Node | None) -> None:
+    """Check every mapping as it is written, before a ``<<`` merge adds keys to one."""
+    pending, seen = [document], set[int]()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+        elif isinstance(node, yaml.MappingNode):
+            _reject_repeated_key(node)
+            pending.extend(child for pair in node.value for child in pair)
+
+
+def _reject_repeated_key(mapping: yaml.MappingNode) -> None:
+    keys: set[tuple[str, str]] = set()
+    for key, _value in mapping.value:
+        if not isinstance(key, yaml.ScalarNode):
+            continue
+        if (key.tag, key.value) in keys:
+            raise yaml.constructor.ConstructorError(
+                problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
+            )
+        keys.add((key.tag, key.value))
+
+
 def safe_load(text: str) -> Any:
-    """Parse YAML text with the safe loader, through libyaml when PyYAML has it."""
-    loader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    """Parse YAML text with the safe loader, through libyaml when PyYAML has it.
+
+    A mapping that repeats a key raises a ``yaml.YAMLError`` with the key name.
+    """
+    base: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     # Count at the shared parser: callers can parse text without parse_yaml.
     count("config.yaml_parses")
-    return yaml.load(text, Loader=loader)  # noqa: S506 (a safe loader, chosen above)
+    loader = base(text)
+    try:
+        # Plain YAML keeps the last value of a repeated key in silence.
+        document = loader.get_single_node()
+        _reject_repeated_keys(document)
+        return None if document is None else loader.construct_document(document)
+    finally:
+        loader.dispose()
 
 
 def parse_yaml(file_path: Path) -> Any:

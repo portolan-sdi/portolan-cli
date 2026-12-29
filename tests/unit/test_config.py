@@ -2219,13 +2219,14 @@ class TestYamlLoader:
         else:
             monkeypatch.delattr(yaml, "CSafeLoader")
         loaders: list[type] = []
-        real_load = yaml.load
+        expected = yaml.CSafeLoader if with_libyaml else yaml.SafeLoader
+        real_init = expected.__init__
 
-        def spy(stream: str, Loader: type) -> object:  # noqa: N803 - the PyYAML name
-            loaders.append(Loader)
-            return real_load(stream, Loader=Loader)
+        def spy(self: Any, stream: str) -> None:
+            loaders.append(type(self))
+            real_init(self, stream)
 
-        monkeypatch.setattr(yaml, "load", spy)
+        monkeypatch.setattr(expected, "__init__", spy)
         _write_config(tmp_path, "pmtiles:\n  min_zoom: 2\nconversion.vector.sort: none\n")
 
         assert config.load_config(tmp_path) == {
@@ -2233,7 +2234,6 @@ class TestYamlLoader:
             "conversion": {"vector": {"sort": "none"}},
         }
         assert config.safe_load("[1, 2]") == [1, 2]
-        expected = yaml.CSafeLoader if with_libyaml else yaml.SafeLoader
         assert loaders == [expected, expected]
 
     @pytest.mark.unit
