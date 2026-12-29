@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -321,7 +322,9 @@ def _raster_transforms(node: Node, state: RunState | None) -> tuple[list[tuple[f
     found: list[tuple[float, ...]] = []
     complete = True
     for asset in _assets_of(node).values():
-        if not str(asset.get("href")).lower().endswith((".tif", ".tiff")):
+        href = str(asset.get("href"))
+        name = urlsplit(href).path if is_absolute_href(href) else href
+        if not name.lower().endswith((".tif", ".tiff")):
             continue
         path = _local_asset_path(node, asset)
         if path is None:

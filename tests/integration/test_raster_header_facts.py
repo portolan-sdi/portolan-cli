@@ -163,7 +163,10 @@ def test_check_fix_counts_an_item_with_one_raster_missing(catalog: Path, run_cli
     item_path, item = _added_item(catalog, run_cli)
     # A raster on another grid is local. The one that the transform describes is remote.
     item["properties"]["proj:transform"] = [0.0, 5.0, 0.0, 9.0, 0.0, -5.0]
-    item["assets"]["far"] = {"href": "https://example.invalid/far.tif", "roles": ["data"]}
+    item["assets"]["far"] = {
+        "href": "https://example.invalid/far.tif?signature=a",
+        "roles": ["data"],
+    }
     item_path.write_text(json.dumps(item, indent=2), encoding="utf-8")
 
     result = run_cli("check", str(catalog), "--fix", "--no-data", expect=None)
