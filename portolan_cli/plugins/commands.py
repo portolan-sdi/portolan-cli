@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
+from portolan_cli.emit import emit_error
 from portolan_cli.output import warn
 from portolan_cli.plugins.manager import (
     COMMANDS_ENTRY_POINT_GROUP,
@@ -13,6 +14,7 @@ from portolan_cli.plugins.manager import (
     is_builtin,
     shadowed_entry_points,
 )
+from portolan_core.errors import PortolanError
 
 if TYPE_CHECKING:
     from importlib.metadata import EntryPoint
@@ -105,6 +107,22 @@ class PluginGroup(click.Group):
             warn(f"Plugin command '{cmd_name}' from {_distribution(ep)} is not a Click command.")
             return None
         return loaded
+
+    def invoke(self, ctx: click.Context) -> Any:
+        """Run a command, and print a Portolan error that it lets through as an error."""
+        arguments = [*ctx._protected_args, *ctx.args]
+        try:
+            return super().invoke(ctx)
+        except PortolanError as error:
+            as_json = (ctx.find_root().obj or {}).get("format") == "json" or "--json" in arguments
+            emit_error(
+                ctx.invoked_subcommand or "",
+                type(error).__name__,
+                str(error),
+                use_json=as_json,
+                code=error.code,
+            )
+            ctx.exit(1)
 
     def _rows(self, ctx: click.Context) -> list[tuple[str, str | click.Command]]:
         """Return each visible command with its built-in or its plugin label."""

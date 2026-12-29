@@ -278,20 +278,15 @@ def _reject_repeated_keys(document: yaml.Node | None) -> None:
         if isinstance(node, yaml.SequenceNode):
             pending.extend(node.value)
         elif isinstance(node, yaml.MappingNode):
-            _reject_repeated_key(node)
-            pending.extend(child for pair in node.value for child in pair)
-
-
-def _reject_repeated_key(mapping: yaml.MappingNode) -> None:
-    keys: set[tuple[str, str]] = set()
-    for key, _value in mapping.value:
-        if not isinstance(key, yaml.ScalarNode):
-            continue
-        if (key.tag, key.value) in keys:
-            raise yaml.constructor.ConstructorError(
-                problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
-            )
-        keys.add((key.tag, key.value))
+            keys = set[tuple[str, str]]()
+            for key, value in node.value:
+                pending += (key, value)
+                if isinstance(key, yaml.ScalarNode):
+                    if (key.tag, key.value) in keys:
+                        raise yaml.constructor.ConstructorError(
+                            problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
+                        )
+                    keys.add((key.tag, key.value))
 
 
 @lru_cache
