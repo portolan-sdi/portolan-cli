@@ -60,7 +60,7 @@ from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
 
     from obstore import PutMode, PutResult
 
@@ -1303,7 +1303,7 @@ async def _fetch_remote_versions_async(
         raise
 
 
-async def _upload_assets_async(  # noqa: PLR0915 - each transport option is threaded through each layer
+async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport option is threaded through each layer
     store: ObjectStore,
     catalog_root: Path,
     prefix: str,
@@ -1315,10 +1315,11 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
     adaptive: bool = True,
     written: dict[str, str | None] | None = None,
     conditions: dict[str, str | None] | None = None,
+    replaced: Collection[str] = (),
     verbose: bool = False,
     report: Report | None = None,
 ) -> tuple[int, list[str], list[str], UploadMetrics]:
-    """Upload asset files to object storage with async concurrent uploads."""
+    """Upload asset files with async concurrent uploads. ``replaced`` are the keys that exist."""
     metrics = UploadMetrics()
     written = {} if written is None else written
 
@@ -1335,7 +1336,10 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
     errors_list: list[str] = []
 
     def put_options(key: str) -> dict[str, Any]:
-        return {} if conditions is None else {"mode": _manifest_mode(conditions[key], force=False)}
+        kept: dict[str, Any] = {"replaces": key in replaced}
+        if conditions is None:
+            return kept
+        return {**kept, "mode": _manifest_mode(conditions[key], force=False)}
 
     def _upload_large_file_sync(
         file_path: Path, target_key: str, max_conc: int
@@ -1791,7 +1795,9 @@ async def _put_manifest(
 ) -> None:
     """Write a versions.json under its ETag condition."""
     try:
-        await put_object_async(store, key, content, mode=_manifest_mode(etag, force=force))
+        await put_object_async(
+            store, key, content, mode=_manifest_mode(etag, force=force), replaces=True
+        )
     except (PreconditionError, AlreadyExistsError) as e:
         raise PushConflictError("Remote changed during push, re-run push to try again") from e
 
@@ -1842,11 +1848,11 @@ async def _put_file(
     ``seen`` is the recorded digest of the root catalog.json.
     """
     if root_etags is None or key not in root_etags:
-        return await put_object_async(store, key, content)
+        return await put_object_async(store, key, content, replaces=True)
     if posixpath.basename(key) != "catalog.json":
         try:
             mode = _manifest_mode(root_etags[key], force=False)
-            return await put_object_async(store, key, content, mode=mode)
+            return await put_object_async(store, key, content, mode=mode, replaces=True)
         except (PreconditionError, AlreadyExistsError):
             tell(
                 report,
@@ -1864,7 +1870,9 @@ async def _put_file(
             if not (isinstance(e, FileNotFoundError) or _is_not_found(e)):
                 raise
         try:
-            put = await put_object_async(store, key, body, mode=_manifest_mode(etag, force=False))
+            put = await put_object_async(
+                store, key, body, mode=_manifest_mode(etag, force=False), replaces=True
+            )
             return put if body is content else None
         except (PreconditionError, AlreadyExistsError):
             continue
@@ -2008,6 +2016,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
                 show_progress=show_progress,
                 adaptive=adaptive,
                 written=written,
+                replaced=sizes,
                 verbose=verbose,
                 report=report,
             )
@@ -2278,6 +2287,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
         show_progress=show_progress,
         adaptive=adaptive,
         conditions={f"{prefix}/{href}".lstrip("/"): etag for href, etag in verified_etags.items()},
+        replaced={f"{prefix}/{href}".lstrip("/") for href, etag in verified_etags.items() if etag},
         verbose=verbose,
         report=report,
     )

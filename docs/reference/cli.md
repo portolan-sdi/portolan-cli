@@ -1289,7 +1289,14 @@ never read the remote, such as a new CI checkout, has no such memory:
 push uploads its files and lists the ones that it replaced.
 
 Push stores the SHA-256 of each uploaded file in the object metadata
-(x-amz-meta-sha256 on S3).
+(x-amz-meta-sha256 on S3). When push replaces an object, it keeps the
+other user metadata and the Cache-Control, Content-Disposition, and
+Content-Language headers. It does not keep the tags, the ACL, or the
+storage class of the old object. Set those with a bucket policy or a
+lifecycle rule, or set them again after the push.
+
+Push stops when a tracked asset to upload is a symbolic link to a file
+outside the catalog.
 
 Push first compares each tracked file on disk with the size and checksum
 that the catalog records. When one differs, push names each such file,

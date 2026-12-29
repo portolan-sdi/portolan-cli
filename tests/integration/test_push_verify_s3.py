@@ -336,3 +336,62 @@ def test_only_a_grant_beyond_the_owner_is_a_custom_acl(
     acl = {"Owner": owner, "Grants": [{"Grantee": grantee, "Permission": "FULL_CONTROL"}]}
     client = Mock(get_object_acl=Mock(return_value=acl))
     assert _has_custom_acl(client, "b", "k") is custom
+
+
+KEPT = {
+    "CacheControl": "max-age=60",
+    "ContentDisposition": "inline",
+    "ContentLanguage": "fr",
+}
+
+
+def _set_headers(bucket: Bucket, key: str) -> None:
+    held = read(bucket, key)
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=key,
+        Body=held["Body"],
+        ContentType=held["ContentType"],
+        ContentEncoding="identity",
+        Metadata={**held["Metadata"], "owner": "gis-team"},
+        **KEPT,
+    )
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_new_upload_keeps_the_headers_that_the_publisher_set(
+    scene: Path,
+    fault_catalog: Path,
+    bucket: Bucket,
+    run_cli: RunCli,
+    monkeypatch: pytest.MonkeyPatch,
+    large: bool,
+) -> None:
+    if large:
+        monkeypatch.setattr("portolan_cli.sync.push.MULTIPART_THRESHOLD", 1)
+    readme = fault_catalog / "imagery" / "README.md"
+    paths = [
+        scene,
+        readme,
+        fault_catalog / "imagery" / "versions.json",
+        fault_catalog / "catalog.json",
+    ]
+    keys = [key_of(bucket, fault_catalog, path) for path in paths]
+    for key in keys:
+        _set_headers(bucket, key)
+    before = {key: read(bucket, key)["Body"] for key in keys}
+
+    scene.write_bytes(scene.read_bytes() + b"\0" * 16)
+    run_cli("add", "--portolan-dir", str(fault_catalog), str(scene))
+    readme.write_text("# New text\n", encoding="utf-8")
+    catalog = json.loads((fault_catalog / "catalog.json").read_text(encoding="utf-8"))
+    (fault_catalog / "catalog.json").write_text(json.dumps({**catalog, "description": "new"}))
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog), "--force")
+
+    for key in keys:
+        held = read(bucket, key)
+        assert held["Body"] != before[key], key
+        assert {name: held.get(name) for name in KEPT} == KEPT, key
+        assert held["Metadata"]["owner"] == "gis-team", key
+        assert held["Metadata"]["sha256"] == hashlib.sha256(held["Body"]).hexdigest(), key
+        assert "ContentEncoding" not in held, key

@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import configparser
 import hashlib
+import logging
 import mimetypes
 import os
 import re
@@ -33,10 +34,12 @@ from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsErro
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
+
+logger = logging.getLogger(__name__)
 
 _AZURE_MIN_PARTS = 2
 _AZURE_PREFIX_INDEX = 2
@@ -762,8 +765,30 @@ async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
     )
 
 
+# The attributes that describe the old bytes. A new upload keeps every other one.
+_REWRITTEN_ATTRIBUTES = {"content-type", "content-encoding", SHA256_ATTRIBUTE}
+
+
+def _kept(attributes: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the headers and the metadata that the next put of an object repeats."""
+    return {k: v for k, v in attributes.items() if k.lower() not in _REWRITTEN_ATTRIBUTES}
+
+
+def _nothing_kept(key: str, error: Exception) -> dict[str, Any]:
+    """Let the upload of an absent or unreadable object go on. An unreadable one gives a warning."""
+    if not isinstance(error, FileNotFoundError):
+        logger.warning(
+            "Cannot read %s, so its Cache-Control and user metadata are lost: %s", key, error
+        )
+    return {}
+
+
 def _put_kwargs(
-    key: str, data: bytes | Path, mode: PutMode | None, max_concurrency: int | None
+    key: str,
+    data: bytes | Path,
+    mode: PutMode | None,
+    max_concurrency: int | None,
+    kept: dict[str, Any],
 ) -> dict[str, Any]:
     """Build the obstore put arguments. The parameters are those of ``put_object``."""
     if isinstance(data, Path):
@@ -771,7 +796,11 @@ def _put_kwargs(
     else:
         size, sha256 = len(data), hashlib.sha256(data).hexdigest()
     kwargs: dict[str, Any] = {
-        "attributes": {"Content-Type": content_type_for(key, data), SHA256_ATTRIBUTE: sha256},
+        "attributes": {
+            **kept,
+            "Content-Type": content_type_for(key, data),
+            SHA256_ATTRIBUTE: sha256,
+        },
         "chunk_size": multipart_chunk_size(size),
     }
     if mode is not None:
@@ -788,9 +817,19 @@ def put_object(
     *,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
+    replaces: bool = False,
 ) -> PutResult:
-    """Write one object. Every write in portolan goes through this function."""
-    return obs.put(store, key, data, **_put_kwargs(key, data, mode, max_concurrency))
+    """Write one object. Every write in portolan goes through this function.
+
+    ``replaces`` sends one more HEAD, and it keeps the Cache-Control and the user metadata.
+    """
+    kept: dict[str, Any] = {}
+    if replaces:
+        try:
+            kept = _kept(obs.get(store, key, options={"head": True}).attributes)
+        except Exception as error:
+            kept = _nothing_kept(key, error)
+    return obs.put(store, key, data, **_put_kwargs(key, data, mode, max_concurrency, kept))
 
 
 async def put_object_async(
@@ -800,16 +839,24 @@ async def put_object_async(
     *,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
+    replaces: bool = False,
 ) -> PutResult:
     """Write one object without blocking the event loop.
 
     The arguments are those of ``put_object``.
     """
+    kept: dict[str, Any] = {}
+    if replaces:
+        try:
+            result = await obs.get_async(store, key, options={"head": True})
+            kept = _kept(result.attributes)
+        except Exception as error:
+            kept = _nothing_kept(key, error)
     if isinstance(data, Path):
         # The hash of a large file must not block the other uploads.
-        kwargs = await asyncio.to_thread(_put_kwargs, key, data, mode, max_concurrency)
+        kwargs = await asyncio.to_thread(_put_kwargs, key, data, mode, max_concurrency, kept)
     else:
-        kwargs = _put_kwargs(key, data, mode, max_concurrency)
+        kwargs = _put_kwargs(key, data, mode, max_concurrency, kept)
     return await obs.put_async(store, key, data, **kwargs)
 
 

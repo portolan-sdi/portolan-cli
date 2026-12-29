@@ -116,6 +116,12 @@ push merges them.
   (`stat_object_async`). Push downloads an object only when it records no such
   digest, or when it is the root `catalog.json`. A value that is not 64 hex
   digits, such as a composite multipart checksum, is not a digest.
+- `put_object(replaces=True)` sends one more HEAD and repeats the user metadata
+  and the headers of the old object, except `Content-Type` and
+  `Content-Encoding`. Tags, the ACL, and the storage class are not kept: each
+  one takes a request per object with its own permission.
+- An asset that links outside the catalog raises `LinkOutsideCatalogError`. The
+  key comes from the href, so a link inside the catalog keeps its own name.
 - When push cannot read the object, the file is stale. An extra upload is safe,
   and a silent skip is not.
 - A push without a new version runs the same phases in the same order (items,
