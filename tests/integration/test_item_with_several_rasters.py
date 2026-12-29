@@ -534,15 +534,20 @@ def test_a_refresh_fills_a_null_field(scene: Path, name: str) -> None:
     assert any(asset["href"].endswith("a.tif") for asset in after["assets"].values())
 
 
-def test_the_thumbnail_search_passes_an_item_with_null_assets(scene: Path) -> None:
+@pytest.mark.parametrize("own", [{}, None])
+def test_the_thumbnail_search_passes_an_item_with_null_assets(
+    scene: Path, own: dict[str, Any] | None
+) -> None:
     second = _add_two_items(scene)
     grid = scene.parent
-    for path, change in ((scene / "scene.json", None), (grid / "collection.json", {})):
+    for path, change in ((scene / "scene.json", None), (grid / "collection.json", own)):
         path.write_text(json.dumps(_json(path) | {"assets": change}), encoding="utf-8")
 
     thumbnail = ensure_collection_thumbnail(grid, scene.parents[1], generate=True)
 
     assert thumbnail == second / "o.thumb.jpg"
+    [asset] = _json(grid / "collection.json")["assets"].values()
+    assert asset["roles"] == ["thumbnail"]
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:

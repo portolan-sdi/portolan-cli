@@ -104,7 +104,7 @@ def register_collection_thumbnail(
         # the asset without them beats registering nothing.
         logger.debug("Cannot stat or checksum %s: %s", thumbnail_path, exc)
 
-    assets = data.setdefault("assets", {})
+    assets = data["assets"] = data.get("assets") or {}
     assets[THUMBNAIL_ASSET_KEY] = asset
     sync_file_extension(data, assets, collection_json)
     write_json_atomic(collection_json, data)
