@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
@@ -15,9 +19,14 @@ from portolan_cli.extract.wfs.placement import (
     check_placement,
     crs_label,
     fit,
+    parse_crs,
+    rows_outside,
     same_crs,
     transform_box,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
@@ -98,6 +107,33 @@ def test_a_server_that_advertises_swapped_bounds_does_not_fail_correct_data() ->
 @pytest.mark.parametrize("bounds", [None, (28.0, 47.0, 28.5, 47.5)])
 def test_a_layer_without_an_advertised_extent_is_unverified(bounds: Box | None) -> None:
     assert check_placement(_layer(None), WGS84, Placement(WGS84, bounds)) == "unverified"
+
+
+def test_a_declared_crs_without_an_advertised_extent_is_not_a_failure() -> None:
+    swiss = CRS.from_epsg(2056)
+    found = Placement(swiss, transform_box((9.4, 46.7, 9.7, 46.9), WGS84, swiss))
+
+    assert check_placement(_layer(None), WGS84, found) == "unverified"
+
+
+def test_rows_outside_a_box_that_crosses_the_antimeridian(tmp_path: Path) -> None:
+    path = tmp_path / "fiji.parquet"
+    boxes = [
+        {"xmin": x, "ymin": -15.0, "xmax": x, "ymax": -15.0} for x in (175.0, -175.0, 120.0, -90.0)
+    ]
+    pq.write_table(pa.table({"bbox": boxes}), path)
+
+    assert rows_outside(path, (170.0, -20.0, -170.0, -10.0), 1.0) == 2
+    assert rows_outside(path, (100.0, -20.0, 180.0, -10.0), 0.0) == 2
+
+
+@pytest.mark.parametrize("name", ["CRS:84", "http://www.opengis.net/gml/srs/epsg.xml#4326"])
+def test_parse_crs_reads_the_names_that_servers_use(name: str) -> None:
+    found = parse_crs(name)
+
+    assert found is not None
+    assert same_crs(found, WGS84)
+    assert parse_crs("EPSG4326-typo") is None
 
 
 def test_crs84_and_epsg_4326_are_the_same_in_xy_order() -> None:

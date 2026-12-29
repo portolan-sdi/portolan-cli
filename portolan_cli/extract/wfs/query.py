@@ -36,7 +36,9 @@ class WFSQuery:
         """Return the outputFormat that geoparquet-io picks. None takes the server's default."""
         from geoparquet_io.core.wfs import _detect_best_output_format
 
-        found: str | None = _detect_best_output_format(list(self.advertised_formats))
+        # geoparquet-io does not read the format list of WFS 1.0.0 capabilities.
+        known = [] if self.version == "1.0.0" else list(self.advertised_formats)
+        found: str | None = _detect_best_output_format(known)
         return found
 
     def bbox_parameter(self) -> str | None:
@@ -47,15 +49,12 @@ class WFSQuery:
             return None
         return str(_build_bbox_param(self.bbox, self.crs, self.version, self.axis_order))
 
-    def other_axis_order(self) -> WFSQuery | None:
-        """Return the query with the bbox in the other axis order, if that has rows."""
+    def other_bbox_forms(self) -> list[WFSQuery]:
+        """Return the query with each other axis order or label that the bbox can have."""
         if self.bbox is None or self.version == "1.0.0":
-            return None
-        for order in ("latlon", "xy"):
-            other = replace(self, axis_order=order)
-            if other.bbox_parameter() != self.bbox_parameter() and other.count():
-                return other
-        return None
+            return []
+        others = [replace(self, axis_order=order) for order in ("latlon", "xy")]
+        return [query for query in others if query.bbox_parameter() != self.bbox_parameter()]
 
     def count(self) -> int | None:
         """Return the server's row count, or None. WFS 2.0.0 first, as geoparquet-io does."""

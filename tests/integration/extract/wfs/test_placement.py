@@ -8,6 +8,7 @@ import pytest
 
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions, extract_wfs_catalog
 from portolan_cli.extract.wfs.placement import Placement
+from portolan_cli.input_hardening import InputValidationError
 from tests.support.feature_servers import WFS_URN, Answer, FakeWFS, WFSType, moldova_rows
 
 if TYPE_CHECKING:
@@ -89,8 +90,16 @@ def test_a_bbox_goes_out_northing_first_for_a_urn(tmp_path: Path) -> None:
     assert layer.request["bbox"] == f"47.0045,28.0045,47.0105,28.0105,{etrs89}"
 
 
-def test_a_server_that_reads_the_bbox_lat_lon_still_gives_the_rows(tmp_path: Path) -> None:
-    layer = _extract(_places(lat_lon_bbox=True), tmp_path, bbox=BBOX)
+@pytest.mark.parametrize("faults", [{}, {"counts": ["unknown"]}])
+@pytest.mark.parametrize("swapped_area_has_rows", [False, True])
+def test_a_server_that_reads_the_bbox_lat_lon_still_gives_the_rows(
+    tmp_path: Path, faults: dict[str, Any], swapped_area_has_rows: bool
+) -> None:
+    rows = moldova_rows(40)
+    if swapped_area_has_rows:
+        rows += [{**row, "fid": 100 + row["fid"], "x": row["y"], "y": row["x"]} for row in rows]
+    server = FakeWFS([WFSType("a:places", rows)], lat_lon_bbox=True, **faults)
+    layer = _extract(server, tmp_path, bbox=BBOX)
 
     assert (layer.status, layer.features) == ("success", 6)
 
@@ -107,6 +116,23 @@ def test_an_ignored_bbox_fails(tmp_path: Path) -> None:
 
     assert layer.status == "failed"
     assert "ignored or misread 28.0045,47.0045" in (layer.error or "")
+
+
+def test_rows_of_the_swapped_area_are_not_rows_of_the_bbox(tmp_path: Path) -> None:
+    rows = [{"fid": 1, "name": "near", "x": 37.7, "y": 36.6}]
+    server = FakeWFS([WFSType("a:places", rows)], lat_lon_bbox=True)
+
+    layer = _extract(server, tmp_path, bbox=(36.5, 36.8, 37.5, 37.8))
+
+    assert layer.status == "failed"
+    assert "1 rows of a:places lie outside the bbox" in (layer.error or "")
+
+
+def test_an_unknown_output_crs_stops_before_any_request(tmp_path: Path) -> None:
+    server = _places()
+    with pytest.raises(InputValidationError, match="'EPSG4326' is not a known CRS"):
+        _extract(server, tmp_path, output_crs="EPSG4326")
+    assert server.requests == []
 
 
 def test_no_match_keeps_the_previous_file(tmp_path: Path) -> None:

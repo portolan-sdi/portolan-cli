@@ -132,10 +132,12 @@ def _extract_service_metadata(wfs: Any) -> dict[str, Any]:
 
 
 def _output_formats(wfs: Any) -> list[str]:
-    """Return the GetFeature formats that a WFS 1.1.0 or 2.0.0 service advertises."""
+    """Return the GetFeature formats that a WFS service advertises."""
     for operation in getattr(wfs, "operations", None) or []:
         if getattr(operation, "name", None) != "GetFeature":
             continue
+        if options := getattr(operation, "formatOptions", None):  # WFS 1.0.0, as XML tags
+            return [str(option).split("}")[-1] for option in options]
         for name, parameter in (getattr(operation, "parameters", None) or {}).items():
             if name.lower() == "outputformat":
                 return [str(value) for value in parameter.get("values", [])]

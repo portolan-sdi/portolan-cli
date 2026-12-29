@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pyproj import CRS, Transformer
-from pyproj.exceptions import CRSError
 
 from portolan_cli.crs import transform_bbox_to_wgs84
 from portolan_cli.extract.common.retry import PermanentError
@@ -30,6 +29,10 @@ _REGIONAL_WIDTH = 90.0
 
 class MisplacedLayerError(PermanentError):
     """The coordinates or the CRS of a download do not agree with the request."""
+
+
+class MisreadBboxError(MisplacedLayerError):
+    """The server did not apply the bbox of the request."""
 
 
 @dataclass(frozen=True)
@@ -80,11 +83,11 @@ def same_crs(first: CRS, second: CRS) -> bool:
 
 
 def parse_crs(text: str) -> CRS | None:
-    """Parse a CRS name, or return None."""
-    try:
-        return CRS.from_user_input(text)
-    except CRSError:
-        return None
+    """Parse a CRS name in any form that geoparquet-io reads, or return None."""
+    from geoparquet_io.core.wfs import _request_pyproj_crs
+
+    found: CRS | None = _request_pyproj_crs(text)
+    return found
 
 
 def transform_box(box: Box, source: CRS, target: CRS) -> Box:
@@ -151,27 +154,30 @@ def check_placement(info: LayerInfo, requested: CRS | None, found: Placement) ->
             f"{_text(data)}, and the server places the layer in {_text(witnesses[0])}. "
             "Try another --wfs-version."
         )
-    if relabelled:
-        where = f"the server places it in {_text(witnesses[0])}" if witnesses else "no extent"
+    if relabelled and witnesses:
         raise MisplacedLayerError(
             f"Layer {info.name} was requested in {asked} and came back in {found.label}, which "
-            f"puts it at {_text(data)}, but {where}. Pass --output-crs with a CRS of the layer: "
+            f"puts it at {_text(data)}, but the server places it in {_text(witnesses[0])}. Pass --output-crs with a CRS of the layer: "
             f"{', '.join(info.crs_list[:5]) or 'none listed'}."
         )
     return "unverified"
 
 
-def rows_outside(path: Path, box: Box) -> int:
-    """Count the rows that lie more than one box size away from ``box``, in the file's CRS."""
+def rows_outside(path: Path, box: Box, margin: float) -> int:
+    """Count the rows more than ``margin`` box sizes away from ``box``, in the file's CRS."""
     import duckdb
 
-    # A server can apply the box in the native CRS of the layer, which turns and widens it.
-    margin = max(abs(value) for value in box) * 1e-6 + max(box[2] - box[0], box[3] - box[1])
+    west, south, east, north = box
+    crosses = west > east  # the antimeridian
+    size = max(east - west + (360 if crosses else 0), north - south)
+    # The bbox column holds 32-bit floats.
+    edge = max(abs(value) for value in box) * 1e-6 + size * margin
+    beside = "bbox.xmin > ? AND bbox.xmax < ?" if crosses else "bbox.xmin > ? OR bbox.xmax < ?"
     with duckdb.connect() as con:
         row = con.execute(
-            "SELECT count(*) FROM read_parquet(?) WHERE bbox.xmin > ? OR bbox.ymin > ? "
-            "OR bbox.xmax < ? OR bbox.ymax < ?",
-            [str(path), box[2] + margin, box[3] + margin, box[0] - margin, box[1] - margin],
+            f"SELECT count(*) FROM read_parquet(?) "  # noqa: S608 - fixed text
+            f"WHERE ({beside}) OR bbox.ymin > ? OR bbox.ymax < ?",
+            [str(path), east + edge, west - edge, north + edge, south - edge],
         ).fetchone()
     return int(row[0]) if row else 0
 
@@ -180,12 +186,12 @@ def _text(box: Box) -> str:
     return "(" + ", ".join(f"{value:.4g}" for value in box) + ")"
 
 
-def reproject_file(path: Path, target: str) -> None:
+def reproject_file(path: Path, target: CRS) -> None:
     """Reproject a GeoParquet file in place with geoparquet-io."""
     import geoparquet_io as gpio
 
     from portolan_cli.conversion_config import VectorSettings
     from portolan_cli.convert import apply_vector_settings
 
-    table: Any = gpio.read(str(path)).reproject(target)
+    table: Any = gpio.read(str(path)).reproject(crs_label(target))
     apply_vector_settings(table, VectorSettings()).write(str(path))

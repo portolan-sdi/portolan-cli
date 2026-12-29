@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -26,7 +27,7 @@ from portolan_cli.extract.wfs.discovery import LayerInfo, WFSDiscoveryResult, di
 from portolan_cli.extract.wfs.metadata import public_keywords
 from portolan_cli.extract.wfs.placement import (
     Box,
-    MisplacedLayerError,
+    MisreadBboxError,
     Placement,
     check_placement,
     crs_label,
@@ -37,6 +38,7 @@ from portolan_cli.extract.wfs.placement import (
     transform_box,
 )
 from portolan_cli.extract.wfs.query import WFSQuery, negotiate_crs
+from portolan_cli.input_hardening import InputValidationError
 from portolan_core.errors import PortolanError
 from portolan_core.licensing import license_url_from_text
 
@@ -108,6 +110,9 @@ class WFSLayerSource:
 
     def discover(self, source: str, options: LayerSourceOptions) -> Discovery:  # noqa: ARG002 - LayerSource signature
         """Negotiate the version, list the layers, and read the service metadata."""
+        output_crs = self.options.output_crs
+        if output_crs and parse_crs(output_crs) is None:
+            raise InputValidationError(f"The output CRS {output_crs!r} is not a known CRS.")
         version = _negotiate_version(source, self.options.wfs_version)
         logger.debug("Using WFS version: %s", version)
         return self.discovery_from(source, discover_layers(source, version=version), version)
@@ -145,15 +150,26 @@ class WFSLayerSource:
         )
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
-        """Write the layer, and compare the rows with the server's count."""
+        """Write the layer, and check its rows, its CRS, and its location."""
+        query = self._query(source, layer.data)
+        try:
+            return self._download(query, layer, dest)
+        except (EmptyLayerError, MisreadBboxError):
+            # A server can read the bbox in an axis order that its label does not say.
+            for other in query.other_bbox_forms():
+                with contextlib.suppress(EmptyLayerError, MisreadBboxError):
+                    return self._download(other, layer, dest)
+            raise
+
+    def _download(self, query: WFSQuery, layer: LayerRef, dest: Path) -> LayerFetch:
+        """Write the rows of one query, and compare them with the server's count."""
         wfs_layer: WFSLayer = layer.data
-        query = self._query(source, wfs_layer)
         before = query.count()
-        if query.bbox and before == 0:
-            query = query.other_axis_order() or query
-            before = query.count()
         if query.bbox:
-            logger.info("Layer %s: sending bbox %s", layer.name, query.bbox_parameter())
+            sent = query.bbox_parameter()
+            logger.info("Layer %s: sending bbox %s", layer.name, sent)
+            if before == 0:
+                raise EmptyLayerError(f"No feature of {layer.name} matches the bbox {sent}.")
         try:
             rows = self._convert(query, dest)
         except EmptyLayerError:
@@ -164,10 +180,8 @@ class WFSLayerSource:
             if _is_timeout(err):
                 self._shrink_pages(query, before)
             raise
-        if not rows and not before and query.bbox:
-            raise EmptyLayerError(
-                f"No feature of {layer.name} matches the bbox {query.bbox_parameter()}."
-            )
+        if not rows and not before:
+            raise EmptyLayerError(f"No features returned for {layer.name}.")
         after = query.count()
         repeated, proven = query.repeated(dest, rows) if rows else (0, True)
         check = check_rows(
@@ -202,7 +216,7 @@ class WFSLayerSource:
                 output_crs,
                 found.label,
             )
-            reproject_file(dest, output_crs)
+            reproject_file(dest, target)
             found = Placement.read(dest)
         facts: dict[str, str | None] = {
             "requested_crs": crs_label(requested) if requested else query.crs,
@@ -218,16 +232,16 @@ class WFSLayerSource:
     @staticmethod
     def _check_bbox(query: WFSQuery, dest: Path, box: Box) -> None:
         """Fail when the server did not apply the bbox to the rows that it sent."""
-        outside = rows_outside(dest, box)
-        if not outside:
-            return
-        if query.axis_order != "auto":
-            # The other axis order matched another area, so the asked area is empty.
-            raise EmptyLayerError(f"No feature of {query.typename} lies in the bbox {query.bbox}.")
-        raise MisplacedLayerError(
-            f"{outside:,} rows of {query.typename} lie far outside the bbox. "
-            f"The server ignored or misread {query.bbox_parameter()}."
-        )
+        outside = rows_outside(dest, box, 0.0)
+        # A server can apply the box in the native CRS of the layer, which turns and widens it.
+        # Rows near the box are fine when others lie in it. The second axis order has no excuse.
+        if query.axis_order == "auto" and outside < parquet_row_count(dest):
+            outside = rows_outside(dest, box, 1.0)
+        if outside:
+            raise MisreadBboxError(
+                f"{outside:,} rows of {query.typename} lie outside the bbox. "
+                f"The server ignored or misread {query.bbox_parameter()}."
+            )
 
     def _query(self, source: str, layer: WFSLayer) -> WFSQuery:
         """Build the query with the request CRS that geoparquet-io picks for the layer."""

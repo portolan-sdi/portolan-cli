@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from portolan_cli.extract.wfs.discovery import (
     LayerInfo,
     WFSDiscoveryError,
+    _output_formats,
     discover_layers,
     list_layers,
 )
@@ -206,6 +208,20 @@ class TestWFSDiscoveryError:
         """Error includes message."""
         error = WFSDiscoveryError("Connection failed")
         assert str(error) == "Connection failed"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "operation",
+    [
+        SimpleNamespace(name="GetFeature", formatOptions=["{http://www.opengis.net/wfs}GML2"]),
+        SimpleNamespace(name="GetFeature", parameters={"outputFormat": {"values": ["GML2"]}}),
+    ],
+)
+def test_output_formats_of_each_wfs_version(operation: SimpleNamespace) -> None:
+    wfs = SimpleNamespace(operations=[SimpleNamespace(name="GetCapabilities"), operation])
+
+    assert _output_formats(wfs) == ["GML2"]
 
 
 class TestDiscoveryErrorKeepsNoCredential:
