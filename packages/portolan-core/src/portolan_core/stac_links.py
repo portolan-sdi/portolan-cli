@@ -206,8 +206,8 @@ def data_asset_key(assets: dict[str, Any]) -> str | None:
         key
         for key, asset in assets.items()
         if isinstance(asset, dict)
-        and isinstance(asset.get("roles"), list)
-        and "data" in asset["roles"]
+        # STAC lets an asset omit its roles. The key tells enough then.
+        and ("data" in (asset.get("roles") or ()) or (key == "data" and not asset.get("roles")))
     ]
     return "data" if "data" in keys else next(iter(keys), None)
 

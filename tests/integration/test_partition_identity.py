@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -16,6 +17,9 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from shapely.geometry import Point
+
+from portolan_cli.partitioning import tree_pattern
+from tests.memory_remote import memory_remote, stored_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -75,6 +79,12 @@ def _rename_items_to_stems(blocks: Path) -> None:
             state = link["href"].split("=")[1].split("/")[0]
             link["href"] = f"./state_fips={state}/{state}.json"
     _dump(blocks / "collection.json", collection)
+
+
+def _point_the_link_at_01(blocks: Path) -> None:
+    path = blocks / "collection.json"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("state_fips=01.json", "01.json"), encoding="utf-8")
 
 
 def _items(blocks: Path) -> dict[str, dict[str, Any]]:
@@ -270,7 +280,7 @@ def test_check_lists_no_bucket_for_partitions_on_disk(
     with _without(*gone):
         run_cli("check", str(plain.parent), *option, expect=None)
 
-    assert ("s3.amazonaws.com" in hosts) is listed
+    assert bool(hosts & {"s3.amazonaws.com"}) is listed
 
 
 @pytest.mark.parametrize("scope", ["all", "local"])
@@ -508,6 +518,165 @@ def test_rm_of_a_missing_file_keeps_the_other_data(plain: Path, run_cli: RunCli)
     named = [asset["href"] for i in _items(plain).values() for asset in i["assets"].values()]
     assert "./more.parquet" in named
     assert "./01.parquet" not in named
+
+
+def _build_flat(root: Path, run: RunCli) -> Path:
+    """The items ``a`` and ``b`` in one directory."""
+    source = _build(root, run) / "state_fips=01" / "01.parquet"
+    flat = root / "flat"
+    flat.mkdir()
+    for name in ("a", "b"):
+        path = flat / f"{name}.parquet"
+        shutil.copy(source, path)
+        run("add", "--portolan-dir", str(root), "--item-id", name, str(path))
+    return flat
+
+
+def test_a_flat_item_lists_only_its_own_files(tmp_path: Path, run_cli: RunCli) -> None:
+    """After ``rm`` of one, ``push`` finds every file that the version names."""
+    flat = _build_flat(tmp_path / "catalog", run_cli)
+    root = flat.parent
+
+    names = {asset["href"] for asset in _load(flat / "b.json")["assets"].values()}
+    assert not [name for name in names if "a." in name], names
+
+    run_cli("rm", "--portolan-dir", str(root), "--force", str(flat / "a.parquet"))
+    with memory_remote():
+        run_cli("push", REMOTE, "--catalog", str(root), "--collection", "flat")
+
+
+def test_rm_repairs_a_catalog_whose_item_lists_another(tmp_path: Path, run_cli: RunCli) -> None:
+    """An earlier release tracked ``a.json`` as an asset of the item ``b``."""
+    flat = _build_flat(tmp_path / "catalog", run_cli)
+    root = flat.parent
+    other = _load(flat / "b.json")
+    other["assets"]["a.json"] = {"href": "./a.json", "roles": ["metadata"]}
+    _dump(flat / "b.json", other)
+    versions = _load(flat / "versions.json")
+    data = (flat / "a.json").read_bytes()
+    versions["versions"][-1]["assets"]["a.json"] = {
+        "href": "flat/a.json",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+    _dump(flat / "versions.json", versions)
+
+    run_cli("rm", "--portolan-dir", str(root), "--force", str(flat / "a.parquet"))
+
+    assert "a.json" not in _load(flat / "b.json")["assets"]
+    assert "a.json" not in _load(flat / "versions.json")["versions"][-1]["assets"]
+    with memory_remote():
+        run_cli("push", REMOTE, "--catalog", str(root), "--collection", "flat")
+
+
+def test_a_push_to_another_bucket_publishes_its_url(plain: Path, run_cli: RunCli) -> None:
+    root = plain.parent
+    (root / ".env").write_text("PORTOLAN_REMOTE=s3://staging/cat\n", encoding="utf-8")
+    run_cli("add", "--portolan-dir", str(root), "--force", str(plain))
+    assert _load(plain / "collection.json")["partition:glob"].startswith("s3://staging/cat/")
+
+    with memory_remote("cat") as store:
+        run_cli("push", "s3://prod/cat", "--catalog", str(root), "--collection", "blocks")
+        published = stored_json(store, "cat/blocks/collection.json")
+
+    assert published["partition:glob"] == "s3://prod/cat/blocks/state_fips=*/*.parquet"
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_a_kept_datetime_of_changed_data_is_reported(
+    plain: Path, run_cli: RunCli, changed: bool
+) -> None:
+    path = plain / "state_fips=01" / "01.parquet"
+    if changed:
+        shutil.copy(plain / "state_fips=02" / "02.parquet", path)
+
+    result = run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(path))
+
+    told = "its datetime stays 2020-04-01T00:00:00Z. To set it, use --datetime" in result.output
+    assert told is changed
+
+
+@pytest.mark.parametrize("option", [(), ("--json",)])
+def test_a_dotenv_that_is_not_utf8_gives_an_error(
+    plain: Path, run_cli: RunCli, option: tuple[str, ...]
+) -> None:
+    (plain.parent / ".env").write_bytes(b"PORTOLAN_REMOTE=s3://b\xe9/cat\n")
+    result = run_cli("check", str(plain.parent), *option, expect=1)
+    assert "not UTF-8" in result.output
+    if option:
+        assert json.loads(result.stdout)["errors"][0]["type"] == "ConfigParseError"
+
+
+def test_add_reuses_the_item_of_a_remote_copy(plain: Path, run_cli: RunCli) -> None:
+    directory = plain / "state_fips=01"
+    item = _load(directory / "state_fips=01.json")
+    url = "https://example.org/blocks/01.parquet"
+    item["assets"]["data"]["href"] = url
+    item["id"] = "01"
+    _dump(directory / "01.json", item)
+    (directory / "state_fips=01.json").unlink()
+    _point_the_link_at_01(plain)
+
+    result = run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(directory))
+
+    assert [path.name for path in directory.glob("*.json")] == ["01.json"]
+    assert f"Item '01' now names 01.parquet on disk in place of {url}" in result.output
+
+
+@pytest.mark.parametrize("option", [(), ("--item-id", "state_fips=01")])
+def test_add_reports_each_url_that_it_replaces(
+    plain: Path, run_cli: RunCli, option: tuple[str, ...]
+) -> None:
+    """The URL can have another file name than the file on disk."""
+    path = plain / "state_fips=01" / "state_fips=01.json"
+    item = _load(path)
+    item["assets"]["data"]["href"] = "https://example.org/other.parquet"
+    _dump(path, item)
+
+    data = str(path.with_name("01.parquet"))
+    result = run_cli("add", "--portolan-dir", str(plain.parent), "--force", *option, data)
+
+    assert "in place of https://example.org/other.parquet" in result.output
+
+
+def test_a_kept_range_of_changed_data_is_reported(plain: Path, run_cli: RunCli) -> None:
+    path = plain / "state_fips=01" / "state_fips=01.json"
+    item = _load(path)
+    item["properties"] |= {
+        "datetime": None,
+        "start_datetime": "2020-01-01T00:00:00Z",
+        "end_datetime": "2021-01-01T00:00:00Z",
+    }
+    _dump(path, item)
+    shutil.copy(plain / "state_fips=02" / "02.parquet", path.with_name("01.parquet"))
+
+    result = run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(path.parent))
+
+    assert "stays 2020-01-01T00:00:00Z to 2021-01-01T00:00:00Z." in result.output
+
+
+def test_add_reuses_an_item_without_roles(plain: Path, run_cli: RunCli) -> None:
+    directory = plain / "state_fips=01"
+    item = _load(directory / "state_fips=01.json")
+    del item["assets"]["data"]["roles"]
+    _dump(directory / "01.json", item)
+    (directory / "state_fips=01.json").unlink()
+    _point_the_link_at_01(plain)
+
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(directory))
+
+    assert [path.name for path in directory.glob("*.json")] == ["01.json"]
+
+
+def test_check_reads_no_local_file_for_a_glob_outside_the_remote(tmp_path: Path) -> None:
+    (tmp_path / "s=01").mkdir()
+    (tmp_path / "s=01" / "01.parquet").write_bytes(b"x")
+    document = {
+        "partition:keys": [{"name": "s", "type": "string"}],
+        "partition:glob": "s3://other/archive/blocks/s=*/*.parquet",
+    }
+    assert tree_pattern(document, tmp_path, "blocks", "s3://bucket/cat") is None
+    assert tree_pattern(document, tmp_path, "blocks", "s3://other/archive") == "s=*/*.parquet"
 
 
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:

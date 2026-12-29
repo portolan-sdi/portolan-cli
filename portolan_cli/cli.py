@@ -64,6 +64,7 @@ from portolan_core.catalog_list import (
 from portolan_core.errors import (
     AssetKeyCollisionError,
     ConfigError,
+    ConfigParseError,
     InvalidLiveUrlError,
     MissingLicenseError,
     PortolanError,
@@ -197,7 +198,17 @@ def load_dotenv_from_catalog(catalog_path: Path | None = None) -> bool:
     if not env_file.is_file():
         return False
 
-    load_dotenv(env_file, override=False)
+    try:
+        load_dotenv(env_file, override=False)
+    except UnicodeDecodeError as err:
+        problem = ConfigParseError(str(env_file), "it is not UTF-8 text")
+        ctx = click.get_current_context(silent=True)
+        if ctx is None:
+            raise problem from err
+        use_json = should_output_json(ctx, bool(ctx.params.get("json_output")))
+        name = str(ctx.info_name)
+        emit_error(name, type(problem).__name__, str(problem), use_json=use_json, code=problem.code)
+        raise SystemExit(1) from err
     return True
 
 
