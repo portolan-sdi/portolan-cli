@@ -1393,12 +1393,17 @@ Remove files from tracking.
 By default, removes the file from disk AND untracks it from the catalog.
 Requires --force for destructive operations (deleting files).
 
+A file takes with it only what Portolan wrote for it: its item, thumbnail,
+and sidecars. Every other file in its directory stays. A directory takes
+all files in it, and the output lists those that Portolan does not track.
+For a symlink, only the link goes.
+
 Works like git: run from anywhere inside a catalog and it auto-detects
 the catalog root. Use --portolan-dir to override.
 
 A file that is already gone from disk is still untracked, so you can drop a
-tracked asset that you deleted by hand. The removal is recorded as a new
-version.
+tracked asset that you deleted by hand. Its item goes too, unless you use
+--keep. The removal is recorded as a new version.
 
 ```text
 Safety flags:

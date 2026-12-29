@@ -310,8 +310,52 @@ def test_rm_lowers_the_file_count(plain: Path, run_cli: RunCli, on_disk: bool) -
     assert _item_links(plain) == sorted(_items(plain))
 
 
-@pytest.mark.parametrize("option", ["--force", "--keep"])
-def test_rm_of_a_missing_file_deletes_no_data(plain: Path, run_cli: RunCli, option: str) -> None:
+@pytest.mark.parametrize("name", ["notes.csv", "part-0.parquet"])
+def test_rm_of_one_file_keeps_its_neighbours(plain: Path, run_cli: RunCli, name: str) -> None:
+    directory = plain / "state_fips=01"
+    (directory / "notes.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    shutil.copy(directory / "01.parquet", directory / "part-0.parquet")
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(directory))
+    before = {p.name: p.read_bytes() for p in directory.iterdir() if p.suffix != ".json"}
+
+    run_cli("rm", "--portolan-dir", str(plain.parent), "--force", str(directory / name))
+
+    after = {p.name: p.read_bytes() for p in directory.iterdir() if p.suffix != ".json"}
+    assert after == {key: value for key, value in before.items() if key != name}
+    assert (directory / "state_fips=01.json").is_file()
+
+
+@pytest.mark.parametrize("option", ["--dry-run", "--force", None])
+def test_rm_of_a_directory_lists_untracked_files(
+    plain: Path, run_cli: RunCli, option: str | None
+) -> None:
+    directory = plain / "state_fips=01"
+    (directory / "PRIVATE.txt").write_text("mine", encoding="utf-8")
+    options = [option] if option else []
+
+    result = run_cli(
+        "rm", "--portolan-dir", str(plain.parent), *options, str(directory), expect=None
+    )
+
+    assert "PRIVATE.txt" in result.output
+    assert "does not track" in result.output
+    assert directory.exists() is (option != "--force")
+
+
+def test_rm_keep_of_a_missing_file_keeps_its_item(plain: Path, run_cli: RunCli) -> None:
+    gone = plain / "state_fips=01" / "01.parquet"
+    item = gone.with_name("state_fips=01.json")
+    before = item.read_bytes()
+
+    with _without(gone):
+        result = run_cli("rm", "--portolan-dir", str(plain.parent), "--keep", str(gone))
+        assert item.read_bytes() == before
+
+    assert "Kept item state_fips=01.json. It still names 01.parquet" in result.output
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(gone.parent))
+
+
+def test_rm_of_a_missing_file_deletes_no_data(plain: Path, run_cli: RunCli) -> None:
     """Files that no item names stay, whatever their format is."""
     gone = plain / "state_fips=01" / "01.parquet"
     others = [gone.parent / name for name in ("cube.zarr/a", "points.copc.laz", "notes.xlsx")]
@@ -320,7 +364,7 @@ def test_rm_of_a_missing_file_deletes_no_data(plain: Path, run_cli: RunCli, opti
         other.write_bytes(b"data")
     gone.unlink()
 
-    run_cli("rm", "--portolan-dir", str(plain.parent), option, str(gone))
+    run_cli("rm", "--portolan-dir", str(plain.parent), "--force", str(gone))
 
     kept = [other.is_file() for other in others]
     for other in others:
@@ -382,7 +426,7 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
 
     removed, _skipped = remove_files(paths=[scenes / target], catalog_root=tmp_path)
 
-    assert removed == [scenes / target]
+    assert removed[0] == scenes / target
     items = {path.name: _load(path) for path in scenes.glob("?.json")}
     assert sorted(items) == (["b.json"] if target == "a.parquet" else ["a.json", "b.json"])
     hrefs = {asset.get("href") for item in items.values() for asset in item["assets"].values()}

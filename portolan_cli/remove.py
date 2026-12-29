@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import glob
 import json
 import logging
-import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.collection_id import resolve_collection_id
 from portolan_cli.discovery import get_sidecars
 from portolan_cli.partitioning import item_file_count, lower_file_count
+from portolan_cli.report import emit
+from portolan_cli.viz.thumbnail import thumbnail_path_for
+from portolan_core.constants import (
+    GEOSPATIAL_EXTENSIONS,
+    PORTOLAN_DIR,
+    ROLE_THUMBNAIL,
+    SIDECAR_PATTERNS,
+)
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import ItemFile, ItemIndex, data_asset_key, local_file
 from portolan_core.versions import (
@@ -20,9 +28,15 @@ from portolan_core.versions import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+VERSIONS_FILENAME = "versions.json"
+
+#: Files that Portolan writes and that no asset names.
+_GENERATED_NAMES = frozenset(
+    {VERSIONS_FILENAME, "README.md", "AGENTS.md", "metadata.yaml", "items.parquet"}
+)
 
 
 class SafetyError(Exception):
@@ -38,19 +52,26 @@ def require_force(*, keep: bool, dry_run: bool, force: bool) -> None:
         )
 
 
-def _gather_removable_files(path: Path) -> list[Path]:
-    """Expand a removal target into the concrete files it covers."""
-    if path.is_dir():
-        return [f for f in path.rglob("*") if f.is_file()]
+def _identity(path: Path) -> Path:
+    """The absolute path of an entry. Only its directory resolves, so a symlink stays itself."""
+    return path.parent.resolve() / path.name if path.is_symlink() else path.resolve()
 
-    sidecars = get_sidecars(path) if path.exists() else []
-    return [path, *sidecars]
+
+def _is_tree(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def _gather_removable_files(path: Path) -> list[Path]:
+    """The files below a directory, or a file itself. A symlink counts as a file."""
+    if _is_tree(path):
+        return [f for f in path.rglob("*") if f.is_symlink() or f.is_file()]
+    return [path]
 
 
 def _resolve_collection_dir(file_path: Path, catalog_root: Path) -> Path | None:
     """Find the collection directory that owns ``file_path``."""
     root = catalog_root.resolve()
-    current = file_path.resolve().parent
+    current = _identity(file_path).parent
     while current != root:
         if (current / "collection.json").exists() or (current / "versions.json").exists():
             return current
@@ -62,110 +83,202 @@ def _resolve_collection_dir(file_path: Path, catalog_root: Path) -> Path | None:
     return None
 
 
-def _remove_one_file(
-    file_path: Path,
-    *,
-    catalog_root: Path,
-    keep: bool,
-    dry_run: bool,
-) -> bool:
-    """Untrack (and optionally delete) a single file."""
-    file_missing = not file_path.exists()
+@dataclass
+class _Removal:
+    """What one target of ``rm`` takes with it."""
 
-    # Refuse to delete a symlink: it may point outside the catalog.
-    if file_path.is_symlink() and not keep:
-        return False
+    named: list[Path]
+    """The files that the target names."""
+    generated: list[Path]
+    """Files that Portolan wrote for the target only: its item, thumbnail, and sidecars."""
+    untracked: list[Path]
+    """Files that stay on disk, but that no document names after the removal."""
+    documents: list[Path]
+    """The STAC documents that stay and can name a removed file."""
 
-    # Reject files outside the catalog before touching anything.
-    try:
-        coll_id = resolve_collection_id(file_path, catalog_root)
-    except ValueError:
-        return False
+    @property
+    def gone(self) -> list[Path]:
+        """Each path that no document may name after the removal."""
+        return [*self.named, *self.generated]
 
-    collection_dir = _resolve_collection_dir(file_path, catalog_root) or catalog_root / coll_id
-    versions_path = collection_dir / "versions.json"
 
-    if file_missing:
-        return _forget_missing_file(file_path, collection_dir, versions_path, dry_run=dry_run)
-    if dry_run:
-        return True
+def _plan_removal(target: Path, collection_dir: Path, catalog_root: Path) -> _Removal:
+    """Find what goes with ``target``. This reads the catalog and changes nothing."""
+    named = [target, *_gather_removable_files(target)] if _is_tree(target) else [target]
+    above: list[Path] = []
+    for directory in target.parents:
+        if directory == catalog_root:
+            break
+        above.append(directory)
+        if directory == collection_dir:
+            break
+    items = [item for directory in above for item in ItemIndex(directory).items.values()]
+    primary_files = {file for directory in above for file in _primary_files(directory)}
+    gone = set(named)
+    lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
+    kept = [item.path for item in items if item not in lost]
+    used = {file for path in kept for file in _asset_files(path)}
+    generated = [item.path for item in lost]
+    generated += [f for f in _derived_files(target) if f not in used and f not in gone]
+    collection_path = collection_dir / "collection.json"
+    documents = [*kept, collection_path]
+    companions = {file for item in lost for file in _asset_files(item.path)}
+    companions -= used | gone | set(generated) | _asset_files(collection_path)
+    return _Removal(named, generated, sorted(companions), documents)
 
-    item_dir = file_path.parent
-    drops_item_dir = not keep and item_dir.is_dir() and not (item_dir / "collection.json").exists()
-    # Deleting the item dir deletes every file in it, so the version that
-    # untracks the file untracks them too.
-    siblings = [f for f in item_dir.rglob("*") if f.is_file()] if drops_item_dir else []
-    if not keep:
-        gone = [file_path, *get_sidecars(file_path), *siblings]
-        if drops_item_dir:
-            _drop_assets(collection_dir / "collection.json", gone)
-        else:
-            siblings = _drop_from_documents(collection_dir, gone)[1]
-    _remove_from_versions(file_path, versions_path, siblings=siblings)
 
-    # Remove STAC item and files (unless --keep)
-    if not keep:
-        if drops_item_dir:
-            # Item-level asset: drop the whole item/partition dir, which owns
-            # item.json and every sibling asset.
-            shutil.rmtree(item_dir)
-        else:
-            # Delete file from disk. missing_ok=True handles race conditions where
-            # another process deletes the file between exists() and unlink().
-            file_path.unlink(missing_ok=True)
-            for sidecar in get_sidecars(file_path):
-                sidecar.unlink(missing_ok=True)
+def _primary_files(directory: Path) -> set[Path]:
+    return {file for file, _item in ItemIndex(directory).primary_files()}
 
-    return True
+
+def _derived_files(target: Path) -> list[Path]:
+    """The thumbnail and the sidecars of a data file, unless another file on disk can own them."""
+    suffix = target.suffix.lower()
+    if suffix not in GEOSPATIAL_EXTENSIONS or target.is_symlink():
+        return []
+    others = [
+        other.suffix.lower()
+        for other in target.parent.glob(f"{glob.escape(target.stem)}.*")
+        if other != target and other.stem == target.stem
+    ]
+    shared = {extension for other in others for extension in SIDECAR_PATTERNS.get(other, ())}
+    found = [
+        sidecar
+        for sidecar in get_sidecars(target)
+        if sidecar.name[len(target.stem) :] not in shared
+    ]
+    thumbnail = thumbnail_path_for(target)
+    if thumbnail.is_file() and not GEOSPATIAL_EXTENSIONS & set(others):
+        found.append(thumbnail)
+    return found
+
+
+def _remove_target(
+    target: Path, *, catalog_root: Path, keep: bool, dry_run: bool
+) -> tuple[list[Path], list[Path]]:
+    """Remove one file or directory. Returns the files that went, and the files it skipped."""
+    root = catalog_root.resolve()
+    target = _identity(target)
+    parts = target.relative_to(root).parts if target.is_relative_to(root) else ()
+    if not parts and target == root:
+        # The catalog itself is no target, so its collections go one by one.
+        children = [d for d in sorted(root.iterdir()) if _is_tree(d) and d.name != PORTOLAN_DIR]
+        results = [
+            _remove_target(child, catalog_root=root, keep=keep, dry_run=dry_run)
+            for child in children
+        ]
+        return [f for done, _ in results for f in done], [f for _, no in results for f in no]
+    if not parts or (len(parts) == 1 and not _is_tree(target)):
+        return [], _gather_removable_files(target)
+
+    collection_dir = _resolve_collection_dir(target, root) or root / parts[0]
+    plan = _plan_removal(target, collection_dir, root)
+    if not target.exists() and not target.is_symlink():
+        return _forget_missing_file(target, collection_dir, plan, keep=keep, dry_run=dry_run)
+
+    files = [path for path in plan.named if not _is_tree(path)]
+    # Without the primary file its sidecars mean nothing, so they leave the version with it.
+    sidecars = [] if _is_tree(target) else get_sidecars(target)
+    if keep:
+        gone = [*plan.named, *(f for f in sidecars if f in plan.generated)]
+        if not dry_run:
+            _untrack(target, collection_dir, gone)
+        return [path for path in gone if not _is_tree(path)], []
+    if not dry_run:
+        _untrack(target, collection_dir, [*plan.gone, *plan.untracked])
+        for path in plan.documents:
+            _drop_assets(path, plan.gone)
+        for path in [*files, *plan.generated]:
+            # missing_ok handles another process that deletes the file first.
+            path.unlink(missing_ok=True)
+        _prune_empty_directories(target, root)
+        _tell_untracked(plan, root)
+    return [*files, *plan.generated], []
+
+
+def _untrack(target: Path, collection_dir: Path, gone: list[Path]) -> None:
+    """Record one version without ``gone`` in the collection, and in each one below ``target``."""
+    below = [path for path in gone if path.name == VERSIONS_FILENAME]
+    for path in dict.fromkeys([collection_dir / VERSIONS_FILENAME, *below]):
+        _remove_from_versions(target, path, gone)
+
+
+def _prune_empty_directories(target: Path, root: Path) -> None:
+    """Remove ``target`` and the directories around it that hold nothing any more."""
+    below = [d for d in target.rglob("*") if _is_tree(d)] if _is_tree(target) else []
+    for directory in sorted(below, key=lambda d: len(d.parts), reverse=True):
+        if not any(directory.iterdir()):
+            directory.rmdir()
+    for directory in (target, *target.parents):
+        if directory == root or (_is_tree(directory) and any(directory.iterdir())):
+            break
+        if _is_tree(directory):
+            directory.rmdir()
+
+
+def _tell_untracked(plan: _Removal, root: Path) -> None:
+    for path in plan.untracked:
+        emit(
+            "info",
+            f"Stopped tracking {path.relative_to(root).as_posix()}: no item names it now. "
+            "The file stays on disk",
+        )
 
 
 def _forget_missing_file(
-    file_path: Path, collection_dir: Path, versions_path: Path, *, dry_run: bool
-) -> bool:
-    """Drop a file that is gone from the metadata. No data file on disk is deleted."""
-    gone = [file_path, *get_sidecars(file_path)]
-    dropped, companions = _drop_from_documents(collection_dir, gone, dry_run=dry_run)
-    if dry_run:
-        return dropped or _file_is_tracked(file_path, versions_path)
-    return _remove_from_versions(file_path, versions_path, siblings=companions) or dropped
-
-
-def _drop_from_documents(
-    collection_dir: Path, gone: list[Path], *, dry_run: bool = False
-) -> tuple[bool, list[Path]]:
-    """Drop ``gone`` from the collection and the items beside it, and each item with its last data.
-
-    Returns whether an asset went, and the companion files that no document names after that.
-    """
+    target: Path, collection_dir: Path, plan: _Removal, *, keep: bool, dry_run: bool
+) -> tuple[list[Path], list[Path]]:
+    """Drop a file that is gone from the metadata. With ``keep``, its item stays as it is."""
     collection_path = collection_dir / "collection.json"
-    dropped = _drop_assets(collection_path, gone, dry_run=dry_run)
-    kept, companions = [collection_path], set()
-    index = ItemIndex(gone[0].parent)
-    primary_files = {file for file, _item in index.primary_files()}
-    for item in index.items.values():
-        kept.append(item.path)
-        if not _drop_assets(item.path, gone, dry_run=dry_run):
-            continue
-        dropped = True
-        if not dry_run and _lost_its_data(item, primary_files):
-            companions |= _asset_files(item.path)
-            kept.pop().unlink()
-    if companions:
-        companions -= set().union(*(_asset_files(path) for path in kept))
-    return dropped, sorted(companions)
+    documents = [collection_path] if keep else plan.documents
+    # A sidecar can hold data of its own, so one that outlives its file stays on disk.
+    generated = [] if keep else [f for f in plan.generated if f not in get_sidecars(target)]
+    named = [path for path in plan.documents if path != collection_path] + [
+        path for path in plan.generated if path.suffix == ".json"
+    ]
+    items = [path for path in named if _drop_assets(path, [target], dry_run=True)]
+    known = (
+        _file_is_tracked(target, collection_dir / VERSIONS_FILENAME)
+        or (bool(items) and not keep)
+        or _drop_assets(collection_path, [target], dry_run=True)
+    )
+    if not known:
+        return [], [target]
+    if not dry_run:
+        gone = [target, *get_sidecars(target), *generated]
+        _untrack(target, collection_dir, gone if keep else [*gone, *plan.untracked])
+        for path in documents:
+            _drop_assets(path, gone)
+        for path in generated:
+            path.unlink(missing_ok=True)
+        if generated:
+            _prune_empty_directories(target, catalog_root_of(collection_dir))
+        if keep:
+            for path in items:
+                emit("info", f"Kept item {path.name}. It still names {target.name}")
+        else:
+            _tell_untracked(plan, catalog_root_of(collection_dir))
+    return [target, *generated], []
 
 
-def _lost_its_data(item: ItemFile, primary_files: set[Path]) -> bool:
-    """Whether an item, after a drop, has no data left that is its own."""
-    assets = _assets_of(item.path)
-    if not assets or item.primary is None or item.primary in assets:
-        return not assets
+def _loses_its_data(item: ItemFile, gone: set[Path], primary_files: set[Path]) -> bool:
+    """Whether an item has no data of its own left without the files in ``gone``."""
+    base_dir = item.path.parent
+    left = _without(base_dir, item.assets, gone)
+    if left == item.assets:
+        return False
+    if item.primary is None or item.primary in left:
+        return all(_is_thumbnail(asset) for asset in left.values())
     own = {
         key: asset
-        for key, asset in assets.items()
-        if not primary_files & _local_files(item.path.parent, [asset])
+        for key, asset in left.items()
+        if not primary_files & _local_files(base_dir, [asset])
     }
     return data_asset_key(own) is None
+
+
+def _is_thumbnail(asset: object) -> bool:
+    return isinstance(asset, dict) and ROLE_THUMBNAIL in (asset.get("roles") or ())
 
 
 def _assets_of(path: Path) -> dict[str, Any]:
@@ -180,37 +293,27 @@ def _asset_files(path: Path) -> set[Path]:
 
 
 def _local_files(base_dir: Path, assets: Iterable[Any]) -> set[Path]:
-    """The local files that ``assets`` name. An asset without a local href names none."""
+    """The local files that ``assets`` name, as written and decoded."""
     hrefs = [asset.get("href") for asset in assets if isinstance(asset, dict)]
+    local = [href for href in hrefs if isinstance(href, str) and href and "://" not in href]
+    literal = {(base_dir / href).parent.resolve() / Path(href).name for href in local}
+    return literal | {local_file(base_dir, href) for href in local}
+
+
+def _without(base_dir: Path, assets: dict[str, Any], gone: Iterable[Path]) -> dict[str, Any]:
+    """The assets that name no file in ``gone``."""
+    gone = set(gone)
     return {
-        local_file(base_dir, href).resolve()
-        for href in hrefs
-        if isinstance(href, str) and href and "://" not in href
+        key: asset for key, asset in assets.items() if not gone & _local_files(base_dir, [asset])
     }
 
 
-def _drop_assets(path: Path, files: list[Path], *, dry_run: bool = False) -> bool:
-    """Drop each asset of the document at ``path`` that names one of ``files``. Whether any did."""
-    if not path.is_file():
-        return False
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assets = data.get("assets")
-    if not isinstance(assets, dict):
-        return False
-    gone = {file.resolve() for file in files}
-    base_dir = path.parent
-    kept = {
-        key: asset
-        for key, asset in assets.items()
-        if not (
-            isinstance(asset, dict)
-            and isinstance(asset.get("href"), str)
-            and "://" not in asset["href"]
-            and gone
-            & {(base_dir / asset["href"]).resolve(), local_file(base_dir, asset["href"]).resolve()}
-        )
-    }
+def _drop_assets(path: Path, gone: Iterable[Path], *, dry_run: bool = False) -> bool:
+    """Drop each asset of the document at ``path`` that names a file in ``gone``. Whether any did."""
+    assets = _assets_of(path)
+    kept = _without(path.parent, assets, gone)
     if kept != assets and not dry_run:
+        data = json.loads(path.read_text(encoding="utf-8"))
         data["assets"] = kept
         write_json_atomic(path, data)
     return kept != assets
@@ -230,11 +333,9 @@ def remove_files(
     counts = {owner: item_file_count(owner) for owner in owners if owner and not dry_run}
 
     for path in paths:
-        for file_path in _gather_removable_files(path):
-            was_removed = _remove_one_file(
-                file_path, catalog_root=catalog_root, keep=keep, dry_run=dry_run
-            )
-            (removed if was_removed else skipped).append(file_path)
+        gone, left = _remove_target(path, catalog_root=catalog_root, keep=keep, dry_run=dry_run)
+        removed += gone
+        skipped += left
 
     if removed and not dry_run:
         from portolan_cli.validation.fixers import repair_written_items
@@ -256,6 +357,7 @@ class RemoveResult:
     skipped: list[Path]
     kept_on_disk: bool
     dry_run: bool
+    untracked: list[Path]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the result as the ``rm`` envelope data."""
@@ -264,7 +366,31 @@ class RemoveResult:
             "skipped": [str(p) for p in self.skipped],
             "kept_on_disk": self.kept_on_disk,
             "dry_run": self.dry_run,
+            "untracked": [str(p) for p in self.untracked],
         }
+
+
+def untracked_files(target: Path, catalog_root: Path) -> list[Path]:
+    """The files below a directory that no version and no STAC document names."""
+    if not _is_tree(target):
+        return []
+    root = catalog_root.resolve()
+    target = _identity(target)
+    files = [f for f in _gather_removable_files(target) if PORTOLAN_DIR not in f.parts]
+    owner = _resolve_collection_dir(target, root)
+    documents = {f for f in files if f.name in ("catalog.json", "collection.json")}
+    documents |= {i.path for d in {f.parent for f in files} for i in ItemIndex(d).items.values()}
+    known = set(documents) | {f for f in files if f.name in _GENERATED_NAMES}
+    if owner is not None:
+        documents.add(owner / "collection.json")
+    for document in documents:
+        known |= _asset_files(document)
+    versions = [f for f in files if f.name == VERSIONS_FILENAME]
+    for path in [*versions, *([owner / VERSIONS_FILENAME] if owner else [])]:
+        latest = read_versions(path).versions[-1:] if path.is_file() else []
+        known |= {root / asset.href for version in latest for asset in version.assets.values()}
+    # An asset can be a directory, such as a FileGDB.
+    return sorted(f for f in files if f not in known and not known & set(f.parents))
 
 
 def remove_path(
@@ -277,86 +403,62 @@ def remove_path(
 ) -> RemoveResult:
     """Remove one file or directory from the catalog."""
     require_force(keep=keep, dry_run=dry_run, force=force)
+    untracked = [] if keep else untracked_files(path, catalog_root)
     removed, skipped = remove_files(
-        paths=[path.resolve()], catalog_root=catalog_root, keep=keep, dry_run=dry_run
+        paths=[_identity(path)], catalog_root=catalog_root, keep=keep, dry_run=dry_run
     )
-    return RemoveResult(removed, skipped, kept_on_disk=keep, dry_run=dry_run)
+    return RemoveResult(removed, skipped, kept_on_disk=keep, dry_run=dry_run, untracked=untracked)
 
 
-def _versions_catalog_root(versions_path: Path) -> Path:
-    """Resolve the catalog root that hrefs in ``versions_path`` are relative to."""
+def catalog_root_of(collection_dir: Path) -> Path:
+    """The catalog root that the hrefs in the versions.json of a collection are relative to."""
     from portolan_cli.catalog import find_catalog_root
 
-    catalog_root = find_catalog_root(versions_path.parent)
-    if catalog_root is None:
-        catalog_root = versions_path.parent.parent
-    return catalog_root
+    return find_catalog_root(collection_dir) or collection_dir.parent
 
 
-def _matching_asset_keys(file_path: Path, version: Version, catalog_root: Path) -> set[str]:
-    """Return the asset keys in ``version`` that track ``file_path``."""
-    try:
-        target_href = file_path.resolve().relative_to(catalog_root.resolve()).as_posix()
-    except ValueError:
-        # File lives outside the catalog; nothing tracked here can match it.
-        return set()
-
-    keys = {name for name, asset in version.assets.items() if asset.href == target_href}
-
-    if not keys and file_path.suffix and file_path.suffix != ".parquet":
-        parquet_href = (
-            file_path.resolve()
-            .relative_to(catalog_root.resolve())
-            .with_suffix(".parquet")
-            .as_posix()
-        )
-        keys = {name for name, asset in version.assets.items() if asset.href == parquet_href}
-
-    return keys
+def _matching_asset_keys(files: Iterable[Path], version: Version, catalog_root: Path) -> set[str]:
+    """The asset keys in ``version`` that track one of ``files``."""
+    root = catalog_root.resolve()
+    keys: dict[str, set[str]] = {}
+    for name, asset in version.assets.items():
+        keys.setdefault(asset.href, set()).add(name)
+    found: set[str] = set()
+    for file in files:
+        if not file.is_relative_to(root):
+            continue
+        matches = keys.get(file.relative_to(root).as_posix())
+        output = file.with_suffix(".parquet")
+        if matches is None and file.suffix in GEOSPATIAL_EXTENSIONS and not output.exists():
+            # The version tracks the file that the source was converted to.
+            matches = keys.get(output.relative_to(root).as_posix())
+        found |= matches or set()
+    return found
 
 
 def _file_is_tracked(file_path: Path, versions_path: Path) -> bool:
     """Report whether ``file_path`` matches a tracked asset in ``versions_path``."""
-    if not versions_path.exists():
-        return False
-
-    versions_file = read_versions(versions_path)
-    if not versions_file.versions:
-        return False
-
-    catalog_root = _versions_catalog_root(versions_path)
-    return bool(_matching_asset_keys(file_path, versions_file.versions[-1], catalog_root))
+    latest = read_versions(versions_path).versions[-1:] if versions_path.exists() else []
+    root = catalog_root_of(versions_path.parent)
+    return any(_matching_asset_keys([file_path], version, root) for version in latest)
 
 
-def _remove_from_versions(
-    file_path: Path, versions_path: Path, *, siblings: Iterable[Path] = ()
-) -> bool:
-    """Remove a file from version tracking via the active backend."""
-    if not versions_path.exists():
-        return False
-
-    versions_file = read_versions(versions_path)
-    if not versions_file.versions:
-        return False
-
-    catalog_root = _versions_catalog_root(versions_path)
-    latest = versions_file.versions[-1]
-    removed_keys = set().union(
-        *(_matching_asset_keys(path, latest, catalog_root) for path in (file_path, *siblings))
-    )
+def _remove_from_versions(target: Path, versions_path: Path, gone: Iterable[Path]) -> bool:
+    """Publish one version without the files in ``gone`` via the active backend."""
+    latest = read_versions(versions_path).versions[-1:] if versions_path.exists() else []
+    catalog_root = catalog_root_of(versions_path.parent)
+    removed_keys = _matching_asset_keys(gone, latest[0], catalog_root) if latest else set()
     if not removed_keys:
         # File wasn't tracked, nothing to do
         return False
 
     from portolan_cli.version_ops import publish_version
 
-    collection_id = versions_path.parent.relative_to(catalog_root).as_posix()
-
     publish_version(
-        collection_id,
+        versions_path.parent.relative_to(catalog_root).as_posix(),
         assets={},
         removed=removed_keys,
-        message=f"Removed {file_path.name}",
+        message=f"Removed {target.name}",
         catalog_root=catalog_root,
     )
     return True
