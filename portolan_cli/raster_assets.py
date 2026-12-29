@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import shlex
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.crs import has_longitudes_past_180, shortest_range, transform_bbox_to_wgs84
@@ -11,6 +12,7 @@ from portolan_core.bbox import (
     LON_MAX,
     LON_MIN,
     compute_bbox_union,
+    crossing_bbox_geometry,
     filter_valid_bboxes,
     is_antimeridian_crossing,
     to_2d_bbox,
@@ -135,8 +137,26 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
             result += " Empty cells become 0, because the file has no nodata value."
         west, east = LON_MIN, LON_MAX
     extent = " ".join(f"{value:.12g}" for value in (west, south, east, north))
-    command = f"gdalwarp -te {extent} {path.name} {path.stem}-shifted{path.suffix}"
+    names = shlex.join([path.name, f"{path.stem}-shifted{path.suffix}"])
+    command = f"gdalwarp -te {extent} {names}"
     return f"To shift a copy, run: {command} ({result})"
+
+
+def is_box_of(geometry: object, bbox: Sequence[float]) -> bool:
+    """Whether a geometry is the box of ``bbox``, cut at the antimeridian or not."""
+    if not isinstance(geometry, dict):
+        return False
+    if is_antimeridian_crossing(list(bbox)) and geometry == crossing_bbox_geometry(bbox):
+        return True
+    rings = geometry.get("coordinates")
+    west, south, east, north = bbox
+    corners = [[west, south], [east, south], [east, north], [west, north]]
+    return (
+        geometry.get("type") == "Polygon"
+        and isinstance(rings, list)
+        and len(rings) == 1
+        and rings[0] in ([*corners, corners[0]], [corners[0], *corners[:0:-1], corners[0]])
+    )
 
 
 def is_about(box: object, other: Sequence[float]) -> bool:

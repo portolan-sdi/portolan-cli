@@ -146,6 +146,13 @@ def test_the_notice_gives_the_command_that_shifts_a_copy(
     assert result in notice
 
 
+def test_the_command_quotes_a_name_with_a_space() -> None:
+    notice = shift_notice({Path("a/sea temp.tif"): _grid(0, 360, 1)})
+
+    assert notice is not None
+    assert "gdalwarp -te -180 -10 180 10 'sea temp.tif' 'sea temp-shifted.tif' (" in notice
+
+
 def test_a_raster_that_ends_at_180_needs_no_notice() -> None:
     assert (
         shift_notice({Path("a.tif"): _grid(-180.5, 361, 1), Path("b.tif"): _grid(0, 180, 1)})

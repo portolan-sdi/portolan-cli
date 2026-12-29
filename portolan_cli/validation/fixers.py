@@ -463,8 +463,8 @@ def _cover_every_raster(
     node: Node, first: COGMetadata, headers: Iterable[COGMetadata]
 ) -> str | None:
     """Widen a bbox that holds only the raster that the item properties describe."""
-    from portolan_cli import item, stac
-    from portolan_cli.raster_assets import covering_bbox, is_about, raster_footprint
+    from portolan_cli.raster_assets import covering_bbox, is_about, is_box_of, raster_footprint
+    from portolan_cli.stac import _bbox_to_polygon
 
     stored, footprint = node.data.get("bbox"), raster_footprint(first)
     if footprint is None or not isinstance(stored, list) or not is_about(stored, footprint):
@@ -473,12 +473,36 @@ def _cover_every_raster(
     if bbox is None or is_about(bbox, stored):
         return None
     # A geometry that is not the box of the bbox is from a person.
-    geometry = node.data.get("geometry")
-    boxes = (stac._bbox_to_polygon, item._bbox_to_polygon)
-    if not any(geometry == to_polygon(stored) for to_polygon in boxes):
+    if not is_box_of(node.data.get("geometry"), stored):
         return None
-    node.data["bbox"], node.data["geometry"] = bbox, stac._bbox_to_polygon(bbox)
+    node.data["bbox"], node.data["geometry"] = bbox, _bbox_to_polygon(bbox)
     return "the bbox holds every raster"
+
+
+def _cut_geometry(node: Node) -> list[str]:
+    """Cut the box of a bbox that crosses the antimeridian, when it runs around the globe."""
+    from portolan_cli.raster_assets import is_box_of
+    from portolan_core.bbox import (
+        BBOX_2D_LEN,
+        crossing_bbox_geometry,
+        get_bbox_validation_reason,
+        is_antimeridian_crossing,
+    )
+
+    bbox = node.data.get("bbox")
+    if (
+        not isinstance(bbox, list)
+        or len(bbox) != BBOX_2D_LEN
+        or not all(isinstance(value, (int, float)) for value in bbox)
+        or get_bbox_validation_reason(bbox) is not None
+        or not is_antimeridian_crossing(bbox)
+    ):
+        return []
+    cut = crossing_bbox_geometry(bbox)
+    if node.data.get("geometry") == cut or not is_box_of(node.data.get("geometry"), bbox):
+        return []
+    node.data["geometry"] = cut
+    return ["the geometry is cut at the antimeridian"]
 
 
 def _repair_raster_item(node: Node, state: RunState | None) -> tuple[list[str], bool]:
@@ -535,7 +559,7 @@ def repair_header_facts(
         changes = _repair_geometry_type(node)
         if node.kind == "item":
             raster_changes, checked = _repair_raster_item(node, state)
-            changes += raster_changes
+            changes += raster_changes + _cut_geometry(node)
             unchecked += not checked
         if changes:
             _write_node(node, dry_run=dry_run)

@@ -165,7 +165,8 @@ unsorted `proj:bbox`, a null `nodata`, and a list under
 `geoparquet:geometry_type`. It reads the header of the local raster and changes
 a value only when it equals what the older code wrote for that header. Leave any
 other value alone. It also gives each raster of an item its own grid, and widens an
-item bbox that holds the first raster only. One warning counts the items it could not check.
+item bbox that holds the first raster only. It cuts the box of a bbox that crosses
+the antimeridian. One warning counts the items it could not check.
 
 `update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
 `proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
