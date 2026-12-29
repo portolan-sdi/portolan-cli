@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -167,6 +168,40 @@ def test_the_notice_gives_the_command_that_shifts_a_copy(
     assert notice.startswith("1 raster has longitudes outside -180 to 180, for example sst.tif.")
     assert f"run: gdalwarp {command} sst.tif sst-shifted.tif" in notice
     assert result in notice
+
+
+@pytest.mark.parametrize(
+    ("header", "commands"),
+    [
+        (_grid(540, 180, 1), ["gdal_translate -a_ullr -180 10 0 -10 sst.tif sst-shifted.tif"]),
+        (_grid(180.0, 361, 1), [
+            "gdal_translate -a_ullr -180 10 181 -10 sst.tif sst-moved.tif",
+            "gdalwarp -te -180 -10 181 10 sst-moved.tif sst-shifted.tif",
+        ]),
+        (_grid(500, 100, 1), [
+            "gdal_translate -a_ullr 140 10 240 -10 sst.tif sst-moved.tif",
+            "gdalwarp -te -180 -10 180 10 sst-moved.tif sst-shifted.tif",
+        ]),
+        (_grid(360, 360, 1), [
+            "gdal_translate -a_ullr 0 10 360 -10 sst.tif sst-moved.tif",
+            "gdalwarp -te -180 -10 180 10 sst-moved.tif sst-shifted.tif",
+        ]),
+    ],
+)  # fmt: skip
+def test_a_grid_past_540_moves_a_turn_first(header: COGMetadata, commands: list[str]) -> None:
+    notice = shift_notice({Path("a/sst.tif"): header})
+
+    assert notice is not None
+    assert f"run: {' && '.join(commands)} (" in notice
+
+
+def test_the_command_keeps_the_row_order_of_a_south_up_grid() -> None:
+    grid = replace(_grid(540, 180, 1), transform=(1, 0.0, 540, 0.0, 1.0, -10.0))
+
+    notice = shift_notice({Path("a/sst.tif"): grid})
+
+    assert notice is not None
+    assert "gdal_translate -a_ullr -180 -10 0 10 sst.tif" in notice
 
 
 def test_the_command_quotes_a_name_with_a_space() -> None:

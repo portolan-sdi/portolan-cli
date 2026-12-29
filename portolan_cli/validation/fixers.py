@@ -370,6 +370,8 @@ def _repair_code(holder: dict[str, Any]) -> str | None:
         return None
     holder.pop("proj:projjson", None)
     holder.update(fields)
+    if fields["proj:code"] is None:
+        return "proj:projjson holds the CRS, because no code names it"
     return "proj:code is a code, not WKT"
 
 

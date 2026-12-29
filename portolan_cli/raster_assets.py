@@ -275,20 +275,39 @@ def shift_notice(rasters: Mapping[Path, COGMetadata]) -> str | None:
     )
 
 
+def _turn_command(header: COGMetadata, turns: float, names: list[str]) -> str:
+    """The command that moves a grid by whole turns and keeps the order of its rows."""
+    west, south, east, north = header.bbox
+    rows_run_north = header.transform is not None and header.transform[4] > 0
+    top, bottom = (south, north) if rows_run_north else (north, south)
+    edges = " ".join(f"{value:.12g}" for value in (west - turns, top, east - turns, bottom))
+    return f"gdal_translate -a_ullr {edges} {shlex.join(names)}"
+
+
 def _shift_advice(path: Path, header: COGMetadata) -> str:
     """The command that writes a copy between -180 and 180, and whether the copy is exact."""
     west, south, east, north = header.bbox
     cell = header.resolution[0]
     result = "Each value stays the same."
     turns = _TURN * ((west - LON_MIN + 1e-6) // _TURN)
-    if east - west < _TURN - 1e-6 and east - turns <= LON_MAX + 1e-6:
+    commands = []
+    source, target = path.name, f"{path.stem}-shifted{path.suffix}"
+    is_inside = east - turns <= LON_MAX + 1e-6
+    if east > LON_MAX + _TURN + 1e-6:
+        # gdalwarp moves a longitude by one turn only, and it drops the rest without an error.
+        moved = target if is_inside else f"{path.stem}-moved{path.suffix}"
+        commands.append(_turn_command(header, turns, [source, moved]))
+        source, west, east, turns = moved, west - turns, east - turns, 0.0
+        if is_inside:
+            return f"To shift a copy, run: {commands[0]} ({result})"
+    if is_inside:
         west, east = west - turns, east - turns
     elif east - west >= _TURN - 1e-6:
         # Move by whole cells, so that no value changes place inside its cell.
-        moved = math.ceil((west - LON_MIN) / cell - 1e-3) * cell
+        shift = math.ceil((west - LON_MIN) / cell - 1e-3) * cell
         if east - west >= _TURN + cell / 2:
             result = "Each value stays the same, but the first and last meridian become one."
-        west, east = west - moved, east - moved
+        west, east = west - shift, east - shift
     else:
         cells = (LON_MAX - (west - turns)) / cell
         if not math.isclose(cells, round(cells), abs_tol=1e-3):
@@ -297,9 +316,8 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
             result += " Empty cells become 0, because the file has no nodata value."
         west, east = LON_MIN, LON_MAX
     extent = " ".join(f"{value:.12g}" for value in (west, south, east, north))
-    names = shlex.join([path.name, f"{path.stem}-shifted{path.suffix}"])
-    command = f"gdalwarp -te {extent} {names}"
-    return f"To shift a copy, run: {command} ({result})"
+    commands.append(f"gdalwarp -te {extent} {shlex.join([source, target])}")
+    return f"To shift a copy, run: {' && '.join(commands)} ({result})"
 
 
 def is_box_of(geometry: object, bbox: Sequence[float]) -> bool:
@@ -329,7 +347,7 @@ def lost_a_turn(box: Sequence[Any], header: COGMetadata, footprint: Sequence[flo
     rest = header.bbox[2] - header.bbox[0] - _TURN
     west, east = box[0], box[2]
     is_numeric = isinstance(west, (int, float)) and isinstance(east, (int, float))
-    return is_numeric and math.isclose(east - west, rest, abs_tol=1e-3)
+    return is_numeric and math.isclose(math.remainder(east - west - rest, _TURN), 0.0, abs_tol=1e-3)
 
 
 def is_about(box: object, other: Sequence[float]) -> bool:
