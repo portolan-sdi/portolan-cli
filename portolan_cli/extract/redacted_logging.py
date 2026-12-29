@@ -6,14 +6,19 @@ import logging
 
 from portolan_cli.utils import redact_credentials
 
-# The loggers of the HTTP clients that put a request URL in a record. A filter of a parent logger
+# The loggers of the HTTP clients that put a URL in a record. A filter of a parent logger
 # does not see the records of its children, so each logger is listed.
 _CLIENT_LOGGERS = (
     "geoparquet_io",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
     "httpx",
     "owslib.feature.wfs100",
     "owslib.feature.wfs110",
     "owslib.feature.wfs200",
+    "urllib3.connection",
     "urllib3.connectionpool",
     "urllib3.poolmanager",
     "urllib3.util.retry",

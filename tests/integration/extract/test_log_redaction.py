@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 
 from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions as ArcGISOptions
@@ -25,7 +28,7 @@ SECRET = "s3cr3t-value"
 @pytest.fixture
 def every_record(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
     """Capture all records, as ``logging.basicConfig(level=logging.DEBUG)`` does."""
-    for name in (None, "httpx", "urllib3", "owslib", "geoparquet_io", "portolan_cli"):
+    for name in (None, "httpx", "httpcore", "urllib3", "owslib", "geoparquet_io", "portolan_cli"):
         caplog.set_level(logging.DEBUG, logger=name)
     return caplog
 
@@ -44,6 +47,40 @@ def test_arcgis_token_reaches_no_log(
         assert any(query.get("token") == SECRET for query in server.requests)
 
     assert "httpx" in _loggers(every_record)
+    assert SECRET not in every_record.text
+
+
+def test_a_redirect_that_repeats_the_token_reaches_no_log(
+    every_record: pytest.LogCaptureFixture,
+) -> None:
+    """httpcore logs the headers of the response."""
+
+    def redirect(handler: BaseHTTPRequestHandler) -> None:
+        handler.send_response(302)
+        handler.send_header("Location", handler.path)
+        handler.end_headers()
+
+    methods = {"do_GET": redirect, "log_message": lambda *_: None}
+    server = HTTPServer(("127.0.0.1", 0), type("Redirects", (BaseHTTPRequestHandler,), methods))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        response = httpx.get(f"http://127.0.0.1:{server.server_port}/wfs?token={SECRET}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert SECRET in response.headers["Location"]
+    assert {"httpx", "httpcore.http11"} <= _loggers(every_record)
+    assert SECRET not in every_record.text
+
+
+@pytest.mark.parametrize("name", ["urllib3.connection", "urllib3.util.retry", "httpcore.proxy"])
+def test_a_client_warning_has_no_credential(
+    every_record: pytest.LogCaptureFixture, name: str
+) -> None:
+    logging.getLogger(name).warning("Failed (url=%s)", f"https://h.example/wfs?token={SECRET}")
+
+    assert _loggers(every_record) == {name}
     assert SECRET not in every_record.text
 
 
