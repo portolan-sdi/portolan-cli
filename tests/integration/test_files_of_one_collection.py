@@ -393,6 +393,10 @@ def test_versions_json_records_the_published_bytes_in_any_worker_order(tmp_path:
     versions = json.loads((root / "scenes" / "versions.json").read_text("utf-8"))["versions"]
     red = versions[-1]["assets"]["s1/s1_red.tif"]
     assert red["sha256"] == sha256((item / "s1_red.tif").read_bytes()).hexdigest()
+    assert "s1/s1.json" not in versions[-1]["assets"]
+    document = json.loads((item / "s1.json").read_text("utf-8"))
+    assert "s1.json" not in {Path(asset["href"]).name for asset in document["assets"].values()}
+    _assert_records_match_the_disk(root)
 
 
 def _highest(item: Path) -> dict[str, float]:
@@ -1139,6 +1143,16 @@ def test_an_item_linked_from_an_outer_collection_is_no_asset(
     _add(root, vector, force=True)
 
     assert _pushed(root, "scenes/s1") == {"areas.parquet"}
+    outer = root / "scenes" / "collection.json"
+    inner = item / "collection.json"
+    other = root / "v" / "dutch.parquet"
+    _write_vector(other)
+    _add(root, other)
+    links_before = {p: json.loads(p.read_text("utf-8"))["links"] for p in (outer, inner, path)}
+
+    remove_files(paths=[other], catalog_root=root)
+
+    assert {p: json.loads(p.read_text("utf-8"))["links"] for p in links_before} == links_before
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -1407,3 +1421,185 @@ def test_an_add_finds_a_changed_file_after_a_removal(tmp_path: Path) -> None:
     _add(root, item)
     assert _highest(item) == {"s1_red.tif": 9000, "s1_tir.tif": 700}
     _assert_records_match_the_disk(root)
+
+
+@pytest.mark.parametrize("kind", ["Feature", "FeatureCollection"])
+def test_a_stale_item_link_does_not_authorize_overwriting_geojson(
+    tmp_path: Path, kind: str
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    raster = item / "s1_nir.tif"
+    _add(root, raster)
+    path = item / "s1.json"
+    feature: dict[str, Any] = {
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [5, 52]},
+    }
+    document: dict[str, Any] = (
+        feature if kind == "Feature" else {"type": kind, "features": [feature]}
+    )
+    path.write_text(json.dumps(document), "utf-8")
+    before = path.read_bytes()
+
+    result = run_add([raster], catalog_root=root, force=True)
+
+    assert len(result.failures) == 1
+    assert "--item-id" in result.failures[0].error
+    assert path.read_bytes() == before
+
+
+def test_a_symlink_item_link_does_not_transfer_ownership(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    raster = item / "s1_nir.tif"
+    _add(root, raster)
+    provider = item / "provider.json"
+    provider.write_text(json.dumps(_provider("provider", raster.name)), "utf-8")
+    before = provider.read_bytes()
+    alias = item / "alias.json"
+    try:
+        alias.symlink_to(provider.name)
+    except OSError:
+        pytest.skip("Symlinks are unavailable")
+    collection = root / "scenes" / "collection.json"
+    document = json.loads(collection.read_text("utf-8"))
+    link = {"rel": "item", "href": "./s1/alias.json"}
+    document["links"].append(link)
+    collection.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[raster], catalog_root=root)
+
+    assert provider.read_bytes() == before
+    assert alias.is_symlink()
+    assert link in json.loads(collection.read_text("utf-8"))["links"]
+
+
+@pytest.mark.parametrize("href", ["./%00.json", "../%00.json"])
+def test_a_malformed_link_does_not_disown_valid_siblings(tmp_path: Path, href: str) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 200)
+    _add(root, item)
+    collection = root / "scenes" / "collection.json"
+    document = json.loads(collection.read_text("utf-8"))
+    owned = next(link for link in document["links"] if link["rel"] == "item")
+    document["links"].insert(0, {"rel": "item", "href": href})
+    collection.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[item / "s1_red.tif"], catalog_root=root)
+
+    assert owned in json.loads(collection.read_text("utf-8"))["links"]
+    assert "s1_red" not in json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+
+
+def test_rm_respects_item_links_under_the_published_base(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 200)
+    assert not run_add([item], catalog_root=root).failures
+    catalog = root / "catalog.json"
+    document = json.loads(catalog.read_text("utf-8"))
+    base = "https://example.org/catalog/"
+    document["links"].append({"rel": "self", "href": base + "catalog.json"})
+    catalog.write_text(json.dumps(document), "utf-8")
+    collection = root / "scenes" / "collection.json"
+    document = json.loads(collection.read_text("utf-8"))
+    owned = next(link for link in document["links"] if link["rel"] == "item")
+    owned["href"] = base + "scenes/s1/s1.json"
+    provider = item / "provider.json"
+    provider.write_text(json.dumps(_provider("provider", "s1_nir.tif")), "utf-8")
+    before = provider.read_bytes()
+    foreign = {"rel": "item", "href": "https://foreign.org/scenes/s1/provider.json"}
+    document["links"].append(foreign)
+    collection.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[item / "s1_red.tif"], catalog_root=root)
+
+    links = json.loads(collection.read_text("utf-8"))["links"]
+    assert owned in links
+    assert foreign in links
+    assert "s1_red" not in json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+    [row] = pq.read_table(root / "scenes" / "items.parquet").to_pylist()
+    assert row["assets"].get("s1_red") is None
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+    assert not (item / "s1.json").exists()
+    links = json.loads(collection.read_text("utf-8"))["links"]
+    assert owned not in links
+    assert foreign in links
+    assert provider.read_bytes() == before
+
+
+@pytest.mark.parametrize("inside_item", [False, True])
+def test_successor_preserves_a_metadata_asset_named_data(tmp_path: Path, inside_item: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 200)
+    _add(root, item)
+    notes = (item if inside_item else item.parent) / "notes.txt"
+    notes.write_text("publisher notes", "utf-8")
+    path = item / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    assets = {
+        "primary" if key == "data" else key: asset for key, asset in document["assets"].items()
+    }
+    metadata = {
+        "href": "./notes.txt" if inside_item else "../notes.txt",
+        "roles": ["metadata"],
+        "title": "Notes",
+    }
+    assets["data"] = metadata
+    document["assets"] = assets
+    path.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    after = json.loads(path.read_text("utf-8"))["assets"]
+    assert metadata.items() <= after["data"].items()
+    assert notes.read_text("utf-8") == "publisher notes"
+    assert Path(after["s1_red"]["href"]).name == "s1_red.tif"
+    assert after["s1_red"]["roles"] == ["data"]
+
+
+def test_a_vector_successor_updates_the_primary_geometry_column(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    partition = root / "v" / "s=1"
+    partition.mkdir(parents=True)
+    for name, column in (("a", "geometry"), ("b", "shape")):
+        frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+        if column != "geometry":
+            frame = frame.rename_geometry(column)
+        frame.to_parquet(partition / f"{name}.parquet")
+    _add(root, root / "v")
+    path = partition / "s=1.json"
+    document = json.loads(path.read_text("utf-8"))
+    document["properties"]["table:primary_geometry"] = "geometry"
+    document["properties"]["table:columns"] = [{"name": "geometry", "type": "binary"}]
+    path.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[partition / "a.parquet"], catalog_root=root)
+
+    properties = json.loads(path.read_text("utf-8"))["properties"]
+    assert properties["table:primary_geometry"] == "shape"
+    assert "shape" in {column["name"] for column in properties["table:columns"]}
+
+
+@pytest.mark.parametrize("surviving_field", [False, True])
+def test_a_vector_successor_declares_raster_only_if_used(
+    tmp_path: Path, surviving_field: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    zones = item / "zones.parquet"
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(zones)
+    _add(root, item / "s1_nir.tif")
+    path = item / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    raster_extension = "https://stac-extensions.github.io/raster/v2.0.0/schema.json"
+    assert raster_extension in document["stac_extensions"]
+    if surviving_field:
+        document["assets"]["zones"]["raster:spatial_resolution"] = 10
+    path.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    after = json.loads(path.read_text("utf-8"))
+    assert Path(after["assets"]["data"]["href"]).name == "zones.parquet"
+    assert (raster_extension in after["stac_extensions"]) is surviving_field

@@ -58,6 +58,7 @@ from portolan_core.stac_links import (
     is_glob_href,
     iter_links,
     local_file,
+    owned_item_hrefs,
 )
 from portolan_core.versions import (
     Asset,
@@ -379,10 +380,13 @@ def collection_members(
     catalog_root: Path | None = None,
     known_bboxes: dict[str, list[float]] | None = None,
     state: RunState | None = None,
+    items: Iterable[pystac.Item] | None = None,
 ) -> list[CollectionMember]:
     """Every item and collection-level data asset of a collection, from disk."""
     known = known_bboxes or {}
-    members = [_item_member(item) for item in _linked_items(collection)]
+    members = [
+        _item_member(item) for item in (_linked_items(collection) if items is None else items)
+    ]
     for asset in collection.assets.values():
         path = _asset_member_path(collection_dir, asset)
         if path is None:
@@ -436,7 +440,13 @@ def refresh_collection_fields(
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
         return False
-    members = collection_members(collection, collection_dir, catalog_root=catalog_root)
+    items = []
+    for _href, item_path in owned_item_hrefs(path.absolute(), within=catalog_root):
+        try:
+            items.append(pystac.Item.from_file(str(item_path)))
+        except (*_UNREADABLE, ValueError, OSError):
+            continue
+    members = collection_members(collection, collection_dir, catalog_root=catalog_root, items=items)
     own = (
         state.metadata(collection_dir, inherit=False)
         if state is not None
@@ -1359,6 +1369,8 @@ def _finalize_batch(
     by_collection: dict[str, list[PreparedItem]] = defaultdict(list)
     for p in prepared:
         by_collection[p.collection_id].append(p)
+        if p.item_json_path is not None:
+            state.mark_item_written(p.item_json_path)
 
     _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
 

@@ -24,7 +24,7 @@ from rashid_core.api import (
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
 from portolan_cli.validation.remediation import remediation_of
-from portolan_core.stac_links import carry_link_fields
+from portolan_core.stac_links import carry_link_fields, iter_links, iter_stac_objects
 
 if TYPE_CHECKING:
     from portolan_core.run_state import RunState
@@ -64,15 +64,18 @@ _MIRROR_FILENAME = "items.parquet"
 
 def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> CatalogGraph:
     """Load the catalog tree, restricting item repairs when requested."""
-    graph = CatalogGraph.load(root)
-    if owned_items is not None:
-        graph.nodes = {
-            path: node
-            for path, node in graph.nodes.items()
-            if node.kind != "item"
-            or (not node.abs_path.is_symlink() and node.abs_path.resolve() in owned_items)
-        }
-    return graph
+    if owned_items is None:
+        return CatalogGraph.load(root)
+    root = root.resolve()
+    documents = {
+        path.relative_to(root).as_posix(): data
+        for path, data in iter_stac_objects(root)
+        if not path.is_symlink()
+    }
+    for path in owned_items:
+        if path.is_file() and path.resolve() == path and (data := _reload(path)) is not None:
+            documents[path.relative_to(root).as_posix()] = data
+    return CatalogGraph.from_documents(root, documents)
 
 
 def _write_node(node: Node, *, dry_run: bool) -> None:
@@ -159,12 +162,10 @@ def _fix_links(
     root: Path,
     dry_run: bool,
     _state: RunState | None = None,
-    *,
-    owned_items: frozenset[Path] | None = None,
 ) -> list[FixResult]:
     """Drop self links, backfill and repoint the structural block, relativize hrefs."""
     results: list[FixResult] = []
-    graph = _graph(root, owned_items)
+    graph = _graph(root)
     # The root self link names the published base, so every match runs before a write drops it.
     plans = [
         (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
@@ -175,6 +176,45 @@ def _fix_links(
         node.data["links"] = rebuilt
         _write_node(node, dry_run=dry_run)
         results.append(_updated(node, "Rebuilt the structural links from the file tree"))
+    return results
+
+
+def _prune_removed_links(
+    root: Path,
+    dry_run: bool,
+    _state: RunState | None = None,
+    *,
+    owned_items: frozenset[Path],
+    removed: Iterable[Path],
+) -> list[FixResult]:
+    """Drop structural links to documents rm deleted, preserving existing relationships."""
+    root = root.resolve()
+    gone = {
+        path.resolve()
+        for path in removed
+        if path.suffix == ".json" and not path.exists() and not path.is_symlink()
+    }
+    if not gone:
+        return []
+    graph = _graph(root, owned_items)
+    published_base = graph.published_base()
+    results: list[FixResult] = []
+    for node in graph.iter("catalog", "collection", "item"):
+        stale = {
+            id(link)
+            for link, _href, target in iter_links(
+                node.data,
+                node.abs_path.parent,
+                STRUCTURAL_RELS,
+                within=root,
+                published_base=published_base,
+            )
+            if target in gone
+        }
+        if stale:
+            node.data["links"] = [link for link in node.data["links"] if id(link) not in stale]
+            _write_node(node, dry_run=dry_run)
+            results.append(_updated(node, "Removed links to deleted documents"))
     return results
 
 
@@ -967,7 +1007,7 @@ def repair_written_items(
         FIXERS
         if owned_items is None
         else {
-            "links": partial(_fix_links, owned_items=owned_items),
+            "links": partial(_prune_removed_links, owned_items=owned_items, removed=changed),
             "checksum": partial(_fix_checksums, owned_items=owned_items),
         }
     )

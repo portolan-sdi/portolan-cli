@@ -321,6 +321,9 @@ def iter_links(
     data: dict[str, Any],
     base_dir: Path,
     rels: Iterable[str],
+    *,
+    within: Path | None = None,
+    published_base: str | None = None,
 ) -> Iterator[tuple[dict[str, Any], str, Path]]:
     """Yield ``(link, href, path)`` for each link of ``data`` with a rel in ``rels``."""
     wanted = frozenset(rels)
@@ -336,21 +339,68 @@ def iter_links(
         href = link.get("href")
         if not isinstance(href, str) or not href:
             continue
-        yield link, href, resolve_href(base_dir, href)
+        try:
+            path = (
+                resolve_href(base_dir, href)
+                if within is None
+                else _structural_path(within, base_dir, href, published_base)
+            )
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if path is not None and "\x00" not in str(path):
+            yield link, href, path
+
+
+def _structural_path(
+    root: Path, base_dir: Path, href: str, published_base: str | None
+) -> Path | None:
+    """Resolve a structural href inside the local tree without transferring symlink ownership."""
+    from rashid_core.api import is_absolute_href, resolve_local_href
+
+    if is_absolute_href(href):
+        if published_base is None or not href.startswith(published_base):
+            return None
+        href = href[len(published_base) :]
+        base_dir = root
+    document = (base_dir.relative_to(root) / "_").as_posix()
+    local = resolve_local_href(document, href)
+    if local is None:
+        return None
+    target = root / local
+    return target if target.resolve() == target else None
+
+
+def _published_base(root: Path) -> str | None:
+    """Read the root's published base with Rashid's structural URL policy."""
+    from rashid_core.api import CatalogGraph
+
+    try:
+        data = json.loads((root / "catalog.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return CatalogGraph.from_documents(root, {"catalog.json": data}).published_base()
 
 
 def owned_item_hrefs(node_json_path: Path, *, within: Path | None = None) -> list[tuple[str, Path]]:
     """Every (href, path) pair for the items the object at ``node_json_path`` owns."""
-    return _owned_item_hrefs(node_json_path, set(), within.resolve() if within else None)
+    if within is None:
+        return _owned_item_hrefs(node_json_path, set(), None, None)
+    root = within.resolve()
+    path = node_json_path.absolute()
+    if path.is_relative_to(within.absolute()):
+        path = root / path.relative_to(within.absolute())
+    return _owned_item_hrefs(path, set(), root, _published_base(root))
 
 
 def _owned_item_hrefs(
-    node_json_path: Path, active: set[Path], within: Path | None
+    node_json_path: Path, active: set[Path], within: Path | None, published_base: str | None
 ) -> list[tuple[str, Path]]:
     """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
     if not node_json_path.exists():
         return []
-    if within is not None and not node_json_path.resolve().is_relative_to(within):
+    if within is not None and (
+        node_json_path.resolve() != node_json_path or not node_json_path.is_relative_to(within)
+    ):
         return []
 
     try:
@@ -365,13 +415,13 @@ def _owned_item_hrefs(
     key = node_json_path.resolve()
     active.add(key)
 
-    for link, href, path in iter_links(data, node_json_path.parent, ("item", "child")):
-        if within is not None and ("://" in href or not path.resolve().is_relative_to(within)):
-            continue
+    for link, href, path in iter_links(
+        data, node_json_path.parent, ("item", "child"), within=within, published_base=published_base
+    ):
         if link["rel"] == "item":
             owned.append((href, path))
         elif path.name == "catalog.json" and path.resolve() not in active:
-            owned.extend(_owned_item_hrefs(path, active, within))
+            owned.extend(_owned_item_hrefs(path, active, within, published_base))
 
     active.discard(key)
     return owned
@@ -381,10 +431,11 @@ def catalog_item_paths(root: Path) -> set[Path]:
     """The resolved paths of items linked from collections in this catalog."""
     root = root.resolve()
     paths: set[Path] = set()
+    published_base = _published_base(root)
     for collection in _visible_files(root, "collection.json"):
         try:
-            owned = owned_item_hrefs(collection, within=root)
-            paths.update(path.resolve() for _href, path in owned)
+            owned = _owned_item_hrefs(collection, set(), root, published_base)
+            paths.update(path for _href, path in owned)
         except (OSError, ValueError, RuntimeError):
             continue
     return paths

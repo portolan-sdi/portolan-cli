@@ -72,6 +72,7 @@ from portolan_cli.scan.detect import is_filegdb
 from portolan_cli.stac import (
     STEM_RANK_SOURCE,
     MergeStrategy,
+    _declared_extensions,
     _require_wgs84,
     add_projection_extension,
     add_raster_extension,
@@ -107,9 +108,11 @@ from portolan_core.errors import (
     RewriteFidelityError,
 )
 from portolan_core.format_families import (
+    GEOJSON_TYPES,
     RASTER,
     RASTER_EXTENSIONS,
     VECTOR,
+    is_geojson,
 )
 from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
@@ -1027,8 +1030,10 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
         for old in listed.keys_of(data_file.parent / asset["href"]):
             stated_asset = assets.pop(old, {})
             # The last version has the same file record. An add updates both after a change.
-            new = key if key == "data" else old
-            described[new] = {**asset, **stated_asset, "roles": asset.get("roles", [])}
+            new = key if key == "data" and "data" not in listed.assets else old
+            described[new] = {**asset, **stated_asset}
+            if old != "data":
+                described[new]["roles"] = asset.get("roles", [])
     stated = before.get("properties") or {}
     properties = {
         **after["properties"],
@@ -1040,14 +1045,36 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
         properties["table:columns"] = merge_table_columns(
             stated["table:columns"], prepared.metadata.schema, MergeStrategy.SMART
         )
+    if (
+        "table:primary_geometry" in stated
+        and isinstance(prepared.metadata, GeoParquetMetadata)
+        and prepared.metadata.geometry_column
+    ):
+        properties["table:primary_geometry"] = prepared.metadata.geometry_column
+    merged_assets = {**assets, **described}
+    other_keys = [
+        *before,
+        *(key for asset in merged_assets.values() if isinstance(asset, dict) for key in asset),
+        *(
+            key
+            for asset in merged_assets.values()
+            if isinstance(asset, dict) and isinstance(bands := asset.get("bands"), list)
+            for band in bands
+            if isinstance(band, dict)
+            for key in band
+        ),
+    ]
     document = {
         **before,
         "bbox": after["bbox"],
         "geometry": after["geometry"],
         "properties": properties,
-        "assets": {**assets, **described},
-        "stac_extensions": sorted(
-            {*before.get("stac_extensions", ()), *after.get("stac_extensions", ())}
+        "assets": merged_assets,
+        "stac_extensions": _declared_extensions(
+            sorted({*before.get("stac_extensions", ()), *after.get("stac_extensions", ())}),
+            stated,
+            properties,
+            other_keys,
         ),
     }
     write_json_atomic(item_path, document)
@@ -1064,6 +1091,7 @@ _FILE_FIELDS = frozenset(
         "proj:shape",
         "proj:transform",
         "table:columns",
+        "table:primary_geometry",
         "table:row_count",
         "table:column_statistics",
         "vector:geometry_types",
@@ -1343,7 +1371,20 @@ def _require_free(path: Path, state: RunState | None = None) -> None:
     """Refuse an item destination occupied by a file the catalog does not own."""
     if path.name in IGNORED_FILES or path.is_symlink():
         raise ItemFileTakenError(path.name)
-    if path.exists() and (not path.is_file() or state is None or not state.owns_item(path)):
+    if not path.exists():
+        return
+    if not path.is_file() or state is None or not state.owns_item(path):
+        raise ItemFileTakenError(path.name)
+    try:
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+        taken = (
+            isinstance(document, dict)
+            and "stac_version" not in document
+            and document.get("type") in GEOJSON_TYPES
+        )
+    except (OSError, ValueError):
+        taken = is_geojson(path)
+    if taken:
         raise ItemFileTakenError(path.name)
 
 

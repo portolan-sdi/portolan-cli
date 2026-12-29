@@ -153,7 +153,10 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
 
     run = state if state is not None else RunState.open(collection_path.parent)
     output_path = collection_path / PARQUET_FILENAME
-    owned = owned_item_hrefs(collection_path / "collection.json")
+    owned = owned_item_hrefs(
+        collection_path.absolute() / "collection.json",
+        within=run.catalog_root if state is not None else None,
+    )
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
         items = _load_item_dicts(collection_path, owned)
