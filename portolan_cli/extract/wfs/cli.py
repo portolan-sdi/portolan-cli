@@ -37,13 +37,14 @@ from portolan_core.errors import MissingLicenseError
     "--output-crs",
     type=str,
     default=None,
-    help="Target CRS for output (e.g., 'EPSG:4326'). Default keeps source CRS.",
+    help="Target CRS for output (e.g., 'EPSG:4326'). Default: EPSG:4326 when the layer offers "
+    "it, else the layer's default CRS.",
 )
 @click.option(
     "--bbox",
     type=str,
     default=None,
-    help="Bounding box filter: minx,miny,maxx,maxy in output CRS.",
+    help="Bounding box filter: minx,miny,maxx,maxy in output CRS, longitude first.",
 )
 @click.option(
     "--limit",
@@ -83,6 +84,14 @@ from portolan_core.errors import MissingLicenseError
     help="Subdivide the bbox and retry when a server caps maxFeatures, so "
     "capped layers extract completely (default: enabled).",
 )
+@click.option(
+    "--sort-by",
+    type=str,
+    default=None,
+    help="Attribute that orders the pages of a layer. Default: detected from the layer's schema. "
+    "Set it when the server rejects the detected attribute.",
+)
+@cli_helpers.allow_incomplete_option
 @cli_helpers.run_options("layers")
 @cli_helpers.catalog_options
 @click.pass_context
@@ -104,11 +113,14 @@ def extract_wfs_cmd(
     timeout: float,
     page_size: int,
     auto_tile: bool,
+    sort_by: str | None,
     resume: bool,
     dry_run: bool,
     json_output: bool,
     auto: bool,
     raw: bool,
+    allow_incomplete: bool,
+    verbose: bool,
 ) -> None:
     r"""Extract data from WFS (Web Feature Service) endpoints.
 
@@ -188,11 +200,13 @@ def extract_wfs_cmd(
         limit=limit,
         page_size=page_size,
         auto_tile=auto_tile,
+        sort_by=sort_by,
+        allow_incomplete=allow_incomplete,
         license=license_id,
         license_url=license_url,
     )
 
-    on_progress = cli_helpers.make_extract_progress_callback()
+    on_progress = cli_helpers.make_extract_progress_callback(verbose=verbose)
 
     cli_helpers.confirm_extraction(
         url=url,

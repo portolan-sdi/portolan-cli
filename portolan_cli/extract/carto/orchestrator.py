@@ -24,9 +24,12 @@ from portolan_cli.extract.common.source import (
     LayerRef,
     LayerSourceOptions,
     SourceLink,
+    assign_paths,
     filter_refs,
     run_layer_extraction,
+    slugify,
 )
+from portolan_cli.extract.redacted_logging import redacted_logs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -121,8 +124,21 @@ class CartoLayerSource:
         """List and filter the tables, then probe the kept ones for geometry."""
         found = _discover_tables(source, options.layer_filter, self.options)
         sql_api_url = found.service_url
+        # A table ID is a list position, which another table can change. The name is stable.
+        slugs = [slugify(table.name) for table in found.tables]
+        paths = assign_paths([(s, t.name) for s, t in zip(slugs, found.tables, strict=True)])
         refs = filter_refs(
-            [LayerRef(id=table.id, name=table.name, data=table) for table in found.tables],
+            [
+                LayerRef(
+                    id=table.id,
+                    name=table.name,
+                    path=path,
+                    plain_path=slug,
+                    data=table,
+                    source_identity=(sql_api_url, table.name),
+                )
+                for table, slug, path in zip(found.tables, slugs, paths, strict=True)
+            ],
             options.layer_filter,
             options.layer_exclude,
         )
@@ -133,7 +149,20 @@ class CartoLayerSource:
                 sql_api_url, table.name, api_key=self.options.api_key, timeout=self.options.timeout
             )
             notes = () if table.has_geometry else (_NON_SPATIAL_NOTE,)
-            layers.append(replace(ref, notes=notes))
+            layers.append(
+                replace(
+                    ref,
+                    notes=notes,
+                    source_options={
+                        "limit": self.options.limit,
+                        "bbox": list(self.options.bbox) if self.options.bbox else None,
+                        "where": self.options.where,
+                        "include_cols": self.options.include_cols,
+                        "exclude_cols": self.options.exclude_cols,
+                        "geometry": table.has_geometry,
+                    },
+                )
+            )
         return self.discovery_from(found, layers)
 
     @staticmethod
@@ -213,11 +242,12 @@ def extract_carto_catalog(
         license=options.license,
         license_url=options.license_url,
     )
-    return run_layer_extraction(
-        CartoLayerSource(options),
-        url,
-        output_dir,
-        driver,
-        on_progress=on_progress,
-        on_message=on_message,
-    )
+    with redacted_logs(url, options.api_key):
+        return run_layer_extraction(
+            CartoLayerSource(options),
+            url,
+            output_dir,
+            driver,
+            on_progress=on_progress,
+            on_message=on_message,
+        )

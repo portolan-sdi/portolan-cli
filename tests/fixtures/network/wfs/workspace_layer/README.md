@@ -14,5 +14,6 @@ The feature type names are `gs:us_states` and `topp:tasmania_roads`.
 - Each GetFeature response keeps 2 features. Each geometry has 30 vertices or
   fewer.
 - Each count says 2.
+- The empty GetFeature response at offset 2 is hand-written for the two features.
 - The style document keeps the `polygon` style of `gs:us_states`. The
   converter cannot read the other styles.

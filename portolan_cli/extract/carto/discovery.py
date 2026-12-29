@@ -92,10 +92,10 @@ def carto_sql_request(
         data: dict[str, object] = response.json()
     except _NETWORK_ERRORS as e:
         # A requests error quotes the request URL with its api_key.
-        raise CartoDiscoveryError(redact_credentials(f"Carto SQL request failed: {e}")) from e
+        raise CartoDiscoveryError(redact_credentials(f"Carto SQL request failed: {e}")) from None
 
     if "error" in data:
-        raise CartoDiscoveryError(f"Carto SQL error: {data['error']}")
+        raise CartoDiscoveryError(redact_credentials(f"Carto SQL error: {data['error']}"))
 
     return data
 

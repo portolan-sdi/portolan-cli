@@ -21,8 +21,8 @@ Groups:
 - Catalogs: ``find_catalog_root``, ``get_setting``, ``write_json_atomic``.
 - Extractors: ``Extractor``, ``ExtractionReport``.
 - Layer sources: ``LayerSource``, ``Discovery``, ``LayerRef``,
-  ``LayerMetadata``, ``SourceLink``, ``LayerSourceOptions``,
-  ``EmptyLayerError``, ``ExtractedMetadata``, ``run_layer_extraction``,
+  ``LayerFetch``, ``RowCheck``, ``LayerMetadata``, ``SourceLink``,
+  ``LayerSourceOptions``, ``EmptyLayerError``, ``ExtractedMetadata``, ``run_layer_extraction``,
   ``extractor_from``.
 - Remote storage: ``upload_file``, ``download_file``, ``PullResult``.
 - Terminal output: ``success``, ``info``, ``warn``, ``error``, ``detail``.
@@ -63,10 +63,12 @@ if TYPE_CHECKING:
         validate_geoparquet,
         write_raster_thumbnail,
     )
+    from portolan_cli.extract.common.completeness import RowCheck
     from portolan_cli.extract.common.report import ExtractionReport
     from portolan_cli.extract.common.source import (
         Discovery,
         EmptyLayerError,
+        LayerFetch,
         LayerMetadata,
         LayerRef,
         LayerSource,
@@ -134,6 +136,7 @@ __all__ = [
     "FormatHandler",
     "FormatMetadata",
     "InvalidOutputError",
+    "LayerFetch",
     "LayerMetadata",
     "LayerRef",
     "LayerSource",
@@ -142,6 +145,7 @@ __all__ = [
     "PostAddContext",
     "PostAddItemContext",
     "PullResult",
+    "RowCheck",
     "SchemaFingerprint",
     "SchemaInfo",
     "SourceLink",
@@ -208,6 +212,7 @@ _EXPORTS = {
     "FormatHandler": "portolan_cli.plugins.formats",
     "FormatMetadata": "portolan_cli.plugins.formats",
     "InvalidOutputError": "portolan_core.errors",
+    "LayerFetch": "portolan_cli.extract.common.source",
     "LayerMetadata": "portolan_cli.extract.common.source",
     "LayerRef": "portolan_cli.extract.common.source",
     "LayerSource": "portolan_cli.extract.common.source",
@@ -217,6 +222,7 @@ _EXPORTS = {
     "PostAddItemContext": "portolan_cli.backends.protocol",
     "PullResult": "portolan_cli.sync.pull",
     "RASTER_EXTENSIONS": "portolan_core.format_families",
+    "RowCheck": "portolan_cli.extract.common.completeness",
     "SchemaFingerprint": "portolan_cli.backends.protocol",
     "SchemaInfo": "portolan_core.versions",
     "SourceLink": "portolan_cli.extract.common.source",

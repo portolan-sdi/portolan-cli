@@ -11,8 +11,9 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -50,6 +51,7 @@ from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_til
 from portolan_cli.extract.common.progress import emit_message
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, permanent_status
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacted_logs
 from portolan_cli.metadata_seeding import seed_metadata_yaml
 from portolan_core.licensing import (
     ResolvedLicense,
@@ -58,7 +60,7 @@ from portolan_core.licensing import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
 
     from portolan_cli.extract.arcgis.imageserver.discovery import ImageServerMetadata
     from portolan_cli.extract.common.progress import MessageCallback
@@ -80,6 +82,9 @@ class TileProgress:
 
 
 logger = logging.getLogger(__name__)
+
+P = ParamSpec("P")
+T = TypeVar("T")
 
 # TIFF magic bytes for validation
 TIFF_MAGIC_LE = b"II\x2a\x00"  # Little-endian TIFF
@@ -350,13 +355,13 @@ async def download_tile(
 
     except httpx.HTTPStatusError as e:
         msg = _describe_http_error(tile, e.response.status_code, e.response.content, export_url)
-        raise ImageServerExtractionError(redact_credentials(msg)) from e
-    except httpx.TimeoutException as e:
+        raise ImageServerExtractionError(redact_credentials(msg)) from None
+    except httpx.TimeoutException:
         msg = f"Tile download timeout ({tile.get_id()}). Request: {export_url}"
-        raise ImageServerExtractionError(redact_credentials(msg)) from e
+        raise ImageServerExtractionError(redact_credentials(msg)) from None
     except httpx.RequestError as e:
         msg = f"Tile download failed ({tile.get_id()}): {e}. Request: {export_url}"
-        raise ImageServerExtractionError(redact_credentials(msg)) from e
+        raise ImageServerExtractionError(redact_credentials(msg)) from None
     except OSError as e:
         msg = f"Failed to write tile ({tile.get_id()}): {e}"
         raise ImageServerExtractionError(msg) from e
@@ -1330,6 +1335,20 @@ def _report_tile_counts(
     emit_message(on_message, "info", f"Report: {report_path}")
 
 
+def _with_redacted_logs(
+    function: Callable[P, Coroutine[Any, Any, T]],
+) -> Callable[P, Coroutine[Any, Any, T]]:
+    """Mask the credentials of the service URL in each log record of the run."""
+
+    @wraps(function)
+    async def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        with redacted_logs(str(args[0] if args else kwargs["url"])):
+            return await function(*args, **kwargs)
+
+    return run
+
+
+@_with_redacted_logs
 async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered sequence over every ImageServer option
     url: str,
     output_dir: Path,
