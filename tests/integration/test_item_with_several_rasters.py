@@ -12,6 +12,7 @@ from click.testing import CliRunner
 from rasterio.transform import Affine
 
 from portolan_cli.cli import cli
+from portolan_cli.metadata.update import update_item_metadata
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -172,3 +173,46 @@ def test_check_fix_follows_a_changed_raster(scene: Path, changed: str) -> None:
     }
     west, east = (-75.0, -59.84) if changed == "b.tif" else (-70.0, -59.84)
     assert (item["bbox"][0], item["bbox"][2]) == pytest.approx((west, east), abs=1e-3)
+
+
+def _register(scene: Path, name: str, **fields: object) -> None:
+    """Change the asset of one file in the item JSON."""
+    item = _json(scene / "scene.json")
+    next(a for a in item["assets"].values() if a["href"].endswith(name)).update(fields)
+    (scene / "scene.json").write_text(json.dumps(item, indent=2), encoding="utf-8")
+
+
+@pytest.mark.parametrize("absent", ["deleted", "remote"])
+def test_a_raster_that_was_not_read_stays_in_the_bbox(scene: Path, absent: str) -> None:
+    _add(scene, UTM, DEGREES)
+    (scene / "b.tif").unlink()
+    if absent == "remote":
+        _register(scene, "b.tif", href="https://example.com/b.tif")
+    _raster(scene / "a.tif", MOVED)
+
+    update_item_metadata(scene / "scene.json", scene / "a.tif")
+
+    # Only the old bbox records where b.tif is.
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx(
+        [-75.0, 39.7466637, -59.84, 45.0], abs=1e-4
+    )
+
+
+def test_a_changed_preview_leaves_the_data_alone(scene: Path) -> None:
+    _add(scene, UTM, UTM)
+    _register(scene, "b.tif", roles=["visual"])
+    before = _json(scene / "scene.json")
+    _raster(scene / "b.tif", MOVED)
+
+    update_item_metadata(scene / "scene.json", scene / "b.tif")
+
+    after = _json(scene / "scene.json")
+    assert after["bbox"] == before["bbox"]
+    assert after["properties"] == before["properties"]
+    assert after["assets"].keys() == before["assets"].keys()
+    for key, asset in before["assets"].items():
+        if not asset["href"].endswith("b.tif"):
+            assert after["assets"][key] == asset
+        else:
+            assert after["assets"][key]["roles"] == ["visual"]
+            assert after["assets"][key]["href"] == asset["href"]

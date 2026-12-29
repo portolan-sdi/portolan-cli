@@ -57,8 +57,9 @@ def update_item_metadata(
     # Refresh the data asset's href/type in place, leaving any human-authored
     # title and all other assets untouched.
     assets: dict[str, Any] = item_data.setdefault("assets", {})
-    data_key = _find_data_asset_key(assets)
-    key = _asset_key_of(assets, file_path) or data_key
+    named = _asset_key_of(assets, file_path)
+    data_key = _find_data_asset_key(assets) or named or "data"
+    key = named or data_key
     data_asset = assets.setdefault(key, {})
     # Keep the href spelling when it already names this file.
     if not _href_names(data_asset.get("href"), file_path):
@@ -66,18 +67,27 @@ def update_item_metadata(
     # Keep the registered media type; the local map lacks the COG profile suffix (PORTO-CORE-026).
     if not data_asset.get("type"):
         data_asset["type"] = _get_media_type(file_path)
-    data_asset.setdefault("roles", ["data"])
-
-    bbox, geometry = _extract_geometry_from_file(file_path)
     if key == data_key:
-        item_data["bbox"], item_data["geometry"] = bbox, geometry
+        data_asset.setdefault("roles", ["data"])
+
+    # A preview or another file that is not data says nothing about the item.
+    is_data = key == data_key or _is_data_asset(data_asset)
+    others = {name for name in assets if name != key and _is_data_asset(assets[name])}
+    footprints: list[list[float] | None] = []
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
         raster = _raster_metadata(file_path)
         _refresh_raster_bands(data_asset, file_path, raster, state)
         # The item properties describe the first raster, which the others inherit from.
         if raster is not None and key == data_key:
             _refresh_grid(item_data, raster)
-        _refresh_other_rasters(item_data, data_key, item_path.parent)
+        if is_data and others:
+            footprints = _refresh_other_rasters(item_data, key, data_key, item_path.parent)
+    if is_data:
+        bbox, geometry = _extract_geometry_from_file(file_path)
+        if len(footprints) < len(others) or None in footprints:
+            # The stored bbox is the only record of a file that was not read.
+            footprints.append(item_data.get("bbox"))
+        _refresh_extent(item_data, bbox, geometry, footprints)
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     write_json_atomic(item_path, item_data)
@@ -125,11 +135,29 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
         extensions.remove(url)
 
 
-def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: Path) -> None:
-    """State the grid of each raster but the first, and make the bbox hold every raster."""
+def _refresh_extent(
+    item_data: dict[str, Any],
+    bbox: list[float],
+    geometry: dict[str, Any],
+    others: list[list[float] | None],
+) -> None:
+    """Make the item bbox hold the changed file and the footprints of the other files."""
+    from portolan_cli.item import _bbox_to_polygon
+    from portolan_cli.raster_assets import covering_bbox
+
+    whole = covering_bbox([bbox, *others]) if others else bbox
+    if whole is None or whole == bbox:
+        item_data["bbox"], item_data["geometry"] = bbox, geometry
+    elif whole != item_data.get("bbox"):
+        item_data["bbox"], item_data["geometry"] = whole, _bbox_to_polygon(whole)
+
+
+def _refresh_other_rasters(
+    item_data: dict[str, Any], changed: str, data_key: str, item_dir: Path
+) -> list[list[float] | None]:
+    """State the grid of each raster but the first. Return the footprints of the unchanged ones."""
     from portolan_cli.raster_assets import (
         GRID_FIELDS,
-        covering_bbox,
         declare_grid_extensions,
         raster_footprint,
         set_asset_grid,
@@ -139,10 +167,8 @@ def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: P
     paths = {
         key: item_dir / asset["href"]
         for key, asset in assets.items()
-        if "data" in (asset.get("roles") or []) and _is_local_raster(asset.get("href"))
+        if _is_data_asset(asset) and _is_local_raster(asset.get("href"))
     }
-    if not paths.keys() - {data_key}:
-        return
     headers = {
         key: header
         for key, path in paths.items()
@@ -154,15 +180,7 @@ def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, item_dir: P
         set_asset_grid(assets[key], item_data["properties"], headers[key])
     declare_grid_extensions(item_data.setdefault("stac_extensions", []), assets.values())
 
-    boxes = [raster_footprint(header) for header in headers.values()]
-    if len(headers) < len(paths) or None in boxes:
-        # The stored bbox is the only record of a raster that was not read.
-        boxes.append(item_data.get("bbox"))
-    bbox = covering_bbox(boxes)
-    if bbox is not None and bbox != item_data.get("bbox"):
-        from portolan_cli.item import _bbox_to_polygon
-
-        item_data["bbox"], item_data["geometry"] = bbox, _bbox_to_polygon(bbox)
+    return [raster_footprint(header) for key, header in headers.items() if key != changed]
 
 
 def _is_local_raster(href: Any) -> bool:
@@ -294,26 +312,25 @@ def _href_names(href: Any, file_path: Path) -> bool:
 
 
 def _asset_key_of(assets: dict[str, Any], file_path: Path) -> str | None:
-    """The key of the data asset that points at ``file_path``, or None."""
+    """The key of the asset that points at ``file_path``, or None."""
     return next(
         (
             key
             for key, asset in assets.items()
-            if isinstance(asset, dict)
-            and "data" in (asset.get("roles") or [])
-            and _href_names(asset.get("href"), file_path)
+            if isinstance(asset, dict) and _href_names(asset.get("href"), file_path)
         ),
         None,
     )
 
 
-def _find_data_asset_key(assets: dict[str, Any]) -> str:
-    """Return the key of the item's data asset, defaulting to ``"data"``."""
-    for key, asset in assets.items():
-        roles = asset.get("roles") if isinstance(asset, dict) else None
-        if isinstance(roles, list) and "data" in roles:
-            return key
-    return "data"
+def _is_data_asset(asset: Any) -> bool:
+    roles = asset.get("roles") if isinstance(asset, dict) else None
+    return isinstance(roles, list) and "data" in roles
+
+
+def _find_data_asset_key(assets: dict[str, Any]) -> str | None:
+    """The key of the item's first data asset, or None."""
+    return next((key for key, asset in assets.items() if _is_data_asset(asset)), None)
 
 
 def prepare_missing_item(
