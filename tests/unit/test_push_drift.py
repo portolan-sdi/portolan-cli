@@ -255,3 +255,11 @@ def test_the_check_runs_once_per_push_of_the_whole_catalog(
     with memory_remote():
         push_all(catalog)
     assert calls == ["roads"]
+
+
+@pytest.mark.parametrize("assets", [[], None, {"a": None, "b": "x"}, {"a": {"href": 1}}])
+def test_malformed_assets_do_not_stop_the_comparison(catalog: Path, assets: Any) -> None:
+    edit_json(catalog / ITEM, assets=assets)
+    (catalog / HREF).write_bytes(EDITED)
+    with memory_remote(), pytest.raises(PushDriftError, match=HREF):
+        push_one(catalog)

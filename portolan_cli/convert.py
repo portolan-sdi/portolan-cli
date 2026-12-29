@@ -580,11 +580,30 @@ def _produced_by(output: Path, source: Path, state: RunState | None) -> bool | N
 
 
 def _is_tracked_second_output(output: Path, source: Path, state: RunState | None) -> bool:
-    """Report whether the catalog tracks a ``<stem>-<ext>`` file with no record and its source."""
-    if state is None or _recorded_source(output) is not None:
+    """Report whether ``output`` is an unchanged, plain table that the catalog tracks with ``source``.
+
+    Only a plain table can lack the source record. A GeoParquet output always has it.
+    """
+    if state is None or not _is_plain_table(output):
         return False
-    tracked = {(state.catalog_root / a.href).resolve() for a in _tracked_beside(source, state)}
-    return {output.resolve(), source.resolve()} <= tracked
+    tracked = {
+        (state.catalog_root / asset.href).resolve(): asset.sha256
+        for asset in _tracked_beside(source, state)
+    }
+    recorded = tracked.get(output.resolve())
+    return source.resolve() in tracked and recorded == state.checksum(output)
+
+
+def _is_plain_table(output: Path) -> bool:
+    """Report whether ``output`` is a Parquet file with no geometry and no source record."""
+    import pyarrow.parquet as pq
+
+    count("parquet.opens")
+    try:
+        metadata = pq.read_metadata(output).metadata or {}
+    except Exception:  # an unreadable file is no output of ours
+        return False
+    return b"geo" not in metadata and PROVENANCE_KEY.encode() not in metadata
 
 
 def _tracked_beside(path: Path, state: RunState) -> list[Asset]:

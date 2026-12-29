@@ -16,7 +16,6 @@ from portolan_core.constants import (
     OPTIONAL_DERIVATIVE_ROLES,
     ROLE_DEFAULT,
     SIDECAR_PATTERNS,
-    TABULAR_EXTENSIONS,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,7 +83,7 @@ def source_for_add(root: Path, href: str) -> str | None:
     """
     path = root / href
     suffix = path.suffix.lower()
-    if suffix in GEOSPATIAL_EXTENSIONS | TABULAR_EXTENSIONS | plugin_extensions():
+    if suffix in GEOSPATIAL_EXTENSIONS | plugin_extensions():
         return None if is_optional_derivative(root, href) else href
     name = path.name.lower()
     stems = {name.removesuffix(part) for part in SIDECAR_PATTERNS[".shp"] if name.endswith(part)}

@@ -13,7 +13,7 @@ from portolan_core.run_state import stat_matches
 from portolan_core.stac_links import owned_item_hrefs, resolve_href
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterator
     from pathlib import Path
 
     from portolan_core.run_state import RunState
@@ -24,11 +24,11 @@ def _stac_assets(collection_dir: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
     document = collection_dir / "collection.json"
     for path in (document, *(item for _, item in owned_item_hrefs(document))):
         try:
-            assets = json.loads(path.read_text(encoding="utf-8")).get("assets", {})
+            assets = json.loads(path.read_text(encoding="utf-8")).get("assets")
         except (OSError, ValueError):
             continue
-        for asset in assets.values():
-            href = asset.get("href")
+        for asset in assets.values() if isinstance(assets, dict) else ():
+            href = asset.get("href") if isinstance(asset, dict) else None
             if isinstance(href, str) and "://" not in href:
                 yield resolve_href(path.parent, href).resolve(), asset
 
@@ -77,34 +77,33 @@ def drifted_assets(
     return sorted(href for href, path in paths.items() if drifted(href, path))
 
 
-def recording_commands(hrefs: Iterable[str], state: RunState) -> list[str]:
+def recording_commands(hrefs: list[str], state: RunState) -> list[str]:
     """Return the commands that record the new bytes of each drifted asset."""
     root = state.catalog_root
+    recorded: dict[str, str] = {}
+    for directory in {parent for href in hrefs for parent in (root / href).parents}:
+        in_catalog = directory != root and directory.is_relative_to(root)
+        if in_catalog and (directory / "versions.json").is_file():
+            recorded |= {a.href: a.sha256 for a in state.tracked_assets(directory).values()}
     changed: set[str] = set()
-    forced: set[str] = set()
+    converted: set[str] = set()
     check = False
     for href in hrefs:
         source = source_for_add(root, href)
-        path = root / href
-        tracked = {
-            asset.sha256
-            for collection in path.parents
-            if collection != root
-            and collection.is_relative_to(root)
-            and (collection / "versions.json").is_file()
-            for asset in state.tracked_assets(collection).values()
-            if asset.href == href
-        }
-        if source is None or state.checksum(path) in tracked:
+        if source is None or state.checksum(root / href) == recorded.get(href):
             # The versions.json is right, so only a STAC document differs. add skips such a file.
             check = True
         elif source == href:
             changed.add(href)
         else:
-            forced.add(source)
+            converted.add(source)
     commands = [
         f"portolan add {option}{shlex.join(sorted(files))}"
-        for option, files in (("", changed - forced), ("--force ", forced))
+        for option, files in (
+            ("", changed),
+            # Without --reconvert, add keeps the Parquet file with the old attributes.
+            ("--force --reconvert ", converted - changed),
+        )
         if files
     ]
     return [*commands, "portolan check --fix"] if check else commands

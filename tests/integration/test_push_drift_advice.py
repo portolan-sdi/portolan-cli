@@ -70,7 +70,8 @@ def track(path: Path) -> None:
     versions.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     collection = path.parent / "collection.json"
     document = json.loads(collection.read_text(encoding="utf-8"))
-    document["assets"][path.stem.lower()] = {"href": f"./{path.name}", "type": "text/markdown"}
+    # `check --fix` gives an asset with no media type its type and its role.
+    document["assets"][path.stem.lower()] = {"href": f"./{path.name}"}
     collection.write_text(json.dumps(document, indent=2), encoding="utf-8")
 
 
@@ -186,23 +187,70 @@ def test_changed_file_of_a_vector_collection(
     assert follow(root) == [GEO[name]]
 
 
-def test_changed_sidecar_of_a_shapefile(
+@pytest.mark.parametrize("both", [False, True], ids=["dbf", "dbf-and-shp"])
+def test_changed_shapefile(
     build_conformant_catalog: Callable[..., Path],
     run_cli: RunCli,
     follow: Callable[[Path], list[str]],
     tmp_path: Path,
+    both: bool,
 ) -> None:
+    """The Parquet file takes the new attributes, also when the .shp file stays the same."""
     import geopandas
     from shapely.geometry import Point
 
     root = build_conformant_catalog(tmp_path / "shapes")
     directory = root / "roads"
     directory.mkdir()
-    frame = geopandas.GeoDataFrame(
-        {"a": [1, 2]}, geometry=[Point(1, 1), Point(2, 2)], crs="EPSG:4326"
-    )
-    frame.to_file(directory / "roads.shp")
+
+    def write(values: list[int], x: int) -> None:
+        geopandas.GeoDataFrame(
+            {"a": values}, geometry=[Point(x, 1), Point(2, 2)], crs="EPSG:4326"
+        ).to_file(directory / "roads.shp")
+
+    write([1, 2], 1)
     run_cli("add", "--portolan-dir", str(root), str(directory / "roads.shp"))
-    dbf = directory / "roads.dbf"
-    dbf.write_bytes(dbf.read_bytes().replace(b"1", b"7"))
-    assert follow(root) == ["add --force roads/roads.shp"]
+    write([7, 8], 3 if both else 1)
+
+    assert follow(root) == [f"add {'' if both else '--force --reconvert '}roads/roads.shp"]
+    assert set(pq.read_table(directory / "roads.parquet")["a"].to_pylist()) == {7, 8}
+
+
+def test_changed_companion_that_add_ignores(
+    table: Path, run_cli: RunCli, follow: Callable[[Path], list[str]]
+) -> None:
+    path = table / "tab" / "codebook.xlsx"
+    path.write_bytes(b"old")
+    track(path)
+    run_cli("check", "--fix", str(table), expect=None)
+    path.write_bytes(b"new book")
+    assert follow(table) == ["check --fix"]
+
+
+@pytest.mark.parametrize("geometry", [False, True], ids=["changed-table", "geoparquet"])
+def test_add_never_replaces_a_file_that_portolan_may_not_have_written(
+    table: Path, valid_points_parquet: Path, run_cli: RunCli, geometry: bool
+) -> None:
+    """The name ``t-csv.parquet`` alone does not make a file the output of ``t.csv``."""
+    directory = table / "tab"
+    clean = {path: path.read_bytes() for path in directory.iterdir()}
+    own = directory / "t-csv.parquet"
+    pq.write_table(pq.read_table(directory / "t.parquet").replace_schema_metadata(None), own)
+    if geometry:
+        shutil.copy(valid_points_parquet, own)
+    track(own)
+    if not geometry:
+        pq.write_table(pa.table({"mine": [1]}), own)
+    pq.write_table(
+        pq.read_table(directory / "t.parquet").replace_schema_metadata(None),
+        directory / "t.parquet",
+    )
+    (directory / "t.csv").write_text(MORE_ROWS, encoding="utf-8")
+    before = own.read_bytes()
+
+    result = run_cli("add", "--portolan-dir", str(table), str(directory / "t.csv"), expect=1)
+    assert "Rename one of the two files" in result.output
+    assert own.read_bytes() == before
+    own.unlink()
+    for path, content in clean.items():
+        path.write_bytes(content)
