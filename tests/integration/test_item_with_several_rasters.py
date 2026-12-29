@@ -338,3 +338,18 @@ def test_a_vector_file_that_does_not_open_stays_in_the_bbox(scene: Path) -> None
     update_item_metadata(scene / "scene.json", scene / "a.tif")
 
     assert _json(scene / "scene.json")["bbox"] == pytest.approx([-70.0, 44.6, 11.0, 51.0])
+
+
+def test_a_geoparquet_file_without_a_footer_bbox_gets_the_world(scene: Path) -> None:
+    path = scene / "v.parquet"
+    geopandas.GeoDataFrame(geometry=[box(10, 50, 11, 51)], crs="EPSG:4326").to_parquet(path)
+    _raster(scene / "a.tif", DEGREES)
+    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+    table = pq.read_table(path)
+    geo = json.loads(table.schema.metadata[b"geo"])
+    del geo["columns"]["geometry"]["bbox"]
+    pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), path)
+
+    update_item_metadata(scene / "scene.json", path)
+
+    assert _json(scene / "scene.json")["bbox"] == [-180.0, -90.0, 180.0, 90.0]

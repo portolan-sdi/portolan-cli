@@ -133,12 +133,12 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
 
 def _has_extent(path: Path) -> bool:
     """Whether a file states where it is. True for a file that does not open."""
-    from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
+    import pyarrow.parquet as pq
 
     if path.suffix.lower() not in {".parquet", ".geoparquet"}:
         return path.suffix.lower() in RASTER_EXTENSIONS | CLOUD_NATIVE_EXTENSIONS
     try:
-        return bool(extract_geoparquet_metadata(path).bbox)
+        return b"geo" in (pq.read_metadata(path).metadata or {})
     except Exception:  # the reader that needs the file reports the error
         logger.debug("Cannot read the extent of %s", path, exc_info=True)
         return True
