@@ -7,7 +7,12 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.common.completeness import check_rows, has_column, shared_id_warnings
+from portolan_cli.extract.common.completeness import (
+    Attempts,
+    check_rows,
+    has_column,
+    shared_id_warnings,
+)
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
 from portolan_cli.extract.common.retry import PermanentError
@@ -19,6 +24,7 @@ from portolan_cli.extract.common.source import (
     LayerRef,
     LayerSourceOptions,
     SourceLink,
+    layer_path,
     run_layer_extraction,
 )
 from portolan_cli.extract.common.styles import extract_wms_legend, extract_wms_style
@@ -112,6 +118,7 @@ class WFSLayerSource:
 
     def __init__(self, options: ExtractionOptions | None = None) -> None:
         self.options = options or ExtractionOptions()
+        self._attempts = Attempts(self.options.retries)
         # Smaller pages for the next attempt at a layer whose request timed out.
         self._page_sizes: dict[str, int] = {}
         # Layers that the server does not send in the output CRS that it offers.
@@ -167,6 +174,7 @@ class WFSLayerSource:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
         """Write the layer, and check its rows, its CRS, and its location."""
+        self._attempts.start(layer_path(layer))
         if layer.name not in self._ignored_crs:
             query = self._query(source, layer.data, self.options.output_crs)
             try:
@@ -228,6 +236,7 @@ class WFSLayerSource:
             retry_short=self._first_short(layer.name, rows, before),
             options=_ROW_OPTIONS,
             allow_incomplete=self.options.allow_incomplete,
+            last_attempt=self._attempts.is_last(layer_path(layer)),
         )
         warnings = list(check.warnings)
         if not repeated and has_column(dest, "gml_id"):

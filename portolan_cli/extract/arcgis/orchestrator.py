@@ -23,6 +23,7 @@ from portolan_cli.extract.arcgis.discovery import (
 from portolan_cli.extract.arcgis.metadata import extract_arcgis_metadata
 from portolan_cli.extract.arcgis.url_parser import ArcGISURLType, parse_arcgis_url
 from portolan_cli.extract.common.completeness import (
+    Attempts,
     check_rows,
     has_column,
     repeated_rows,
@@ -41,6 +42,7 @@ from portolan_cli.extract.common.source import (
     LayerSourceOptions,
     SourceLink,
     assign_paths,
+    layer_path,
     run_layer_extraction,
     separate_layers,
     slugify,
@@ -411,6 +413,7 @@ class ArcGISLayerSource:
         service_exclude: list[str] | None = None,
     ) -> None:
         self.options = options or ExtractionOptions()
+        self._attempts = Attempts(self.options.retries)
         self.service_filter = service_filter
         self.service_exclude = service_exclude
 
@@ -588,6 +591,7 @@ class ArcGISLayerSource:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:  # noqa: ARG002 - LayerSource signature
         """Write the layer, and compare the rows with the server's count."""
+        self._attempts.start(layer_path(layer))
         url = layer.data.url
         with _named_error(layer):
             before = _layer_count(url, self.options)
@@ -627,6 +631,7 @@ class ArcGISLayerSource:
             proven=again > 0,
             options=options,
             allow_incomplete=self.options.allow_incomplete,
+            last_attempt=self._attempts.is_last(layer_path(layer)),
         )
         if oid and not equal:
             warnings += shared_id_warnings(dest, oid)

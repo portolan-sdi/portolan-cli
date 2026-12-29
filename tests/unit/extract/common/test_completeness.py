@@ -120,10 +120,13 @@ def test_allow_incomplete_keeps_a_count_mismatch_with_both_numbers(
 
 @pytest.mark.parametrize(("before", "after"), [(5, 5), (5, 6), (4, 4)])
 def test_allow_incomplete_does_not_keep_repeated_rows(before: int, after: int) -> None:
-    with pytest.raises(IncompleteLayerError, match="repeat another row") as caught:
+    with pytest.raises(IncompleteLayerError) as caught:
         check_rows(
             "roads", before=before, after=after, returned=5, repeated=2, allow_incomplete=True
         )
+
+    # A retry can fix a row that moved to the next page during an edit.
+    assert caught.value.retry == (before != after)
 
     assert "--allow-incomplete" not in str(caught.value)
 

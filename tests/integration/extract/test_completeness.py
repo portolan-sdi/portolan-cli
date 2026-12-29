@@ -376,7 +376,8 @@ def test_a_repaired_geometry_does_not_look_like_a_row_after_the_last(tmp_path: P
     assert (layer.status, layer.features, layer.error) == ("success", 40, None)
 
 
-def test_a_page_that_is_lost_once_is_read_again(tmp_path: Path) -> None:
+@pytest.mark.parametrize("allow", [True, False])
+def test_a_page_that_is_lost_once_is_read_again(tmp_path: Path, allow: bool) -> None:
     """The rows that are left are a round number, as after a limit of the server."""
     server = _places(moldova_rows(40), cap=10)
     seen: list[str] = []
@@ -388,9 +389,28 @@ def test_a_page_that_is_lost_once_is_read_again(tmp_path: Path) -> None:
         return server.respond("", {**query, "startindex": "40"})
 
     server.fail = lose_once
-    layer = _wfs(server, tmp_path, retries=3)
+    layer = _wfs(server, tmp_path, retries=3, allow_incomplete=allow)
 
     assert (layer.status, layer.features, layer.attempts) == ("success", 40, 2)
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == "verified"
+
+
+@pytest.mark.parametrize("kind", ["wfs", "arcgis"])
+def test_allow_incomplete_keeps_a_changing_source_after_the_last_retry(
+    tmp_path: Path, kind: str
+) -> None:
+    rows, counts = moldova_rows(25), list(range(25, 45))
+    if kind == "wfs":
+        wfs = _places(rows, counts=[str(count) for count in counts])
+        layer = _wfs(wfs, tmp_path, retries=3, allow_incomplete=True)
+    else:
+        arcgis = FakeArcGIS(rows, counts=counts)
+        layer = _arcgis(arcgis, tmp_path, retries=3, allow_incomplete=True)
+
+    assert (layer.status, layer.attempts) == ("success", 3)
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == "changed"
 
 
 def _row_requests(requests: list[dict[str, str]]) -> int:

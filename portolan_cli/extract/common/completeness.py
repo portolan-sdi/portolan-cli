@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -84,6 +85,22 @@ def _capped(count: int | None, limit: int | None) -> int | None:
     return count if limit is None else min(count, limit)
 
 
+class Attempts:
+    """Count the attempts at each layer. ``--allow-incomplete`` keeps one after the last retry."""
+
+    def __init__(self, retries: int) -> None:
+        self._allowed = retries
+        self._made: Counter[str] = Counter()
+
+    def start(self, path: str) -> None:
+        """Count one more attempt at the layer with this data file."""
+        self._made[path] += 1
+
+    def is_last(self, path: str) -> bool:
+        """Tell if the run does not try the layer again."""
+        return self._made[path] >= self._allowed
+
+
 def _count_mismatch(
     first: int | None, last: int | None, returned: int, *, more: bool, retry_short: bool
 ) -> tuple[Outcome, str, bool] | None:
@@ -125,6 +142,7 @@ def check_rows(
     retry_short: bool = False,
     options: str = "",
     allow_incomplete: bool = False,
+    last_attempt: bool = True,
 ) -> RowCheck:
     """Compare a download with the source's count before and after it. Raise on a mismatch.
 
@@ -144,10 +162,14 @@ def check_rows(
         )
 
     copies = repeated > 0 and proven
-    # A changed count can also explain the repeated rows, and a retry can clear both.
-    if mismatch and not (allow_incomplete and returned) and (mismatch[2] or not copies):
-        flag = " --allow-incomplete keeps the layer, and the output may miss rows."
-        raise fail(mismatch[0], mismatch[1] + (flag if returned else ""), retry=mismatch[2])
+    if mismatch:
+        _, reason, retry = mismatch
+        can_keep = returned > 0 and not copies
+        kept = allow_incomplete and can_keep and (last_attempt or not retry)
+        # A changed count can also explain the repeated rows, and a retry can clear both.
+        if not kept and (retry or not copies):
+            flag = " --allow-incomplete keeps the layer, and the output may miss rows."
+            raise fail(outcome, reason + (flag if can_keep else ""), retry=retry)
     if copies:
         raise fail(
             "repeated",

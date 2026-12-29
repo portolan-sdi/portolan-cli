@@ -30,7 +30,8 @@ portolan extract wfs https://example.com/wfs ./output \
   --layers roads --allow-incomplete
 ```
 
-The layer succeeds with a warning that gives both numbers. The report records
+The run first uses its `--retries`, because a retry can fix a page that was lost
+or a count that changed. Then the layer succeeds with a warning that gives both numbers. The report records
 `short`, `extra`, or `changed`, never `verified`. The output may miss rows.
 
 The option covers row counts only. Repeated rows, swapped axes, a wrong CRS,
