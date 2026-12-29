@@ -11,6 +11,7 @@ try:
 except ModuleNotFoundError:
     pass  # Iceberg tests don't need matplotlib
 
+import importlib
 import logging
 import os
 import sys
@@ -32,6 +33,7 @@ from tests.network_guard import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from types import ModuleType
 
     from click.testing import Result
 
@@ -801,19 +803,20 @@ def isolate_trace_and_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
 
 
 @pytest.fixture
-def gitingest_without_logging_setup() -> None:
-    """Import gitingest, then undo the logging setup that its import does.
+def gitingest_module() -> ModuleType:
+    """Gitingest, imported with the logging setup that its import does undone.
 
     It sets the root level to 0 and takes the handlers off every logger.
     """
     loggers = [logging.getLogger(), *map(logging.getLogger, list(logging.root.manager.loggerDict))]
     saved = [(each, each.level, list(each.handlers), each.propagate) for each in loggers]
-    import gitingest  # noqa: F401 - the import is the side effect
+    module = importlib.import_module("gitingest")
 
     for each, level, handlers, propagate in saved:
         each.setLevel(level)
         each.handlers[:] = handlers
         each.propagate = propagate
+    return module
 
 
 @pytest.fixture(autouse=True)

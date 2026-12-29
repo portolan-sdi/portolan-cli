@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 # Import will fail until we implement the module - that's expected in TDD
 pytestmark = pytest.mark.unit
@@ -213,15 +217,14 @@ class TestRepoMapping:
         assert url is None
 
 
-@pytest.mark.usefixtures("gitingest_without_logging_setup")
 class TestFetchDocs:
     """Tests for the main fetch_docs function."""
 
-    def test_fetch_docs_calls_gitingest(self) -> None:
+    def test_fetch_docs_calls_gitingest(self, gitingest_module: ModuleType) -> None:
         """fetch_docs should call gitingest with correct URL and filtering."""
         from scripts.fetch_lib_docs import fetch_docs
 
-        with patch("gitingest.ingest") as mock_ingest:
+        with patch.object(gitingest_module, "ingest") as mock_ingest:
             mock_ingest.return_value = ("summary", "tree", "content")
             result = fetch_docs("geoparquet_io")
 
@@ -233,11 +236,11 @@ class TestFetchDocs:
             )
             assert result is not None
 
-    def test_fetch_docs_returns_none_on_error(self) -> None:
+    def test_fetch_docs_returns_none_on_error(self, gitingest_module: ModuleType) -> None:
         """fetch_docs should return None on gitingest error."""
         from scripts.fetch_lib_docs import fetch_docs
 
-        with patch("gitingest.ingest") as mock_ingest:
+        with patch.object(gitingest_module, "ingest") as mock_ingest:
             mock_ingest.side_effect = Exception("Network error")
             result = fetch_docs("geoparquet_io")
 
