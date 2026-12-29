@@ -82,7 +82,8 @@ CREDENTIAL_QUERY_PARAMS = frozenset(
 _CREDENTIAL_VALUE = re.compile(
     r"((?:[?&;]|%(?:25)*(?:3F|26|3B))(?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")(?:=|%(?:25)*3D))(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
+    # An encoded "&" ends the value only when the "=" has the same encoding.
+    + r")(?:=|%(?P<depth>(?:25)*)3D))(?:(?!\]\]>|-->)(?(depth)(?!%(?P=depth)26))[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
 _URL_IN_TEXT = re.compile(

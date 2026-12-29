@@ -214,6 +214,7 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
 
 
 def test_a_credential_in_an_encoded_url_is_masked_in_place() -> None:
-    text = '<x href="https://h.example/proxy?url=https%3A%2F%2Fh%2Ficon.png%3Ftoken%3DSECRET"/>'
+    text = '<x href="https://h.example/proxy?url=https%3A%2F%2Fh%2Ficon.png%3Ftoken%3DSECRET%26size%3D1"/>'
 
     assert mask_credentials(text) == text.replace("SECRET", "***")
+    assert mask_credentials("/sql?token=SECRET%26SECRET&size=1") == "/sql?token=***&size=1"
