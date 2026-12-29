@@ -195,6 +195,14 @@ def test_a_grid_past_540_moves_a_turn_first(header: COGMetadata, commands: list[
     assert f"run: {' && '.join(commands)} (" in notice
 
 
+def test_a_grid_that_has_no_whole_turn_to_remove_needs_one_command() -> None:
+    notice = shift_notice({Path("a/sst.tif"): _grid(179.5, 361, 1)})
+
+    assert notice is not None
+    assert "gdal_translate" not in notice
+    assert "gdalwarp -te -180.5 -10 180.5 10 sst.tif" in notice
+
+
 def test_the_command_keeps_the_row_order_of_a_south_up_grid() -> None:
     grid = replace(_grid(540, 180, 1), transform=(1, 0.0, 540, 0.0, 1.0, -10.0))
 

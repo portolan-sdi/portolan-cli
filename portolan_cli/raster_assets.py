@@ -293,7 +293,7 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
     commands = []
     source, target = path.name, f"{path.stem}-shifted{path.suffix}"
     is_inside = east - turns <= LON_MAX + 1e-6
-    if east > LON_MAX + _TURN + 1e-6:
+    if turns and east > LON_MAX + _TURN + 1e-6:
         # gdalwarp moves a longitude by one turn only, and it drops the rest without an error.
         moved = target if is_inside else f"{path.stem}-moved{path.suffix}"
         commands.append(_turn_command(header, turns, [source, moved]))
