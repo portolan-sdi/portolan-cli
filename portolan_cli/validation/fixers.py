@@ -485,7 +485,7 @@ def _cover_every_file(node: Node, first: COGMetadata, files: DataFiles) -> str |
         return None
     # The stored bbox is the only record of a file that was not read.
     bbox = covering_bbox([*files.boxes.values(), *([stored] if files.unread else [])])
-    if bbox is None or is_same_fact(bbox, stored):
+    if bbox is None or is_same_fact(covering_bbox([stored, bbox]), stored):
         return None
     # Two releases can compute one raster a little differently. Another file can add a small part.
     if is_about(stored, bbox) and is_same_fact(bbox, footprint):

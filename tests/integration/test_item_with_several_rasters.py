@@ -456,21 +456,21 @@ def test_one_check_fix_settles_an_item_that_its_collection_lists(scene: Path) ->
     assert FIXERS["checksum"](root, False) == []
 
 
-def test_check_fix_widens_a_bbox_by_a_small_part(scene: Path) -> None:
-    """The second raster passes the first one by 0.5% of its width."""
+@pytest.mark.parametrize(("stored_east", "east"), [(10.0, 10.05), (10.08, 10.08)])
+def test_check_fix_only_widens_a_bbox(scene: Path, stored_east: float, east: float) -> None:
+    """The second raster passes the first one by 0.5% of its width. A wider bbox stays."""
     _add(
         scene,
         ("EPSG:4326", Affine(0.1, 0, 0, 0, -0.1, 10), (100, 100)),
         ("EPSG:4326", Affine(0.01, 0, 9.95, 0, -0.01, 5), (10, 10)),
     )
-    whole = _json(scene / "scene.json")
-    assert whole["bbox"] == pytest.approx([0, 0, 10.05, 10])
-    old = whole | {"bbox": [0.0, 0.0, 10.0, 10.0], "geometry": bbox_geometry([0, 0, 10, 10])}
-    (scene / "scene.json").write_text(json.dumps(old), encoding="utf-8")
+    stored = [0.0, 0.0, stored_east, 10.0]
+    item = _json(scene / "scene.json") | {"bbox": stored, "geometry": bbox_geometry(stored)}
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
 
     for _run in range(2):
         repair_header_facts(scene.parents[1], False)
-        assert _json(scene / "scene.json")["bbox"] == pytest.approx([0, 0, 10.05, 10])
+        assert _json(scene / "scene.json")["bbox"] == pytest.approx([0, 0, east, 10])
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:
