@@ -63,6 +63,9 @@ _DOMAIN_EDGE_STEPS = 30
 # A round trip further off than this share of the bbox means the point is outside the domain.
 _ROUND_TRIP_SHARE = 1e-3
 
+# The least round trip tolerance, in CRS units, so that a bbox of one point has one.
+_ROUND_TRIP_FLOOR = 1e-3
+
 # PROJ iterates to a Mollweide pole, which spreads the meridians of one point by about 100 metres.
 _POLE_POINT_SPREAD = 1000.0
 
@@ -91,7 +94,7 @@ def transform_bbox_to_wgs84(
 ) -> tuple[float, float, float, float]:
     """Transform bbox from source CRS to WGS84 with antimeridian handling.
 
-    ``cell_size`` is the raster pixel size. A grid in degrees may pass ±180 or ±90 by that much.
+    ``cell_size`` is the raster pixel size. A global grid in degrees may pass ±180 or ±90 by that much.
     """
     # Validate input bbox for inf/nan
     import math
@@ -101,7 +104,7 @@ def transform_bbox_to_wgs84(
 
     if source_crs is None:
         # No CRS means assume WGS84, but out-of-range coordinates disprove it: fail fast.
-        bbox = _snapped(bbox, _edge_tolerance(cell_size))
+        bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
         _reject_non_wgs84_magnitudes(bbox, "no CRS (assumed WGS84)", allow_guess)
         return bbox
 
@@ -116,7 +119,7 @@ def transform_bbox_to_wgs84(
 
     # Check if already WGS84
     if _is_wgs84(src_crs):
-        bbox = _snapped(bbox, _edge_tolerance(cell_size))
+        bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
         _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
         return bbox
 
@@ -141,7 +144,7 @@ def transform_bbox_to_wgs84(
 
     # A longitude past ±180 wraps in the transform, which would swap west and east.
     if src_crs.is_geographic and src_crs.axis_info[0].unit_name == "degree":
-        bbox = _snapped(bbox, _edge_tolerance(cell_size))
+        bbox = _snapped(bbox, _edge_tolerance(bbox, cell_size))
 
     # Transform bbox to WGS84 polygon and compute RFC 7946 compliant bbox
     try:
@@ -151,12 +154,19 @@ def transform_bbox_to_wgs84(
         raise CRSTransformError(label, str(e)) from e
 
 
-def _edge_tolerance(cell_size: tuple[float, float] | None) -> tuple[float, float]:
-    """How far in degrees a bbox may pass a WGS84 bound: about one cell, for a grid in degrees."""
+def _edge_tolerance(
+    bbox: tuple[float, float, float, float], cell_size: tuple[float, float] | None
+) -> tuple[float, float]:
+    """How far in degrees a bbox may pass a WGS84 bound: about one cell, for a global grid."""
+    exact = WGS84_EDGE_TOLERANCE
     if cell_size is None or not all(0 < cell <= _MAX_CELL_DEGREES for cell in cell_size):
-        return (WGS84_EDGE_TOLERANCE, WGS84_EDGE_TOLERANCE)
-    lon, lat = (max(WGS84_EDGE_TOLERANCE, _GRID_OVERSHOOT_CELLS * cell) for cell in cell_size)
-    return (lon, lat)
+        return (exact, exact)
+    lon, lat = (max(exact, _GRID_OVERSHOOT_CELLS * cell) for cell in cell_size)
+    west, south, east, north = bbox
+    # A local grid past a bound holds data there or has the wrong CRS, so it gets no tolerance.
+    all_lon = abs(west - LON_MIN) <= lon and abs(east - LON_MAX) <= lon
+    all_lat = abs(south - LAT_MIN) <= lat and abs(north - LAT_MAX) <= lat
+    return (lon if all_lon else exact, lat if all_lon or all_lat else exact)
 
 
 def _snapped(
@@ -265,7 +275,9 @@ class _ProjectionDomain:
         return (
             None
             if projection is None
-            else cls(projection[0], _ROUND_TRIP_SHARE * extent, projection[1])
+            else cls(
+                projection[0], max(_ROUND_TRIP_FLOOR, _ROUND_TRIP_SHARE * extent), projection[1]
+            )
         )
 
     def contains(self, xs: Any, ys: Any) -> Any:

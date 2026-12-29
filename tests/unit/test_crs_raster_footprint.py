@@ -40,6 +40,13 @@ def test_a_grid_one_cell_past_the_globe_snaps_to_it(crs: str | None) -> None:
         ((0.0, 0.0, 500_000.0, 500_000.0), 500_000.0),
         ((-200.0, 0.0, 100.0, 60.0), 30.0),
         ((500_000.0, 4_400_000.0, 500_100.0, 4_400_100.0), 1.0),
+        # Not global, so the overshoot is data past the antimeridian or a wrong CRS.
+        ((180.0, -10.0, 181.0, 0.0), 1.0),
+        ((175.0, -20.0, 181.0, -10.0), 1.0),
+        ((175.0, -20.0, 187.0, -10.0), 5.0),
+        ((0.0, 0.0, 181.0, 91.0), 1.0),
+        ((0.0, 80.0, 10.0, 91.0), 1.0),
+        ((170.0, -90.0, 181.0, 90.0), 1.0),
     ],
 )
 def test_coordinates_out_of_range_still_fail(
@@ -66,6 +73,36 @@ def test_an_overshoot_within_a_cell_gives_the_globe(
         180.0,
         90.0,
     )
+
+
+def test_a_pole_to_pole_strip_snaps_its_latitude() -> None:
+    strip = (0.0, -90.5, 10.0, 90.5)
+
+    assert transform_bbox_to_wgs84(strip, "EPSG:4326", cell_size=(1.0, 1.0)) == (0, -90, 10, 90)
+
+
+@given(
+    cell=st.floats(1e-3, 5.0),
+    past=st.floats(0.01, 1.5),
+    gap=st.floats(1.6, 1e4),
+    lon=st.booleans(),
+    high=st.booleans(),
+)
+@example(cell=1.0, past=1.0, gap=360.0, lon=True, high=True)
+@example(cell=1.0, past=1.0, gap=90.0, lon=False, high=True)
+def test_a_grid_that_is_not_global_gets_no_tolerance(
+    cell: float, past: float, gap: float, lon: bool, high: bool
+) -> None:
+    """The grid passes one limit and stops short of the opposite one by over 1.5 cells."""
+    limit = 180.0 if lon else 90.0
+    assume(gap * cell < 2 * limit)
+    low_edge, high_edge = -limit + gap * cell, limit + past * cell
+    if not high:
+        low_edge, high_edge = -high_edge, -low_edge
+    grid = (low_edge, 0.0, high_edge, 10.0) if lon else (0.0, low_edge, 10.0, high_edge)
+
+    with pytest.raises(CRSMismatchError):
+        transform_bbox_to_wgs84(grid, "EPSG:4326", cell_size=(cell, cell))
 
 
 @given(cell=st.floats(1e-4, 5.0), extra=st.floats(1.6, 1e6))
@@ -122,6 +159,15 @@ def test_a_datum_with_several_shifts_stays_in_the_domain(side: float) -> None:
 
     assert -123.2 < west < east < -122.9
     assert 49.2 < south < north < 49.4
+
+
+def test_a_point_is_not_reported_as_outside_the_domain() -> None:
+    x, y = 500_000.3, 4_400_000.7
+
+    with pytest.raises(CRSTransformError) as error:
+        transform_bbox_to_wgs84((x, y, x, y), "EPSG:32618")
+
+    assert "outside the domain" not in str(error.value)
 
 
 def test_a_bbox_wholly_outside_the_domain_fails() -> None:
