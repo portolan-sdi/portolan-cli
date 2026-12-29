@@ -471,52 +471,43 @@ def _move_displaced_aside(
     return restored
 
 
+def proj_code(metadata: object) -> str | None:
+    """The ``proj:code`` that the metadata of one file gives, or None for an unnamed CRS."""
+    epsg = _get_stac_properties(metadata).get("proj:epsg")
+    if epsg is not None:
+        return f"EPSG:{epsg}"
+    # The GeoParquet default CRS has no EPSG code.
+    return "OGC:CRS84" if getattr(metadata, "crs", None) == "OGC:CRS84" else None
+
+
 def add_collection_properties_from_metadata(
     collection: pystac.Collection,
     metadata: object,
     asset_keys: Iterable[str] | None = None,
 ) -> None:
-    """Add STAC properties from metadata to a collection."""
-    if not hasattr(metadata, "to_stac_properties"):
-        return
-
-    props = metadata.to_stac_properties()
+    """Add STAC properties from metadata to a collection, and its CRS to ``asset_keys``."""
+    props = dict(_get_stac_properties(metadata))
     if not props:
         return
 
-    # proj:epsg is the extractors' internal CRS handoff; it never lands in
-    # published STAC. Translate to proj:code on the data asset below.
-    epsg = props.pop("proj:epsg", None)
-    code = None if epsg is None else f"EPSG:{epsg}"
-    if code is None and getattr(metadata, "crs", None) == "OGC:CRS84":
-        # The GeoParquet default CRS has no EPSG code.
-        code = "OGC:CRS84"
-
-    for key, value in props.items():
-        collection.extra_fields[key] = value
+    # proj:epsg is the extractors' internal CRS handoff; it never lands in published STAC.
+    props.pop("proj:epsg", None)
+    collection.extra_fields.update(props)
 
     # Migration: older catalogs carried proj:epsg on the collection top level.
     collection.extra_fields.pop("proj:epsg", None)
 
-    if code is None:
-        return
-
-    if asset_keys is None:
-        targets = list(collection.assets.keys())
-    else:
-        targets = [key for key in asset_keys if key in collection.assets]
-
-    wrote_proj_code = False
-    for key in targets:
-        asset = collection.assets[key]
-        if "data" in (asset.roles or []):
+    code = proj_code(metadata)
+    for key in collection.assets if asset_keys is None else asset_keys:
+        asset = collection.assets.get(key)
+        if code is not None and asset is not None and "data" in (asset.roles or []):
             asset.extra_fields["proj:code"] = code
-            wrote_proj_code = True
 
-    if wrote_proj_code:
-        proj_ext_url = EXTENSION_URLS["projection"]
-        if proj_ext_url not in collection.stac_extensions:
-            collection.stac_extensions.append(proj_ext_url)
+    proj_ext_url = EXTENSION_URLS["projection"]
+    if proj_ext_url not in collection.stac_extensions and any(
+        "proj:code" in asset.extra_fields for asset in collection.assets.values()
+    ):
+        collection.stac_extensions.append(proj_ext_url)
 
 
 def apply_human_titles(collection: pystac.Collection, metadata: object) -> None:

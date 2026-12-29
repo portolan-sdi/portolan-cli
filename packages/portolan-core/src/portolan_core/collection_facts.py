@@ -342,7 +342,10 @@ def spatial_lines(stac: dict[str, Any]) -> list[str]:
         facts.append(("Geometry", geometry))
     codes = _crs_codes(stac)
     if codes or geometry:
-        facts.append(("Native CRS", ", ".join(codes) or _NOT_STATED))
+        text = ", ".join(codes) or _NOT_STATED
+        if len(codes) > 1:
+            text += " (the files differ)"
+        facts.append(("Native CRS", text))
     native = [found for a in _data_assets(stac) if (found := stac_bbox(a.get("proj:bbox")))]
     if len(native) == 1:
         facts.append(("Native extent", str(native[0])))

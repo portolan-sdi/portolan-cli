@@ -1,0 +1,78 @@
+"""``portolan add`` describes each file of a collection or item from the file itself."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import geopandas
+import pyarrow.parquet as pq
+import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from shapely.geometry import Point
+
+from portolan_cli.add import add_files
+from portolan_core.collection_facts import spatial_lines
+
+pytestmark = pytest.mark.integration
+
+CODES = {"dutch": "EPSG:28992", "none": "OGC:CRS84", "utm": "EPSG:32631"}
+
+
+def _catalog(root: Path) -> Path:
+    (root / ".portolan").mkdir(parents=True)
+    (root / ".portolan" / "config.yaml").write_text("version: 1\n", encoding="utf-8")
+    (root / ".portolan" / "metadata.yaml").write_text("license: CC-BY-4.0\n", encoding="utf-8")
+    catalog = {"type": "Catalog", "id": "c", "stac_version": "1.1.0", "description": "d"}
+    (root / "catalog.json").write_text(json.dumps({**catalog, "links": []}), encoding="utf-8")
+    return root
+
+
+def _write_vector(path: Path) -> None:
+    """Write one file in the CRS that ``CODES`` gives for its name."""
+    path.parent.mkdir(exist_ok=True)
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+    if path.stem == "none":
+        frame.to_parquet(path)
+        table = pq.read_table(path)
+        geo = json.loads(table.schema.metadata[b"geo"])
+        del geo["columns"]["geometry"]["crs"]
+        pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), path)
+    else:
+        frame.to_crs(CODES[path.stem]).to_parquet(path)
+
+
+def _add(root: Path, *paths: Path) -> None:
+    _added, _skipped, failures = add_files(paths=list(paths), catalog_root=root)
+    assert not failures
+
+
+def _collection(root: Path) -> dict[str, Any]:
+    found: dict[str, Any] = json.loads((root / "v" / "collection.json").read_text("utf-8"))
+    return found
+
+
+@settings(max_examples=4, deadline=None)
+@given(st.permutations(sorted(CODES)), st.booleans())
+@example(["dutch", "none"], False)
+@example(["none", "dutch"], False)
+@example(["dutch", "none"], True)
+def test_each_file_keeps_its_own_crs_in_any_order(order: list[str], together: bool) -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        root = _catalog(Path(folder) / "c")
+        paths = [root / "v" / f"{name}.parquet" for name in order]
+        for group in [paths] if together else [[path] for path in paths]:
+            for path in group:
+                _write_vector(path)
+            _add(root, *group)
+        stac = _collection(root)
+
+    assert {
+        key: asset["proj:code"] for key, asset in stac["assets"].items() if "data" in asset["roles"]
+    } == {name: CODES[name] for name in order}
+    [crs] = [line for line in spatial_lines(stac) if "Native CRS" in line]
+    listed = crs.removeprefix("- **Native CRS**: ").removesuffix(" (the files differ)")
+    assert sorted(listed.split(", ")) == sorted(CODES[name] for name in order)

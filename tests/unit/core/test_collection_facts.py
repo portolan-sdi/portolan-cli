@@ -376,7 +376,7 @@ def test_spatial_facts_keep_the_three_coordinate_frames_apart() -> None:
 def test_every_crs_of_a_mixed_collection_is_listed() -> None:
     stac = {"summaries": {"proj:code": ["EPSG:32631", "EPSG:32632"]}}
 
-    assert spatial_lines(stac) == ["- **Native CRS**: EPSG:32631, EPSG:32632"]
+    assert spatial_lines(stac) == ["- **Native CRS**: EPSG:32631, EPSG:32632 (the files differ)"]
 
 
 def test_a_vector_collection_without_a_recorded_crs_says_so() -> None:

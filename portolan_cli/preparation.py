@@ -8,7 +8,7 @@ import functools
 import logging
 import shutil
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pystac
@@ -46,10 +46,11 @@ from portolan_cli.metadata import (
     read_spatial_layout,
 )
 from portolan_cli.metadata.cog import COGMetadata
-from portolan_cli.metadata.flatgeobuf import FlatGeobufMetadata
+from portolan_cli.metadata.flatgeobuf import FlatGeobufMetadata, extract_flatgeobuf_metadata
 from portolan_cli.metadata.geoparquet import (
     GeoParquetMetadata,
     RewriteFidelity,
+    extract_geoparquet_metadata,
     geoparquet_metadata_of,
     open_footer,
 )
@@ -72,6 +73,7 @@ from portolan_cli.stac import (
     add_raster_extension,
     add_vector_extension,
     create_item,
+    proj_code,
     stem_rank,
 )
 from portolan_cli.stac_parquet import (
@@ -822,6 +824,36 @@ def describe_vector_item(
     add_vector_extension(item, metadata)
 
 
+def _with_own_proj_codes(
+    assets: dict[str, pystac.Asset],
+    directory: Path,
+    primary: Path,
+    metadata: AllMetadata,
+    state: RunState,
+) -> dict[str, pystac.Asset]:
+    """Give each data asset the CRS of its own file. The files of a collection can differ."""
+    readers: dict[str, tuple[str, Callable[[Path], object]]] = {
+        ".parquet": ("geoparquet.metadata", extract_geoparquet_metadata),
+        ".fgb": ("flatgeobuf.metadata", extract_flatgeobuf_metadata),
+    }
+    for asset in assets.values():
+        path = directory / PurePosixPath(asset.href).name
+        kind, read = readers.get(path.suffix.lower(), ("", None))
+        if "data" not in (asset.roles or []):
+            continue
+        own: object = metadata if path == primary else None
+        if own is None and read is not None:
+            try:
+                own = state.memo(kind, path, read)
+            except Exception:
+                # A damaged sibling must not stop this add. Its own add reports it.
+                logger.debug("No CRS for %s", path, exc_info=True)
+        code = proj_code(own)
+        if code is not None:
+            asset.extra_fields["proj:code"] = code
+    return assets
+
+
 def _item_bbox(
     metadata: AllMetadata,
     path: Path,
@@ -985,7 +1017,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
             item_json_path=None,  # No item.json for collection-level vector
             is_collection_level_asset=True,
             stac_item=None,
-            stac_assets=stac_assets,
+            stac_assets=_with_own_proj_codes(stac_assets, item_dir, output_path, metadata, state),
             metadata=metadata,
             format_name=handler.name,
             created_output=created_output,

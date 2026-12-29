@@ -528,9 +528,8 @@ def _add_prepared_items_to_collection(
                 add_asset_to_collection(collection, asset_key, asset, merge_strategy=merge_strategy)
             # Add format-specific properties (proj:code, pmtiles:*, flatgeobuf:*)
             if p.metadata is not None:
-                add_collection_properties_from_metadata(
-                    collection, p.metadata, asset_keys=p.stac_assets.keys()
-                )
+                # prepare_item already gave each asset the CRS of its own file.
+                add_collection_properties_from_metadata(collection, p.metadata, asset_keys=())
         elif p.stac_item is not None:
             # Item-level: add item link to collection
             add_item_to_collection(collection, p.stac_item)
