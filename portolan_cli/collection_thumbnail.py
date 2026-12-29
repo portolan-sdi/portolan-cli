@@ -191,7 +191,7 @@ def _claimed_targets(collection_path: Path, catalog_root: Path, data: dict[str, 
         if _thumbnail_only(asset):
             continue
         literal, path = contained_asset_spellings(
-            catalog_root, base, asset["href"], logical=logical
+            catalog_root, base, asset["href"], logical=logical, allow_native_absolute=True
         )
         selected = contained_path(catalog_root, path) if path is not None else None
         for target in {literal, selected}:

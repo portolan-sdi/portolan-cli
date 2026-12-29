@@ -371,17 +371,30 @@ def contained_asset_path(
 
 
 def contained_asset_spellings(
-    catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
+    catalog_root: Path,
+    base_dir: Path,
+    href: str,
+    *,
+    logical: bool = False,
+    allow_native_absolute: bool = False,
 ) -> tuple[Path | None, Path | None]:
-    """Return (resolved literal path, selected asset path), including future targets."""
+    """Return (resolved literal path, selected asset path), including future targets.
+
+    Claim checks can opt in to contained native absolute hrefs.
+    """
     from rashid_core.api import is_absolute_href
 
-    if is_absolute_href(href) or (logical and not is_relative_asset_href(href)):
+    native_absolute = (
+        allow_native_absolute and Path(href).is_absolute() and not href.startswith("//")
+    )
+    if not native_absolute and (
+        is_absolute_href(href) or (logical and not is_relative_asset_href(href))
+    ):
         return None, None
     if logical:
         base_dir = Path(posixpath.normpath(base_dir.as_posix()))
     literal = base_dir / href
-    if logical:
+    if logical and not native_absolute:
         literal = Path(posixpath.normpath(literal.as_posix()))
     literal_target = contained_path(catalog_root, literal)
     try:
@@ -671,8 +684,9 @@ def _owned_item_hrefs(
         if active and not tolerate_invalid:
             raise InvalidStacObjectError(str(node_json_path), "missing or uncontained child")
         return []
-    if active and data.get("type") != "Catalog":
-        if not tolerate_invalid and (data.get("type") != "Collection" or key in active):
+    kind = data.get("type")
+    if active and kind != "Catalog" and not (tolerate_invalid and kind is None):
+        if not tolerate_invalid and (kind != "Collection" or key in active):
             raise InvalidStacObjectError(
                 str(node_json_path), "expected a Catalog or separate Collection"
             )
@@ -742,12 +756,14 @@ def iter_stac_objects(catalog_root: Path) -> Iterator[tuple[Path, dict[str, Any]
 
 
 def catalog_collections(catalog_root: Path) -> list[str]:
-    """The ID of every collection in the catalog, as a path below the root."""
-    ids = {
-        path.parent.relative_to(catalog_root).as_posix()
-        for path in visible_stac_files(catalog_root)
-        if path.name == "collection.json" and path.parent != catalog_root
-    }
+    """Collection IDs below the root, retaining unreadable collection.json candidates."""
+    ids = set()
+    for path in _visible_files(catalog_root, "collection.json"):
+        if path.name != "collection.json" or path.parent == catalog_root:
+            continue
+        data = read_object(path, boundary=catalog_root)
+        if data is None or data.get("type") != "Catalog":
+            ids.add(path.parent.relative_to(catalog_root).as_posix())
     return sorted(ids)
 
 

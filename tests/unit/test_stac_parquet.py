@@ -297,15 +297,16 @@ def test_mirror_follows_a_readable_organizer_with_a_different_target_name(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "damage", ["valid", "separate", "malformed", "unsupported", "missing_type"]
+    "damage", ["valid", "valid_bulk", "separate", "malformed", "unsupported", "missing_type"]
 )
 def test_mirror_classifies_children_by_document_type(
     collection_with_organizing_catalogs: Path, damage: str
 ) -> None:
     import pyarrow.parquet as pq
 
-    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.stac_parquet import generate_items_parquet, generate_stac_geoparquet
     from portolan_core.errors import InvalidStacObjectError
+    from portolan_core.query import list_items
     from portolan_core.stac_links import owned_item_hrefs
 
     collection = collection_with_organizing_catalogs
@@ -332,9 +333,22 @@ def test_mirror_classifies_children_by_document_type(
             if link["href"].endswith("2024/catalog.json"):
                 link["href"] = "2024/collection.json"
     document.write_text(json.dumps(data))
-    if damage in {"valid", "separate"}:
+    if damage in {"valid", "valid_bulk", "separate"}:
         assert pq.read_table(generate_items_parquet(collection)).num_rows == 2
         assert len(owned_item_hrefs(document, tolerate_invalid=True)) == 2
+        if damage == "valid":
+            items = list_items(collection.parent)
+            assert sorted((item.collection_id, item.item_id) for item in items) == [
+                ("landsat", "scene-2023"),
+                ("landsat", "scene-2024"),
+            ]
+        elif damage == "valid_bulk":
+            before_organizer = organizer.read_bytes()
+            result = generate_stac_geoparquet(collection.parent)
+            assert not result.errors
+            assert [(r.collection, r.item_count) for r in result.results] == [("landsat", 2)]
+            assert not (organizer.parent / "items.parquet").exists()
+            assert organizer.read_bytes() == before_organizer
         return
     organizer.write_text(
         {
@@ -1082,13 +1096,15 @@ class TestItemCount:
 
     @pytest.mark.unit
     def test_count_retains_missing_item_beneath_file(self, tmp_path: Path) -> None:
-        from portolan_cli.stac_parquet import count_items
+        from portolan_cli.stac_parquet import count_items, generate_items_parquet
 
         (tmp_path / "blocked").write_text("file")
         (tmp_path / "collection.json").write_text(
             json.dumps({"links": [{"rel": "item", "href": "blocked/item.json"}]})
         )
         assert count_items(tmp_path) == 1
+        with pytest.raises(ValueError, match=r"stale item links.*blocked/item\.json"):
+            generate_items_parquet(tmp_path)
 
     @pytest.mark.unit
     def test_count_items_in_collection(self, collection_with_items: Path) -> None:

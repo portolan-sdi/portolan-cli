@@ -27,6 +27,7 @@ from rashid_core.api import (
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult, skipped_outside_paths
 from portolan_cli.report import emit
 from portolan_cli.validation.remediation import remediation_of
+from portolan_core.errors import InvalidStacObjectError
 from portolan_core.stac_links import (
     carry_link_fields,
     contained_asset_path,
@@ -1047,7 +1048,7 @@ def _generate_mirror(node: Node, root: Path, *, dry_run: bool, state: RunState |
         )
     try:
         _write_mirror(collection_dir, root, state)
-    except (ImportError, ValueError, OSError) as exc:
+    except (ImportError, ValueError, OSError, InvalidStacObjectError) as exc:
         return _failed_mirror(node.abs_path, collection_dir, root, exc)
     return FixResult(node.abs_path, FixAction.CREATED, True, "Generated the items.parquet mirror")
 
@@ -1364,7 +1365,7 @@ def _refresh_mirrors(
             continue
         try:
             _write_mirror(collection, root, state)
-        except (ImportError, ValueError, OSError) as exc:
+        except (ImportError, ValueError, OSError, InvalidStacObjectError) as exc:
             results.append(_failed_mirror(target, collection, root, exc))
             continue
         results.append(
@@ -1426,7 +1427,7 @@ def _refresh_collection_fields(
             continue
         try:
             changed_file = refresh_collection_fields(root, collection, state=state)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, InvalidStacObjectError) as exc:
             results.append(
                 FixResult(target, FixAction.SKIPPED, True, f"Cannot derive the extent: {exc}")
             )

@@ -130,6 +130,7 @@ class TestIterStacObjects:
         ]
 
         assert found == [("catalog.json", "Catalog")]
+        assert catalog_collections(tmp_path) == ["array", "broken"]
 
 
 class TestIterLinks:

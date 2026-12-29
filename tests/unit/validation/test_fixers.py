@@ -2411,8 +2411,10 @@ class TestBboxFixerFromAssets:
 class TestItemMirrorCogPredicate:
     """PTL-MIR-001 is scoped to COG scene items, not to any TIFF."""
 
-    def _collection_with_raster_item(self, tmp_path: Path, media_type: str) -> Path:
-        collection = _tiny_catalog(tmp_path)
+    def _collection_with_raster_item(
+        self, tmp_path: Path, media_type: str, *, collection_id: str = "roads"
+    ) -> Path:
+        collection = _tiny_catalog(tmp_path, collection=collection_id)
         _write_json(
             collection / "scene-a" / "scene-a.json",
             {
@@ -2450,6 +2452,69 @@ class TestItemMirrorCogPredicate:
         results = FIXERS["item_mirror"](tmp_path, True)
 
         assert [r.action for r in results] == [FixAction.CREATED]
+
+    @pytest.mark.parametrize("refresh", [False, True])
+    def test_malformed_organizer_does_not_strand_healthy_sibling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh: bool
+    ) -> None:
+        import pyarrow.parquet as pq
+
+        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_core.bbox import bbox_geometry
+
+        changed = []
+        for name in ("broken", "healthy"):
+            collection = self._collection_with_raster_item(
+                tmp_path,
+                "image/tiff; application=geotiff; profile=cloud-optimized",
+                collection_id=name,
+            )
+            document = collection / "collection.json"
+            data = _read_json(document)
+            data["links"] = [{"rel": "item", "href": "scene-a/scene-a.json"}]
+            _write_json(document, data)
+            item_path = collection / "scene-a/scene-a.json"
+            item = _read_json(item_path)
+            item["geometry"] = bbox_geometry(item["bbox"])
+            _write_json(item_path, item)
+            if refresh:
+                generate_items_parquet(collection)
+            item["bbox"] = [2.0, 3.0, 3.0, 4.0]
+            item["geometry"] = bbox_geometry(item["bbox"])
+            _write_json(item_path, item)
+            changed.append(item_path)
+
+        broken = tmp_path / "broken"
+        document = broken / "collection.json"
+        organizer = broken / "organizer/catalog.json"
+        organizer.parent.mkdir()
+        organizer.write_text("{")
+        data = _read_json(document)
+        data["links"].append({"rel": "child", "href": "organizer/catalog.json"})
+        _write_json(document, data)
+        before = _snapshot(broken)
+
+        if refresh:
+            # Keep the broken link so both derivation and mirror refresh encounter it.
+            monkeypatch.setattr(fixers_module, "POST_ITEM_WRITE_FIXERS", ())
+            results = fixers_module.repair_written_items(tmp_path, changed, dry_run=False)
+        else:
+            results = FIXERS["item_mirror"](tmp_path, False)
+
+        skipped = [r for r in results if r.action == FixAction.SKIPPED]
+        assert [r.file_path.relative_to(broken).as_posix() for r in skipped] == (
+            ["collection.json", "items.parquet"] if refresh else ["collection.json"]
+        )
+        assert all(str(organizer) in r.message for r in skipped)
+        assert _snapshot(broken) == before
+        healthy = tmp_path / "healthy"
+        healthy_data = _read_json(healthy / "collection.json")
+        assert healthy_data["assets"]["geoparquet-items"]["roles"] == ["collection-mirror"]
+        assert pq.read_table(healthy / "items.parquet")["bbox"].to_pylist() == [
+            {"xmin": 2.0, "ymin": 3.0, "xmax": 3.0, "ymax": 4.0}
+        ]
+        if refresh:
+            assert healthy_data["extent"]["spatial"]["bbox"] == [[2.0, 3.0, 3.0, 4.0]]
 
     def test_a_cog_under_an_organizing_catalog_requests_a_mirror(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)

@@ -118,7 +118,7 @@ def _items_fingerprint(owned: list[tuple[str, Path]]) -> str | None:
     for href, item_path in owned:
         try:
             st = item_path.stat()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return None
         ctime = f"\0{st.st_ctime_ns}" if os.name == "posix" else ""
         digest.update(f"{href}\0{st.st_size}\0{st.st_mtime_ns}{ctime}\n".encode())

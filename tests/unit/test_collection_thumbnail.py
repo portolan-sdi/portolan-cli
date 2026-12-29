@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -15,9 +16,6 @@ from portolan_cli.collection_thumbnail import (
     ensure_collection_thumbnails,
     register_collection_thumbnail,
 )
-
-if TYPE_CHECKING:
-    import os
 
 JPEG_BYTES = b"\xff\xd8\xff fake-jpeg-bytes"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n fake-png-bytes"
@@ -988,7 +986,14 @@ def test_thumbnail_registration_requires_an_owned_collection_document(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "kind", ["unsupported_item_thumbnail", "claimed_item_thumbnail", "item_legend", "mixed_role"]
+    "kind",
+    [
+        "unsupported_item_thumbnail",
+        "claimed_item_thumbnail",
+        "item_legend",
+        "mixed_role",
+        "absolute_item_thumbnail",
+    ],
 )
 def test_skips_an_ineligible_item_thumbnail(tmp_path: Path, kind: str) -> None:
     from portolan_cli.collection_thumbnail import (
@@ -1019,6 +1024,8 @@ def test_skips_an_ineligible_item_thumbnail(tmp_path: Path, kind: str) -> None:
             assets["legend"] = {"href": "./scene1/bad.png", "roles": ["legend"]}
         elif kind == "item_legend":
             item_assets["legend"] = {"href": "./bad.png", "roles": ["legend"]}
+        elif kind == "absolute_item_thumbnail":
+            bad_asset["href"] = str(bad)
         else:
             bad_asset["roles"] = ["thumbnail", "visual"]
     (item_dir / "scene1.json").write_text(
@@ -1231,6 +1238,62 @@ def test_item_claims_block_render_destination(tmp_path: Path, claim: str) -> Non
         assert not legend.exists()
     else:
         assert legend.read_bytes() == JPEG_BYTES
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "claim", ["absolute", "absolute_hardlink", "absolute_symlink_parent", "untyped_organizer"]
+)
+def test_item_legend_claim_survives_force(tmp_path: Path, claim: str) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    collection = _vector_collection(tmp_path)
+    document = collection / "collection.json"
+    destination = collection / "roads.thumb.jpg"
+    destination.write_bytes(JPEG_BYTES)
+    legend = destination
+    if claim == "absolute_hardlink":
+        legend = tmp_path / "legend.jpg"
+        legend.hardlink_to(destination)
+    item = collection / "scene.json"
+    link = {"rel": "item", "href": "scene.json"}
+    href = str(legend)
+    if claim == "absolute_symlink_parent":
+        if os.name != "posix":
+            pytest.skip("POSIX resolves symlinks before parent traversal")
+        nested = collection / "nested"
+        nested.mkdir()
+        alias = tmp_path / "alias"
+        alias.symlink_to(nested, target_is_directory=True)
+        (tmp_path / destination.name).write_bytes(b"other file")
+        href = str(alias / ".." / destination.name)
+        assert Path(href).resolve() == destination.resolve()
+    if claim == "untyped_organizer":
+        organizer = collection / "organizer" / "catalog.json"
+        organizer.parent.mkdir()
+        organizer.write_text(json.dumps({"links": [link]}))
+        item = organizer.parent / item.name
+        href = "../roads.thumb.jpg"
+        link = {"rel": "child", "href": "organizer/catalog.json"}
+    item.write_text(json.dumps({"assets": {"legend": {"href": href, "roles": ["legend"]}}}))
+    data = json.loads(document.read_text())
+    data["links"] = [link]
+    document.write_text(json.dumps(data))
+    before = document.read_bytes()
+
+    def render(**kwargs: Any) -> Path:
+        destination.write_bytes(JPEG_BYTES + b"rendered")
+        return destination
+
+    with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail", side_effect=render):
+        assert ensure_collection_thumbnail(collection, tmp_path, generate=True, force=True) is None
+        assert not would_generate_thumbnail(collection, tmp_path, generate=True)
+        assert not register_collection_thumbnail(collection, destination, catalog_root=tmp_path)
+    assert legend.read_bytes() == destination.read_bytes() == JPEG_BYTES
+    assert document.read_bytes() == before
 
 
 @pytest.mark.unit
