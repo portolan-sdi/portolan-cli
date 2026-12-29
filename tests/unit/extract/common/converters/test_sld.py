@@ -223,7 +223,7 @@ class TestCategories:
         )
 
         style = {"layers": layers}
-        assert [layer["paint"]["line-color"] for layer in drawn(style, {"a": "Ab"}, 10)] == [GREY]
+        assert [layer["line-color"] for layer in drawn(style, {"a": "Ab"}, 10)] == [GREY]
         assert drawn(style, {"a": "Ab"}, 20) == []
         assert "the else rule is not drawn where the filter of another rule is lost" in warnings
 
