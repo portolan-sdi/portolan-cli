@@ -122,7 +122,6 @@ class WFSQuery:
         if rows == self.limit or self.version == "1.0.0" or (rows % 10 and not extra):
             return None
         output = self.requested_format()
-        attribute = self._sort_attribute()
 
         def row_at(start: int, sort_by: str | None) -> pa.Table:
             url = _build_wfs_url(
@@ -150,18 +149,27 @@ class WFSQuery:
                 return "none"
             shape = found.column("geometry")[0].as_py()
             # A server that ignores startIndex sends its first row, which gpio can have repaired.
-            if shape is None or shape == row_at(0, sort_by).column("geometry")[0].as_py():
+            held = shape is None or holds(path, "geometry", shape)
+            try:
+                first = row_at(0, sort_by).column("geometry")[0].as_py()
+            except Exception:
+                if held:
+                    return "unclear"
+                raise
+            if shape is None or shape == first:
                 return "no_answer"
             # In another order, a row of the download can stand for a missing one.
-            return "unclear" if holds(path, "geometry", shape) else "found"
+            return "unclear" if held else "found"
 
         # geoparquet-io sorts a download only when it reads pages, and does not say if it did.
-        answers: list[NextRow] = []
-        for sort_by in dict.fromkeys((None, attribute)):
-            answers.append(ask(sort_by))
-            if answers[-1] in {"none", "found"}:
-                return answers[-1]
-        return "no_answer" if attribute and "unclear" not in answers else "unclear"
+        unsorted = ask(None)
+        if unsorted in {"none", "found"}:
+            return unsorted
+        attribute = self._sort_attribute()
+        if attribute is None:
+            return "unclear"
+        in_order = ask(attribute)
+        return "unclear" if in_order == "no_answer" and unsorted == "unclear" else in_order
 
     def _sort_attribute(self) -> str | None:
         """Return the attribute that geoparquet-io sorts pages by. None when it is unknown."""
