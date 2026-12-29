@@ -150,10 +150,13 @@ def test_a_crs_without_an_epsg_code_is_still_described(tmp_path: Path) -> None:
     line = geopandas.GeoDataFrame(geometry=[LineString([(-100, 40), (-99, 41)])], crs="EPSG:4326")
     line.to_crs("+proj=laea +lat_0=41 +lon_0=-99 +datum=WGS84").to_file(custom.with_name("w.fgb"))
 
-    _add(root, dutch, esri, custom, custom.with_name("w.fgb"))
+    line.to_crs("ESRI:102003").to_file(custom.with_name("albers.fgb"))
+
+    _add(root, dutch, esri, custom, custom.with_name("w.fgb"), custom.with_name("albers.fgb"))
 
     stac = _collection(root)
-    assert stac["assets"]["esri"]["proj:code"] == "ESRI:102003"
+    for key in ("esri", "albers"):
+        assert stac["assets"][key]["proj:code"] == "ESRI:102003"
     for key in ("custom", "w"):
         assert stac["assets"][key]["proj:code"] is None
         assert stac["assets"][key]["proj:projjson"]["type"] == "ProjectedCRS"

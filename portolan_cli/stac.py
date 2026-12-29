@@ -471,7 +471,23 @@ def _move_displaced_aside(
     return restored
 
 
-_AUTHORITY_CODE = re.compile(r"[A-Za-z]+:\w+")
+# WKT and a URN are not codes. IAU_2015:39900 and IGNF:ATIGBONNE.BOURD are.
+_AUTHORITY_CODE = re.compile(r"[A-Za-z]\w*:[\w.]+")
+
+
+def projjson_of(crs: object) -> dict[str, Any] | None:
+    """The PROJJSON of a CRS that a file gives as PROJJSON or text, or None when it is unknown."""
+    from pyproj import CRS
+    from pyproj.exceptions import CRSError
+
+    if isinstance(crs, dict):
+        return crs
+    if not isinstance(crs, str):
+        return None
+    try:
+        return CRS.from_user_input(crs).to_json_dict()
+    except CRSError:
+        return None
 
 
 def proj_code(metadata: object) -> str | None:
@@ -480,10 +496,10 @@ def proj_code(metadata: object) -> str | None:
     if epsg is not None:
         return f"EPSG:{epsg}"
     crs = getattr(metadata, "crs", None)
-    if isinstance(crs, dict):
-        return _projjson_code(crs)
-    # Another authority can name it, such as OGC:CRS84 or ESRI:102003.
-    return crs if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs) else None
+    if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs):
+        return crs
+    projjson = projjson_of(crs)
+    return None if projjson is None else _projjson_code(projjson)
 
 
 def add_collection_properties_from_metadata(

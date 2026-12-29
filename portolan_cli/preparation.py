@@ -75,6 +75,7 @@ from portolan_cli.stac import (
     add_vector_extension,
     create_item,
     proj_code,
+    projjson_of,
     stem_rank,
 )
 from portolan_cli.stac_parquet import (
@@ -957,19 +958,6 @@ def describe_vector_item(
     add_vector_extension(item, metadata)
 
 
-def _projjson_of(crs: object) -> dict[str, Any] | None:
-    """The PROJJSON of a CRS that a file gives as PROJJSON or WKT, or None when it is unknown."""
-    from pyproj import CRS
-    from pyproj.exceptions import CRSError
-
-    if isinstance(crs, dict) or crs is None:
-        return crs
-    try:
-        return CRS.from_user_input(crs).to_json_dict()
-    except CRSError:
-        return None
-
-
 def _with_own_proj_codes(
     assets: dict[str, pystac.Asset],
     directory: Path,
@@ -1000,7 +988,7 @@ def _with_own_proj_codes(
         elif hasattr(own, "crs") and getattr(own, "has_geo", True):
             # The projection extension gives null to a file whose CRS is unknown or has no code.
             asset.extra_fields["proj:code"] = None
-            projjson = _projjson_of(own.crs)
+            projjson = projjson_of(own.crs)
             if projjson is not None:
                 asset.extra_fields["proj:projjson"] = projjson
     return assets
