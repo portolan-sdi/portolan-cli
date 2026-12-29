@@ -272,7 +272,12 @@ class TestRasterCollections:
     """Rasters reference the item sidecar that add already generates."""
 
     @pytest.mark.unit
-    def test_references_an_item_thumbnail_without_rendering(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("damaged_organizer", [False, True])
+    def test_references_an_item_thumbnail_without_rendering(
+        self, tmp_path: Path, *, damaged_organizer: bool
+    ) -> None:
+        from portolan_cli.collection_thumbnail import would_generate_thumbnail
+
         collection_dir = tmp_path / "imagery"
         item_dir = collection_dir / "scene1"
         item_dir.mkdir(parents=True)
@@ -299,8 +304,14 @@ class TestRasterCollections:
         _write_collection(collection_dir)
         data = json.loads((collection_dir / "collection.json").read_text(encoding="utf-8"))
         data["links"] = [{"rel": "item", "href": "./scene1/scene1.json"}]
+        if damaged_organizer:
+            organizer = collection_dir / "broken/catalog.json"
+            organizer.parent.mkdir()
+            organizer.write_text('{"type": "Catalog", "links": null}')
+            data["links"].insert(0, {"rel": "child", "href": "broken/catalog.json"})
         (collection_dir / "collection.json").write_text(json.dumps(data), encoding="utf-8")
 
+        assert would_generate_thumbnail(collection_dir, tmp_path, generate=True)
         with patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail") as render:
             ensure_collection_thumbnails(tmp_path, {"imagery"})
 

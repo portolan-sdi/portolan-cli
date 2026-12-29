@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import posixpath
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -176,6 +177,37 @@ def contained_path(catalog_root: Path, path: Path) -> Path | None:
         return None
 
 
+def writable_document_target(root: Path, path: Path) -> Path | None:
+    """Identify a directly named writable document, allowing an alias of the catalog root."""
+    absolute = path.absolute()
+    physical_root = root.resolve()
+    logical_root = root.absolute()
+    if not absolute.is_relative_to(logical_root):
+        alias = next(
+            (
+                parent
+                for parent in absolute.parents
+                if contained_path(root, parent) == physical_root
+            ),
+            None,
+        )
+        if alias is None:
+            return None
+        logical_root = alias
+    target = contained_path(root, path)
+    expected = physical_root / absolute.relative_to(logical_root)
+    if target is None or target != expected:
+        return None
+    if not os.access(target, os.W_OK) or not os.access(target.parent, os.W_OK | os.X_OK):
+        return None
+    try:
+        if not target.stat().st_mode & 0o222 or not target.parent.stat().st_mode & 0o222:
+            return None
+    except OSError:
+        return None
+    return target
+
+
 def _document_exists(path: Path) -> bool:
     """Distinguish a missing document from an unreadable entry or dangling symlink."""
     try:
@@ -229,8 +261,8 @@ def _local_link_path(
     href = _href_path(href)
     if href.startswith("//"):
         return None
-    if is_absolute_href(href):
-        literal = Path(href)
+    literal = Path(href)
+    if literal.is_absolute() or is_absolute_href(href):
         if not literal.is_absolute():
             return None
         decoded = Path(unquote(href))
@@ -240,22 +272,29 @@ def _local_link_path(
         if contained_path(catalog_root, literal) is not None and literal.exists():
             return literal
         return decoded
-    base = contained_path(catalog_root, base_dir)
-    if base is None:
-        return None
-    root = catalog_root.resolve()
-    if logical and base_dir.absolute().is_relative_to(catalog_root.absolute()):
-        base, root = base_dir.absolute(), catalog_root.absolute()
+    if logical:
+        base = base_dir.absolute()
+        root = catalog_root.absolute()
+        if not base.is_relative_to(root):
+            root = Path(base.anchor)
+    else:
+        resolved = contained_path(catalog_root, base_dir)
+        if resolved is None:
+            return None
+        base, root = resolved, catalog_root.resolve()
     document = (base.relative_to(root) / "_").as_posix()
     target = resolve_local_href(document, href)
-    return catalog_root / target if target is not None else None
+    return (root if logical else catalog_root) / target if target is not None else None
 
 
 def contained_link_target(
     catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
 ) -> Path | None:
     """Return a contained local target, preserving the link's logical path when requested."""
-    path = _local_link_path(catalog_root, base_dir, href, logical=logical)
+    try:
+        path = _local_link_path(catalog_root, base_dir, href, logical=logical)
+    except (OSError, RuntimeError, ValueError):
+        return None
     if path is None:
         return None
     target = contained_path(catalog_root, path)
@@ -267,9 +306,8 @@ def contained_link_target(
     if path.is_relative_to(root):
         return catalog_root / path.relative_to(root)
     # An absolute href can start at an alias of the root and retain logical names below it.
-    alias = next((parent for parent in path.parents if parent.resolve() == root), None)
-    relative = path.relative_to(alias) if alias is not None else target.relative_to(root)
-    return catalog_root / relative
+    alias = next((parent for parent in path.parents if contained_path(root, parent) == root), None)
+    return catalog_root / path.relative_to(alias) if alias is not None else path
 
 
 def is_glob_href(href: str) -> bool:
@@ -514,7 +552,7 @@ def owned_item_hrefs(
 ) -> list[tuple[str, Path]]:
     """Every (href, path) for local items the object owns, including missing local files.
 
-    With ``logical``, paths retain symlink names; ``tolerate_invalid`` skips unreadable organizers.
+    With ``logical``, paths retain symlink names; ``tolerate_invalid`` skips damaged links and owners.
     """
     return _owned_item_hrefs(
         node_json_path, set(), catalog_root or node_json_path.parent, logical, tolerate_invalid
@@ -538,17 +576,18 @@ def guide_item_hrefs(node_json_path: Path, catalog_root: Path) -> list[tuple[str
     )
 
 
-def _local_organizer(href: str) -> bool:
-    """Whether a child link names a local organizing catalog before resolving aliases."""
+def _is_local_link(href: str) -> bool:
+    """Whether an href refers to the local filesystem, including native absolute paths."""
     from rashid_core.api import is_absolute_href
 
     raw = _href_path(href)
-    name = unquote(raw)
-    return (
-        not name.startswith("//")
-        and (not is_absolute_href(raw) or Path(raw).is_absolute())
-        and PurePosixPath(name).name == "catalog.json"
-    )
+    return not raw.startswith("//") and (Path(raw).is_absolute() or not is_absolute_href(raw))
+
+
+def _local_organizer(href: str) -> bool:
+    """Whether a local child link names an organizing catalog before resolving aliases."""
+    name = Path(unquote(_href_path(href))).name
+    return Path(name) == Path("catalog.json")
 
 
 def _read_owner(
@@ -563,14 +602,19 @@ def _read_owner(
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise InvalidStacObjectError(str(path), "expected a JSON object")
-    if organizer and data is not None:
-        links = data.get("links")
-        if data.get("type", "Catalog") != "Catalog" or not isinstance(links, list):
-            if not tolerate_invalid:
-                raise InvalidStacObjectError(str(path), "expected an organizing Catalog with links")
-            return None
-        if not tolerate_invalid and not all(_valid_link(link) for link in links):
-            raise InvalidStacObjectError(str(path), "invalid organizing Catalog link")
+    if data is None:
+        return None
+    if organizer and data.get("type", "Catalog") != "Catalog":
+        if not tolerate_invalid:
+            raise InvalidStacObjectError(str(path), "expected an organizing Catalog")
+        return None
+    links = data.get("links")
+    if not isinstance(links, list):
+        if not tolerate_invalid:
+            raise InvalidStacObjectError(str(path), "expected a links array")
+        return None
+    if not tolerate_invalid and not all(_valid_link(link) for link in links):
+        raise InvalidStacObjectError(str(path), "invalid STAC link")
     return data
 
 
@@ -595,21 +639,21 @@ def _owned_item_hrefs(
     active.add(key)
 
     for link, href in _iter_link_hrefs(data, ("item", "child")):
-        organizer = link["rel"] == "child" and _local_organizer(href)
-        path = (
-            None
-            if "\x00" in unquote(_href_path(href))
-            else contained_link_target(catalog_root, node_json_path.parent, href, logical=True)
-        )
+        if not _is_local_link(href):
+            continue
+        if "\x00" in unquote(_href_path(href)):
+            path = None
+        elif link["rel"] == "child" and not _local_organizer(href):
+            continue
+        else:
+            path = contained_link_target(catalog_root, node_json_path.parent, href, logical=True)
         if path is None:
-            if organizer and not tolerate_invalid:
-                raise InvalidStacObjectError(
-                    href, "invalid or uncontained local organizing catalog"
-                )
+            if not tolerate_invalid:
+                raise InvalidStacObjectError(href, "invalid or uncontained local structural link")
             continue
         if link["rel"] == "item":
             owned.append((href, path if logical else path.resolve()))
-        elif organizer:
+        else:
             owned.extend(_owned_item_hrefs(path, active, catalog_root, logical, tolerate_invalid))
 
     active.discard(key)

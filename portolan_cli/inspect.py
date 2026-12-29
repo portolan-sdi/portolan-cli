@@ -307,7 +307,9 @@ def _lookup_version(path: Path, catalog_root: Path) -> str | None:
     return None
 
 
-def inspect_collection(collection_path: Path) -> CollectionInfo:
+def inspect_collection(
+    collection_path: Path, *, catalog_root: Path | None = None
+) -> CollectionInfo:
     """Inspect a STAC collection and extract metadata."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
@@ -316,7 +318,11 @@ def inspect_collection(collection_path: Path) -> CollectionInfo:
     data = json.loads(collection_json_path.read_text(encoding="utf-8"))
 
     # Count items the collection owns, descending organizing catalogs (core.md:168-170)
-    item_count = count_items(collection_path)
+    from portolan_cli.catalog import find_catalog_root
+
+    item_count = count_items(
+        collection_path, catalog_root=catalog_root or find_catalog_root(collection_path)
+    )
 
     # Calculate total size from versions.json
     total_size = 0
@@ -385,5 +391,5 @@ def inspect_target(
     if (target / "catalog.json").exists():
         return inspect_catalog(target)
     if (target / "collection.json").exists():
-        return inspect_collection(target)
+        return inspect_collection(target, catalog_root=catalog_root)
     raise ValueError(f"Directory is not a catalog or collection: {target}")

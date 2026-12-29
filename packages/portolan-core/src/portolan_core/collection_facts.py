@@ -144,7 +144,11 @@ def load_collection_stac(
     for _href, item_path in guide_item_hrefs(collection_json, walk_root):
         item = read_object(item_path, boundary=walk_root)
         if item is not None:
-            directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
+            try:
+                directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
+            except ValueError:
+                # A native absolute alias on another Windows drive has no relative guide path.
+                continue
             document = rebase_href(quote(item_path.name), directory)
             items.append(
                 {**_rebase_assets(item, directory, collection_path, walk_root), "href": document}

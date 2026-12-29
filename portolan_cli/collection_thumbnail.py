@@ -172,7 +172,9 @@ def _item_paths(collection_path: Path) -> list[Path]:
     try:
         return [
             path
-            for _href, path in owned_item_hrefs(collection_path / "collection.json")
+            for _href, path in owned_item_hrefs(
+                collection_path / "collection.json", tolerate_invalid=True
+            )
             if path.is_file()
         ]
     except (OSError, ValueError):

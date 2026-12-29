@@ -20,6 +20,7 @@ from portolan_core.stac_links import (
     guide_item_hrefs,
     is_relative_asset_href,
     owned_item_hrefs,
+    writable_document_target,
 )
 from portolan_core.trace import count
 
@@ -275,20 +276,22 @@ def _stamp_path(asset: dict[str, Any], path: Path | None, *, state: RunState | N
     return True
 
 
+def _has_file_fields(holder: Any) -> bool:
+    """Whether a field holder uses the file extension."""
+    return isinstance(holder, dict) and any(key.startswith("file:") for key in holder)
+
+
 def _declares_file_fields(assets: Any) -> bool:
     """Whether any asset in an assets mapping carries a ``file:`` field."""
     if not isinstance(assets, dict):
         return False
-    return any(
-        isinstance(asset, dict) and any(key.startswith("file:") for key in asset)
-        for asset in assets.values()
-    )
+    return any(_has_file_fields(asset) for asset in assets.values())
 
 
 def _items_declare_file_fields(
     collection_json_path: Path, owned: list[tuple[str, Path]] | None = None
 ) -> bool:
-    """Whether any item the collection owns carries a ``file:`` field on an asset."""
+    """Whether any item the collection owns carries a ``file:`` field."""
     for _href, item_path in (
         owned
         if owned is not None
@@ -298,7 +301,11 @@ def _items_declare_file_fields(
             item = json.loads(item_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if isinstance(item, dict) and _declares_file_fields(item.get("assets")):
+        if isinstance(item, dict) and (
+            _has_file_fields(item)
+            or _has_file_fields(item.get("properties"))
+            or _declares_file_fields(item.get("assets"))
+        ):
             return True
     return False
 
@@ -310,7 +317,7 @@ def sync_file_extension(
     *,
     owned: list[tuple[str, Path]] | None = None,
 ) -> bool:
-    """Declare the STAC file extension while an asset uses it, withdraw it after."""
+    """Declare the STAC file extension while the collection or its items use it."""
     from portolan_cli.stac import EXTENSION_URLS
 
     extensions = data.get("stac_extensions")
@@ -319,8 +326,11 @@ def sync_file_extension(
         return False
 
     url = EXTENSION_URLS["file"]
-    in_use = _declares_file_fields(assets) or _items_declare_file_fields(
-        collection_json_path, owned
+    in_use = (
+        _has_file_fields(data)
+        or _has_file_fields(data.get("properties"))
+        or _declares_file_fields(assets)
+        or _items_declare_file_fields(collection_json_path, owned)
     )
 
     if in_use:
@@ -365,44 +375,11 @@ def declare_extensions_in_use(document: dict[str, Any]) -> bool:
     return bool(missing)
 
 
-def _direct_document_target(root: Path, path: Path) -> Path | None:
-    """Identify a directly named local document, allowing an alias of the catalog root."""
-    absolute = path.absolute()
-    physical_root = root.resolve()
-    logical_root = root.absolute()
-    if not absolute.is_relative_to(logical_root):
-        alias = next(
-            (
-                parent
-                for parent in absolute.parents
-                if contained_path(root, parent) == physical_root
-            ),
-            None,
-        )
-        if alias is None:
-            return None
-        logical_root = alias
-    target = contained_path(root, path)
-    expected = physical_root / absolute.relative_to(logical_root)
-    return target if target == expected else None
-
-
 def _restamp_document(
-    path: Path, root: Path, only: AbstractSet[Path] | None, writable: AbstractSet[Path]
-) -> tuple[Path, dict[str, Any], bool, bool] | None:
-    """Read an owned writable document and stamp its selected logical asset targets."""
-    target = contained_path(root, path)
-    # A linked alias alone does not grant ownership of its provider's JSON.
-    if (
-        target is None
-        or target not in writable
-        or not os.access(target, os.W_OK)
-        or not os.access(target.parent, os.W_OK | os.X_OK)
-    ):
-        return None
+    target: Path, paths: list[Path], root: Path, only: AbstractSet[Path] | None
+) -> tuple[dict[str, Any], bool, bool] | None:
+    """Read an owned writable document and stamp assets shared by all logical paths."""
     try:
-        if not target.stat().st_mode & 0o222 or not target.parent.stat().st_mode & 0o222:
-            return None
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
@@ -415,16 +392,24 @@ def _restamp_document(
             if not isinstance(asset, dict):
                 continue
             href = asset.get("href")
-            asset_path = (
-                contained_asset_path(root, path.parent, href, logical=True)
+            logical_assets = (
+                {contained_asset_path(root, path.parent, href, logical=True) for path in paths}
                 if is_relative_asset_href(href)
-                else None
+                else {None}
             )
-            if only is not None and (asset_path is None or asset_path.resolve() not in only):
+            targets = {
+                contained_path(root, candidate) if candidate is not None else None
+                for candidate in logical_assets
+            }
+            if len(targets) != 1:
+                # The same JSON describes different files through its linked names.
+                continue
+            asset_path = next(iter(targets))
+            if only is not None and asset_path not in only:
                 continue
             selected = True
             changed = _stamp_path(asset, asset_path) or changed
-    return target, data, selected, changed
+    return data, selected, changed
 
 
 def restamp_collection_assets(
@@ -445,31 +430,37 @@ def restamp_collection_assets(
     )
     if only is not None:
         only = {path.resolve() for path in only}
-    writable = {
-        target
-        for _href, path in owned
-        if (target := _direct_document_target(root, path)) is not None
-    }
-    changed_any = selected_item = False
+    linked: dict[Path, list[Path]] = {}
+    writable = set()
     for _href, path in owned:
-        result = _restamp_document(path, root, only, writable)
+        target = contained_path(root, path)
+        if target is None:
+            continue
+        linked.setdefault(target, []).append(path)
+        if writable_document_target(root, path) is not None:
+            writable.add(target)
+    changed_any = selected_item = False
+    for target, paths in linked.items():
+        if target not in writable:
+            continue
+        result = _restamp_document(target, paths, root, only)
         if result is None:
             continue
-        target, data, selected, changed = result
+        data, selected, changed = result
         selected_item |= selected
         if selected:
             changed = declare_extensions_in_use(data) or changed
         if changed:
             write_json_atomic(target, data)
             changed_any = True
-    collection_target = _direct_document_target(root, collection_json)
+    collection_target = writable_document_target(root, collection_json)
     result = (
-        _restamp_document(collection_json, root, only, {collection_target})
+        _restamp_document(collection_target, [collection_json], root, only)
         if collection_target is not None
         else None
     )
-    if result is not None:
-        target, data, selected, changed = result
+    if result is not None and collection_target is not None:
+        data, selected, changed = result
         if selected or selected_item:
             assets = data.get("assets")
             changed = (
@@ -480,7 +471,7 @@ def restamp_collection_assets(
             )
             changed = declare_extensions_in_use(data) or changed
         if changed:
-            write_json_atomic(target, data)
+            write_json_atomic(collection_target, data)
             changed_any = True
     return changed_any
 

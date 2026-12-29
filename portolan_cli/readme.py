@@ -42,6 +42,7 @@ from portolan_core.stac_links import (
     iter_links,
     iter_stac_objects,
     read_object,
+    writable_document_target,
 )
 
 if TYPE_CHECKING:
@@ -1007,12 +1008,16 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
     from portolan_cli.stac_parquet import restamp_collection_assets
 
     changed_any = False
-    created: list[Path] = []
+    created: set[Path] = set()
+    collections = []
     for stac_file, data in iter_stac_objects(catalog_root):
         directory = stac_file.parent
         readme_path = directory / README_FILENAME
         if contained_path(catalog_root, readme_path) is None:
             continue
+        target = writable_document_target(catalog_root, stac_file)
+        if stac_file.name == "collection.json":
+            collections.append(directory)
         if not readme_path.exists():
             guide_file = guide_stac_path(directory)
             if guide_file is None or (
@@ -1029,15 +1034,24 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
                 )
             )
             readme_path.write_text(content, encoding="utf-8", newline="\n")
-            created.append(readme_path)
+            created.add(readme_path)
             changed_any = True
 
-        if _ensure_readme_link(directory, data):
-            write_json_atomic(stac_file, data)
+        if target is not None and _ensure_readme_link(directory, data):
+            write_json_atomic(target, data)
             changed_any = True
 
-    for readme_path in created:
-        restamp_collection_assets(readme_path.parent, only={readme_path}, guide_root=catalog_root)
+    if created:
+        for directory in collections:
+            if not restamp_collection_assets(directory, only=created, guide_root=catalog_root):
+                continue
+            readme_path = directory / README_FILENAME
+            if readme_path in created:
+                content = generate_readme_for_collection(
+                    directory, catalog_root, state=state, contain_links=True
+                )
+                if readme_path.read_text(encoding="utf-8") != content:
+                    write_readme(readme_path, content, catalog_root=catalog_root)
     return changed_any
 
 

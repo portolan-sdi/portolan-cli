@@ -23,6 +23,7 @@ from portolan_core.stac_links import (
     guide_stac_path,
     read_object,
     visible_stac_files,
+    writable_document_target,
 )
 
 if TYPE_CHECKING:
@@ -253,6 +254,9 @@ def ensure_agents_md(
         )
         changed = True
 
+    target = writable_document_target(root, stac_json)
+    if target is None:
+        return changed
     # 2. Ensure a well-formed rel="agents" link is present in the STAC JSON.
     links = data.setdefault("links", [])
     if not isinstance(links, list):
@@ -267,7 +271,7 @@ def ensure_agents_md(
         # The link is right, so a new AGENTS.md file leaves the JSON as it is.
         return changed
 
-    write_json_atomic(stac_json, data)
+    write_json_atomic(target, data)
     return True
 
 
