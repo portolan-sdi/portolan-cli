@@ -333,7 +333,7 @@ def test_tracked_readme_is_published_once_and_is_no_conflict(
     run_cli("push", bucket.url, "--catalog", str(table))
     key = bucket.key("tab/README.md")
     if verify:
-        bucket.second_writer(key, b"other bytes of a tool")
+        bucket.client.delete_object(Bucket=bucket.name, Key=key)
     else:
         readme.write_text("# Two\n", encoding="utf-8")
         run_cli("check", "--fix", str(table), expect=None)
