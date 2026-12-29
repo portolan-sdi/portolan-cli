@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.geoparquet import extract_geoparquet_metadata
 from portolan_core.run_state import stat_matches
-from portolan_core.stac_links import item_of
+from portolan_core.stac_links import ItemIndex, item_of
 from portolan_core.trace import count
 from portolan_core.versions import (
     VersionsFile,
@@ -124,9 +124,10 @@ def get_stored_metadata(
     collection_dir: Path,
     *,
     state: RunState | None = None,
+    items: ItemIndex | None = None,
 ) -> StoredMetadata | None:
     """Read existing STAC item and versions.json metadata."""
-    registered = item_of(file_path)
+    registered = item_of(file_path, index=items)
     if registered is None:
         return None
     item_data = registered[1]
@@ -336,13 +337,14 @@ def check_file_metadata(
     collection_dir: Path,
     *,
     state: RunState | None = None,
+    items: ItemIndex | None = None,
 ) -> MetadataCheckResult:
     """Check metadata status for a single geo-asset file."""
     if not file_path.exists():
         raise FileNotFoundError(f"File not found: {file_path}")
 
     # Get stored metadata
-    stored = get_stored_metadata(file_path, collection_dir, state=state)
+    stored = get_stored_metadata(file_path, collection_dir, state=state, items=items)
 
     if stored is None:
         return MetadataCheckResult(

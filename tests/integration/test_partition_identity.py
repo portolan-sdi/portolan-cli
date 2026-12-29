@@ -324,6 +324,58 @@ def _without(*paths: Path) -> Iterator[None]:
             path.write_bytes(content)
 
 
+def test_an_encoded_asset_href_names_its_file(tmp_path: Path, run_cli: RunCli) -> None:
+    root = tmp_path / "catalog"
+    run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    blocks = root / "blocks"
+    _write_partition(blocks / "n=1" / "a b.parquet", 0)
+    run_cli("add", "--portolan-dir", str(root), "--datetime", DATETIME, str(blocks))
+    path = blocks / "n=1" / "n=1.json"
+    item = _load(path)
+    item["assets"]["data"]["href"] = "./a%20b.parquet"
+    _dump(path, item)
+
+    assert _workflow(blocks, run_cli) == {}
+    run_cli("check", str(root), "--fix", "--no-data", expect=None)
+    assert set(_items(blocks)) == {"n=1/n=1.json"}
+    assert _workflow(blocks, run_cli) == {}
+
+
+def test_two_items_of_one_directory_each_register_a_file(plain: Path, run_cli: RunCli) -> None:
+    directory = plain / "state_fips=01"
+    _write_partition(directory / "more.parquet", 5)
+    item = _load(directory / "state_fips=01.json")
+    item["assets"] = {"data": {**item["assets"]["data"], "href": "./more.parquet"}}
+    _dump(directory / "more.json", {**item, "id": "more"})
+    workflow = _workflow(plain, run_cli)
+    (directory / "more.json").unlink()
+    (directory / "more.parquet").unlink()
+    assert workflow.get("unregistered", []) == []
+
+
+def test_check_reports_two_items_of_one_file(plain: Path, run_cli: RunCli) -> None:
+    first = plain / "state_fips=01" / "state_fips=01.json"
+    second = first.with_name("01.json")
+    item = _load(first)
+    _dump(second, {**item, "id": "01"})
+    collection = _load(plain / "collection.json")
+    collection["links"].append({"rel": "item", "href": "./state_fips=01/01.json"})
+    _dump(plain / "collection.json", collection)
+
+    workflow = _workflow(plain, run_cli)
+    assert workflow["duplicate_items"] == {
+        "blocks/state_fips=01/01.parquet": [
+            "blocks/state_fips=01/01.json",
+            "blocks/state_fips=01/state_fips=01.json",
+        ]
+    }
+    assert "state_fips=01.json" in workflow["message"]
+
+    run_cli("check", str(plain.parent), "--fix", "--no-data", expect=None)
+    assert first.is_file()
+    assert second.is_file()
+
+
 def test_check_separates_no_file_from_no_metadata(plain: Path, run_cli: RunCli) -> None:
     """A gone file, a file with no item, and an empty pattern are three findings."""
     original = _load(plain / "collection.json")

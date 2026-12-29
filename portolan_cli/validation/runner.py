@@ -44,6 +44,7 @@ class WorkflowNotice:
     message: str
     no_metadata: list[str] = field(default_factory=list)
     unmatched_patterns: list[str] = field(default_factory=list)
+    duplicate_items: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,11 @@ def _live_hint(
 
 
 def _notice_message(
-    unregistered: list[str], missing: list[str], no_metadata: list[str], unmatched: list[str]
+    unregistered: list[str],
+    missing: list[str],
+    no_metadata: list[str],
+    unmatched: list[str],
+    duplicates: dict[str, list[str]],
 ) -> str:
     """Say what is unaccounted for, and who can settle it."""
     parts = []
@@ -121,6 +126,12 @@ def _notice_message(
         parts.append(
             f"No files match {len(unmatched)} partition pattern(s): {', '.join(unmatched)}; "
             "restore the files, or remove the partition fields from the collection"
+        )
+    if duplicates:
+        listed = "; ".join(f"{file} in {', '.join(items)}" for file, items in duplicates.items())
+        parts.append(
+            f"{len(duplicates)} data file(s) belong to more than one item: {listed}; keep one item "
+            "per file, and delete each other item file and its link by hand"
         )
     return f"{'. '.join(parts)}."
 
@@ -147,14 +158,19 @@ def _workflow_notice(root: Path, *, state: RunState) -> WorkflowNotice | None:
     missing = [_relative(path) for path in gaps if not path.exists()]
     no_metadata = [_relative(path) for path in gaps if path.exists()]
     unmatched = [_relative(path) for path in report.unmatched_patterns]
-    if not (unregistered or gaps or unmatched):
+    duplicates = {
+        _relative(path): [_relative(item) for item in items]
+        for path, items in report.shared_files.items()
+    }
+    if not (unregistered or gaps or unmatched or duplicates):
         return None
     return WorkflowNotice(
         unregistered=unregistered,
         missing=missing,
-        message=_notice_message(unregistered, missing, no_metadata, unmatched),
+        message=_notice_message(unregistered, missing, no_metadata, unmatched, duplicates),
         no_metadata=no_metadata,
         unmatched_patterns=unmatched,
+        duplicate_items=duplicates,
     )
 
 

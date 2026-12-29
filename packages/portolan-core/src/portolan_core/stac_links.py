@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import posixpath
 from pathlib import PurePosixPath, PureWindowsPath
@@ -173,9 +174,27 @@ def is_glob_href(href: str) -> bool:
     return "*" in href or "[" in href
 
 
+def local_file(base_dir: Path, href: str) -> Path:
+    """The file an asset href names: as written when that file exists, else decoded.
+
+    Only the directory resolves, so a symlink keeps the name that the item gives.
+    """
+    literal = base_dir / href
+    path = literal if literal.exists() else resolve_href(base_dir, href)
+    return path.parent.resolve() / path.name
+
+
+def _file_names(base_dir: Path, href: object) -> set[str]:
+    """The file names that an href can stand for, as written and decoded."""
+    if not isinstance(href, str) or not href:
+        return set()
+    return {href.rpartition("/")[2], resolve_href(base_dir, href).name}
+
+
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
     """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
-    if not isinstance(href, str) or not href:
+    # The name decides first, because only a match is worth a look at the disk.
+    if not isinstance(href, str) or file_path.name not in _file_names(base_dir, href):
         return False
     target = file_path.resolve()
     return target in ((base_dir / href).resolve(), resolve_href(base_dir, href).resolve())
@@ -193,8 +212,80 @@ def data_asset_key(assets: dict[str, Any]) -> str | None:
     return "data" if "data" in keys else next(iter(keys), None)
 
 
+class _ItemFile:
+    """An item on disk, with its asset keys by the file names that the hrefs give."""
+
+    def __init__(self, path: Path, item: dict[str, Any]) -> None:
+        found = item.get("assets")
+        self.path = path
+        self.item = item
+        self.assets: dict[str, Any] = found if isinstance(found, dict) else {}
+        self.primary = data_asset_key(self.assets)
+        self.keys: dict[str, list[str]] = {}
+        for key, asset in self.assets.items():
+            href = asset.get("href") if isinstance(asset, dict) else None
+            for name in _file_names(path.parent, href):
+                self.keys.setdefault(name, []).append(key)
+
+    @classmethod
+    def read(cls, path: Path) -> _ItemFile | None:
+        """The item at ``path``, or None when the file holds no item."""
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(document, dict) or document.get("type") != "Feature":
+            return None
+        return cls(path, document)
+
+    def keys_of(self, file_path: Path) -> list[str]:
+        """The keys of the assets that name ``file_path``."""
+        return [
+            key
+            for key in self.keys.get(file_path.name, ())
+            if href_names(self.path.parent, self.assets[key]["href"], file_path)
+        ]
+
+
+class ItemIndex:
+    """The items of one directory, read once, for many ``item_of`` calls."""
+
+    def __init__(self, directory: Path) -> None:
+        found = (_ItemFile.read(path) for path in sorted(directory.glob("*.json")))
+        self.items = {item.path.name: item for item in found if item is not None}
+        self._by_name: dict[str, list[_ItemFile]] = {}
+        for item in self.items.values():
+            for name in item.keys:
+                self._by_name.setdefault(name, []).append(item)
+
+    def candidates(self, file_path: Path, likely: list[Path]) -> Iterator[_ItemFile]:
+        """The items that can hold ``file_path``: the likely ones, then those that give its name."""
+        yield from (self.items[path.name] for path in likely if path.name in self.items)
+        yield from self._by_name.get(file_path.name, ())
+
+    def primary_files(self) -> Iterator[tuple[Path, Path]]:
+        """Each local file that is the primary data of an item, with the path of that item."""
+        for item in self.items.values():
+            href = item.assets[item.primary].get("href") if item.primary else None
+            if isinstance(href, str) and href and "://" not in href:
+                yield local_file(item.path.parent, href).resolve(), item.path
+
+
+def _read_candidates(directory: Path, likely: list[Path]) -> Iterator[_ItemFile]:
+    """The items of ``directory``, the likely ones first, each read when it is needed."""
+    others = (path for path in sorted(directory.glob("*.json")) if path not in likely)
+    for path in itertools.chain(likely, others):
+        item = _ItemFile.read(path)
+        if item is not None:
+            yield item
+
+
 def item_of(
-    file_path: Path, *, names: Iterable[str] = (), primary_only: bool = False
+    file_path: Path,
+    *,
+    names: Iterable[str] = (),
+    primary_only: bool = False,
+    index: ItemIndex | None = None,
 ) -> tuple[Path, dict[str, Any]] | None:
     """The item beside ``file_path`` whose asset href names it, with its path.
 
@@ -202,37 +293,22 @@ def item_of(
     """
     directory = file_path.parent
     likely = [directory / f"{name}.json" for name in (*names, directory.name, file_path.stem)]
-
-    def candidates() -> Iterator[Path]:
-        yield from likely
-        yield from (path for path in sorted(directory.glob("*.json")) if path not in likely)
-
-    companion: tuple[Path, dict[str, Any]] | None = None
-    empty: tuple[Path, dict[str, Any]] | None = None
-    for path in candidates():
-        if not path.is_file():
-            continue
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(item, dict) or item.get("type") != "Feature":
-            continue
-        found = item.get("assets")
-        assets: dict[str, Any] = found if isinstance(found, dict) else {}
-        primary = data_asset_key(assets)
-        if primary is None and path in likely:
-            empty = empty or (path, item)
-        named = {
-            key
-            for key, asset in assets.items()
-            if isinstance(asset, dict) and href_names(directory, asset.get("href"), file_path)
-        }
-        if primary in named:
-            return path, item
-        if named and companion is None:
-            companion = path, item
-    return None if primary_only else companion or empty
+    companion: _ItemFile | None = None
+    empty: _ItemFile | None = None
+    for item in (
+        _read_candidates(directory, likely)
+        if index is None
+        else index.candidates(file_path, likely)
+    ):
+        keys = item.keys_of(file_path)
+        if item.primary is None and item.path.name in {path.name for path in likely}:
+            empty = empty or item
+        elif item.primary in keys:
+            return item.path, item.item
+        if keys:
+            companion = companion or item
+    found = None if primary_only else companion or empty
+    return None if found is None else (found.path, found.item)
 
 
 # The link walkers read only the documents that the links name. They do not

@@ -232,6 +232,7 @@ class TestWorkflowSection:
             "missing": [],
             "no_metadata": [],
             "unmatched_patterns": [],
+            "duplicate_items": {},
             "message": "1 data file(s) on disk are not registered in the catalog.",
         }
 

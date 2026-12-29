@@ -132,9 +132,15 @@ the id of the item it finds.
 
 An asset href with `*` or `[` is a file pattern. The scan does not look for a
 file of that name. `partitioning.unmatched_patterns` lists the patterns that
-match no file. The `workflow` section of `check` keeps three gaps apart:
-`missing` (a registered file is gone), `no_metadata` (a file has no item), and
-`unmatched_patterns`.
+match no file. The `workflow` section of `check` keeps four gaps apart:
+`missing` (a registered file is gone), `no_metadata` (a file has no item),
+`unmatched_patterns`, and `duplicate_items` (two items have the same primary
+data file). `--fix` never deletes a duplicate, because only the publisher knows
+which item to keep.
+
+The scan reads the items of a directory once, into a `stac_links.ItemIndex`.
+Pass it to `item_of` in a loop over files: without it, each call reads the
+directory again, and `tests/perf/test_scan_scaling.py` fails.
 
 ## Collection-level assets are NOT items
 

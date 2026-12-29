@@ -154,6 +154,7 @@ class MetadataReport:
     results: list[MetadataCheckResult] = field(default_factory=list)
     # The partition patterns, as absolute paths, that match no file.
     unmatched_patterns: list[Path] = field(default_factory=list)
+    shared_files: dict[Path, list[Path]] = field(default_factory=dict)
 
     @property
     def total_count(self) -> int:

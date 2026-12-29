@@ -11,7 +11,7 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from portolan_core.stac_links import item_of
+from portolan_core.stac_links import ItemIndex, item_of
 
 pytestmark = pytest.mark.unit
 
@@ -63,3 +63,39 @@ def test_an_item_with_no_data_asset_matches_by_its_name(tmp_path: Path) -> None:
     assert found is not None
     assert found[0].name == "roads.json"
     assert item_of(tmp_path / "rivers.parquet") is None
+
+
+@given(
+    items=st.dictionaries(
+        st.sampled_from(["s=01", "a", "b", "z"]),
+        st.dictionaries(
+            st.sampled_from(["data", "mask", "extra"]),
+            st.tuples(
+                st.sampled_from(
+                    ["./a b.tif", "a%20b.tif", "./b.tif", "../a b.tif", "s3://x/b.tif"]
+                ),
+                st.sampled_from([["data"], ["thumbnail"], None]),
+            ),
+        ),
+        max_size=4,
+    ),
+    name=st.sampled_from(["a b.tif", "b.tif", "a.tif", "z.tif"]),
+    primary_only=st.booleans(),
+)
+def test_an_index_finds_the_same_item(
+    items: dict[str, dict[str, tuple[str, list[str] | None]]], name: str, primary_only: bool
+) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "s=01"
+        directory.mkdir()
+        for stem, assets in items.items():
+            document = {
+                "type": "Feature",
+                "assets": {
+                    key: {"href": href, "roles": roles} for key, (href, roles) in assets.items()
+                },
+            }
+            (directory / f"{stem}.json").write_text(json.dumps(document), encoding="utf-8")
+        alone = item_of(directory / name, primary_only=primary_only)
+        indexed = item_of(directory / name, primary_only=primary_only, index=ItemIndex(directory))
+        assert indexed == alone
