@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from tests.catalog_invariants import RunCli
-    from tests.integration.conftest import Bucket
+    from tests.integration.conftest import Bucket, PutFaults
 
 pytestmark = pytest.mark.integration
 
@@ -307,6 +307,7 @@ def test_document_that_cannot_be_compared_stops_the_push(
 @pytest.mark.parametrize("status", [404, 503])
 def test_checkout_without_a_record_lists_a_file_that_it_could_not_compare(
     second: Path,
+    bucket: Bucket,
     push: Callable[..., str],
     monkeypatch: pytest.MonkeyPatch,
     status: int,
@@ -318,6 +319,8 @@ def test_checkout_without_a_record_lists_a_file_that_it_could_not_compare(
             raise FileNotFoundError(key) if status == 404 else OSError("503 Slow Down")
         return await real(store, key)
 
+    if status == 404:
+        bucket.client.delete_object(Bucket=bucket.name, Key=bucket.key("imagery/README.md"))
     shutil.move(second / ".portolan" / "remotes", second.parent / "moved")
     monkeypatch.setattr("portolan_cli.sync.push.stat_object_async", stat)
     output = push(second)
@@ -375,3 +378,91 @@ def test_conflict_in_a_checkout_with_an_unpushed_version_has_a_way_out(
     push(second, "--force")
     assert "Both edits" in text(bucket, "imagery/collection.json")
     push(second)
+
+
+@pytest.mark.parametrize("rel", ["imagery/README.md", "imagery/collection.json"])
+@pytest.mark.parametrize("absent", [False, True])
+def test_write_of_another_writer_after_the_comparison_stays(
+    first: Path,
+    bucket: Bucket,
+    push: Callable[..., str],
+    fault_store: PutFaults,
+    rel: str,
+    absent: bool,
+) -> None:
+    key = bucket.key(rel)
+    if absent:
+        bucket.client.delete_object(Bucket=bucket.name, Key=key)
+    edit(first, rel, "Mine")
+    fault_store.arm(1, lambda put: put == key, lambda: void(bucket.second_writer(key, b"Theirs")))
+
+    output = push(first, expect=1)
+
+    assert text(bucket, rel) == "Theirs"
+    assert "Another writer changed" in output
+    assert "changed here and on the remote" in push(first, expect=1)
+    bucket.second_writer(key, b"{}")
+
+
+def void(_value: object) -> None:
+    """Drop the result of a call in a lambda."""
+
+
+@pytest.mark.parametrize("missing", ["imagery/scene-a", "imagery/README.md"])
+def test_restore_also_takes_the_documents(
+    first: Path,
+    second: Path,
+    push: Callable[..., str],
+    pull: Callable[..., str],
+    missing: str,
+) -> None:
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+    if missing == "imagery/README.md":
+        (second / missing).unlink()
+    else:
+        next((second / missing).glob("*.tif")).unlink()
+
+    pull(second, "--restore")
+
+    assert "First edit" in (second / "imagery" / "README.md").read_text(encoding="utf-8")
+    assert list((second / "imagery" / "scene-a").glob("*.tif"))
+
+
+@pytest.mark.parametrize("suffix", [".remote", ".part"])
+def test_pull_leaves_a_file_with_the_name_of_a_download(
+    first: Path, second: Path, push: Callable[..., str], pull: Callable[..., str], suffix: str
+) -> None:
+    mine = second / "imagery" / f"README.md{suffix}"
+    mine.write_text("mine", encoding="utf-8")
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+
+    pull(second)
+
+    assert mine.read_text(encoding="utf-8") == "mine"
+    assert "First edit" in (second / "imagery" / "README.md").read_text(encoding="utf-8")
+    assert not [path for path in second.rglob(".*") if path.suffix in {".remote", ".part"}]
+
+
+@pytest.mark.parametrize("wrong_bytes", [False, True])
+def test_refused_verify_push_changes_no_object(
+    first: Path, second: Path, bucket: Bucket, push: Callable[..., str], wrong_bytes: bool
+) -> None:
+    edit(first, "imagery/README.md", "First edit")
+    push(first)
+    edit(second, "imagery/README.md", "Second edit")
+    scene = next((second / "imagery" / "scene-a").glob("*.tif"))
+    key = bucket.key(scene.relative_to(second).as_posix())
+    body = scene.read_bytes()
+    bucket.client.put_object(
+        Bucket=bucket.name,
+        Key=key,
+        Body=body[:-1] if wrong_bytes else body,
+        ContentType="text/plain",
+    )
+    before = bucket.head(key)
+
+    push(second, "--verify", expect=1)
+
+    assert bucket.head(key) == before

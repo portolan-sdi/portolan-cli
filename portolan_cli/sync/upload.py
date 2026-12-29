@@ -6,7 +6,6 @@ import asyncio
 import codecs
 import configparser
 import hashlib
-import logging
 import mimetypes
 import os
 import re
@@ -38,8 +37,6 @@ if TYPE_CHECKING:
 
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
-
-logger = logging.getLogger(__name__)
 
 _AZURE_MIN_PARTS = 2
 _AZURE_PREFIX_INDEX = 2
@@ -748,6 +745,17 @@ class ObjectStat:
     etag: str | None
     content_type: str | None
     sha256: str | None
+    #: The headers and the user metadata that the next upload of the object repeats.
+    kept: Mapping[str, Any] = field(default_factory=dict)
+
+
+# These attributes describe the old bytes. A new upload keeps every other one.
+_REWRITTEN_ATTRIBUTES = {"content-type", "content-encoding", SHA256_ATTRIBUTE}
+
+
+def kept_attributes(attributes: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the headers and the user metadata that a new upload of an object repeats."""
+    return {k: v for k, v in attributes.items() if k.lower() not in _REWRITTEN_ATTRIBUTES}
 
 
 async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
@@ -762,25 +770,8 @@ async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
         content_type=attributes.get("Content-Type"),
         # A composite multipart checksum ("<value>-<parts>") does not match, so it is no digest.
         sha256=recorded if _SHA256_HEX.fullmatch(recorded) else None,
+        kept=kept_attributes(attributes),
     )
-
-
-# The attributes that describe the old bytes. A new upload keeps every other one.
-_REWRITTEN_ATTRIBUTES = {"content-type", "content-encoding", SHA256_ATTRIBUTE}
-
-
-def _kept(attributes: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the headers and the metadata that the next put of an object repeats."""
-    return {k: v for k, v in attributes.items() if k.lower() not in _REWRITTEN_ATTRIBUTES}
-
-
-def _nothing_kept(key: str, error: Exception) -> dict[str, Any]:
-    """Let the upload of an absent or unreadable object go on. An unreadable one gives a warning."""
-    if not isinstance(error, FileNotFoundError):
-        logger.warning(
-            "Cannot read %s, so its Cache-Control and user metadata are lost: %s", key, error
-        )
-    return {}
 
 
 def _put_kwargs(
@@ -788,7 +779,7 @@ def _put_kwargs(
     data: bytes | Path,
     mode: PutMode | None,
     max_concurrency: int | None,
-    kept: dict[str, Any],
+    kept: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Build the obstore put arguments. The parameters are those of ``put_object``."""
     if isinstance(data, Path):
@@ -797,7 +788,7 @@ def _put_kwargs(
         size, sha256 = len(data), hashlib.sha256(data).hexdigest()
     kwargs: dict[str, Any] = {
         "attributes": {
-            **kept,
+            **(kept or {}),
             "Content-Type": content_type_for(key, data),
             SHA256_ATTRIBUTE: sha256,
         },
@@ -817,18 +808,12 @@ def put_object(
     *,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
-    replaces: bool = False,
+    kept: Mapping[str, Any] | None = None,
 ) -> PutResult:
     """Write one object. Every write in portolan goes through this function.
 
-    ``replaces`` sends one more HEAD, and it keeps the Cache-Control and the user metadata.
+    ``kept`` are attributes of the object that this one replaces (``kept_attributes``).
     """
-    kept: dict[str, Any] = {}
-    if replaces:
-        try:
-            kept = _kept(obs.get(store, key, options={"head": True}).attributes)
-        except Exception as error:
-            kept = _nothing_kept(key, error)
     return obs.put(store, key, data, **_put_kwargs(key, data, mode, max_concurrency, kept))
 
 
@@ -837,21 +822,14 @@ async def put_object_async(
     key: str,
     data: bytes | Path,
     *,
+    kept: Mapping[str, Any] | None = None,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
-    replaces: bool = False,
 ) -> PutResult:
     """Write one object without blocking the event loop.
 
     The arguments are those of ``put_object``.
     """
-    kept: dict[str, Any] = {}
-    if replaces:
-        try:
-            result = await obs.get_async(store, key, options={"head": True})
-            kept = _kept(result.attributes)
-        except Exception as error:
-            kept = _nothing_kept(key, error)
     if isinstance(data, Path):
         # The hash of a large file must not block the other uploads.
         kwargs = await asyncio.to_thread(_put_kwargs, key, data, mode, max_concurrency, kept)

@@ -119,9 +119,17 @@ class TestPushAllCollectionsFileConcurrency:
         assert call_kwargs.get("concurrency") == 8
 
 
+@pytest.fixture
+def no_document_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mocked pulls take no document, so the refresh after them must send no request."""
+    refresh = AsyncMock(return_value=(True, 0))
+    monkeypatch.setattr("portolan_cli.sync.pull._refresh_documents", refresh)
+
+
 # Tests for pull_all_collections file_concurrency parameter
 
 
+@pytest.mark.usefixtures("no_document_refresh")
 class TestPullAllCollectionsFileConcurrency:
     """Tests for file_concurrency parameter in pull_all_collections()."""
 
@@ -322,6 +330,7 @@ class TestCliConcurrencyFlagCatalogWide:
 # Tests for combined workers + file_concurrency
 
 
+@pytest.mark.usefixtures("no_document_refresh")
 class TestCombinedConcurrencyParameters:
     """Tests for using both --workers and --concurrency together."""
 

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import obstore as obs
-from obstore.exceptions import AlreadyExistsError, PreconditionError
+from obstore.exceptions import AlreadyExistsError, PermissionDeniedError, PreconditionError
 
 from portolan_cli.async_utils import (
     AsyncIOExecutor,
@@ -47,6 +47,7 @@ from portolan_cli.sync.upload import (
     content_type_for,
     content_type_writer,
     copy_object_async,
+    kept_attributes,
     put_object,
     put_object_async,
     setup_store,
@@ -60,7 +61,7 @@ from portolan_core.stac_links import published_tree
 from portolan_core.trace import count, span, submit
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 
     from obstore import PutMode, PutResult
 
@@ -1184,8 +1185,8 @@ def _handle_push_dry_run(
         f"[DRY RUN] Would push up to {len(local_versions)} version(s): {local_versions}",
     )
     tell(report, "info", f"[DRY RUN] Would upload up to {asset_count} asset file(s)")
-    for rel_path in asset_paths:
-        tell(report, "detail", f" {rel_path}")
+    for asset_path in asset_paths:
+        tell(report, "detail", f" {asset_path.as_posix()}")
 
     # Show metadata files that would be synced
     # A push of the whole catalog lists the files above the collections once, at the end.
@@ -1209,8 +1210,7 @@ def _handle_push_dry_run(
     if metadata_files:
         tell(report, "info", f"[DRY RUN] Would sync {len(metadata_files)} metadata file(s)")
         for f in metadata_files:
-            rel_path = f.relative_to(catalog_root)
-            tell(report, "detail", f" {rel_path}")
+            tell(report, "detail", f" {f.relative_to(catalog_root).as_posix()}")
 
     # Show intermediate catalog files for nested collections
     if intermediate_files:
@@ -1336,13 +1336,10 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
     errors_list: list[str] = []
 
     def put_options(key: str) -> dict[str, Any]:
-        kept: dict[str, Any] = {"replaces": key in replaced}
-        if conditions is None:
-            return kept
-        return {**kept, "mode": _manifest_mode(conditions[key], force=False)}
+        return {} if conditions is None else {"mode": _manifest_mode(conditions[key], force=False)}
 
     def _upload_large_file_sync(
-        file_path: Path, target_key: str, max_conc: int
+        file_path: Path, target_key: str, max_conc: int, kept: Mapping[str, Any]
     ) -> tuple[str, int, float]:
         """Upload a large file in the worker thread."""
         size_bytes = file_sizes[file_path]
@@ -1351,7 +1348,12 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
             "push.upload_file", key=target_key, bytes=size_bytes, multipart=conditions is None
         ):
             put = put_object(
-                store, target_key, file_path, max_concurrency=max_conc, **put_options(target_key)
+                store,
+                target_key,
+                file_path,
+                max_concurrency=max_conc,
+                kept=kept,
+                **put_options(target_key),
             )
         written[target_key] = put.get("e_tag")
         duration = time.perf_counter() - start
@@ -1363,6 +1365,7 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
         target_key = _target_key(catalog_root, prefix, asset_path)
 
         size_bytes = file_sizes[asset_path]
+        kept = await _kept(store, target_key) if target_key in replaced else {}
 
         if size_bytes >= MULTIPART_THRESHOLD:
             # Large file: sync multipart put() in a thread, to respect chunk_concurrency.
@@ -1374,13 +1377,14 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
                     asset_path,
                     target_key,
                     chunk_concurrency,
+                    kept,
                 )
             )
         # Small file: use put_async (more efficient, no multipart needed)
         start = time.perf_counter()
         with span("push.upload_file", key=target_key, bytes=size_bytes, multipart=False):
             put = await put_object_async(
-                store, target_key, asset_path.read_bytes(), **put_options(target_key)
+                store, target_key, asset_path.read_bytes(), kept=kept, **put_options(target_key)
             )
         written[target_key] = put.get("e_tag")
         duration = time.perf_counter() - start
@@ -1479,11 +1483,17 @@ class _Comparison:
     uncompared: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     digests: dict[str, str] = field(default_factory=dict)
+    #: The ETag of each compared key. None is an object that does not exist.
+    etags: dict[str, str | None] = field(default_factory=dict)
+    kept: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     current: set[str] = field(default_factory=set)
 
     async def is_stale(self, store: ObjectStore, rel: str, key: str, content: bytes) -> bool:
         """Report whether push must write ``rel``, and note a side that changed it elsewhere."""
         stat = await stat_object_async(store, key)
+        self.kept[key] = stat.kept
+        if stat.etag is not None:
+            self.etags[key] = stat.etag
         drifted = content_type_drifted(key, content, stat.content_type)
         if stat.sha256 == hashlib.sha256(content).hexdigest():
             return drifted
@@ -1600,6 +1610,8 @@ async def _compare_files(
             except Exception as error:
                 stale = True
                 missing = isinstance(error, FileNotFoundError) or _is_not_found(error)
+                if missing:
+                    found.etags[_target_key(catalog_root, prefix, path)] = None
                 if not missing and (force or found.record.get(rel) is None):
                     found.uncompared.append(rel)
                 elif not missing:
@@ -1669,7 +1681,7 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
     show_progress: bool = False,
     written: dict[str, str | None] | None = None,
     root_etags: dict[str, str | None] | None = None,
-    seen: str | None = None,
+    found: _Comparison | None = None,
     verbose: bool = False,
     report: Report | None = None,
 ) -> tuple[int, list[str], list[str]]:
@@ -1710,7 +1722,7 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
                 file_size = file_sizes[file_path]
                 content = _published_bytes(catalog_root, destination, file_path)
                 put = await _put_file(
-                    store, target_key, content, root_etags, seen=seen, report=report
+                    store, target_key, content, root_etags, found=found, report=report
                 )
                 if put is not None:
                     written[target_key] = put.get("e_tag")
@@ -1790,13 +1802,26 @@ def _manifest_mode(etag: str | None, *, force: bool) -> PutMode | None:
     return {"e_tag": etag} if etag else "create"
 
 
+async def _kept(store: ObjectStore, key: str) -> Mapping[str, Any]:
+    """Read the attributes that the next upload of ``key`` repeats."""
+    try:
+        return (await stat_object_async(store, key)).kept
+    except (FileNotFoundError, PermissionDeniedError):
+        # S3 answers 403 for an absent key when the caller cannot list the bucket.
+        return {}
+
+
 async def _put_manifest(
     store: ObjectStore, key: str, content: bytes, etag: str | None, *, force: bool
 ) -> None:
     """Write a versions.json under its ETag condition."""
     try:
         await put_object_async(
-            store, key, content, mode=_manifest_mode(etag, force=force), replaces=True
+            store,
+            key,
+            content,
+            mode=_manifest_mode(etag, force=force),
+            kept=await _kept(store, key) if etag else None,
         )
     except (PreconditionError, AlreadyExistsError) as e:
         raise PushConflictError("Remote changed during push, re-run push to try again") from e
@@ -1840,19 +1865,25 @@ async def _put_file(
     content: bytes,
     root_etags: dict[str, str | None] | None = None,
     *,
-    seen: str | None = None,
+    found: _Comparison | None = None,
     report: Report | None = None,
 ) -> PutResult | None:
-    """Write one catalog file. A root document takes an ETag condition.
-
-    ``seen`` is the recorded digest of the root catalog.json.
-    """
+    """Write one catalog file, unless another writer changed it after the comparison ``found``."""
+    kept = found.kept.get(key) if found is not None else None
     if root_etags is None or key not in root_etags:
-        return await put_object_async(store, key, content, replaces=True)
+        if found is None or found.force or key not in found.etags:
+            return await put_object_async(store, key, content, kept=kept)
+        mode = _manifest_mode(found.etags[key], force=False)
+        try:
+            return await put_object_async(store, key, content, mode=mode, kept=kept)
+        except (PreconditionError, AlreadyExistsError) as error:
+            raise PushConflictError(
+                f"Another writer changed {key} during the push. Push again to compare the two"
+            ) from error
     if posixpath.basename(key) != "catalog.json":
         try:
             mode = _manifest_mode(root_etags[key], force=False)
-            return await put_object_async(store, key, content, mode=mode, replaces=True)
+            return await put_object_async(store, key, content, mode=mode, kept=kept)
         except (PreconditionError, AlreadyExistsError):
             tell(
                 report,
@@ -1865,13 +1896,16 @@ async def _put_file(
         try:
             remote = await obs.get_async(store, key)
             etag = remote.meta.get("e_tag")
-            body = merge_root_catalog(content, bytes(await remote.bytes_async()), seen)
+            kept = kept_attributes(remote.attributes)
+            body = merge_root_catalog(
+                content, bytes(await remote.bytes_async()), found.catalog_seen if found else None
+            )
         except Exception as e:
             if not (isinstance(e, FileNotFoundError) or _is_not_found(e)):
                 raise
         try:
             put = await put_object_async(
-                store, key, body, mode=_manifest_mode(etag, force=False), replaces=True
+                store, key, body, mode=_manifest_mode(etag, force=False), kept=kept
             )
             return put if body is content else None
         except (PreconditionError, AlreadyExistsError):
@@ -1887,6 +1921,7 @@ async def _upload_metadata_files_async(
     *,
     written: dict[str, str | None] | None = None,
     root_etags: dict[str, str | None] | None = None,
+    found: _Comparison | None = None,
     concurrency: int = 50,
     verbose: bool = False,
     report: Report | None = None,
@@ -1906,7 +1941,7 @@ async def _upload_metadata_files_async(
                 rel_path = file_path.relative_to(catalog_root)
                 content = file_path.read_bytes()
                 key = _target_key(catalog_root, prefix, file_path)
-                put = await _put_file(store, key, content, root_etags, report=report)
+                put = await _put_file(store, key, content, root_etags, found=found, report=report)
                 if put is not None:
                     written[key] = put.get("e_tag")
                 if verbose:
@@ -2038,7 +2073,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
                 show_progress=show_progress,
                 written=written,
                 root_etags=root_etags,
-                seen=found.catalog_seen,
+                found=found,
                 verbose=verbose,
                 report=report,
             )
@@ -2058,6 +2093,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
                 metadata_files,
                 written=written,
                 root_etags=root_etags,
+                found=found,
                 concurrency=concurrency,
                 verbose=verbose,
                 report=report,
@@ -2112,6 +2148,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
             stac_files["readmes"],
             written=written,
             root_etags=root_etags,
+            found=found,
             concurrency=concurrency,
             verbose=verbose,
             report=report,
@@ -2188,9 +2225,13 @@ async def _sync_collection_metadata_only(
     include_catalog_root: bool,
     concurrency: int,
     verbose: bool = False,
+    repair: Callable[[], Awaitable[list[str]]] | None = None,
     report: Report | None = None,
 ) -> PushResult:
-    """Upload the stale documents of a collection when no version changed."""
+    """Upload the stale documents of a collection when no version changed.
+
+    ``repair`` uploads the flagged assets after the comparison, and it returns the errors.
+    """
     stac_files, metadata_files, root_etags, found = await _stale_documents(
         store,
         catalog_root,
@@ -2201,6 +2242,8 @@ async def _sync_collection_metadata_only(
         concurrency=concurrency,
         report=report,
     )
+    if repair is not None and (errors := await repair()):
+        return PushResult(success=False, files_uploaded=0, versions_pushed=0, errors=errors)
     if metadata_files or any(stac_files.values()):
         # This path writes no versions.json, so its condition cannot detect another writer.
         await _refuse_newer_manifest(store, prefix, collection, etag)
@@ -2214,7 +2257,7 @@ async def _sync_collection_metadata_only(
         concurrency=concurrency,
         written=written,
         root_etags=root_etags,
-        seen=found.catalog_seen,
+        found=found,
         verbose=verbose,
         report=report,
     )
@@ -2235,6 +2278,7 @@ async def _sync_collection_metadata_only(
             files,
             written=written,
             root_etags=root_etags,
+            found=found,
             concurrency=concurrency,
             verbose=verbose,
             report=report,
@@ -2277,30 +2321,28 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
 ) -> PushResult:
     """Repair the flagged objects when no version is new and there is no force."""
     assets = _get_reupload_assets(catalog_root, local_data, reupload, report=report)
-    files_uploaded, upload_errors, uploaded_keys, metrics = await _upload_assets_async(
-        store,
-        catalog_root,
-        prefix,
-        assets,
-        concurrency=concurrency,
-        chunk_concurrency=chunk_concurrency,
-        show_progress=show_progress,
-        adaptive=adaptive,
-        conditions={f"{prefix}/{href}".lstrip("/"): etag for href, etag in verified_etags.items()},
-        replaced={f"{prefix}/{href}".lstrip("/") for href, etag in verified_etags.items() if etag},
-        verbose=verbose,
-        report=report,
-    )
-    if upload_errors:
-        tell(report, "error", "Asset repair failed. The remote versions.json stays as is")
-        return PushResult(
-            success=False,
-            files_uploaded=files_uploaded,
-            versions_pushed=0,
-            conflicts=[],
-            errors=upload_errors,
-            metrics=metrics,
+    files_uploaded, uploaded_keys, metrics = 0, list[str](), UploadMetrics()
+
+    async def repair() -> list[str]:
+        nonlocal files_uploaded, uploaded_keys, metrics
+        etags = {f"{prefix}/{href}".lstrip("/"): e for href, e in verified_etags.items()}
+        files_uploaded, errors, uploaded_keys, metrics = await _upload_assets_async(
+            store,
+            catalog_root,
+            prefix,
+            assets,
+            concurrency=concurrency,
+            chunk_concurrency=chunk_concurrency,
+            show_progress=show_progress,
+            adaptive=adaptive,
+            conditions=etags,
+            replaced={key for key, e in etags.items() if e},
+            verbose=verbose,
+            report=report,
         )
+        if errors:
+            tell(report, "error", "Asset repair failed. The remote versions.json stays as is")
+        return errors
 
     result = await _sync_collection_metadata_only(
         store,
@@ -2312,10 +2354,11 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
         include_catalog_root=include_catalog_root,
         concurrency=concurrency,
         verbose=verbose,
+        repair=repair,
         report=report,
     )
     repaired = _repaired_count(prefix, reupload, uploaded_keys)
-    if repaired:
+    if repaired and result.landed:
         tell(
             report,
             "success",
@@ -2414,19 +2457,26 @@ async def push_async(  # noqa: PLR0913, PLR0914 - each transport option is threa
     # Without the flag, push sends no request for a skipped asset.
     verified_etags: dict[str, str | None] = {}
     verify_report: VerifyReport | None = None
+    current: dict[str, ObjectStat] = {}
     if verify:
         verified_etags, verify_report, current = await _verify_skipped_assets_async(
             store, prefix, local_data, remote_data, concurrency=concurrency, report=report
         )
-        await _repair_content_types_async(
-            store,
-            catalog_root,
-            prefix,
-            current,
-            verify_report,
-            concurrency=concurrency,
-            report=report,
-        )
+
+    async def finish(result: PushResult) -> PushResult:
+        # A refused push must leave the store as it was, so the copies come last.
+        if verify_report is not None and result.success:
+            await _repair_content_types_async(
+                store,
+                catalog_root,
+                prefix,
+                current,
+                verify_report,
+                concurrency=concurrency,
+                report=report,
+            )
+        result.verify = verify_report
+        return result
 
     reupload = frozenset(verified_etags)
 
@@ -2466,8 +2516,7 @@ async def push_async(  # noqa: PLR0913, PLR0914 - each transport option is threa
                 verbose=verbose,
                 report=report,
             )
-        result.verify = verify_report
-        return result
+        return await finish(result)
 
     # With a new version or --force, flagged hrefs join the normal upload set.
 
@@ -2492,8 +2541,7 @@ async def push_async(  # noqa: PLR0913, PLR0914 - each transport option is threa
         verbose=verbose,
         report=report,
     )
-    result.verify = verify_report
-    return result
+    return await finish(result)
 
 
 # Catalog-Wide Push
@@ -2799,7 +2847,7 @@ async def _upload_root_files(
         # must land under `_assets/` for the catalog's rel="icon" href to resolve.
         key = _target_key(catalog_root, prefix, path)
         result = await _put_file(
-            store, key, path.read_bytes(), root_etags, seen=found.catalog_seen, report=report
+            store, key, path.read_bytes(), root_etags, found=found, report=report
         )
         if result is not None or path.name == "catalog.json":
             uploaded.add(path.relative_to(catalog_root).as_posix())

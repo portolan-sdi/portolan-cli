@@ -262,6 +262,7 @@ def test_mixed_catalog_pull_uses_plugins_and_file_backend(
     with (
         patch("portolan_cli.sync.pull._setup_store_and_kwargs", return_value=(object(), {})),
         patch("portolan_cli.sync.pull.pull_async", file_pull),
+        patch("portolan_cli.sync.pull._refresh_documents", AsyncMock(return_value=(True, 0))),
     ):
         result = asyncio.run(pull_all_collections_async("s3://example/catalog", root))
     assert result.success is True

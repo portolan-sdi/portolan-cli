@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import obstore as obs
 
@@ -569,7 +570,7 @@ async def _download_file_async(
 ) -> tuple[bool, int]:
     """Download a single file asynchronously."""
     # Use a temp file to avoid corrupting existing files on failure
-    temp_path = local_path.with_name(local_path.name + ".part")
+    temp_path = local_path.with_name(f".{local_path.name}.{uuid4().hex}.part")
 
     try:
         # Ensure parent directory exists
@@ -1009,7 +1010,7 @@ async def pull_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
         )
 
     replaces_version = not versions_match and bool(diff.remote_version)
-    if replaces_version:
+    if replaces_version or versions_match:
         current, _changed = await refresh()
         if not current:
             # The versions.json stays old, so the next pull does this work again.
@@ -1173,7 +1174,7 @@ class _DocumentRefresh:
             if remote is not None and self._keeps_local(changed_side(local, remote, seen)):
                 self._note_kept(rel, remote, changed_side(local, remote, seen))
                 return
-        incoming = target.with_name(target.name + ".remote")
+        incoming = target.with_name(f".{target.name}.{uuid4().hex}.remote")
         try:
             await _download_file_async(self.store, key, incoming)
             remote = document_digest(rel, incoming.read_bytes())

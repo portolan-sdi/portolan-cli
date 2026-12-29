@@ -116,10 +116,14 @@ push merges them.
   (`stat_object_async`). Push downloads an object only when it records no such
   digest, or when it is the root `catalog.json`. A value that is not 64 hex
   digits, such as a composite multipart checksum, is not a digest.
-- `put_object(replaces=True)` sends one more HEAD and repeats the user metadata
-  and the headers of the old object, except `Content-Type` and
-  `Content-Encoding`. Tags, the ACL, and the storage class are not kept: each
-  one takes a request per object with its own permission.
+- A put repeats the `kept` attributes of the object that it replaces: the user
+  metadata, `Cache-Control`, `Content-Disposition`, and `Content-Language`. The
+  comparison HEAD gives them for a document. A replaced asset takes one more
+  HEAD. obstore reads no other header, tag, or ACL, so push loses those.
+- The put of a compared document carries the ETag of the comparison. A write of
+  another writer in between fails the push.
+- `--verify` writes nothing before the document comparison passes. It corrects
+  each `Content-Type` last, after a push that worked.
 - An asset that links outside the catalog raises `LinkOutsideCatalogError`. The
   key comes from the href, so a link inside the catalog keeps its own name.
 - When push cannot read the object, the file is stale. An extra upload is safe,
