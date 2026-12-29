@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
     from types import TracebackType
 
     from rich.progress import Progress, TaskID
@@ -330,14 +330,22 @@ class AsyncIOExecutor(Generic[T]):
 
         # Execute all items concurrently with bounded concurrency
         tasks = [self._stop_on_error(execute_with_callback(item)) for item in items]
-        return await _gather_ended(tasks)
+        return await gather_ended(tasks)
 
 
-async def _gather_ended(
-    tasks: list[Coroutine[Any, Any, AsyncExecutionResult[T]]],
-) -> list[AsyncExecutionResult[T]]:
-    """Gather ``tasks``, and raise the first error after every running task ended."""
-    results: list[AsyncExecutionResult[T]] = []
+async def drain_task(task: asyncio.Future[T]) -> T:
+    """After an interrupted wait, finish the shielded work before propagating the interrupt."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
+async def gather_ended(tasks: Iterable[Awaitable[T]]) -> list[T]:
+    """Gather tasks, and raise the first error after every running task ended."""
+    results: list[T] = []
     errors: list[BaseException] = []
     for outcome in await asyncio.gather(*tasks, return_exceptions=True):
         if isinstance(outcome, BaseException):

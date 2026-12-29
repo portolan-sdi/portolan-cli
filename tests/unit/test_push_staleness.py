@@ -969,3 +969,118 @@ def test_catalog_push_refuses_missing_child_before_publishing_parent(catalog: Pa
         with pytest.raises(PushConflictError, match=r"missing/collection\.json"):
             push_all(catalog)
         assert not stored_keys(store)
+
+
+@pytest.mark.parametrize("assets", [[], {"bad": {}}, {"data": None}])
+@PUSHES
+def test_push_rejects_malformed_required_assets(catalog: Path, push: Any, assets: Any) -> None:
+    edit_json(catalog / "roads/north/north.json", assets=assets)
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match="STAC assets"):
+            push(catalog)
+        assert not stored_keys(store)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_retry_repairs_missing_remote_organizer(catalog: Path, force: bool) -> None:
+    write_json(
+        catalog / "catalog.json",
+        {
+            "type": "Catalog",
+            "links": [{"rel": "child", "href": "group/catalog.json"}],
+        },
+    )
+    write_json(
+        catalog / "group/catalog.json",
+        {
+            "type": "Catalog",
+            "links": [{"rel": "child", "href": "roads/collection.json"}],
+        },
+    )
+    (catalog / "roads").rename(catalog / "group/roads")
+    edit_json(catalog / "versions.json", collections={"group/roads": "1.0.0"})
+    manifest = catalog / "group/roads/versions.json"
+    data = json.loads(manifest.read_bytes())
+    data["versions"][-1]["assets"]["north/north.parquet"]["href"] = (
+        "group/roads/north/north.parquet"
+    )
+    write_json(manifest, data)
+    with memory_remote() as store:
+        obs.put(store, "catalog/catalog.json", (catalog / "catalog.json").read_bytes())
+        assert push_all(catalog, force=force).success
+        assert stored(store, "group/catalog.json") == (catalog / "group/catalog.json").read_bytes()
+
+
+@pytest.mark.parametrize("entries", [None, [], "invalid"])
+def test_push_accepts_null_and_rejects_malformed_remote_index(catalog: Path, entries: Any) -> None:
+    with memory_remote() as store:
+        assert push_all(catalog).success
+        obs.put(store, "catalog/versions.json", json.dumps({"collections": entries}).encode())
+        if entries is None:
+            assert push_all(catalog).success
+        else:
+            with pytest.raises(PushConflictError, match=r"Invalid remote catalog versions\.json"):
+                push_all(catalog)
+
+
+@PUSHES
+def test_first_push_publishes_empty_manifest(catalog: Path, push: Any) -> None:
+    edit_json(catalog / "roads/versions.json", current_version=None, versions=[])
+    with memory_remote() as store:
+        assert push(catalog).success
+        assert stored_json(store, "catalog/roads/versions.json")["versions"] == []
+
+
+@pytest.mark.parametrize("contained", [True, False])
+def test_push_checks_contained_absolute_child(catalog: Path, contained: bool) -> None:
+    destination = REMOTE if contained else "s3://another/catalog"
+    edit_json(
+        catalog / "catalog.json",
+        links=[
+            {"rel": "child", "href": "roads/collection.json"},
+            {"rel": "child", "href": f"{destination}/missing/collection.json"},
+        ],
+    )
+    with memory_remote() as store:
+        if contained:
+            with pytest.raises(PushConflictError, match=r"missing/collection\.json"):
+                push_all(catalog)
+            assert not stored_keys(store)
+        else:
+            assert push_all(catalog).success
+            assert {
+                "rel": "child",
+                "href": f"{destination}/missing/collection.json",
+            } in stored_json(store, "catalog/catalog.json")["links"]
+
+
+@PUSHES
+@pytest.mark.parametrize("rel", ["roads/collection.json", "roads/north/north.json"])
+def test_push_rejects_nonobject_required_document_before_drift(
+    catalog: Path, push: Any, rel: str
+) -> None:
+    (catalog / rel).write_text("[]")
+    with memory_remote() as store:
+        with pytest.raises(PushConflictError, match="STAC document must be a JSON object"):
+            push(catalog)
+        assert not stored_keys(store)
+
+
+@PUSHES
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_push_reports_asset_drift_before_invalid_asset_shape(
+    catalog: Path, push: Any, dry_run: bool
+) -> None:
+    from portolan_core.errors import PushDriftError
+
+    edit_json(catalog / "roads/north/north.json", assets=[])
+    (catalog / "roads/north/north.parquet").write_bytes(b"changed local bytes")
+    with memory_remote() as store:
+        if dry_run and push is push_all:
+            result = push(catalog, dry_run=True)
+            assert not result.success
+            assert isinstance(result.collection_exceptions["roads"], PushDriftError)
+        else:
+            with pytest.raises(PushDriftError, match=r"north\.parquet"):
+                push(catalog, dry_run=dry_run)
+        assert not stored_keys(store)

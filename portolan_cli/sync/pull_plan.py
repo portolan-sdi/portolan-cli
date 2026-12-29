@@ -94,6 +94,8 @@ class PullPlan:
     documents: dict[str, bytes | None] = field(default_factory=dict)
     trees: dict[tuple[str, str, bool], _Tree] = field(default_factory=dict)
     replacing: set[str] = field(default_factory=set)
+    installed: set[str] = field(default_factory=set)
+    deferred_named: set[str] = field(default_factory=set)
     blocked: dict[str, list[str]] = field(default_factory=dict)
     coordinate: bool = False
     coordinated: set[str] = field(default_factory=set)
@@ -118,6 +120,8 @@ class PullPlan:
         self.documents.clear()
         self.trees.clear()
         self.replacing.clear()
+        self.installed.clear()
+        self.deferred_named.clear()
         self.blocked.clear()
         self.coordinated.clear()
 
@@ -128,7 +132,7 @@ class PullPlan:
             old = {c.collection: c.digest for c in claims if not c.incoming}
             new = {c.collection: c.digest for c in self._active_claims(target)}
             participants = (old.keys() | new.keys()) & self.replacing
-            if old and new and len(participants) > 1 and set(old.values()) != set(new.values()):
+            if new and len(participants) > 1 and set(old.values()) != set(new.values()):
                 self.coordinated.update(participants)
 
     def capture(self, target: Path) -> None:
@@ -149,28 +153,67 @@ class PullPlan:
                 shutil.copy2(target, backup)
         self.backups[target] = backup
 
-    def finish_coordinated(self, keep: bool, report: Report) -> None:
+    def finish_coordinated(self, keep: bool, report: Report) -> list[str]:
         """Restore the prior snapshots if an owner failed, keeping backups on rollback errors."""
-        failed = False
+        problems: list[str] = []
+
+        def restore(target: Path, protected: dict[Path, str]) -> None:
+            if target not in self.written:
+                return
+            try:
+                if target in protected:
+                    raise OSError(protected[target])
+                if not target.is_file() or compute_checksum(target) != self.written[target]:
+                    raise OSError("the file changed during rollback")
+                backup = self.backups[target]
+                if backup is None:
+                    target.unlink()
+                else:
+                    backup.replace(target)
+            except OSError as error:
+                problems.append(f"Could not restore {target}: {error}. Backups: {self.backup_dir}")
+
         if not keep:
             self.replacing.difference_update(self.coordinated)
-            for target, backup in reversed(self.backups.items()):
+            manifests = {target for target in self.backups if target.name == "versions.json"}
+            for target in sorted(manifests):
+                restore(target, {})
+            protected = self._current_claims(report) if self.written.keys() - manifests else {}
+            for target in reversed(self.backups):
+                if target not in manifests:
+                    restore(target, protected)
+        if self.backup_dir is not None and not problems:
+            try:
+                shutil.rmtree(self.backup_dir)
+            except OSError as error:
+                problems.append(f"Could not remove backups {self.backup_dir}: {error}")
+        for problem in problems:
+            report("error", problem)
+        return problems
+
+    def _current_claims(self, report: Report) -> dict[Path, str]:
+        """Find assets referenced by manifests that could not be restored or changed concurrently."""
+        protected: dict[Path, str] = {}
+        try:
+            for collection in sorted(set(versioned_collections(self.root)) | self.local.keys()):
                 try:
-                    if target not in self.written:
-                        continue
-                    if not target.is_file() or compute_checksum(target) != self.written[target]:
-                        raise OSError("the file changed during rollback")
-                    if backup is None:
-                        target.unlink()
-                    else:
-                        backup.replace(target)
-                except OSError as error:
-                    report(
-                        "error", f"Could not restore {target}: {error}. Backups: {self.backup_dir}"
+                    current = read_versions(
+                        destination_path(self.root, f"{collection}/versions.json", "versions")
                     )
-                    failed = True
-        if self.backup_dir is not None and not failed:
-            shutil.rmtree(self.backup_dir)
+                except FileNotFoundError:
+                    continue
+                if current != self.local.get(collection) and current.current_snapshot is not None:
+                    for asset in current.current_snapshot.assets.values():
+                        with suppress(UnpublishedPathError):
+                            protected[safe_path(self.root, asset.href)] = (
+                                "a newer manifest references this asset"
+                            )
+        except (OSError, ValueError, RuntimeError) as error:
+            report(
+                "error", f"Could not recheck current manifest ownership during rollback: {error}"
+            )
+            return dict.fromkeys(self.written, "current manifest ownership could not be verified")
+        return protected
 
     def read_local(self) -> None:
         for collection in sorted(set(self.collections) | set(versioned_collections(self.root))):
@@ -306,7 +349,11 @@ class PullPlan:
 
     def _named_claims(self, target: Path) -> set[_AssetClaim]:
         # A named download reads remote bytes even when we retain the local snapshot.
-        return self._active_claims(target) | {c for c in self.assets.get(target, ()) if c.incoming}
+        return {
+            claim
+            for claim in self.assets.get(target, ())
+            if claim.incoming or claim.collection not in self.installed
+        }
 
     def destination(self, rel: str, kind: str | None, collection: str | None = None) -> Path:
         target = destination_path(self.root, rel, kind)
@@ -349,7 +396,7 @@ class PullPlan:
         if len(final) > 1 or len(local) > 1 or len(incoming) > 1:
             raise ValueError(f"Conflicting manifest checksums at resolved destination: {rel}")
 
-    def wanted(self, files: set[str]) -> set[str]:
+    def wanted(self, files: set[str], *, defer: bool = False) -> set[str]:
         """Exclude named references to exact manifest hrefs; reject aliases at the writer."""
         wanted = set()
         for rel in files:
@@ -361,7 +408,15 @@ class PullPlan:
             active = self._named_claims(target)
             if not any(claim.href == rel for claim in active):
                 wanted.add(rel)
+            elif defer and not any(claim.incoming for claim in active):
+                self.deferred_named.add(rel)
         return wanted
+
+    def released_named(self) -> set[str]:
+        """Named files withheld until every old owner installed its replacement."""
+        ready = self.wanted(self.deferred_named)
+        self.deferred_named.difference_update(ready)
+        return ready
 
     def validate_collection(self, collection: str, roots: list[str], report: Report) -> bool:
         """Check every selected asset and structural or named destination before writes."""

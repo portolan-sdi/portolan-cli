@@ -20,6 +20,8 @@ import obstore as obs
 from portolan_cli.async_utils import (
     CircuitBreaker,
     CircuitBreakerError,
+    drain_task,
+    gather_ended,
     get_default_concurrency,
 )
 from portolan_cli.catalog import (
@@ -441,7 +443,7 @@ class _PullWriter:
         return destination_path(self.root, rel, kind)
 
     def wanted(self, files: set[str]) -> set[str]:
-        return self.plan.wanted(files) if self.plan is not None else files
+        return self.plan.wanted(files, defer=True) if self.plan is not None else files
 
     def validate(self, rel: str, content: bytes, kind: str | None) -> Path:
         target = self.destination(rel, kind)
@@ -796,9 +798,13 @@ def _plan_replacements(plan: PullPlan, force: bool) -> None:
             continue
         if _check_sync_state_conflicts(diff, force):
             continue
-        if collection in shared and _check_uncommitted_conflicts(
-            plan.root, collection, diff, force
-        ):
+        try:
+            if collection in shared and _check_uncommitted_conflicts(
+                plan.root, collection, diff, force
+            ):
+                continue
+        except (ValueError, OSError, RuntimeError) as error:
+            plan.blocked[collection] = [str(error)]
             continue
         plan.replacing.add(collection)
 
@@ -811,7 +817,12 @@ def _plan_replacements(plan: PullPlan, force: bool) -> None:
             def collect(_level: Level, message: str, errors: list[str] = errors) -> None:
                 errors.append(message)
 
-            if not plan.validate_collection(collection, roots, collect):
+            try:
+                valid = plan.validate_collection(collection, roots, collect)
+            except (ValueError, OSError, RuntimeError) as error:
+                errors.append(str(error))
+                valid = False
+            if not valid:
                 rejected[collection] = errors
         if not rejected:
             break
@@ -1161,7 +1172,7 @@ async def pull_async(  # noqa: PLR0913 - command options
                 error=message,
             )
         try:
-            return await _apply_pull(
+            result = await _apply_pull(
                 writer,
                 store,
                 base_prefix,
@@ -1176,6 +1187,11 @@ async def pull_async(  # noqa: PLR0913 - command options
                 profile=profile,
                 show_progress=show_progress,
             )
+            if result.success and not plan.coordinate:
+                ok, changed = await _refresh_released_named(store, writer, force, concurrency)
+                result.success = ok
+                result.files_downloaded += changed
+            return result
         finally:
             writer.finish()
             _warn_refused(refused_paths if refused is None else None, report)
@@ -1208,7 +1224,14 @@ async def _apply_pull(  # noqa: PLR0913 - command options
     if collection in plan.blocked:
         for error in plan.blocked[collection]:
             report("error", error)
-        return PullResult(False, 0, 0, diff.local_version, diff.remote_version)
+        return PullResult(
+            False,
+            0,
+            0,
+            diff.local_version,
+            diff.remote_version,
+            error=". ".join(plan.blocked[collection]),
+        )
     if not plan.validate_collection(collection, selected, report):
         return PullResult(False, 0, 0, diff.local_version, diff.remote_version)
     files_to_restore = _plan_downloads(writer, diff, restore)
@@ -1333,6 +1356,8 @@ def _publish_manifest(writer: _PullWriter, collection: str, versions: VersionsFi
     writer.write(rel, content, "versions")
     writer.save_record({rel: document_digest(rel, content)})
     _update_root_index(writer, collection, versions)
+    if writer.plan is not None and collection not in writer.plan.coordinated:
+        writer.plan.installed.add(collection)
 
 
 def _update_root_index(writer: _PullWriter, collection: str, versions: VersionsFile) -> None:
@@ -1551,6 +1576,7 @@ async def _refresh_documents(
     force: bool,
     concurrency: int,
     unpushed: bool = False,
+    extra_named: set[str] | None = None,
 ) -> tuple[bool, int]:
     """Bring the documents and the files they name to the remote state."""
     semaphore = asyncio.Semaphore(concurrency)
@@ -1573,9 +1599,22 @@ async def _refresh_documents(
                 return False
         return True
 
-    ok = await _walk_documents(writer, documents, fetch, writer.wanted)
+    ok = await _walk_documents(
+        writer, documents, fetch, lambda files: writer.wanted(files | (extra_named or set()))
+    )
     refresh.finish()
     return ok and not failed, refresh.changed
+
+
+async def _refresh_released_named(
+    store: ObjectStore, writer: _PullWriter, force: bool, concurrency: int
+) -> tuple[bool, int]:
+    files = writer.plan.released_named() if writer.plan is not None else set()
+    if not files:
+        return True, 0
+    return await _refresh_documents(
+        store, writer, [], new_version=True, force=force, concurrency=concurrency, extra_named=files
+    )
 
 
 async def _refresh_collection(
@@ -1710,17 +1749,15 @@ async def _walk_documents(
         )
         # A glob names no object, and Windows accepts no such file name.
         named.update(rel for rel in files if "*" not in rel)
-        await asyncio.gather(*(walk(rel, below[rel], in_collection) for rel in sorted(below)))
+        await gather_ended(walk(rel, below[rel], in_collection) for rel in sorted(below))
 
-    await asyncio.gather(
-        *(
-            walk(
-                rel,
-                "Collection" if rel.endswith("/collection.json") else "Catalog",
-                rel.endswith("/collection.json"),
-            )
-            for rel in documents
+    await gather_ended(
+        walk(
+            rel,
+            "Collection" if rel.endswith("/collection.json") else "Catalog",
+            rel.endswith("/collection.json"),
         )
+        for rel in documents
     )
     files = wanted(named - walked)
     for rel in sorted(files):
@@ -1733,7 +1770,7 @@ async def _walk_documents(
             writer.report("error", f"Failed to download {rel}: {e}")
             files.remove(rel)
             failed = True
-    await asyncio.gather(*(fetch(rel, None) for rel in sorted(files)))
+    await gather_ended(fetch(rel, None) for rel in sorted(files))
     return not failed
 
 
@@ -1930,7 +1967,12 @@ def _finish_coordinated_pull(
     remote_url: str,
     report: Report,
     force: bool,
+    *,
+    aborted: bool = False,
 ) -> _PullWriter | None:
+    if aborted:
+        plan.finish_coordinated(False, report)
+        return None
     if store is None:
         return None
     writer = _PullWriter(
@@ -1964,8 +2006,12 @@ def _finish_coordinated_pull(
             keep = False
         finally:
             writer.collection = None
-    plan.finish_coordinated(keep, writer.report)
-    if not keep:
+    problems = plan.finish_coordinated(keep, writer.report)
+    if keep:
+        plan.installed.update(plan.coordinated)
+    else:
+        problems.insert(0, "Shared asset owner failed to pull. Snapshot rollback attempted")
+    if problems:
         for outcome in results:
             if (
                 isinstance(outcome, tuple)
@@ -1974,14 +2020,12 @@ def _finish_coordinated_pull(
             ):
                 result = outcome[1]
                 result.success = False
-                result.error = (
-                    result.error or "Restored snapshot because a shared asset owner failed to pull"
-                )
+                result.error = ". ".join(filter(None, (result.error, *problems)))
     return writer if keep else None
 
 
 @safe_remote_async("remote_url")
-async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered transport sequence
+async def pull_all_collections_async(  # noqa: C901, PLR0914, PLR0915 - one ordered transport sequence
     remote_url: str,
     local_root: Path,
     *,
@@ -2070,11 +2114,14 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
 
     # Semaphore for collection-level concurrency control
     semaphore = asyncio.Semaphore(max_concurrent)
+    stopped = False
 
     async def pull_one(collection: str) -> tuple[str, PullResult | None, str | None]:
         """Pull a single collection with semaphore control."""
         nonlocal shared_store
         async with semaphore:
+            if stopped:
+                return collection, None, "Pull interrupted"
             try:
                 # A plugin pull is synchronous. A thread keeps the other
                 # collections downloading while it runs.
@@ -2117,8 +2164,17 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
                 )
 
     # Run all collection pulls concurrently
-    tasks = [pull_one(coll) for coll in collections]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    tasks = asyncio.gather(*(pull_one(coll) for coll in collections), return_exceptions=True)
+    try:
+        results = await asyncio.shield(tasks) if plan.coordinated else await tasks
+    except BaseException:
+        if plan.coordinated:
+            stopped = True
+            results = await drain_task(tasks)
+            _finish_coordinated_pull(
+                plan, results, shared_store, remote_url, report, force, aborted=True
+            )
+        raise
 
     root_writer = _finish_coordinated_pull(plan, results, shared_store, remote_url, report, force)
 
@@ -2131,6 +2187,10 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
             total_files += files
 
     if shared_store is not None and root_writer is not None:
+        released_ok, released = await _refresh_released_named(
+            shared_store, root_writer, force, file_concurrency or DEFAULT_CONCURRENCY
+        )
+        total_files += released
         ok, changed = await _refresh_root_documents(
             shared_store,
             root_writer,
@@ -2139,7 +2199,7 @@ async def pull_all_collections_async(  # noqa: PLR0914, PLR0915 - one ordered tr
             concurrency=file_concurrency or DEFAULT_CONCURRENCY,
         )
         total_files += changed
-        if not ok:
+        if not ok or not released_ok:
             collection_errors["root_files"] = ["Failed to download the catalog documents"]
 
     _warn_refused(refused, report)

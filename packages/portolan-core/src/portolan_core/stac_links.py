@@ -95,9 +95,11 @@ def validate_stac_document(document: object, expected_type: str) -> dict[str, An
         for link in links
     ):
         raise ValueError("STAC links must be a list of objects with rel and href strings")
+    # Collection assets may contain null placeholders, while item assets must be objects.
     assets = document.get("assets", {})
     if not isinstance(assets, dict) or any(
-        not isinstance(asset, dict) or not isinstance(asset.get("href"), str)
+        not (asset is None and expected_type == "Collection")
+        and (not isinstance(asset, dict) or not isinstance(asset.get("href"), str))
         for asset in assets.values()
     ):
         raise ValueError("STAC assets must be an object of assets with href strings")
