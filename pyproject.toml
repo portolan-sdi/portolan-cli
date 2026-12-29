@@ -83,9 +83,6 @@ iceberg = [
     "shapely>=2.0.0",
     "pygeohash>=1.2.0",
 ]
-e2e = [
-    "boto3>=1.35.0",
-]
 aws = [
     # obstore.auth.boto3 wraps a botocore session for AWS profiles. It is optional,
     # because a static key pair and the environment variables need none of it.

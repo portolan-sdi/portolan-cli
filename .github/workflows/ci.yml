@@ -433,7 +433,7 @@ jobs:
     # The coverage gate on changed lines. Codecov never blocks, so this job is the gate.
     # FLOOR is min(90, median of recent PRs rounded down to 5), per the portolan-ops norm.
     name: Diff Coverage
-    needs: [test, iceberg-test]
+    needs: [test, iceberg-test, iceberg-e2e]
     if: always() && github.event_name == 'pull_request' && needs.test.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -482,17 +482,20 @@ jobs:
           exit "$status"
 
   iceberg-e2e:
-    name: Iceberg E2E Tests (Python ${{ matrix.python-version }})
+    name: Iceberg E2E Tests (Python ${{ matrix.python-version }} / ${{ matrix.os }})
     needs: [changes, quality]
     if: needs.changes.outputs.iceberg == 'true' || github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # Docker runs on Linux only. The os key names the coverage artifact.
+        os: [ubuntu-latest]
         # Pull requests run 3.11. Push to main and dispatch add 3.13.
         python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11","3.13"]') }}
     env:
+      AWS_EC2_METADATA_DISABLED: "true"
       # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
       UV_PYTHON: ${{ matrix.python-version }}
     steps:
@@ -519,7 +522,7 @@ jobs:
           timeout_minutes: 15
           max_attempts: 3
           retry_wait_seconds: 15
-          command: uv sync --extra iceberg --extra dev --extra e2e
+          command: uv sync --all-extras
 
       - name: Check the interpreter matches the cell
         env:
@@ -536,8 +539,29 @@ jobs:
       - name: Wait for RustFS
         run: timeout 60 bash -c 'until curl -sf http://localhost:9000/health/live; do sleep 2; done'
 
+      # Only this job runs the Iceberg writes, so its coverage must reach diff-cover.
+      # Only the ubuntu-latest 3.11 cell measures coverage, as in the other jobs.
       - name: Run E2E tests (fast tier, excludes e2e_slow)
-        run: uv run pytest tests/iceberg/e2e/ -v --tb=long -m "e2e and not e2e_slow" --timeout=120
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_PYTHON: ${{ matrix.python-version }}
+        shell: bash
+        run: |
+          coverage=()
+          if [ "$MATRIX_OS" = "ubuntu-latest" ] && [ "$MATRIX_PYTHON" = "3.11" ]; then
+            coverage=(--cov=portolan_cli --cov-report=xml)
+          fi
+          uv run pytest tests/iceberg/e2e/ -v --tb=long -m "e2e and not e2e_slow" --timeout=120 "${coverage[@]}"
+
+      # Only the ubuntu-latest 3.11 cell uploads a report.
+      - name: Upload coverage XML
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-e2e-${{ matrix.os }}-${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Docker logs (on failure)
         if: failure()

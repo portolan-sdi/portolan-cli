@@ -49,7 +49,11 @@ _SYSTEM_FILES = frozenset(
 # Check skips them, so a missing Iceberg warehouse is the backend's to report.
 _NON_LOCAL_MEDIA_TYPES = frozenset(
     {
+        # The legacy media type of the iceberg asset.
         "application/x-iceberg",
+        # The media type the STAC Iceberg extension registers for the
+        # metadata asset, which IcebergBackend.on_post_add writes now.
+        "application/vnd.apache.iceberg+json",
     }
 )
 
