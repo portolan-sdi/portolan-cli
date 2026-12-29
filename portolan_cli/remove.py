@@ -322,8 +322,11 @@ def _forget_missing_file(
         path for path in plan.generated if path.suffix == ".json"
     ]
     items = [path for path in named if _drop_assets(path, [target], dry_run=True)]
+    from portolan_cli.stac_parquet import PARQUET_FILENAME, has_mirror_asset
+
     known = (
-        any(
+        (target.name == PARQUET_FILENAME and has_mirror_asset(target.parent))
+        or any(
             _file_is_tracked(target, d / VERSIONS_FILENAME, catalog_root=root)
             for d in plan.collections
         )
@@ -464,7 +467,7 @@ def remove_files(
 
     if removed and not dry_run:
         from portolan_cli.finalization import refresh_table_facts
-        from portolan_cli.stac_parquet import PARQUET_FILENAME
+        from portolan_cli.stac_parquet import PARQUET_FILENAME, remove_mirror_from_collection
         from portolan_cli.validation.fixers import repair_written_items
         from portolan_cli.version_ops import commit_run
 
@@ -474,6 +477,15 @@ def remove_files(
             except (ValueError, OSError) as exc:
                 logger.warning("Cannot count the features of %s again: %s", directory, exc)
 
+        excluded = {
+            path.parent
+            for path in removed
+            if path.name == PARQUET_FILENAME and path.parent in counts
+        }
+        if not keep:
+            for directory in excluded:
+                remove_mirror_from_collection(directory)
+
         for result in repair_written_items(
             catalog_root,
             removed,
@@ -481,9 +493,7 @@ def remove_files(
             state=state,
             owned_items=state.owned_item_paths(),
             collections=set(counts),
-            mirror_exclusions={
-                path.parent for path in removed if keep and path.name == PARQUET_FILENAME
-            },
+            mirror_exclusions=excluded,
         ):
             if not result.success:
                 logger.warning("%s: %s", result.file_path, result.message)

@@ -15,7 +15,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from portolan_cli.add import (
-    _copy_non_geo_to_item_dir,
     _update_item_with_asset,
     add_files,
 )
@@ -236,7 +235,7 @@ class TestMixedDirectoryProcessing:
         self, initialized_catalog: Path, tmp_path: Path
     ) -> None:
         """Directory with mixed files should process geo files and skip non-geo."""
-        collection_dir = tmp_path / "catalog" / "collection"
+        collection_dir = initialized_catalog / "collection"
         collection_dir.mkdir(parents=True, exist_ok=True)
 
         # Create a non-geo CSV (metadata)
@@ -814,75 +813,6 @@ class TestAdr0028AssetTracking:
 # Helper Function Unit Tests (Coverage for lines 1104-1109, 1281-1333)
 
 
-class TestCopyNonGeoToItemDir:
-    """Unit tests for _copy_non_geo_to_item_dir helper function."""
-
-    @pytest.mark.unit
-    def test_copies_file_to_item_dir(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should copy source file to item directory."""
-        # Create source file
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        source_file = source_dir / "metadata.csv"
-        source_file.write_text("name,value\ntest,100\n")
-
-        # Create item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-
-        # Copy
-        result = _copy_non_geo_to_item_dir(source_file, item_dir)
-
-        # Should return path to copied file
-        assert result == item_dir / "metadata.csv"
-        assert result.exists()
-        assert result.read_text() == "name,value\ntest,100\n"
-
-    @pytest.mark.unit
-    def test_returns_existing_file_if_already_in_place(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should return existing file if source == dest."""
-        # File already in item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-        existing_file = item_dir / "metadata.csv"
-        existing_file.write_text("name,value\ntest,100\n")
-
-        # "Copy" file that's already in place
-        result = _copy_non_geo_to_item_dir(existing_file, item_dir)
-
-        # Should return the same file without error
-        assert result == existing_file
-        assert result.exists()
-
-    @pytest.mark.unit
-    def test_preserves_file_metadata(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should preserve file metadata (uses copy2)."""
-        import time
-
-        # Create source file with specific content
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        source_file = source_dir / "metadata.csv"
-        source_file.write_text("name,value\ntest,100\n")
-
-        # Get original mtime
-        original_mtime = Path(source_file).stat().st_mtime
-
-        # Wait a bit to ensure time difference
-        time.sleep(0.1)
-
-        # Create item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-
-        # Copy
-        result = _copy_non_geo_to_item_dir(source_file, item_dir)
-
-        # mtime should be preserved (within tolerance)
-        copied_mtime = Path(result).stat().st_mtime
-        assert abs(copied_mtime - original_mtime) < 1.0, "File metadata not preserved"
-
-
 class TestUpdateItemWithAsset:
     """Unit tests for _update_item_with_asset helper function."""
 
@@ -968,6 +898,7 @@ class TestUpdateItemWithAsset:
             collection_id=collection_id,
             item_id=item_id,
             state=RunState.open(catalog_root),
+            companion_path=new_asset,
         )
 
         if owner != collection_id:
@@ -1201,7 +1132,7 @@ class TestAddFilesCodePaths:
     ) -> None:
         """Non-geo CSV in same dir as geo file should be processed in deferred pass."""
         # Use a separate source directory to avoid item_dir files being scanned
-        source_dir = tmp_path / "source" / "collection"
+        source_dir = initialized_catalog / "collection" / "source"
         source_dir.mkdir(parents=True)
 
         # Create both geo and non-geo files in same directory
@@ -1259,6 +1190,7 @@ class TestAddFilesCodePaths:
             reconvert=False,
             exclude_sibling_names=frozenset(),
             state=None,
+            recorded_item=None,
         ):
             """Simulate add: success for geojson, geometry error for csv."""
             if path.suffix.lower() == ".geojson":

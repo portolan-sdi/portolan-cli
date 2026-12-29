@@ -627,6 +627,12 @@ def test_an_item_id_joins_the_rasters_of_the_collection_directory(
     hrefs = {Path(asset["href"]).name for asset in assets if "data" in asset["roles"]}
     assert hrefs == {"s1_nir.tif", "s1_red.tif"}
 
+    _add(root, paths[1], force=True)
+    assert list((root / "scenes").glob("s1_red.json")) == []
+    after = json.loads(path.read_text("utf-8"))
+    assert after["id"] == "custom"
+    assert {Path(a["href"]).name for a in after["assets"].values() if "data" in a["roles"]} == hrefs
+
 
 def test_an_earlier_data_file_that_gets_a_new_name_is_tracked(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
@@ -1940,7 +1946,10 @@ def test_rm_last_item_preserves_foreign_mirror_registrations(
         assert latest["items.parquet"]["href"] == "scenes/publisher.parquet"
 
 
-def test_changed_companion_keeps_its_owner_with_a_nested_collection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("remote_key", ["remote", "new"])
+def test_changed_companion_keeps_its_owner_with_a_nested_collection(
+    tmp_path: Path, remote_key: str
+) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100)
     csv = item / "metadata.csv"
@@ -1964,6 +1973,29 @@ def test_changed_companion_keeps_its_owner_with_a_nested_collection(tmp_path: Pa
     assert item_assets.keys() == old_assets.keys()
     assert "s1/dutch.parquet" not in outer["assets"]
     assert item_assets["metadata"]["file:checksum"] == "1220" + sha256(csv.read_bytes()).hexdigest()
+
+    document = json.loads(item_path.read_text("utf-8"))
+    remote = {"href": "https://example.org/remote.csv", "roles": ["metadata"], "title": "Provider"}
+    document["assets"][remote_key] = remote
+    item_path.write_text(json.dumps(document), "utf-8")
+    new = item / "new.csv"
+    new.write_text("label\nnew\n", "utf-8")
+    result = run_add([new], catalog_root=root, item_id="s1")
+
+    assert not result.failures
+    after = json.loads(item_path.read_text("utf-8"))["assets"]
+    assert after.pop("new.csv" if remote_key == "new" else "new")["href"] == new.name
+    assert after == document["assets"]
+    outer = json.loads((item.parent / "versions.json").read_text("utf-8"))["versions"][-1]
+    assert "s1/dutch.parquet" not in outer["assets"]
+    assert "s1/new.csv" in outer["assets"]
+
+    # Refreshing the recorded raster must still leave the inner collection's vector independent.
+    assert not run_add([item / "s1_nir.tif"], catalog_root=root, force=True).failures
+    outer = json.loads((item.parent / "versions.json").read_text("utf-8"))["versions"][-1]
+    assert "s1/dutch.parquet" not in outer["assets"]
+    after = json.loads(item_path.read_text("utf-8"))["assets"]
+    assert all(Path(asset["href"]).name != inner.name for asset in after.values())
 
 
 @pytest.mark.parametrize("keep_directory", [False, True])
@@ -2037,8 +2069,9 @@ def test_add_registers_local_mirror_without_replacing_foreign_registration(tmp_p
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("item_id", [None, "custom"])
 def test_explicit_same_batch_companion_uses_the_item_collection_license(
-    tmp_path: Path, reverse: bool
+    tmp_path: Path, reverse: bool, item_id: str | None
 ) -> None:
     root = _catalog(tmp_path / "c")
     first = _scene(root, 100)
@@ -2052,9 +2085,306 @@ def test_explicit_same_batch_companion_uses_the_item_collection_license(
     companion.write_text("label\nscene\n", "utf-8")
 
     paths = [companion, raster] if reverse else [raster, companion]
-    result = run_add(paths, catalog_root=root, item_id="custom")
+    result = run_add(paths, catalog_root=root, item_id=item_id)
 
     assert not result.failures
-    item = json.loads((second / "custom.json").read_text("utf-8"))
+    item = json.loads((second / f"{item_id or 's2'}.json").read_text("utf-8"))
     assert (second / item["assets"]["attributes"]["href"]).resolve() == companion.resolve()
     assert not (second / "collection.json").exists()
+
+
+def test_recorded_companion_outside_owner_is_refused(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    notes = item / "notes.parquet"
+    pq.write_table(pa.table({"label": ["old"]}), notes)
+    _add(root, item)
+    collection = item.parent
+    other = root / "b"
+    item.rename(other)
+    document_path = collection / "collection.json"
+    document = json.loads(document_path.read_text("utf-8"))
+    for link in document["links"]:
+        if link["rel"] == "item":
+            link["href"] = "../b/s1.json"
+    document_path.write_text(json.dumps(document), "utf-8")
+    notes = other / notes.name
+    pq.write_table(pa.table({"label": ["new value"]}), notes)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    result = run_add([notes], catalog_root=root, force=True)
+
+    assert len(result.failures) == 1
+    assert "not inside collection" in result.failures[0].error
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_changed_shared_companion_refreshes_every_owned_item(tmp_path: Path, nested: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    csv = item / "metadata.csv"
+    csv.write_text("label\nold\n", "utf-8")
+    _add(root, item)
+    first = item / "s1.json"
+    second = item / "custom.json"
+    document = json.loads(first.read_text("utf-8"))
+    document["id"] = "custom"
+    if nested:
+        second = item / "child" / second.name
+        second.parent.mkdir()
+        for asset in document["assets"].values():
+            asset["href"] = "../" + asset["href"]
+    second.write_text(json.dumps(document), "utf-8")
+    collection = item.parent / "collection.json"
+    data = json.loads(collection.read_text("utf-8"))
+    data["links"].append({"rel": "item", "href": second.relative_to(item.parent).as_posix()})
+    collection.write_text(json.dumps(data), "utf-8")
+    csv.write_text("label\nnew value\n", "utf-8")
+
+    assert not run_add([csv], catalog_root=root).failures
+
+    checksum = "1220" + sha256(csv.read_bytes()).hexdigest()
+    for path in (first, second):
+        asset = json.loads(path.read_text("utf-8"))["assets"]["metadata"]
+        assert asset["file:checksum"] == checksum
+        assert asset["file:size"] == csv.stat().st_size
+    rows = pq.read_table(item.parent / "items.parquet").to_pylist()
+    assert len(rows) == 2
+    assert {row["assets"]["metadata"]["file:checksum"] for row in rows} == {checksum}
+
+
+def _mirror_with_foreign_version(root: Path) -> tuple[Path, dict[str, Any]]:
+    item = _scene(root, 100)
+    assert not run_add([item], catalog_root=root).failures
+    versions = item.parent / "versions.json"
+    data = json.loads(versions.read_text("utf-8"))
+    record: dict[str, Any] = data["versions"][-1]["assets"]["items.parquet"]
+    record["href"] = "scenes/publisher.parquet"
+    versions.write_text(json.dumps(data), "utf-8")
+    return item, record
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_mirror_version_destination_conflict(tmp_path: Path, occupied: bool, dry_run: bool) -> None:
+    from portolan_cli.stac_parquet import generate_stac_geoparquet
+
+    root = _catalog(tmp_path / "c")
+    item, _ = _mirror_with_foreign_version(root)
+    directory = item.parent
+    mirror = directory / "items.parquet"
+    if not occupied:
+        mirror.unlink()
+    before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
+    result = generate_stac_geoparquet(root, "scenes", dry_run=dry_run)
+
+    assert result.errors
+    assert "publisher.parquet" in result.errors[0][1]
+    assert {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_explicit_rm_legacy_mirror_with_surviving_item(tmp_path: Path, keep: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    assert not run_add([item], catalog_root=root).failures
+    directory = item.parent
+    collection = directory / "collection.json"
+    document = json.loads(collection.read_text("utf-8"))
+    document["assets"] = {}
+    local = {"rel": "items", "href": "./items.parquet", "type": "application/vnd.apache.parquet"}
+    foreign = {**local, "href": "https://example.org/items.parquet"}
+    document["links"].extend([local, foreign])
+    collection.write_text(json.dumps(document), "utf-8")
+    mirror = directory / "items.parquet"
+    before = mirror.read_bytes()
+
+    result = CliRunner().invoke(
+        cli, ["rm", "--portolan-dir", str(root), "--keep" if keep else "--force", str(mirror)]
+    )
+    assert result.exit_code == 0, result.output
+
+    if keep:
+        assert mirror.read_bytes() == before
+    else:
+        assert not mirror.exists()
+    links = json.loads(collection.read_text("utf-8"))["links"]
+    assert foreign in links
+    if not keep:
+        assert local not in links
+    latest = json.loads((directory / "versions.json").read_text("utf-8"))["versions"][-1]
+    assert "items.parquet" not in latest["assets"]
+    assert (item / "s1.json").exists()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_mirror_preview_refuses_unowned_destination(tmp_path: Path, dry_run: bool) -> None:
+    from portolan_cli.validation.fixers import FIXERS
+
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    _add(root, item)
+    mirror = item.parent / "items.parquet"
+    mirror.write_bytes(b"publisher bytes")
+
+    args = ["stac-geoparquet", "--catalog", str(root), "--collection", "scenes"]
+    if dry_run:
+        args.append("--dry-run")
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    assert "without a local mirror registration" in result.output
+    [fix] = FIXERS["item_mirror"](root, dry_run)
+    assert "without a local mirror registration" in fix.message
+    assert mirror.read_bytes() == b"publisher bytes"
+
+
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("secondary", [False, True])
+def test_refresh_keeps_recorded_document_path_and_id(
+    tmp_path: Path, flat: bool, secondary: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 9000)
+    if flat:
+        for path in directory.glob("*.tif"):
+            path.rename(directory.parent / path.name)
+        directory = directory.parent
+    paths = sorted(directory.glob("*.tif"))
+    _add(root, *paths, item_id="custom", collection_id="scenes")
+    original = directory / "custom.json"
+    document = original.rename(directory / "named-differently.json")
+    collection = root / "scenes" / "collection.json"
+    collection.write_text(
+        collection.read_text("utf-8").replace("custom.json", document.name), "utf-8"
+    )
+
+    assert not run_add([paths[int(secondary)]], catalog_root=root, force=True).failures
+
+    assert not original.exists()
+    assert json.loads(document.read_text("utf-8"))["id"] == "custom"
+    assert {
+        p.name
+        for p in directory.glob("*.json")
+        if json.loads(p.read_text("utf-8")).get("type") == "Feature"
+    } == {document.name}
+    companion = directory / "new.csv"
+    companion.write_text("label\nnew\n", "utf-8")
+    assert not run_add([companion], catalog_root=root, item_id="custom").failures
+    assert json.loads(document.read_text("utf-8"))["assets"]["new"]["href"] == companion.name
+
+
+def test_companion_conflicting_version_key_refuses_before_item_write(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    _add(root, directory)
+    companion = directory / "notes.csv"
+    companion.write_text("label\nnew\n", "utf-8")
+    versions_path = directory.parent / "versions.json"
+    data = json.loads(versions_path.read_text("utf-8"))
+    data["versions"][-1]["assets"]["s1/notes.csv"] = {
+        "href": "scenes/publisher.csv",
+        "sha256": "0" * 64,
+        "size_bytes": 4,
+    }
+    versions_path.write_text(json.dumps(data), "utf-8")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    result = run_add([companion], catalog_root=root, item_id="s1")
+
+    assert len(result.failures) == 1
+    assert "publisher.csv" in result.failures[0].error
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
+
+def test_retiring_mirror_preserves_conflicting_version_key_and_local_file(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item, record = _mirror_with_foreign_version(root)
+    directory = item.parent
+    versions = directory / "versions.json"
+    mirror = directory / "items.parquet"
+    before = mirror.read_bytes()
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    assert mirror.read_bytes() == before
+    assert (
+        json.loads(versions.read_text("utf-8"))["versions"][-1]["assets"]["items.parquet"] == record
+    )
+
+
+def test_rm_missing_legacy_mirror_with_surviving_item(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    _add(root, item)
+    directory = item.parent
+    collection = directory / "collection.json"
+    document = json.loads(collection.read_text("utf-8"))
+    local = {"rel": "items", "href": "./items.parquet", "type": "application/vnd.apache.parquet"}
+    foreign = {**local, "href": "../publisher/items.parquet"}
+    document["links"].extend([local, foreign])
+    collection.write_text(json.dumps(document), "utf-8")
+    mirror = directory / "items.parquet"
+
+    removed, _ = remove_files(paths=[mirror], catalog_root=root)
+
+    assert removed == [mirror]
+    links = json.loads(collection.read_text("utf-8"))["links"]
+    assert local not in links
+    assert foreign in links
+    assert not mirror.exists()
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_ordinary_companion_uses_recorded_raster_owner_license(tmp_path: Path, flat: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    raster = directory / "s1_nir.tif"
+    if flat:
+        raster = raster.rename(directory.parent / raster.name)
+        directory = directory.parent
+    _add(root, raster, collection_id="scenes", item_id="custom")
+    from portolan_cli.stac_parquet import generate_stac_geoparquet
+
+    assert not generate_stac_geoparquet(root, "scenes").errors
+    (root / ".portolan" / "metadata.yaml").unlink()
+    companion = directory / "attributes.csv"
+    companion.write_text("label\nscene\n", "utf-8")
+
+    assert not run_add([companion], catalog_root=root).failures
+
+    document = json.loads((directory / "custom.json").read_text("utf-8"))
+    assert document["assets"]["attributes"]["href"] == companion.name
+    assert not (directory != root / "scenes" and (directory / "collection.json").exists())
+
+
+def test_spatial_csv_keeps_its_inferred_collection_in_raster_batch(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    points = directory / "points.csv"
+    points.write_text("label,latitude,longitude\na,52,5\nb,53,6\n", "utf-8")
+
+    assert not run_add([directory], catalog_root=root).failures
+
+    document = json.loads((directory / "collection.json").read_text("utf-8"))
+    assert document["id"] == "scenes/s1"
+    assert document["assets"]["points"]["href"] == "./points.parquet"
+
+
+def test_explicit_companion_cannot_capture_nested_collection_asset(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    _add(root, directory)
+    vector = directory / "dutch.parquet"
+    _write_vector(vector)
+    csv = directory / "attributes.csv"
+    csv.write_text("label\ninner\n", "utf-8")
+    _add(root, vector, collection_id="scenes/s1")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    result = run_add([csv], catalog_root=root, item_id="s1", force=True)
+
+    assert len(result.failures) == 1
+    assert "scenes/s1" in result.failures[0].error
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before

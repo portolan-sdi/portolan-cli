@@ -660,16 +660,18 @@ def _write_mirror(collection_dir: Path, root: Path, state: RunState | None) -> N
 def _generate_mirror(node: Node, root: Path, *, dry_run: bool, state: RunState | None) -> FixResult:
     """Write items.parquet for a scene collection and register it."""
     collection_dir = node.abs_path.parent
-    if dry_run:
-        # Same action as the real run: a dry run must predict what will happen,
-        # not report a different verb for the same work.
-        return FixResult(
-            node.abs_path,
-            FixAction.CREATED,
-            True,
-            "Would generate items.parquet and register the mirror",
-        )
+    from portolan_cli.stac_parquet import require_mirror_destination
+    from portolan_core.run_state import RunState
+
     try:
+        if dry_run:
+            require_mirror_destination(collection_dir, state or RunState.open(root))
+            return FixResult(
+                node.abs_path,
+                FixAction.CREATED,
+                True,
+                "Would generate items.parquet and register the mirror",
+            )
         _write_mirror(collection_dir, root, state)
     except (ImportError, ValueError, OSError) as exc:
         return FixResult(
@@ -975,6 +977,7 @@ def _retire_mirror(collection: Path, root: Path, state: RunState | None) -> None
         has_mirror_asset,
         mirror_version_keys,
         remove_mirror_from_collection,
+        require_mirror_destination,
     )
     from portolan_cli.version_ops import owned_run
 
@@ -983,6 +986,7 @@ def _retire_mirror(collection: Path, root: Path, state: RunState | None) -> None
         removed = mirror_version_keys(collection, run)
         if not removed and not has_mirror_asset(collection):
             return
+        require_mirror_destination(collection, run)
         if removed:
             if run.backend(collection) == "file":
                 run.stage(collection.relative_to(root.resolve()).as_posix(), removed=removed)
@@ -1014,7 +1018,7 @@ def _refresh_mirrors(
     state: RunState | None,
 ) -> list[FixResult]:
     """Refresh existing mirrors and retire those with no remaining owned items."""
-    from portolan_cli.stac_parquet import count_items, owns_mirror
+    from portolan_cli.stac_parquet import count_items, owns_mirror, require_mirror_destination
     from portolan_core.run_state import RunState
 
     run = state or RunState.open(root)
@@ -1027,6 +1031,7 @@ def _refresh_mirrors(
             if not owns_mirror(collection, run):
                 continue
             if dry_run:
+                require_mirror_destination(collection, run)
                 results.append(
                     FixResult(
                         target, FixAction.UPDATED, True, "Would refresh the items.parquet mirror"

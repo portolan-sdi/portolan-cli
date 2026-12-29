@@ -204,9 +204,10 @@ def test_failed_mirror_write_preserves_previous_file(
 ) -> None:
     import stac_geoparquet.arrow
 
-    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
     mirror = generate_items_parquet(collection_with_items)
+    register_mirror_asset(collection_with_items)
     before = mirror.read_bytes()
 
     def fail(_table: object, dest: Path) -> None:
@@ -861,10 +862,11 @@ class TestFullWorkflow:
         """Test that regenerating parquet overwrites existing file."""
         import pyarrow.parquet as pq
 
-        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
         # Generate first time
         generate_items_parquet(collection_with_items)
+        register_mirror_asset(collection_with_items)
 
         # Add a new item to the collection
         item_id = "scene-new"

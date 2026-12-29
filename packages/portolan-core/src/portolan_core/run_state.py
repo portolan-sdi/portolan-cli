@@ -288,6 +288,18 @@ class RunState:
                     assets.pop(key, None)
         return assets
 
+    def require_local_asset_key(self, path: Path, collection_dir: Path) -> str:
+        """Return the exact local version key, refusing a foreign record at that key."""
+        try:
+            key = path.resolve().relative_to(collection_dir.resolve()).as_posix()
+            href = path.resolve().relative_to(self._resolved_root).as_posix()
+        except ValueError as err:
+            raise ValueError(f"File '{path}' is not inside collection '{collection_dir}'") from err
+        record = self.tracked_assets(collection_dir).get(key)
+        if record is not None and record.href != href:
+            raise ValueError(f"Version key '{key}' holds '{record.href}', expected '{href}'")
+        return key
+
     # ── checksums and change checks ─────────────────────────────────────────
 
     def checksum(self, path: Path) -> str:

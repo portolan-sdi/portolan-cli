@@ -133,7 +133,10 @@ def owns_mirror(collection_path: Path, state: RunState) -> bool:
 def require_mirror_destination(collection_path: Path, state: RunState) -> None:
     """Refuse to replace an occupied mirror destination without local ownership."""
     target = collection_path / PARQUET_FILENAME
-    if (target.exists() or target.is_symlink()) and not owns_mirror(collection_path, state):
+    if target.is_symlink():
+        raise ValueError(f"{target} is a symbolic link, not a local mirror destination")
+    state.require_local_asset_key(target, collection_path)
+    if target.exists() and not owns_mirror(collection_path, state):
         raise ValueError(f"{target} exists without a local mirror registration or version record")
 
 
@@ -230,6 +233,7 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
 
     run = state if state is not None else RunState.open(_mirror_root(collection_path))
     output_path = collection_path / PARQUET_FILENAME
+    require_mirror_destination(collection_path, run)
     owned = _mirror_items(collection_path, run.catalog_root)
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
@@ -528,12 +532,13 @@ def track_parquet_in_versions(
     from portolan_cli.version_ops import owned_run
     from portolan_core.versions import generated_asset_record, track_generated_assets
 
-    root = catalog_root if catalog_root is not None else collection_path.parent
+    root = catalog_root if catalog_root is not None else _mirror_root(collection_path)
     parquet_path = collection_path / PARQUET_FILENAME
     if not parquet_path.exists():
         raise FileNotFoundError(f"items.parquet not found at {parquet_path}")
 
     with owned_run(root, state) as run:
+        run.require_local_asset_key(parquet_path, collection_path)
         digest = run.checksum(parquet_path)
         key, record = generated_asset_record(parquet_path, root, collection_path, digest)
         fingerprint: str | None = run.memo(_SOURCE_FINGERPRINT, parquet_path, lambda _path: None)
@@ -688,7 +693,8 @@ def _mirror_collection(
     coll_id: str, catalog_root: Path, dry_run: bool, bulk: bool
 ) -> CollectionMirrorResult | None:
     """Generate the mirror of one collection. Return None to skip an empty one in a bulk run."""
-    from portolan_cli.version_ops import owned_run
+    from portolan_cli.version_ops import commit_run
+    from portolan_core.run_state import RunState
 
     collection_path = catalog_root / coll_id
 
@@ -716,17 +722,17 @@ def _mirror_collection(
         message = f"No items found in collection '{coll_id}'"
         return failed("EmptyCollectionError", message, message)
 
-    if dry_run:
-        return CollectionMirrorResult(
-            coll_id, item_count, str(collection_path / PARQUET_FILENAME), dry_run=True
-        )
-
     try:
-        with owned_run(catalog_root) as run:
-            require_mirror_destination(collection_path, run)
-            parquet_path = generate_items_parquet(collection_path, state=run)
-            register_mirror_asset(collection_path, state=run)
-            track_parquet_in_versions(collection_path, catalog_root, state=run)
+        run = RunState.open(catalog_root)
+        require_mirror_destination(collection_path, run)
+        if dry_run:
+            return CollectionMirrorResult(
+                coll_id, item_count, str(collection_path / PARQUET_FILENAME), dry_run=True
+            )
+        parquet_path = generate_items_parquet(collection_path, state=run)
+        register_mirror_asset(collection_path, state=run)
+        track_parquet_in_versions(collection_path, catalog_root, state=run)
+        commit_run(run)
     except Exception as e:
         return failed(
             type(e).__name__, f"{coll_id}: {e}", f"Failed to generate parquet for '{coll_id}': {e}"

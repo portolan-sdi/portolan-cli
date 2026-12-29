@@ -114,7 +114,7 @@ from portolan_core.format_families import (
 )
 from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, local_item_path
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, local_file, local_item_path
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -198,6 +198,36 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
+def _foreign_collection_files(
+    item_dir: Path, collection_dir: Path, item_id: str, state: RunState
+) -> set[Path]:
+    """Local assets registered by a nested collection or its items."""
+    from portolan_core.collection_facts import read_object
+
+    if item_dir.resolve() == collection_dir.resolve():
+        return set()
+
+    def files_of(base: Path, assets: dict[str, Any]) -> set[Path]:
+        return {
+            local_file(base, href)
+            for asset in assets.values()
+            if isinstance(asset, dict)
+            and isinstance(href := asset.get("href"), str)
+            and "://" not in href
+        }
+
+    nested = read_object(item_dir / "collection.json") or {}
+    assets = nested.get("assets") if nested.get("type") == "Collection" else None
+    foreign = files_of(item_dir, assets) if isinstance(assets, dict) else set()
+    for item in _items_in(item_dir, state):
+        if collection_dir.resolve() not in state.item_collections(item.path):
+            foreign.update(files_of(item.path.parent, item.assets))
+    current = ItemFile.read_stac(item_dir / f"{item_id}.json")
+    if current is not None and collection_dir.resolve() in state.item_collections(current.path):
+        foreign.difference_update(files_of(item_dir, current.assets))
+    return foreign
+
+
 def _scan_item_assets(
     item_dir: Path,
     item_id: str,
@@ -226,6 +256,10 @@ def _scan_item_assets(
         for item in others:
             for name in item.keys:
                 other_items.setdefault(name, []).append(item)
+    foreign = _foreign_collection_files(item_dir, collection_dir, item_id, state)
+    collection_files = in_collection_dir or (item_dir / "collection.json").is_file()
+    tracked = state.tracked_assets(collection_dir)
+    root = state.catalog_root.resolve()
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
     for file_path in sorted(item_dir.iterdir()):
@@ -241,8 +275,9 @@ def _scan_item_assets(
             continue
         if file_path.name in IGNORED_FILES or state.owns_item(file_path):
             continue
-        if file_path != primary_file and any(
-            item.keys_of(file_path) for item in other_items.get(file_path.name, ())
+        if file_path != primary_file and (
+            file_path.resolve() in foreign
+            or any(item.keys_of(file_path) for item in other_items.get(file_path.name, ()))
         ):
             continue
         if _owned_by(file_path, stems) not in (None, primary_file.stem):
@@ -253,10 +288,15 @@ def _scan_item_assets(
             continue
         # The collection README is a rel="describedby" link, never an asset. The item mirror has
         # one writer, register_mirror_asset.
-        if in_collection_dir and file_path.name in (README_FILENAME, PARQUET_FILENAME):
+        if collection_files and file_path.name in (README_FILENAME, PARQUET_FILENAME):
             continue
         measured = _measure(file_path, state)
         if measured is not None:
+            key = versions_asset_key(file_path, collection_dir)
+            href = file_path.resolve().relative_to(root).as_posix()
+            record = tracked.get(key)
+            if record is not None and record.href != href:
+                raise AssetKeyCollisionError(collection_id, key, record.href, href)
             scanned.append(measured)
 
     stac_assets: dict[str, pystac.Asset] = {}
@@ -1349,8 +1389,14 @@ def _item_document(
     collection_level: bool,
     collection_dir: Path,
     state: RunState,
+    recorded_item: tuple[Path, str] | None = None,
 ) -> tuple[Path, str]:
     """The item file and id for ``data_file``: with ``reuse``, those of the item it already has."""
+    if recorded_item is not None:
+        if recorded_item[0].parent.resolve() != item_dir.resolve():
+            raise ValueError(f"Cannot re-describe {recorded_item[0]} from data in {item_dir}")
+        _require_free(recorded_item[0], state, collection_dir=collection_dir)
+        return recorded_item
     path = item_dir / f"{item_id}.json"
     if collection_level:
         return path, item_id
@@ -1425,7 +1471,7 @@ def _item_for(data_file: Path, item_id: str, items: list[ItemFile]) -> ItemFile 
     return next(iter(found), None)
 
 
-def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one sequence
+def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs and steps
     *,
     path: Path,
     catalog_root: Path,
@@ -1439,6 +1485,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
     exclude_sibling_names: frozenset[str] = frozenset(),
     describe_only: Path | None = None,
     state: RunState | None = None,
+    recorded_item: tuple[Path, str] | None = None,
 ) -> PreparedItem:
     """Prepare files for addition (convert, extract metadata, create STAC item).
 
@@ -1460,10 +1507,10 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
 
     # Step 2: Set up paths
     collection_dir = catalog_root / Path(*collection_id.split("/"))
-    item_id_resolved, is_collection_level_asset = _derive_item_id_and_asset_level(
-        path=path,
-        collection_dir=collection_dir,
-        item_id=item_id,
+    item_id_resolved, is_collection_level_asset = (
+        (recorded_item[1], False)
+        if recorded_item is not None and item_id is None
+        else _derive_item_id_and_asset_level(path, collection_dir, item_id)
     )
     item_dir = path.parent
 
@@ -1487,7 +1534,9 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
         with in_run(state):
             metadata = cast("AllMetadata", handler.read_metadata(path))
     else:
+        state.require_local_asset_key(path, collection_dir)
         target = claim_output(path, handler.output_path(path, item_dir), state=state)
+        state.require_local_asset_key(target, collection_dir)
         item_json_path, item_id_resolved = _item_document(
             target,
             item_dir,
@@ -1496,6 +1545,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
             collection_level=collection_level,
             collection_dir=collection_dir,
             state=state,
+            recorded_item=recorded_item,
         )
         created_output = not target.exists()
         with in_run(state):
