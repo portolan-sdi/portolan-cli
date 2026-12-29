@@ -982,6 +982,18 @@ def _write_mirror(collection_dir: Path, root: Path, state: RunState | None) -> N
             track_parquet_in_versions(collection_dir, root, state=run)
 
 
+def _unwritten_mirror(path: Path, collection_dir: Path, root: Path, exc: Exception) -> FixResult:
+    """Say which mirror was not written, and why."""
+    mirror = (collection_dir / _MIRROR_FILENAME).resolve().relative_to(root.resolve())
+    return FixResult(
+        path,
+        FixAction.SKIPPED,
+        True,
+        f"Cannot write the mirror: {exc}",
+        reason=f"{mirror.as_posix()} was not written: {exc}",
+    )
+
+
 def _generate_mirror(node: Node, root: Path, *, dry_run: bool, state: RunState | None) -> FixResult:
     """Write items.parquet for a scene collection and register it."""
     collection_dir = node.abs_path.parent
@@ -997,9 +1009,7 @@ def _generate_mirror(node: Node, root: Path, *, dry_run: bool, state: RunState |
     try:
         _write_mirror(collection_dir, root, state)
     except (ImportError, ValueError, OSError) as exc:
-        return FixResult(
-            node.abs_path, FixAction.SKIPPED, True, f"Cannot generate the mirror: {exc}"
-        )
+        return _unwritten_mirror(node.abs_path, collection_dir, root, exc)
     return FixResult(node.abs_path, FixAction.CREATED, True, "Generated the items.parquet mirror")
 
 
@@ -1315,15 +1325,7 @@ def _refresh_mirrors(
         try:
             _write_mirror(collection, root, state)
         except (ImportError, ValueError, OSError) as exc:
-            results.append(
-                FixResult(
-                    target,
-                    FixAction.SKIPPED,
-                    True,
-                    f"Cannot refresh the mirror: {exc}",
-                    reason=f"{collection.name}/{target.name} was not written: {exc}",
-                )
-            )
+            results.append(_unwritten_mirror(target, collection, root, exc))
             continue
         results.append(
             FixResult(target, FixAction.UPDATED, True, "Refreshed the items.parquet mirror")

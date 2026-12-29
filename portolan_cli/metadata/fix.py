@@ -166,7 +166,8 @@ def _finalize_created_items(
             file_path=catalog_root / collection_id / "collection.json",
             action=FixAction.SKIPPED,
             success=True,
-            message=f"Cannot generate the mirror: {exc}",
+            message=f"Cannot write the mirror: {exc}",
+            reason=f"{collection_id}/items.parquet was not written: {exc}",
         )
         for collection_id, exc in mirrors.failed.items()
     ]

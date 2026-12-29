@@ -20,7 +20,12 @@ from portolan_cli.collection_thumbnail import ensure_collection_thumbnail
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import update_item_metadata
 from portolan_cli.raster_assets import raster_footprint
-from portolan_cli.validation.fixers import FIXERS, repair_header_facts
+from portolan_cli.validation import fixers
+from portolan_cli.validation.fixers import (
+    FIXERS,
+    repair_header_facts,
+    repair_written_items,
+)
 from portolan_core.bbox import bbox_geometry
 from portolan_core.errors import CRSMismatchError
 
@@ -520,7 +525,7 @@ def test_check_fix_survives_an_item_with_a_null_field(scene: Path, name: str) ->
 
     assert isinstance(result.exception, SystemExit | None), result.exception
     assert "NoneType" not in result.output
-    assert "items.parquet was not written" in " ".join(result.output.split())
+    assert "grid/items.parquet was not written" in " ".join(result.output.split())
     assert "which items.parquet needs: scene" in " ".join(result.output.split())
     assert _json(second / "other.json")["properties"]["proj:transform"] == fresh
 
@@ -575,6 +580,66 @@ def test_an_encoded_href_names_the_second_raster(scene: Path, command: str) -> N
         update_item_metadata(scene / "scene.json", scene / "a.tif")
 
     assert _json(scene / "scene.json")["bbox"] == pytest.approx(whole)
+
+
+@pytest.mark.parametrize("has_mirror", [False, True])
+def test_the_terminal_names_each_mirror_that_is_not_written(
+    scene: Path, monkeypatch: pytest.MonkeyPatch, has_mirror: bool
+) -> None:
+    """Two nested collections have the same directory name, and one of them gets its mirror."""
+    root = scene.parents[1]
+    for year in ("2023", "2024"):
+        for name, grid in (("a", UTM), ("b", DEGREES)):
+            folder = root / year / "imagery" / name
+            folder.mkdir(parents=True)
+            _raster(folder / f"{name}.tif", grid)
+        _portolan("add", str(root / year), "--portolan-dir", str(root))
+        path = root / year / "imagery" / "collection.json"
+        if not has_mirror:
+            (path.parent / "items.parquet").unlink(missing_ok=True)
+            collection = _json(path)
+            assets = collection.get("assets", {}).items()
+            collection["assets"] = {
+                key: asset for key, asset in assets if "items.parquet" not in asset["href"]
+            }
+            path.write_text(json.dumps(collection), encoding="utf-8")
+        elif not (path.parent / "items.parquet").exists():
+            (path.parent / "items.parquet").touch()
+    write = fixers._write_mirror
+
+    def refuse(collection_dir: Path, *args: Any) -> None:
+        if collection_dir.parent.name == "2024":
+            raise ValueError("no geometry: b")
+        write(collection_dir, *args)
+
+    monkeypatch.setattr(fixers, "_write_mirror", refuse)
+    changed = [root / year / "imagery" / "a" / "a.json" for year in ("2023", "2024")]
+    results = (
+        repair_written_items(root, changed, dry_run=False)
+        if has_mirror
+        else FIXERS["item_mirror"](root, False, None)
+    )
+
+    assert [result.reason for result in results if result.reason] == [
+        "2024/imagery/items.parquet was not written: no geometry: b"
+    ]
+
+
+def test_the_terminal_says_why_a_restored_item_gets_no_mirror(scene: Path) -> None:
+    root = scene.parents[1]
+    _add(scene, UTM, UTM)
+    lost = scene.parent / "lost"
+    lost.mkdir()
+    _raster(lost / "lost.tif", UTM)
+    _portolan("add", str(lost), "--portolan-dir", str(root))
+    (lost / "lost.json").unlink()
+    broken = _json(scene / "scene.json") | {"geometry": None}
+    (scene / "scene.json").write_text(json.dumps(broken), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["check", str(root), "--fix"])
+
+    assert (lost / "lost.json").exists()
+    assert "grid/items.parquet was not written" in " ".join(result.output.split())
 
 
 def _as_an_older_release(scene: Path) -> dict[str, Any]:
