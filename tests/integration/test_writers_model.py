@@ -222,7 +222,11 @@ class World:
             new = self.local(writer, rel)
             if new != old and old not in self.replaces[new]:
                 assert rel in output, (rel, old, new, output)
-                made = {text_of(rel, body) for path, body in now if path.endswith(f"/{rel}")}
+                made = {
+                    text_of(rel, body)
+                    for path, body in now
+                    if Path(path).as_posix().endswith(f"/{rel}")
+                }
                 assert old in made, (rel, old, new, output)
             self.accept(new, old)
         for conflict in open_conflicts(self.roots[writer]):

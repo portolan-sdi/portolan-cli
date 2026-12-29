@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -1886,3 +1887,23 @@ class TestResolveAssetUrl:
             _resolve_asset_url("data.parquet", "https://host/cat", "")
             == "https://host/cat/data.parquet"
         )
+
+
+@pytest.mark.unit
+def test_walk_of_the_documents_requests_no_glob(tmp_path: Path) -> None:
+    """The bucket has no object of that name, and Windows cannot open such a path."""
+    from portolan_cli.sync.pull import _walk_documents
+
+    document = {"assets": {"data": {"href": "./part=*/*.parquet"}, "map": {"href": "./map.png"}}}
+    (tmp_path / "roads").mkdir()
+    (tmp_path / "roads" / "collection.json").write_text(json.dumps(document), encoding="utf-8")
+    asked: list[str] = []
+
+    async def fetch(rel: str) -> bool:
+        asked.append(rel)
+        return True
+
+    asyncio.run(_walk_documents(tmp_path, ["roads/collection.json"], fetch, lambda files: files))
+
+    assert "roads/map.png" in asked
+    assert not [rel for rel in asked if "*" in rel]

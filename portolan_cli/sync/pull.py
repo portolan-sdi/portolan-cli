@@ -1431,6 +1431,8 @@ async def _walk_documents(
             return
         document = json.loads((local_root / document_rel).read_text(encoding="utf-8"))
         files, below = published_files(document, document_rel, in_collection=in_collection)
+        # A glob names no object, and Windows accepts no such file name.
+        files = {rel for rel in files if "*" not in rel}
         await asyncio.gather(
             *(once(rel) for rel in sorted(wanted(files))),
             *(walk(rel, in_collection) for rel in sorted(below)),
