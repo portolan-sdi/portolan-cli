@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 
@@ -204,6 +205,34 @@ def test_a_guessed_crs_never_reaches_the_catalog(
         assert any("outside the extent" in text for text in layer.warnings) == known
     else:
         assert (layer.status, layer.attempts) == ("failed", 1)
+
+
+def test_a_declared_crs_wins_over_a_stale_extent(tmp_path: Path) -> None:
+    """The server offers EPSG:3857, but answers in EPSG:2056 and says so."""
+    rows = [{"fid": i, "name": "p", "x": 2600000.0 + i, "y": 1200000.0} for i in range(500)]
+    kind = WFSType("a:places", rows, crs=(WFS_URN, MERCATOR), bounds=(28.0, 47.0, 29.0, 48.0))
+    busy = [1]
+
+    def downloads(query: dict[str, str], code: str) -> bool:
+        return query.get("srsname", "").endswith(code) and "count" not in query
+
+    def busy_on_the_default(query: dict[str, str]) -> Answer | None:
+        if downloads(query, ":4326") and busy[0]:
+            busy[0] -= 1
+            return 503, "text/plain", "busy"
+        return None
+
+    server = FakeWFS([kind], declared_crs="urn:ogc:def:crs:EPSG::2056", fail=busy_on_the_default)
+    with patch("portolan_cli.extract.common.retry.time.sleep"):
+        layer = _extract(server, tmp_path, output_crs="EPSG:3857")
+
+    assert (layer.error, layer.attempts) == (None, 2)
+    assert layer.request is not None
+    assert layer.request["returned_crs"] == "EPSG:2056"
+    assert layer.request["published_crs"] == "EPSG:3857"
+    assert layer.request["placement"] == "outside_extent"
+    assert any("outside the extent" in text for text in layer.warnings)
+    assert len([query for query in server.requests if downloads(query, ":3857")]) == 1
 
 
 def test_no_match_keeps_the_previous_file(tmp_path: Path) -> None:

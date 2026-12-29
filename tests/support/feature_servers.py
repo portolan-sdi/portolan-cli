@@ -45,23 +45,21 @@ class _LoopbackServer:
         outer = self
         self.requests = []
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                parsed = urlparse(self.path)
-                query = {k.lower(): v[0] for k, v in parse_qs(parsed.query).items()}
-                outer.requests.append(query)
-                status, kind, body = outer.fail(query) or outer.respond(parsed.path, query)
-                payload = body.encode()
-                self.send_response(status)
-                self.send_header("Content-Type", kind)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+        def answer(handler: BaseHTTPRequestHandler) -> None:
+            parsed = urlparse(handler.path)
+            query = {k.lower(): v[0] for k, v in parse_qs(parsed.query).items()}
+            outer.requests.append(query)
+            status, kind, body = outer.fail(query) or outer.respond(parsed.path, query)
+            payload = body.encode()
+            handler.send_response(status)
+            handler.send_header("Content-Type", kind)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
 
-            def log_message(self, format: str, *args: object) -> None:
-                """Keep stderr quiet."""
-
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        quiet = {"do_GET": answer, "log_message": lambda *_: None}
+        handler_type = type("Handler", (BaseHTTPRequestHandler,), quiet)
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler_type)
         self._server.daemon_threads = True
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         return self

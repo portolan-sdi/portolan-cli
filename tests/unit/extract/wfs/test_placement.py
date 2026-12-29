@@ -106,6 +106,13 @@ def test_a_guessed_crs_that_moves_the_layer_fails() -> None:
         _check(layer, swiss, Placement(CRS.from_epsg(3035), chur))
 
 
+def test_a_crs_area_of_use_is_not_an_advertised_extent() -> None:
+    utm = CRS.from_epsg(25833)
+    wide = Placement(utm, transform_box((4.0, 58.0, 31.0, 71.0), WGS84, utm))
+
+    assert _check(_layer(None, ["EPSG:25833"]), utm, wide) == "unverified"
+
+
 def test_a_server_that_advertises_swapped_bounds_does_not_fail_correct_data() -> None:
     """The area of use of the default CRS is a second witness."""
     layer = _layer(_turned(MOLDOVA), ["EPSG:4026"])

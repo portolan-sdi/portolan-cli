@@ -153,7 +153,7 @@ def check_placement(
 ) -> str:
     """Compare the published CRS and extent with the server's own. Raise when they disagree.
 
-    Without an extent the result is ``unverified``, and the CRS must be ``declared`` or requested.
+    Without a match, the CRS must be the one that was requested or that the server ``declared``.
     """
     if found.bounds is None:
         return "unverified"
@@ -177,22 +177,22 @@ def check_placement(
             f"{_text(data)}, and the server places the layer in {_text(witnesses[0])}. "
             "Try another --wfs-version."
         )
-    if relabelled and witnesses:
+    stated = parse_crs(declared() or "") if relabelled else found.crs
+    confirmed = stated is not None and same_crs(stated, found.crs)
+    if not confirmed and witnesses:
         raise MisplacedLayerError(
             f"Layer {info.name} was requested in {asked} and came back in {found.label}, which "
             f"puts it at {_text(data)}, but the server places it in {_text(witnesses[0])}. "
             "Pass --output-crs with a CRS of the layer: "
             f"{', '.join(info.crs_list[:5]) or 'none listed'}."
         )
-    if relabelled:
-        stated = parse_crs(declared() or "")
-        if stated is None or not same_crs(stated, found.crs):
-            raise MisplacedLayerError(
-                f"Layer {info.name} was requested in {asked}, and its coordinates look like "
-                f"{found.label}. The server declares no CRS and no extent to confirm it."
-            )
+    if not confirmed:
+        raise MisplacedLayerError(
+            f"Layer {info.name} was requested in {asked}, and its coordinates look like "
+            f"{found.label}. The server declares no CRS and no extent to confirm it."
+        )
     # An advertised extent can be stale, so on its own it does not stop a layer.
-    return "outside_extent" if witnesses else "unverified"
+    return "outside_extent" if info.bbox in witnesses else "unverified"
 
 
 def rows_outside(path: Path, box: Box, margin: float) -> int:

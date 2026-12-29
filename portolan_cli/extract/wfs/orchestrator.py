@@ -109,6 +109,8 @@ class WFSLayerSource:
         self.options = options or ExtractionOptions()
         # Smaller pages for the next attempt at a layer whose request timed out.
         self._page_sizes: dict[str, int] = {}
+        # Layers that the server does not send in the output CRS that it offers.
+        self._ignored_crs: set[str] = set()
 
     def discover(self, source: str, options: LayerSourceOptions) -> Discovery:  # noqa: ARG002 - LayerSource signature
         """Negotiate the version, list the layers, and read the service metadata."""
@@ -158,14 +160,15 @@ class WFSLayerSource:
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
         """Write the layer, and check its rows, its CRS, and its location."""
-        try:
-            return self._fetch(
-                self._query(source, layer.data, self.options.output_crs), layer, dest
-            )
-        except IgnoredCrsError as err:
-            # In the default CRS the file keeps its true label, which the checks need.
-            logger.warning("Layer %s: %s", layer.name, redact_credentials(str(err)))
-            return self._fetch(self._query(source, layer.data, None), layer, dest)
+        if layer.name not in self._ignored_crs:
+            query = self._query(source, layer.data, self.options.output_crs)
+            try:
+                return self._fetch(query, layer, dest)
+            except IgnoredCrsError as err:
+                self._ignored_crs.add(layer.name)
+                logger.warning("Layer %s: %s", layer.name, redact_credentials(str(err)))
+        # In the default CRS the file keeps its true label, which the checks need.
+        return self._fetch(self._query(source, layer.data, None), layer, dest)
 
     def _fetch(self, query: WFSQuery, layer: LayerRef, dest: Path) -> LayerFetch:
         """Download one query, and try the other forms of its bbox when no row fits."""
