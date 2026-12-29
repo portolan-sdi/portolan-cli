@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -52,3 +53,26 @@ def test_existing_outer_collection_suggests_an_outside_location(tmp_path: Path) 
     (outer / "collection.json").write_text("{}")
     with pytest.raises(NestedCollectionError, match="outside 'col'"):
         require_flat_collections(tmp_path, ["col/sub"])
+
+
+def test_hidden_backup_does_not_block_collection_creation(tmp_path: Path) -> None:
+    backup = tmp_path / "roads/.portolan/backup"
+    backup.mkdir(parents=True)
+    (backup / "collection.json").write_text("{}")
+    require_flat_collections(tmp_path, ["roads"])
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="Requires POSIX directory permissions and an unprivileged user",
+)
+def test_unreadable_descendant_blocks_collection_creation(tmp_path: Path) -> None:
+    child = tmp_path / "roads/unreadable"
+    child.mkdir(parents=True)
+    (child / "collection.json").write_text("{}")
+    child.chmod(0)
+    try:
+        with pytest.raises(OSError, match="unreadable"):
+            require_flat_collections(tmp_path, ["roads"])
+    finally:
+        child.chmod(0o755)

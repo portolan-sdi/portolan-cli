@@ -1723,21 +1723,54 @@ def test_nested_collection_scan_is_read_only(
 
 
 @pytest.mark.unit
-def test_scan_detects_nesting_through_file_symlink(tmp_path: Path) -> None:
+@pytest.mark.parametrize("extension", [".geojson", ".csv"])
+def test_scan_detects_nesting_through_file_symlink(tmp_path: Path, extension: str) -> None:
     from portolan_cli.catalog import init_catalog
     from portolan_cli.scan.core import IssueType, ScanOptions, scan_directory
 
     init_catalog(tmp_path, license_id="CC-BY-4.0")
     outer = tmp_path / "col" / "data.geojson"
-    inner = outer.parent / "sub" / "data.geojson"
+    inner = outer.parent / "sub" / f"data{extension}"
     for path in (outer, inner):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
-    alias = tmp_path / "alias" / "data.geojson"
+        path.write_text(
+            "lat,lon\n1,2\n"
+            if path.suffix == ".csv"
+            else '{"type":"FeatureCollection","features":[]}',
+            encoding="utf-8",
+        )
+    alias = tmp_path / "alias" / inner.name
     alias.parent.mkdir()
     alias.symlink_to(inner)
     result = scan_directory(tmp_path, ScanOptions(max_depth=1, follow_symlinks=True))
     assert any(issue.issue_type == IssueType.NESTED_COLLECTION for issue in result.issues)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "versions",
+    ["invalid JSON", '{"spec_version":"1.0.0","current_version":null,"versions":null}'],
+)
+def test_scan_malformed_versions_preserves_findings(tmp_path: Path, versions: str) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import scan_directory
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    table = tmp_path / "col/sub/data.csv"
+    table.parent.mkdir(parents=True)
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "col/versions.json").write_text(versions, encoding="utf-8")
+    other = tmp_path / "other/data.geojson"
+    other.parent.mkdir()
+    other.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    result = scan_directory(tmp_path)
+    assert [file.path for file in result.ready] == [other]
+    assert any(
+        str(tmp_path / "col/versions.json") in issue.message
+        and "Cannot check collection nesting" in issue.message
+        for issue in result.issues
+    )
 
 
 @pytest.mark.unit

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
@@ -18,6 +20,9 @@ from portolan_cli.cli import cli
 from portolan_cli.external import add_external
 from portolan_cli.scan.core import scan_directory
 from portolan_core.errors import NestedCollectionError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.integration
 
@@ -85,6 +90,33 @@ def test_scan_reports_prospective_nesting(tmp_path: Path, valid_points_geojson: 
     assert result.has_errors
     assert "col/sub" in issues[0].message
     assert "subdirectory" in issues[0].message
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="Requires POSIX directory permissions and an unprivileged user",
+)
+def test_add_unreadable_descendant_reports_refusal(
+    tmp_path: Path, valid_points_geojson: Path
+) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    source = _source(tmp_path, "col", valid_points_geojson)
+    child = source.parent / "unreadable"
+    child.mkdir()
+    (child / "collection.json").write_text("{}", encoding="utf-8")
+    before = _snapshot(tmp_path)
+    child.chmod(0)
+    try:
+        result = CliRunner().invoke(
+            cli, ["--format", "json", "add", "--portolan-dir", str(tmp_path), str(source)]
+        )
+    finally:
+        child.chmod(0o755)
+    assert result.exit_code == 1, result.output
+    error = json.loads(result.stdout)["errors"][0]
+    assert error["type"] == "PermissionError"
+    assert "unreadable" in error["message"]
+    assert _snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize("directory", [False, True])
@@ -276,18 +308,44 @@ def test_whole_batch_refused(tmp_path: Path, valid_points_geojson: Path) -> None
 
 
 @pytest.mark.parametrize("existing_host", [False, True])
-def test_plain_table_beside_raster_is_a_companion(
-    tmp_path: Path, valid_rgb_cog: Path, existing_host: bool
+@pytest.mark.parametrize("plugin_mode", [None, "declines", "pinned"])
+def test_csv_beside_raster_respects_selected_handler(
+    tmp_path: Path,
+    valid_rgb_cog: Path,
+    existing_host: bool,
+    plugin_mode: str | None,
+    register_plugin: Callable[..., None],
 ) -> None:
+    from portolan_cli.hookspecs import hookimpl
+    from portolan_core.config import set_setting
+    from tests.unit.plugins.stub_handler import StubHandler
+
+    class DeclinesCSV(StubHandler):
+        def claims(self, path: Path) -> bool:
+            return False
+
+    class CSVPlugin:
+        @hookimpl
+        def portolan_formats(self) -> list[StubHandler]:
+            return [DeclinesCSV("special-csv", frozenset({".csv"}))]
+
+    if plugin_mode is not None:
+        register_plugin(CSVPlugin())
     init_catalog(tmp_path, license_id="CC-BY-4.0")
     raster = _source(tmp_path, "col/scene", valid_rgb_cog)
     if existing_host:
         assert run_add([raster], tmp_path, generate_thumbnails=False).added
     table = raster.with_suffix(".csv")
     table.write_text("name,value\nA,1\n", encoding="utf-8")
-    result = run_add(
-        [table] if existing_host else [raster, table], tmp_path, generate_thumbnails=False
-    )
+    paths = [table] if existing_host else [raster, table]
+    if plugin_mode == "pinned":
+        set_setting(tmp_path, "conversion.handlers.csv", "special-csv")
+        before = _snapshot(tmp_path)
+        with pytest.raises(NestedCollectionError, match="col/scene"):
+            run_add(paths, tmp_path, generate_thumbnails=False)
+        assert _snapshot(tmp_path) == before
+        return
+    result = run_add(paths, tmp_path, generate_thumbnails=False)
     assert result.failures == []
     assert not any(
         i.issue_type.value == "nested_collection" for i in scan_directory(tmp_path).issues
@@ -310,6 +368,62 @@ def test_geospatial_table_beside_raster_is_a_new_target(
     before = _snapshot(tmp_path)
     with pytest.raises(ValueError, match="becomes a catalog"):
         run_add([raster, table], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.fixture
+def nested_csv(tmp_path: Path, valid_points_geojson: Path) -> Path:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    assert run_add([outer], tmp_path, generate_thumbnails=False).added
+    source = tmp_path / "col/sub/data.csv"
+    source.parent.mkdir()
+    source.write_text("lat,lon\n1,2\n", encoding="utf-8")
+    return source
+
+
+def test_force_reused_spatial_csv_refused_before_preparation(
+    tmp_path: Path, nested_csv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.formats import in_run, is_geoparquet
+    from portolan_cli.preparation import convert_vector
+    from portolan_core.run_state import RunState
+
+    with in_run(RunState.open(tmp_path)):
+        output = convert_vector(nested_csv, nested_csv.parent, tmp_path)
+    assert is_geoparquet(output)
+    nested_csv.write_text("name,value\nA,1\n", encoding="utf-8")
+    before = _snapshot(tmp_path)
+
+    def no_preparation(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("A reused spatial output reached preparation")
+
+    monkeypatch.setattr("portolan_cli.add.prepare_item", no_preparation)
+    with pytest.raises(NestedCollectionError, match="outside 'col'"):
+        run_add([nested_csv], tmp_path, force=True, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before
+
+
+def test_prepared_target_checked_when_csv_probe_misses_geometry(
+    tmp_path: Path, nested_csv: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("portolan_cli.add._csv_has_geometry", lambda *_args, **_kwargs: False)
+    with pytest.raises(NestedCollectionError, match="outside 'col'"):
+        run_add([nested_csv], tmp_path, generate_thumbnails=False)
+    assert not (nested_csv.parent / "collection.json").exists()
+    assert not (tmp_path / "col/catalog.json").exists()
+
+
+def test_force_does_not_infer_geometry_from_unowned_parquet(
+    tmp_path: Path, nested_csv: Path
+) -> None:
+    nested_csv.write_text("name,value\nA,1\n", encoding="utf-8")
+    output = nested_csv.with_suffix(".parquet")
+    shutil.copyfile(_SOURCE, output)
+    before = _snapshot(tmp_path)
+    result = run_add([nested_csv], tmp_path, force=True, generate_thumbnails=False)
+    assert [failure.path for failure in result.failures] == [nested_csv]
+    assert "Tabular data support is disabled" in result.failures[0].error
     assert _snapshot(tmp_path) == before
 
 

@@ -2517,7 +2517,7 @@ def add_cmd(
             _fail_on_missing_license("add", err, use_json=use_json)
         except (
             ValueError,
-            FileNotFoundError,
+            OSError,
             AssetKeyCollisionError,
             ConfigError,
             UnknownFormatHandlerError,

@@ -690,7 +690,7 @@ def _check_nested_collections(ctx: _ScanContext) -> None:
         if RASTER in formats or ambiguous:
             possible.add(directory.parent)
     if ctx.options.follow_symlinks:
-        links = {f.path.resolve().parent for f in ctx.ready if f.path.is_symlink()}
+        links = {p.resolve().parent for p in tables + [f.path for f in ctx.ready] if p.is_symlink()}
         possible |= links | {d.parent for d in links}
     keys = {
         _infer_collection_id_from_relative_path(f"{path.relative_to(root)}/asset")
@@ -698,20 +698,27 @@ def _check_nested_collections(ctx: _ScanContext) -> None:
         if path.is_relative_to(root)
     } - {"", "."}
     try:
-        require_flat_collections(root, keys)
-        return
-    except NestedCollectionError:
+        try:
+            require_flat_collections(root, keys)
+            return
+        except NestedCollectionError:
+            pass
         from portolan_cli.add import _collect_files_for_add, _collection_targets
         from portolan_core.run_state import RunState
 
-    state = RunState.open(root)
-    paths = [f.path.absolute() for f in ctx.ready] + [path.absolute() for path in tables]
-    files = _collect_files_for_add(paths, root, None, [], force=True, state=state)
-    try:
+        state = RunState.open(root)
+        paths = [f.path.absolute() for f in ctx.ready] + [path.absolute() for path in tables]
+        files = _collect_files_for_add(paths, root, None, [], force=True, state=state)
         require_flat_collections(root, _collection_targets(files, root, state))
     except NestedCollectionError as error:
-        issue = ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, error.message)
-        ctx.issues.append(issue)
+        message = error.message
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        message = f"Cannot check collection nesting: {error}"
+    else:
+        return
+    ctx.issues.append(
+        ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, message)
+    )
 
 
 def _check_multiple_geo_primaries(ctx: _ScanContext) -> None:

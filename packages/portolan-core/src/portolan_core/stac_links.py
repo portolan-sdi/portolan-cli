@@ -432,14 +432,16 @@ def require_flat_collections(root: Path, collection_ids: Iterable[str]) -> None:
             f"Collection '{inner_name}' would be inside collection '{outer_name}'. {remedy}"
         )
 
-    checked: set[Path] = set()
+    def unreadable(error: OSError) -> None:
+        raise error
+
     for path in sorted(new):
         for parent in path.parents:
-            if parent in checked:
-                break
             if parent in targets or (parent / "collection.json").is_file():
                 refuse(parent, path)
-            checked.add(parent)
-        for folder, _, files in walk(path):
+        if not path.exists():
+            continue
+        for folder, dirs, files in walk(path, onerror=unreadable):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
             if "collection.json" in files and (Path(folder) / "collection.json").is_file():
                 refuse(path, Path(folder))
