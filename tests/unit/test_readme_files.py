@@ -182,6 +182,22 @@ def test_a_key_that_items_share_is_not_split_by_an_item_id() -> None:
     ]
 
 
+def test_an_item_id_in_two_catalogs_does_not_make_its_key_shared() -> None:
+    items = [
+        {
+            "id": f"t{n}",
+            "assets": {f"t{n}_red": _asset(f"{year}/t{n}/t{n}_red.tif", "data", type=COG)},
+        }
+        for n in range(25)
+        for year in (2023, 2024)
+    ]
+
+    rows = _files({"id": "x", "items": items})
+
+    assert len(rows) == 2
+    assert "(50 files, asset `{item}_red`)" in rows[1]
+
+
 def test_a_partition_pattern_is_code_and_not_a_link() -> None:
     stac = {"id": "x", "assets": {"d": _asset("./region=*/*.parquet", "data", type=PARQUET)}}
 

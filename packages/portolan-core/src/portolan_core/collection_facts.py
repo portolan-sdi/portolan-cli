@@ -224,7 +224,12 @@ def asset_files(stac: dict[str, Any]) -> list[AssetFile]:
     owners: list[tuple[dict[str, Any], dict[str, Any] | None]] = [(stac, None)]
     owners += [(item, item) for item in stac.get("items", []) if isinstance(item, dict)]
     # A key that two items share already names one kind of file.
-    uses = Counter(key for owner, item in owners if item for key in _dict(owner.get("assets")))
+    uses = Counter(
+        key
+        for key, _ in {
+            (k, str(o.get("id"))) for o, i in owners if i for k in _dict(o.get("assets"))
+        }
+    )
     files: dict[str, AssetFile] = {}
     for owner, item in owners:
         for key, asset in _dict(owner.get("assets")).items():
