@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field, replace
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import unquote
 
@@ -25,7 +26,6 @@ from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
-    from pathlib import Path
 
     import pyarrow as pa
 
@@ -206,7 +206,15 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
             _set_projjson_text(item)
         # parse_stac_items_to_arrow returns a RecordBatchReader
         table = stac_geoparquet.arrow.parse_stac_items_to_arrow(items).read_all()
-        stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), output_path)
+        with tempfile.NamedTemporaryFile(
+            prefix=".items-", suffix=".parquet", dir=collection_path, delete=False
+        ) as handle:
+            scratch = Path(handle.name)
+        try:
+            stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), scratch)
+            scratch.replace(output_path)
+        finally:
+            scratch.unlink(missing_ok=True)
         count("items_parquet.writes")
         run.invalidate(output_path)
     run.memo(_SOURCE_FINGERPRINT, output_path, lambda _path: fingerprint)

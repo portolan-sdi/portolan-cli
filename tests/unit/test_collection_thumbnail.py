@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -723,3 +724,48 @@ def test_thumbnail_repair_does_not_render_through_a_dangling_symlink(tmp_path: P
 
     render.assert_not_called()
     assert not outside.exists()
+
+
+@pytest.mark.unit
+def test_preview_skips_an_off_tree_versions_symlink(tmp_path: Path) -> None:
+    from portolan_cli.collection_thumbnail import (
+        ensure_collection_thumbnail,
+        would_generate_thumbnail,
+    )
+
+    root = tmp_path / "catalog"
+    collection = _vector_collection(root)
+    (collection / "preview.jpg").write_bytes(JPEG_BYTES)
+    outside = tmp_path / "versions.json"
+    outside.write_text("{}")
+    (collection / "versions.json").symlink_to(outside)
+
+    assert not would_generate_thumbnail(collection, root, generate=True)
+    assert ensure_collection_thumbnail(collection, root, generate=True) is None
+
+
+@pytest.mark.unit
+def test_registration_does_not_need_versions_json(tmp_path: Path) -> None:
+    collection = _vector_collection(tmp_path)
+    preview = collection / "preview.jpg"
+    preview.write_bytes(JPEG_BYTES)
+    versions = tmp_path / "versions.json"
+    versions.write_text("{}")
+    (collection / "versions.json").symlink_to(versions)
+
+    assert register_collection_thumbnail(collection, preview)
+    assert versions.read_text() == "{}"
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain colons")
+def test_preview_accepts_a_relative_colon_asset(tmp_path: Path) -> None:
+    from portolan_cli.collection_thumbnail import would_generate_thumbnail
+
+    collection = _vector_collection(tmp_path)
+    (collection / "roads.parquet").rename(collection / "a:b.parquet")
+    assets = _read_assets(collection)
+    assets["roads"]["href"] = "./a:b.parquet"
+    _write_collection(collection, assets)
+
+    assert would_generate_thumbnail(collection, tmp_path, generate=True)

@@ -411,7 +411,7 @@ def _href(asset: Any) -> str | None:
     href = asset.get("href")
     if not isinstance(href, str):
         return None
-    return href.removeprefix("./")
+    return href
 
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")

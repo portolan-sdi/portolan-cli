@@ -30,7 +30,6 @@ from portolan_cli.validation.remediation import remediation_of
 from portolan_core.stac_links import (
     carry_link_fields,
     contained_asset_path,
-    contained_link_target,
     contained_path,
     in_link_order,
 )
@@ -89,27 +88,23 @@ class _Graph(CatalogGraph):
     public_url: str | None = None
 
     def resolve_structural_link(self, node: Node, href: str) -> tuple[bool, Node | None]:
-        local, target = super().resolve_structural_link(node, href)
-        if not is_absolute_href(href):
-            return local and (
-                target is not None
-                or contained_link_target(self.root_path, node.abs_path.parent, href) is not None
-            ), target
-        if target is not None:
-            return True, target
         root = self.root
-        if root is not None:
-            bases = (self.published_base(), self.public_url, f"{self.root_path.as_posix()}/")
-            for base in bases:
-                if not base:
-                    continue
-                prefix = base.removesuffix("/catalog.json").rstrip("/") + "/"
-                if href.startswith(prefix):
-                    target = self.resolve_link(root, href[len(prefix) :])
-                    if target is not None and self.language_root_of(
-                        target
-                    ) is self.language_root_of(node):
-                        return True, target
+        native_href = href.replace("\\", "/")
+        prefix = f"{self.root_path.as_posix().rstrip('/')}/"
+        if native_href.startswith(prefix):
+            return True, self.resolve_link(root, native_href[len(prefix) :]) if root else None
+        local, target = super().resolve_structural_link(node, href)
+        if local or root is None:
+            return local, target
+        for base in (self.published_base(), self.public_url):
+            if not base:
+                continue
+            prefix = base.removesuffix("/catalog.json").rstrip("/") + "/"
+            if href.startswith(prefix):
+                target = self.resolve_link(root, href[len(prefix) :])
+                return True, target if target is not None and self.language_root_of(
+                    target
+                ) is self.language_root_of(node) else None
         return False, None
 
     def parent_of(self, node: Node) -> Node | None:
@@ -244,8 +239,8 @@ def _in_the_old_order(
             ordered.append(link)
         elif rel == "self" or not isinstance(href, str):
             continue
-        elif not graph.resolve_structural_link(node, href)[0]:
-            ordered.append(link)
+        elif rel in _CONTAINED and not graph.resolve_structural_link(node, href)[0]:
+            ordered.append({**link, "type": _CONTAINED[rel]})
         elif (known := pending.pop((rel, _target(graph, node, href)), None)) is not None:
             ordered.append(known)
     for rel in ("root", "parent", "collection", "child", "item"):

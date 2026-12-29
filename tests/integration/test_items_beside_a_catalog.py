@@ -82,14 +82,17 @@ def test_check_fix_keeps_the_order_and_an_external_item(group: Path, run_cli: Ru
     collection["links"] = [*others, items[1], external, items[0]]
     path.write_text(json.dumps(collection), encoding="utf-8")
 
-    run_cli("check", str(group.parent), "--fix", expect=None)
+    result = run_cli("check", str(group.parent), "--fix", "--no-data", "--json", expect=None)
 
+    assert not any(
+        f["rule_id"] == "PTL-LNK-003" for f in json.loads(result.stdout)["data"]["findings"]
+    )
     assert _all_hrefs(path, "parent") == ["../catalog.json"]
     assert _all_hrefs(path, "item") == ["./b/b.json", external["href"], "./a/a.json"]
-    assert external in _json(path)["links"]
+    assert external | {"type": "application/geo+json"} in _json(path)["links"]
 
 
-@pytest.mark.parametrize("identity", ["self", "config", "flag"])
+@pytest.mark.parametrize("identity", ["self", "config", "flag", "path"])
 def test_an_absolute_link_to_an_own_item_gives_one_link(
     group: Path, run_cli: RunCli, identity: str
 ) -> None:
@@ -103,14 +106,23 @@ def test_an_absolute_link_to_an_own_item_gives_one_link(
     elif identity == "config":
         config = root / ".portolan" / "config.yaml"
         config.write_text(config.read_text() + f"\npublish:\n  public_url: {url}\n")
-    else:
+    elif identity == "flag":
         args = ["--url", url]
+    base = str(root).replace("/", "\\") if identity == "path" else "https://host.example/cat"
+    separator = "\\" if identity == "path" else "/"
     path = group / "collection.json"
     collection = _json(path)
     for link in collection["links"]:
         if link["href"] == "./b/b.json":
-            link.update(href="https://host.example/cat/g/b/b.json", title="Scene B")
+            link.update(href=separator.join((base, "g", "b", "b.json")), title="Scene B")
     collection["links"] = [link for link in collection["links"] if link["rel"] != "parent"]
+    collection["links"].append(
+        {
+            "rel": "item",
+            "href": separator.join((base, "g", "gone", "gone.json")),
+            "type": "application/geo+json",
+        }
+    )
     collection["links"].reverse()
     path.write_text(json.dumps(collection), encoding="utf-8")
 

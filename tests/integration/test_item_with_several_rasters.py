@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from typing import TYPE_CHECKING, Any
 
 import geopandas
@@ -854,3 +855,20 @@ def test_fix_with_an_untracked_preview_is_a_no_op_on_the_second_run(scene: Path)
     _portolan(*args, passes=False)
 
     assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in files] == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain colons")
+def test_metadata_scan_accepts_a_relative_colon_asset(scene: Path) -> None:
+    from portolan_cli.metadata.models import MetadataStatus
+    from portolan_cli.metadata.scan import scan_catalog_metadata
+
+    _add(scene, UTM, UTM)
+    renamed = scene / "a:b.tif"
+    (scene / "a.tif").rename(renamed)
+    _register(scene, "a.tif", href="./a:b.tif")
+
+    report = scan_catalog_metadata(scene.parents[1])
+
+    assert [result.status for result in report.results if result.file_path == renamed] == [
+        MetadataStatus.STALE
+    ]

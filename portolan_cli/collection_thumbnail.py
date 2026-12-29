@@ -208,7 +208,7 @@ def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list
         roles = asset.get("roles", [])
         if roles and "data" not in roles:
             continue
-        href = asset.get("href", "").removeprefix("./")
+        href = asset.get("href", "")
         if not href:
             continue
         candidate = contained_asset_path(collection_path, collection_path, href)
@@ -308,6 +308,12 @@ def _thumbnails_wanted(
     return get_thumbnail_config(catalog_root, state=state).enabled
 
 
+def _repairable_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any] | None:
+    if contained_path(catalog_root, collection_path / "versions.json") is None:
+        return None
+    return _load_collection(collection_path, catalog_root)
+
+
 def would_generate_thumbnail(
     collection_path: Path,
     catalog_root: Path,
@@ -321,7 +327,7 @@ def would_generate_thumbnail(
     """
     if not _thumbnails_wanted(catalog_root, generate, state):
         return False
-    data = _load_collection(collection_path, catalog_root)
+    data = _repairable_collection(collection_path, catalog_root)
     if data is None or _has_thumbnail_asset(data):
         return False
     if not _is_geospatial(collection_path, data):
@@ -341,8 +347,8 @@ def ensure_collection_thumbnail(
     """Give one collection a thumbnail asset, if it needs and can have one."""
     if not _thumbnails_wanted(catalog_root, generate, state):
         return None
-    data = _load_collection(collection_path, catalog_root)
-    if data is None or contained_path(catalog_root, collection_path / "versions.json") is None:
+    data = _repairable_collection(collection_path, catalog_root)
+    if data is None:
         return None
     if _has_thumbnail_asset(data) and not force:
         return None

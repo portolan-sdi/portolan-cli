@@ -172,10 +172,16 @@ def test_fix_preserves_external_links_with_local_suffixes(base: Base, hosts: lis
         ] + [*external, local[0]]
         path.write_text(json.dumps(collection))
 
-        CliHarness(Path(tmp))("check", str(root), "--fix", "--metadata", "--no-data", expect=None)
+        result = CliHarness(Path(tmp))(
+            "check", str(root), "--fix", "--metadata", "--no-data", "--json", expect=None
+        )
 
+        assert "PTL-LNK-003" not in _defects(json.loads(result.stdout))
         items = [link for link in json.loads(path.read_text())["links"] if link["rel"] == "item"]
-        assert items[: len(external) + 1] == [*external, local[0]]
+        assert items[: len(external) + 1] == [
+            *(link | {"type": "application/geo+json"} for link in external),
+            local[0],
+        ]
         assert items[-1]["href"] == "./scene-b/scene-b.json"
 
 
@@ -211,7 +217,7 @@ def test_fix_changes_no_file_in_a_collection_outside_the_root(
         assert {
             path: path.stat().st_mtime_ns for path in outside.rglob("*") if path.is_file()
         } == mtimes
-        assert child in json.loads(catalog.read_text())["links"]
+        assert (child in json.loads(catalog.read_text())["links"]) is dry_run
         assert (
             " ".join(result.output.split()).count("Skipped paths outside the catalog: imagery") == 1
         )

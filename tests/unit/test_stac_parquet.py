@@ -49,6 +49,26 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
     assert titles["scene-000"] == "Changed Scene 0"
 
 
+@pytest.mark.unit
+def test_mirror_replaces_a_symlink_without_overwriting_its_target(
+    collection_with_items: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    target = collection_with_items / "unrelated.tif"
+    target.write_bytes(b"other catalog data")
+    mirror = collection_with_items / "items.parquet"
+    mirror.symlink_to(target)
+
+    assert generate_items_parquet(collection_with_items) == mirror
+
+    assert target.read_bytes() == b"other catalog data"
+    assert not mirror.is_symlink()
+    assert pq.read_table(mirror).num_rows == 5
+
+
 def _write_version_snapshot(collection_dir: Path, version: str) -> None:
     """Write a versions.json with one snapshot, as the add flow would."""
     from datetime import datetime
@@ -374,6 +394,21 @@ class TestOwnedItemHrefs:
             f"./scene-{i:03d}/scene-{i:03d}.json" for i in range(5)
         ]
         assert all(path.exists() for _, path in owned)
+
+    @pytest.mark.unit
+    def test_a_query_with_encoded_nul_keeps_its_local_item(
+        self, collection_with_items: Path
+    ) -> None:
+        from portolan_core.stac_links import owned_item_hrefs
+
+        path = collection_with_items / "collection.json"
+        before = owned_item_hrefs(path)
+        collection = json.loads(path.read_text())
+        link = next(link for link in collection["links"] if link["href"] == before[0][0])
+        link["href"] += "?token=%00#part"
+        path.write_text(json.dumps(collection))
+
+        assert owned_item_hrefs(path) == [(link["href"], before[0][1]), *before[1:]]
 
     @pytest.mark.unit
     def test_a_network_path_reference_does_not_name_a_local_item(

@@ -333,11 +333,12 @@ def _asset_member_path(
     if "data" not in roles or roles & _NON_MEMBER_ROLES:
         return None
     href = asset.href
-    if is_glob_href(href):
-        return None
-    if Path(href).is_absolute():
-        return contained_path(catalog_root, Path(href))
-    return contained_asset_path(catalog_root, collection_dir, href)
+    path = (
+        contained_path(catalog_root, Path(href))
+        if Path(href).is_absolute()
+        else contained_asset_path(catalog_root, collection_dir, href)
+    )
+    return path if path is not None and (not is_glob_href(href) or path.is_file()) else None
 
 
 def _read_wgs84_bbox(

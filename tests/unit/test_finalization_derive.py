@@ -68,12 +68,15 @@ class TestRefreshCollectionFields:
         assert refresh_collection_fields(tmp_path, collection_dir) is False
         assert (collection_dir / "collection.json").read_text(encoding="utf-8") == before
 
-    def test_literal_percent_in_a_collection_asset_name(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("name", ["data%20literal.parquet", "data[1].parquet"])
+    def test_literal_special_characters_in_a_collection_asset_name(
+        self, tmp_path: Path, name: str
+    ) -> None:
         collection_dir = _collection_with_asset(tmp_path, [-20.0, 30.0, 10.0, 50.0])
-        (collection_dir / "data.parquet").rename(collection_dir / "data%20literal.parquet")
+        (collection_dir / "data.parquet").rename(collection_dir / name)
         path = collection_dir / "collection.json"
         collection = _load(path)
-        collection["assets"]["data"]["href"] = "./data%20literal.parquet"
+        collection["assets"]["data"]["href"] = f"./{name}"
         path.write_text(json.dumps(collection))
 
         assert refresh_collection_fields(tmp_path, collection_dir) is True

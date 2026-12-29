@@ -221,7 +221,7 @@ def _items_collection(root: Path, n: int) -> Path:
 
 @pytest.fixture
 def mirror_writes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Record each ``items.parquet`` that ``stac_geoparquet.arrow.to_parquet`` writes."""
+    """Record each path written by ``stac_geoparquet.arrow.to_parquet``."""
     import stac_geoparquet.arrow
 
     writes: list[Path] = []
@@ -258,9 +258,12 @@ class TestItemsParquetMirror:
         monkeypatch.setitem(sys.modules, "stac_geoparquet.arrow._to_parquet", None)
         coll = _items_collection(catalog, 3)
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        assert mirror_writes == [coll / "items.parquet"]
+        [written] = mirror_writes
+        assert written.parent == coll
+        assert not written.exists()
+        assert (coll / "items.parquet").is_file()
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        assert mirror_writes == [coll / "items.parquet"]
+        assert mirror_writes == [written]
 
     def test_fingerprint_is_in_the_versions_record(self, catalog: Path) -> None:
         import pyarrow.parquet as pq
@@ -282,7 +285,9 @@ class TestItemsParquetMirror:
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
         (coll / "items.parquet").write_bytes(b"not the recorded bytes")
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        assert mirror_writes == [coll / "items.parquet"] * 2
+        assert [path.parent for path in mirror_writes] == [coll, coll]
+        assert not any(path.exists() for path in mirror_writes)
+        assert (coll / "items.parquet").read_bytes() != b"not the recorded bytes"
 
     def test_changed_item_rebuilds(self, catalog: Path) -> None:
         import pyarrow.parquet as pq

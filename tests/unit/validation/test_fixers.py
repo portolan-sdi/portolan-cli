@@ -432,13 +432,18 @@ class TestLinksFixer:
                 "bbox": [0.0, 0.0, 1.0, 1.0],
                 "properties": {"datetime": "2024-01-01T00:00:00Z"},
                 "assets": {},
-                "links": [],
+                "links": [
+                    {"rel": rel, "href": "https://old.example/object.json"}
+                    for rel in ("root", "parent", "collection")
+                ],
             },
         )
 
         FIXERS["links"](tmp_path, False)
 
-        by_rel = {link["rel"]: link for link in _read_json(item_json)["links"]}
+        links = _read_json(item_json)["links"]
+        assert len(links) == 3
+        by_rel = {link["rel"]: link for link in links}
         assert by_rel["root"]["href"] == "../../catalog.json"
         assert by_rel["parent"]["href"] == "../collection.json"
         assert by_rel["collection"]["href"] == "../collection.json"
@@ -486,14 +491,19 @@ class TestLinksFixer:
         assert "self" not in rels
         assert "license" in rels
 
-    def test_absolute_href_is_relativized(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("backslashes", [False, True])
+    def test_absolute_href_is_relativized(self, tmp_path: Path, backslashes: bool) -> None:
         collection = _tiny_catalog(tmp_path)
+        href = str(tmp_path / "catalog.json")
+        if backslashes:
+            href = href.replace("/", "\\")
         data = _read_json(collection / "collection.json")
         data["links"] = [
             {
                 "rel": "root",
-                "href": str(tmp_path / "catalog.json"),
+                "href": href,
                 "type": "application/json",
+                "title": "Authored root",
             }
         ]
         _write_json(collection / "collection.json", data)
@@ -506,6 +516,7 @@ class TestLinksFixer:
             if link["rel"] == "root"
         )
         assert root_link["href"] == "../catalog.json"
+        assert root_link["title"] == "Authored root"
 
     def test_wrong_media_type_is_corrected(self, tmp_path: Path) -> None:
         collection = _tiny_catalog(tmp_path)
@@ -580,6 +591,8 @@ class TestLinksFixer:
             ("https://example.org/demo/catalog.json", True),
             ("https://example.org/demo/old/catalog.json", False),
             ("https://other.example/demo/catalog.json", False),
+            ("../../catalog.json", False),
+            ("", False),
         ],
     )
     def test_an_absolute_ancestor_link_under_the_published_base_keeps_its_fields(
@@ -602,9 +615,6 @@ class TestLinksFixer:
         expected = [
             {"rel": rel, **(extra if carried else {}), **made} for rel in ("root", "parent")
         ]
-        if not carried:
-            expected[0:0] = [{"rel": "root", "href": href, **extra}]
-            expected[2:2] = [{"rel": "parent", "href": href, **extra}]
         assert links == expected
 
     def test_non_structural_links_survive(self, tmp_path: Path) -> None:
@@ -720,7 +730,7 @@ class TestLinksFixerAgreesWithRashid:
             (True, "other", "", True),
             (False, "other", "", True),
             (False, "mine", "", False),
-            (False, "mine", "elsewhere/", True),
+            (False, "mine", "elsewhere/", False),
         ],
     )
     def test_a_translation_reads_the_base_of_its_own_root(
@@ -747,6 +757,28 @@ class TestLinksFixerAgreesWithRashid:
         assert [link["href"] for link in links if link["rel"] == "child"] == (
             [child, own] if is_external else [own]
         )
+
+    def test_relative_link_keeps_suffix_on_the_encoded_path(self, tmp_path: Path) -> None:
+        _tiny_catalog(tmp_path, collection="summer roads")
+        catalog = _read_json(tmp_path / "catalog.json")
+        catalog["links"] = [
+            {"rel": "child", "href": "./summer roads/collection.json?rev=1#part", "title": "Summer"}
+        ]
+        _write_json(tmp_path / "catalog.json", catalog)
+
+        FIXERS["links"](tmp_path, False)
+
+        [child] = [
+            link
+            for link in _read_json(tmp_path / "catalog.json")["links"]
+            if link["rel"] == "child"
+        ]
+        assert child == {
+            "rel": "child",
+            "href": "./summer%20roads/collection.json?rev=1#part",
+            "type": "application/json",
+            "title": "Summer",
+        }
 
     def test_non_ascii_name_with_a_space_has_no_link_findings(self, tmp_path: Path) -> None:
         """A directory named ``été 2024`` gets the href ``./%C3%A9t%C3%A9%202024/...``."""

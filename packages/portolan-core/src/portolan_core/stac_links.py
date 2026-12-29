@@ -25,6 +25,11 @@ def in_link_order(links: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(links, key=lambda link: _LINK_RANK.get(str(link.get("rel")), len(_LINK_RANK)))
 
 
+def _href_path(href: str) -> str:
+    """The href before its query and fragment, with escapes intact."""
+    return href.partition("#")[0].partition("?")[0]
+
+
 def carry_link_fields(
     document: str | PurePosixPath,
     made: Iterable[dict[str, Any]],
@@ -57,13 +62,8 @@ def carry_link_fields(
         old = index.get((link["rel"], target), {}) if target is not None else {}
         fields = {**old, **link}
         old_href = old.get("href")
-        if (
-            preserve_requests
-            and isinstance(old_href, str)
-            and not is_absolute_href(old_href)
-            and ("?" in old_href or "#" in old_href)
-        ):
-            fields["href"] = old_href
+        if preserve_requests and isinstance(old_href, str) and not is_absolute_href(old_href):
+            fields["href"] = link["href"] + old_href[len(_href_path(old_href)) :]
         title = old.get("title")
         if isinstance(title, str) and title.strip():
             fields["title"] = title
@@ -384,10 +384,10 @@ def iter_links(
         if not isinstance(link, dict) or link.get("rel") not in wanted:
             continue
         href = link.get("href")
-        if not isinstance(href, str) or not href or "\x00" in unquote(href):
+        if not isinstance(href, str) or not href or "\x00" in unquote(_href_path(href)):
             continue
         try:
-            path = resolve_href(base_dir, href)
+            path = resolve_href(base_dir, _href_path(href))
         except (OSError, RuntimeError, ValueError):
             continue
         yield link, href, path
