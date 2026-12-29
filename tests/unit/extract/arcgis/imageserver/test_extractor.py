@@ -1968,3 +1968,23 @@ async def test_non_tiff_answer_error_holds_no_token(sample_tile: TileSpec, tmp_p
 
     assert str(caught.value).startswith("ArcGIS error for tile tile_0_0: HTTP 200 [500]")
     assert "SECRET" not in str(caught.value)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("existing", ["outer", "outer/tiles/sub"])
+async def test_nested_target_refused_before_discovery(
+    tmp_path: Path, dry_run: bool, existing: str
+) -> None:
+    collection = tmp_path / existing / "collection.json"
+    collection.parent.mkdir(parents=True)
+    collection.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="subdirectory"):
+        await extract_imageserver(
+            "https://example.com/ImageServer",
+            tmp_path / "outer",
+            config=ExtractionConfig(dry_run=dry_run),
+        )
+    assert list(tmp_path.rglob("*.json")) == [collection]
+    assert not (tmp_path / "outer" / ".portolan").exists()

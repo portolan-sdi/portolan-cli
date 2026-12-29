@@ -90,6 +90,7 @@ from portolan_cli.preparation import (
 )
 from portolan_cli.preparation import (
     _cleanup_orphaned_output,
+    _validate_collection_id,
     ignored_by,
     is_rewrite_temp,
 )
@@ -164,6 +165,7 @@ from portolan_core.query import (  # noqa: F401 - reexport
     is_current,
     list_items,
 )
+from portolan_core.stac_links import require_flat_collections
 from portolan_core.trace import span, submit
 from portolan_core.versions import Asset, versions_asset_key
 
@@ -315,6 +317,8 @@ def add(
     """Add files to a Portolan catalog."""
     from portolan_cli.version_ops import owned_run
 
+    _validate_collection_id(collection_id)
+    require_flat_collections(catalog_root, [collection_id])
     with owned_run(catalog_root) as state:
         # Prepare: extract metadata, convert, create STAC item
         prepared = prepare_item(
@@ -416,6 +420,9 @@ def add_directory(
 ) -> list[ItemInfo]:
     """Add all geospatial files in a directory to a collection."""
     files = list(iter_geospatial_files(path, recursive=recursive))
+    if files:
+        _validate_collection_id(collection_id)
+        require_flat_collections(catalog_root, [collection_id])
 
     # Skip cross-item siblings in collection-level asset scans so per-file work stays O(n).
     batch_exclude_names = _batch_sibling_names(files)
@@ -523,7 +530,6 @@ def _collect_files_for_add(
     catalog_root: Path,
     collection_id: str | None,
     skipped: list[Path],
-    setup_collections: set[str],
     *,
     force: bool = False,
     skip_reasons: dict[Path, str] | None = None,
@@ -590,11 +596,6 @@ def _collect_files_for_add(
                 if _unchanged_for_add(file_path, collection_dir, catalog_root, state):
                     skip(file_path, SKIP_UNCHANGED)
                     continue
-
-            # A tabular file can be an item's companion, so phase 1's inferred collection can be an item
-            # directory. Phases 2 and 3 set up the catalogs once they know where the file goes.
-            if file_path.suffix.lower() not in TABULAR_EXTENSIONS:
-                _ensure_nested_catalogs(coll_id, catalog_root, setup_collections)
 
             files_to_process.append((file_path, coll_id))
 
@@ -989,7 +990,6 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
     with owned_run(catalog_root, state) as run_state, in_run(run_state):
         skipped: list[Path] = []
 
-        # Track which nested collections have had their catalogs set up
         setup_collections: set[str] = set()
 
         # Phase 1: Collect + filter the files to process (fast, no GDAL).
@@ -1000,7 +1000,6 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
                 catalog_root,
                 collection_id,
                 skipped,
-                setup_collections,
                 force=force,
                 skip_reasons=reasons,
                 state=run_state,
@@ -1009,9 +1008,15 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
         if not files_to_process:
             return [], skipped, []
 
+        targets = _collection_targets(files_to_process, catalog_root, run_state)
+        require_flat_collections(catalog_root, targets)
         # Phase 1.5: refuse the add before any GDAL work if a target collection would lack a license.
         with span("add.licenses"):
             _require_licenses(catalog_root, {coll_id for _, coll_id in files_to_process}, run_state)
+
+        for file_path, coll_id in files_to_process:
+            if file_path.suffix.lower() not in TABULAR_EXTENSIONS:
+                _ensure_nested_catalogs(coll_id, catalog_root, setup_collections)
 
         # Filenames of every batch item, so a collection-level asset scan skips siblings tracked
         # as their own items.
@@ -1040,8 +1045,7 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
         for path, reason in proc.skips.items():
             skipped.append(path)
             reasons[path] = reason
-        # A tabular file with geometry is a collection of its own. Phase 1 left
-        # its catalogs to this point.
+        # Set up catalogs for tables that preparation found to have geometry.
         for coll_id in sorted({p.collection_id for p in proc.prepared_items}):
             _ensure_nested_catalogs(coll_id, catalog_root, setup_collections)
 
@@ -1319,6 +1323,51 @@ def _map_recorded_geo_dirs(
             break
 
 
+def _collection_targets(
+    files: list[tuple[Path, str]], catalog_root: Path, state: RunState
+) -> set[str]:
+    """Find the collection targets, excluding tables with a geospatial host."""
+    geo = [(path, key) for path, key in files if _hosts_companions(path)]
+    hosts = {path.parent for path, _ in geo}
+    targets = {key for _, key in geo} | {
+        key for path, key in files if path.suffix.lower() not in TABULAR_EXTENSIONS
+    }
+    tables = [
+        (path, path.parent, key)
+        for path, key in files
+        if key not in targets and not (catalog_root / key / "collection.json").is_file()
+    ]
+    items: dict[Path, tuple[Path, str, str]] = {}
+    collections: dict[Path, tuple[Path, str]] = {}
+    missing_hosts = [entry for entry in tables if entry[1] not in hosts]
+    _map_recorded_geo_dirs(missing_hosts, items, collections, catalog_root, state)
+    hosts.update(items, collections)
+    return targets | {
+        key
+        for path, directory, key in tables
+        if (
+            directory not in hosts
+            and state.setting("tabular.enabled", collection_dir=catalog_root / key)
+        )
+        or _csv_has_geometry(path)
+    }
+
+
+def _csv_has_geometry(path: Path) -> bool:
+    """Use the converter's read-only geometry probe for ambiguous companion tables."""
+    if path.suffix.lower() not in {".csv", ".tsv"}:
+        return False
+    from duckdb import Error
+    from geoparquet_io.core.convert import _detect_csv_geometry_column
+    from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+
+    with contextlib.suppress(Error), get_duckdb_connection() as connection:
+        return bool(
+            _detect_csv_geometry_column(connection, str(path), None, None, None, None, False)
+        )
+    return False
+
+
 @dataclass
 class _DeferredPlan:
     """Where each deferred file without geometry goes (phase 3)."""
@@ -1343,6 +1392,16 @@ def _plan_deferred(
     _map_recorded_geo_dirs(
         proc.deferred_non_geo, source_to_item_dir, source_to_collection_dir, catalog_root, state
     )
+    standalone = {
+        key
+        for _, directory, key in proc.deferred_non_geo
+        if directory not in source_to_item_dir
+        and directory not in source_to_collection_dir
+        and state.setting("tabular.enabled", collection_dir=catalog_root / key)
+    }
+    if standalone:
+        standalone.update(p.collection_id for p in proc.prepared_items)
+        require_flat_collections(catalog_root, standalone)
     for file_path, source_dir, coll_id in proc.deferred_non_geo:
         try:
             if source_dir in source_to_item_dir:
@@ -1491,7 +1550,6 @@ def _write_companion_collection(
         return False
     collection = _new_tabular_collection(catalog_root, coll_id, collection_dir, state)
     collection_dir.mkdir(parents=True, exist_ok=True)
-    # Phase 1 sets up no catalogs for a tabular file (see _collect_files_for_add).
     from portolan_cli.catalog import create_intermediate_catalogs
 
     create_intermediate_catalogs(coll_id, catalog_root)

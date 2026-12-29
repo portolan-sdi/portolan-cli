@@ -1,0 +1,339 @@
+"""Collection creation must preserve a flat collection layout."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+from click.testing import CliRunner
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from portolan_cli.add import add, add_directory, run_add
+from portolan_cli.catalog import init_catalog
+from portolan_cli.cli import cli
+from portolan_cli.external import add_external
+from portolan_cli.scan.core import scan_directory
+from portolan_core.errors import NestedCollectionError
+
+pytestmark = pytest.mark.integration
+
+_SOURCE = Path(__file__).parents[1] / "fixtures" / "vector" / "valid" / "points.parquet"
+
+
+def _source(root: Path, directory: str, fixture: Path) -> Path:
+    path = root / directory / fixture.name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(fixture, path)
+    return path
+
+
+def _snapshot(root: Path) -> dict[Path, tuple[int, bytes]]:
+    return {
+        path.relative_to(root): (path.stat().st_mtime_ns, path.read_bytes())
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize("order", ["together", "outer-first", "inner-first"])
+def test_refuses_new_nesting(tmp_path: Path, valid_points_geojson: Path, order: str) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    inner = _source(tmp_path, "col/sub", valid_points_geojson)
+    paths = [tmp_path]
+    if order != "together":
+        first, second = (outer, inner) if order == "outer-first" else (inner, outer)
+        assert run_add([first], tmp_path, generate_thumbnails=False).added
+        paths = [second]
+    assert any(
+        issue.issue_type.value == "nested_collection" for issue in scan_directory(tmp_path).issues
+    )
+    before = _snapshot(tmp_path)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--format",
+            "json",
+            "add",
+            "--no-thumbnails",
+            "--portolan-dir",
+            str(tmp_path),
+            *map(str, paths),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    envelope = json.loads(result.stdout)
+    assert envelope["success"] is False
+    assert envelope["errors"][0]["type"] == "NestedCollectionError"
+    message = envelope["errors"][0]["message"]
+    assert "'col/sub'" in message
+    assert "'col'" in message
+    assert ("outside" if order == "outer-first" else "becomes a catalog") in message
+    assert _snapshot(tmp_path) == before
+
+
+def test_scan_reports_prospective_nesting(tmp_path: Path, valid_points_geojson: Path) -> None:
+    _source(tmp_path, "col", valid_points_geojson)
+    _source(tmp_path, "col/sub", valid_points_geojson)
+    result = scan_directory(tmp_path)
+    issues = [issue for issue in result.issues if issue.issue_type.value == "nested_collection"]
+    assert issues
+    assert result.has_errors
+    assert "col/sub" in issues[0].message
+    assert "subdirectory" in issues[0].message
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_direct_add_refuses_before_writing(
+    tmp_path: Path, valid_points_geojson: Path, directory: bool
+) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    inner = _source(tmp_path, "col/sub", valid_points_geojson)
+    assert run_add([outer], tmp_path, generate_thumbnails=False).added
+    before = _snapshot(tmp_path)
+    operation = add_directory if directory else add
+    with pytest.raises(ValueError, match="subdirectory"):
+        operation(
+            path=inner.parent if directory else inner,
+            catalog_root=tmp_path,
+            collection_id="col/sub",
+        )
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("existing", ["col", "col/sub"])
+def test_external_add_refuses_nested_target(
+    tmp_path: Path, valid_points_geojson: Path, existing: str
+) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    source = _source(tmp_path, existing, valid_points_geojson)
+    assert run_add([source], tmp_path, generate_thumbnails=False).added
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="subdirectory"):
+        add_external(
+            catalog_root=tmp_path,
+            url="https://example.com/data.parquet",
+            collection_id="col/sub" if existing == "col" else "col",
+            license="CC-BY-4.0",
+        )
+    assert _snapshot(tmp_path) == before
+
+
+_directories = st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=3).map("/".join)
+
+
+@given(
+    st.lists(st.lists(_directories, min_size=1, max_size=3, unique=True), min_size=1, max_size=4)
+)
+@settings(max_examples=15, deadline=None)
+def test_add_sequence_preserves_flat_collections(batches: list[list[str]]) -> None:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        init_catalog(root, license_id="CC-BY-4.0")
+        for batch in batches:
+            paths = [_source(root, collection, _SOURCE) for collection in batch]
+            before = _snapshot(root)
+            existing = {path.parent for path in root.rglob("collection.json")}
+            targets = existing | {path.parent for path in paths}
+            if any(not targets.isdisjoint(path.parents) for path in targets):
+                with pytest.raises(NestedCollectionError, match="collection"):
+                    run_add(paths, root, generate_thumbnails=False)
+                assert _snapshot(root) == before
+            else:
+                assert not run_add(paths, root, generate_thumbnails=False).failures
+            collections = {path.parent for path in root.rglob("collection.json")}
+            assert all(collections.isdisjoint(path.parents) for path in collections)
+
+
+def test_scan_dry_run_reports_conflict_without_writing(
+    tmp_path: Path, valid_points_geojson: Path
+) -> None:
+    _source(tmp_path, "col", valid_points_geojson)
+    _source(tmp_path, "col/sub", valid_points_geojson)
+    before = _snapshot(tmp_path)
+    result = CliRunner().invoke(cli, ["scan", str(tmp_path), "--fix", "--dry-run", "--strict"])
+    assert result.exit_code == 1, result.output
+    assert "col/sub" in result.output
+    assert "subdirectory" in result.output
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("table_first", [False, True])
+def test_standalone_table_cannot_nest(
+    tmp_path: Path, valid_points_geojson: Path, table_first: bool
+) -> None:
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "tabular.enabled", True)
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    table = tmp_path / "col" / "sub" / "table.csv"
+    table.parent.mkdir()
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    first, second = (table, outer) if table_first else (outer, table)
+    assert run_add([first], tmp_path, generate_thumbnails=False).added
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="col/sub"):
+        run_add([second], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.fixture
+def legacy_catalog(tmp_path: Path, valid_points_geojson: Path) -> Path:
+    from portolan_cli.stac import create_collection
+    from portolan_core.json_io import write_json_atomic
+
+    root = tmp_path / "legacy"
+    init_catalog(root, license_id="CC-BY-4.0")
+    inner = _source(root, "col/sub", valid_points_geojson)
+    assert run_add([inner], root, generate_thumbnails=False).added
+    outer = _source(root, "col", valid_points_geojson)
+    collection = create_collection(
+        collection_id="col", title="Col", description="Col", license="CC-BY-4.0"
+    )
+    write_json_atomic(outer.parent / "collection.json", collection.to_dict())
+    assert run_add([outer], root, generate_thumbnails=False).added
+    return root
+
+
+def test_existing_nested_collections_can_be_updated_and_removed(legacy_catalog: Path) -> None:
+    for directory in ("col", "col/sub"):
+        source = legacy_catalog / directory / "points.geojson"
+        data = json.loads(source.read_text())
+        data["features"][0]["properties"]["updated"] = True
+        source.write_text(json.dumps(data), encoding="utf-8")
+        outcome = run_add([source], legacy_catalog, generate_thumbnails=False)
+        assert not outcome.failures, outcome.failures
+        assert [item.collection_id for item in outcome.added] == [directory]
+    asset = legacy_catalog / "col/sub/points.parquet"
+    result = CliRunner().invoke(
+        cli, ["rm", "--portolan-dir", str(legacy_catalog), "--force", str(asset)]
+    )
+    assert result.exit_code == 0, result.output
+    assert not asset.exists()
+    assert (legacy_catalog / "col/collection.json").exists()
+    assert (legacy_catalog / "col/sub/collection.json").exists()
+
+
+@pytest.mark.usefixtures("_aws_env")
+def test_existing_nested_collections_can_be_pushed_and_pulled(
+    legacy_catalog: Path, s3_bucket: tuple[str, str]
+) -> None:
+    from portolan_cli.sync.pull import pull
+    from portolan_cli.sync.push import push
+
+    remote = f"s3://{s3_bucket[0]}/catalog"
+    target = legacy_catalog.parent / "pulled"
+    init_catalog(target, license_id="CC-BY-4.0")
+    for collection in ("col", "col/sub"):
+        pushed = push(catalog_root=legacy_catalog, collection=collection, destination=remote)
+        assert pushed.success, pushed.errors
+        pulled = pull(remote_url=remote, local_root=target, collection=collection, stac_tree=True)
+        assert pulled.success, pulled
+        assert (target / collection / "collection.json").is_file()
+        assert (target / collection / "points.parquet").read_bytes() == (
+            legacy_catalog / collection / "points.parquet"
+        ).read_bytes()
+
+
+@pytest.mark.parametrize("csv_data", ["lat,lon\n1,2\n", "name,value\nA,1\n"])
+def test_refuses_csv_before_conversion(
+    tmp_path: Path, valid_points_geojson: Path, monkeypatch: pytest.MonkeyPatch, csv_data: str
+) -> None:
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "tabular.enabled", True)
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    assert run_add([outer], tmp_path, generate_thumbnails=False).added
+    csv_file = tmp_path / "col" / "nested" / "data.csv"
+    csv_file.parent.mkdir()
+    csv_file.write_text(csv_data, encoding="utf-8")
+    before = _snapshot(tmp_path)
+
+    def no_conversion(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("A refused file reached conversion")
+
+    monkeypatch.setattr("geoparquet_io.convert", no_conversion)
+    with pytest.raises(ValueError, match="outside"):
+        run_add([csv_file], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before
+
+
+def test_whole_batch_refused(tmp_path: Path, valid_points_geojson: Path) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    for directory in ("col", "col/sub", "unrelated/theme/roads"):
+        _source(tmp_path, directory, valid_points_geojson)
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="becomes a catalog"):
+        run_add([tmp_path], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("existing_host", [False, True])
+def test_plain_table_beside_raster_is_a_companion(
+    tmp_path: Path, valid_rgb_cog: Path, existing_host: bool
+) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    raster = _source(tmp_path, "col/scene", valid_rgb_cog)
+    if existing_host:
+        assert run_add([raster], tmp_path, generate_thumbnails=False).added
+    table = raster.with_suffix(".csv")
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    result = run_add(
+        [table] if existing_host else [raster, table], tmp_path, generate_thumbnails=False
+    )
+    assert result.failures == []
+    assert not any(
+        i.issue_type.value == "nested_collection" for i in scan_directory(tmp_path).issues
+    )
+    assert {p.parent for p in tmp_path.rglob("collection.json")} == {tmp_path / "col"}
+    assert any(table.name in p.read_text() for p in raster.parent.glob("*.json"))
+
+
+@pytest.mark.parametrize("file_type", ["csv", "parquet"])
+def test_geospatial_table_beside_raster_is_a_new_target(
+    tmp_path: Path, valid_rgb_cog: Path, valid_points_parquet: Path, file_type: str
+) -> None:
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    raster = _source(tmp_path, "col/scene", valid_rgb_cog)
+    if file_type == "csv":
+        table = raster.parent / "points.csv"
+        table.write_text("lat,lon\n1,2\n", encoding="utf-8")
+    else:
+        table = _source(tmp_path, "col/scene", valid_points_parquet)
+    before = _snapshot(tmp_path)
+    with pytest.raises(ValueError, match="becomes a catalog"):
+        run_add([raster, table], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before
+
+
+def test_failed_companion_host_cannot_create_a_nested_table(
+    tmp_path: Path, valid_points_geojson: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "tabular.enabled", True)
+    set_setting(tmp_path, "tabular.convert", True)
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    assert run_add([outer], tmp_path, generate_thumbnails=False).added
+    raster = outer.parent / "scene" / "scene.tif"
+    raster.parent.mkdir()
+    raster.write_bytes(b"not a raster")
+    table = raster.with_suffix(".csv")
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    before = _snapshot(tmp_path)
+
+    def no_tabular_conversion(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("A refused table reached conversion")
+
+    monkeypatch.setattr("portolan_cli.add.convert_tabular", no_tabular_conversion)
+    with pytest.raises(NestedCollectionError, match="outside 'col'"):
+        run_add([raster, table], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before

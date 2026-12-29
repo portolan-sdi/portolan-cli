@@ -22,6 +22,7 @@ from portolan_cli.stac import (
 )
 from portolan_cli.stac_enrich import enrich_collection_file
 from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
+from portolan_core.stac_links import require_flat_collections
 
 EXTERNAL_ROLE = "external"
 
@@ -149,6 +150,7 @@ def add_external(
 
     resolved_id = collection_id or derive_collection_id_from_url(url)
     _validate_collection_id(resolved_id)
+    require_flat_collections(catalog_root, [resolved_id])
 
     # Check for existing collection (overwrite protection)
     collection_dir = catalog_root / resolved_id

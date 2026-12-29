@@ -223,6 +223,21 @@ class TestWriteCollectionJson:
         assert data["type"] == "Collection"
         assert data["id"] == "test-collection"
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("outer_first", [False, True])
+    def test_write_refuses_new_nested_collection(
+        self, tmp_path: Path, sample_collection: CollectionModel, outer_first: bool
+    ) -> None:
+        from portolan_cli.collection import write_collection_json
+
+        outer = tmp_path / "outer"
+        inner = outer / "inner"
+        first, second = (outer, inner) if outer_first else (inner, outer)
+        write_collection_json(sample_collection, first)
+        with pytest.raises(ValueError, match="subdirectory"):
+            write_collection_json(sample_collection, second)
+        assert not (second / "collection.json").exists()
+
 
 class TestWriteSchemaJson:
     """Tests for write_schema_json() function."""

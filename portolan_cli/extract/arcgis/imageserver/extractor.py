@@ -56,6 +56,7 @@ from portolan_core.licensing import (
     license_url_from_text,
     resolve_harvest_license,
 )
+from portolan_core.stac_links import require_flat_collections
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1354,6 +1355,8 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     else:
         collection_name = _validate_collection_name(collection_name)
 
+    if not config.raw:
+        require_flat_collections(output_dir, [collection_name])
     start_time = time.monotonic()
 
     # Setup

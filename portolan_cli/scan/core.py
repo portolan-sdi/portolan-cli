@@ -50,10 +50,12 @@ from portolan_cli.scan.detect import (
     is_filegdb,
     is_hive_partition_dir,
 )
-from portolan_core.constants import PARQUET_EXTENSION, WINDOWS_RESERVED_NAMES
+from portolan_core.constants import PARQUET_EXTENSION, TABULAR_EXTENSIONS, WINDOWS_RESERVED_NAMES
+from portolan_core.errors import NestedCollectionError
 
 # Import format detection from formats.py (delegate to upstream)
 from portolan_core.format_families import RASTER, VECTOR, is_geojson
+from portolan_core.stac_links import require_flat_collections
 
 _PARENT_STEM_PARTS = 2
 _MIN_PARQUET_FILES = 2
@@ -134,6 +136,7 @@ class IssueType(Enum):
 
     # NEW: Structure issues
     MIXED_FLAT_MULTIITEM = "mixed_flat_multiitem"
+    NESTED_COLLECTION = "nested_collection"
     ORPHAN_SIDECAR = "orphan_sidecar"
     MULTIPLE_GEO_PRIMARIES = "multiple_geo_primaries"
 
@@ -666,6 +669,49 @@ def _check_mixed_structure(ctx: _ScanContext) -> None:
                     )
                 )
             parent = parent.parent
+
+
+def _check_nested_collections(ctx: _ScanContext) -> None:
+    """Use cheap directory candidates before resolving add's collection targets."""
+    from portolan_cli.conversion_config import get_handler_pins
+
+    root = (ctx.catalog_root or ctx.root).resolve()
+    tables = [
+        f.path
+        for f in ctx.skipped
+        if isinstance(f, SkippedFile) and f.path.suffix.lower() in TABULAR_EXTENSIONS
+    ]
+    extensions = plugin_extensions() | get_handler_pins(root).keys()
+    ambiguous = extensions and any(f.extension in extensions for f in ctx.ready)
+    possible = {path.parent for path in tables}
+    for directory, formats in ctx.formats_by_dir.items():
+        if formats != {RASTER} or ambiguous:
+            possible.add(directory)
+        if RASTER in formats or ambiguous:
+            possible.add(directory.parent)
+    if ctx.options.follow_symlinks:
+        links = {f.path.resolve().parent for f in ctx.ready if f.path.is_symlink()}
+        possible |= links | {d.parent for d in links}
+    keys = {
+        _infer_collection_id_from_relative_path(f"{path.relative_to(root)}/asset")
+        for path in map(Path.resolve, possible)
+        if path.is_relative_to(root)
+    } - {"", "."}
+    try:
+        require_flat_collections(root, keys)
+        return
+    except NestedCollectionError:
+        from portolan_cli.add import _collect_files_for_add, _collection_targets
+        from portolan_core.run_state import RunState
+
+    state = RunState.open(root)
+    paths = [f.path.absolute() for f in ctx.ready] + [path.absolute() for path in tables]
+    files = _collect_files_for_add(paths, root, None, [], force=True, state=state)
+    try:
+        require_flat_collections(root, _collection_targets(files, root, state))
+    except NestedCollectionError as error:
+        issue = ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, error.message)
+        ctx.issues.append(issue)
 
 
 def _check_multiple_geo_primaries(ctx: _ScanContext) -> None:
@@ -1217,6 +1263,7 @@ def scan_directory(
 
     # Check for mixed flat/multi-item structure
     _check_mixed_structure(ctx)
+    _check_nested_collections(ctx)
 
     # Check for multiple GeoParquet files in same directory
     _check_multiple_geo_primaries(ctx)

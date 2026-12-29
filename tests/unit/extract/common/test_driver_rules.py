@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -508,3 +509,72 @@ def test_extracted_catalog_has_a_producer_and_a_thumbnail(
     assert collection["providers"] == [{"name": "City of Philadelphia", "roles": ["producer"]}]
     thumbnails = [key for key, a in collection["assets"].items() if "thumbnail" in a["roles"]]
     assert thumbnails == ["thumbnail"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("existing", [None, "outer", "outer/inner"])
+def test_refuses_nested_layer_collections_before_fetching(
+    tmp_path: Path, dry_run: bool, existing: str | None
+) -> None:
+    output = tmp_path / "out"
+    layers = [LayerRef(0, "outer", path="outer"), LayerRef(1, "inner", path="outer/inner")]
+    if existing is not None:
+        collection = output / existing / "collection.json"
+        collection.parent.mkdir(parents=True)
+        collection.write_text("{}", encoding="utf-8")
+        layers = [layer for layer in layers if layer.path != existing]
+    source = _FakeSource(layers)
+    with pytest.raises(ValueError, match=r"outer/inner.*outer.*subdirectory"):
+        run_layer_extraction(
+            source,
+            "https://example.com",
+            output,
+            _options(raw=False, dry_run=dry_run, license="CC-BY-4.0"),
+        )
+    assert source.fetched == []
+    assert not (output / ".portolan").exists()
+
+
+@pytest.mark.parametrize("source_name", ["FeatureServer", "MapServer", "wfs", "carto"])
+def test_builtin_source_refuses_before_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_name: str
+) -> None:
+    from portolan_cli.extract.arcgis import orchestrator as arcgis
+    from portolan_cli.extract.carto import orchestrator as carto
+    from portolan_cli.extract.wfs import orchestrator as wfs
+
+    output = tmp_path / "outer"
+    collection = output / "collection.json"
+    output.mkdir()
+    collection.write_text("{}")
+    url = f"https://example.com/{source_name}"
+    fake = _FakeSource([LayerRef(0, "inner", path="inner")])
+    source_type: type[wfs.WFSLayerSource | carto.CartoLayerSource | arcgis.ArcGISLayerSource]
+    if source_name == "wfs":
+        source_type = wfs.WFSLayerSource
+        operation = partial(
+            wfs.extract_wfs_catalog, url, output, options=wfs.ExtractionOptions(license="CC-BY-4.0")
+        )
+    elif source_name == "carto":
+        source_type = carto.CartoLayerSource
+        operation = partial(
+            carto.extract_carto_catalog,
+            url,
+            output,
+            options=carto.ExtractionOptions(license="CC-BY-4.0"),
+        )
+    else:
+        source_type = arcgis.ArcGISLayerSource
+        operation = partial(
+            arcgis.extract_arcgis_catalog,
+            url,
+            output,
+            options=arcgis.ExtractionOptions(license="CC-BY-4.0"),
+        )
+    monkeypatch.setattr(source_type, "discover", fake.discover)
+    monkeypatch.setattr(source_type, "fetch", fake.fetch)
+    with pytest.raises(ValueError, match="outside"):
+        operation()
+    assert fake.fetched == []
+    assert list(tmp_path.rglob("*.json")) == [collection]
+    assert not (output / ".portolan").exists()

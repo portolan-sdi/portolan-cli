@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_core.errors import PortolanError
+from portolan_core.stac_links import require_flat_collections
 from portolan_core.trace import count, span, submit
 
 if TYPE_CHECKING:
@@ -940,6 +941,9 @@ def run_layer_extraction(
     with span("extract.filter") as stage:
         layers = _select_layers(discovery, options)
         stage.set(layers=len(layers))
+    if not options.raw:
+        targets = (layer.path or slugify(layer.name) for layer in layers if not layer.skip_reason)
+        require_flat_collections(output_dir, targets)
     if options.dry_run:
         return build_report(discovery, [_pending(layer) for layer in layers])
 

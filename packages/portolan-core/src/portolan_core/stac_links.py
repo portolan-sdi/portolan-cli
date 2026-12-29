@@ -5,13 +5,15 @@ from __future__ import annotations
 import itertools
 import json
 import posixpath
-from pathlib import PurePosixPath, PureWindowsPath
+from os import walk
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
+from portolan_core.errors import NestedCollectionError
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
-    from pathlib import Path
 
 
 #: Link order for a written catalog, collection, or item: the order the links
@@ -405,3 +407,39 @@ def versioned_collections(catalog_root: Path) -> list[str]:
         if path.parent != catalog_root
     }
     return sorted(ids)
+
+
+def require_flat_collections(root: Path, collection_ids: Iterable[str]) -> None:
+    """Refuse new collection directories that overlap another collection."""
+    root = root.resolve()
+    targets = {(root / key).resolve() for key in collection_ids}
+    if any(not path.is_relative_to(root) for path in targets):
+        raise ValueError(f"Collection directories must be inside the catalog root '{root}'")
+    new = {path for path in targets if not (path / "collection.json").is_file()}
+
+    def refuse(outer: Path, inner: Path) -> None:
+        outer_name, inner_name = (
+            p.relative_to(root).as_posix() if p != root and p.is_relative_to(root) else str(p)
+            for p in (outer, inner)
+        )
+        remedy = (
+            f"Put the new collection in a subdirectory outside '{outer_name}'."
+            if (outer / "collection.json").is_file()
+            else f"Move the files of '{outer_name}' into their own subdirectory so that "
+            f"'{outer_name}' becomes a catalog."
+        )
+        raise NestedCollectionError(
+            f"Collection '{inner_name}' would be inside collection '{outer_name}'. {remedy}"
+        )
+
+    checked: set[Path] = set()
+    for path in sorted(new):
+        for parent in path.parents:
+            if parent in checked:
+                break
+            if parent in targets or (parent / "collection.json").is_file():
+                refuse(parent, path)
+            checked.add(parent)
+        for folder, _, files in walk(path):
+            if "collection.json" in files and (Path(folder) / "collection.json").is_file():
+                refuse(path, Path(folder))

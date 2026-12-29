@@ -124,3 +124,39 @@ def test_check_work_is_linear_in_the_files_of_a_partition(tmp_path: Path, one_it
 
     assert c2 > c1
     assert c4 - c2 == 2 * (c2 - c1), (c1, c2, c4)
+
+
+@pytest.mark.parametrize("with_plugin", [False, True])
+def test_flat_scan_collection_planning_depends_on_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_plugin: bool
+) -> None:
+    import portolan_cli.add
+    import portolan_cli.collection_id
+
+    if with_plugin:
+        monkeypatch.setattr(
+            "portolan_cli.scan.core.plugin_extensions", lambda: frozenset({".custom"})
+        )
+
+    sources = (
+        portolan_cli.add.__file__,
+        portolan_cli.collection_id.__file__,
+        portolan_core.stac_links.__file__,
+    )
+
+    def work(count: int) -> int:
+        root = tmp_path / str(count)
+        for directory in ("theme/a", "theme/b"):
+            path = root / directory
+            path.mkdir(parents=True)
+            for i in range(count):
+                (path / f"{i}.geojson").write_text(
+                    '{"type":"FeatureCollection","features":[]}', encoding="utf-8"
+                )
+        lines, result = lines_run(sources, lambda: scan_directory(root))
+        assert len(result.ready) == 2 * count
+        assert not any(i.issue_type == IssueType.NESTED_COLLECTION for i in result.issues)
+        return lines
+
+    work(1)
+    assert work(20) == work(40)

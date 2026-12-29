@@ -35,7 +35,7 @@ class TestEnums:
         assert Severity.INFO.value == "info"
 
     def test_issue_type_has_all_types(self) -> None:
-        """IssueType enum has all 20 issue types."""
+        """IssueType enum has all 21 issue types."""
         from portolan_cli.scan.core import IssueType
 
         # All expected issue type values
@@ -57,13 +57,14 @@ class TestEnums:
             "windows_reserved_name",
             "path_too_long",
             "mixed_flat_multiitem",
+            "nested_collection",
             "orphan_sidecar",
             "invalid_collection_id",
             "multiple_geo_primaries",
         }
         actual_values = {t.value for t in IssueType}
         assert actual_values == expected_values, f"Missing: {expected_values - actual_values}"
-        assert len(IssueType) == 20
+        assert len(IssueType) == 21
 
     def test_format_families_have_their_json_names(self) -> None:
         """Scan JSON output writes the built-in families as "vector" and "raster"."""
@@ -1682,3 +1683,71 @@ class TestCollectionIdValidation:
             i for i in result.issues if i.issue_type == IssueType.INVALID_COLLECTION_ID
         ]
         assert len(collection_id_issues) == 0
+
+
+@pytest.mark.unit
+def test_nested_collection_scan_is_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import scan_directory
+    from portolan_core.run_state import RunState
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    for directory in ("col", "col/sub"):
+        path = tmp_path / directory / "data.geojson"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+
+    def snapshot() -> dict[Path, tuple[int, bytes | None]]:
+        return {
+            path.relative_to(tmp_path): (
+                path.stat().st_mtime_ns,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in tmp_path.rglob("*")
+        }
+
+    def refused(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Scan must not hash or convert data")
+
+    monkeypatch.setattr(RunState, "checksum", refused)
+    monkeypatch.setattr("portolan_core.checksums.compute_checksum", refused)
+    monkeypatch.setattr("portolan_cli.add.prepare_item", refused)
+    monkeypatch.setattr("portolan_cli.add.convert_tabular", refused)
+    monkeypatch.setattr("geoparquet_io.convert", refused)
+    before = snapshot()
+    result = scan_directory(tmp_path)
+    assert any(issue.issue_type.value == "nested_collection" for issue in result.issues)
+    assert snapshot() == before
+
+
+@pytest.mark.unit
+def test_scan_detects_nesting_through_file_symlink(tmp_path: Path) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, ScanOptions, scan_directory
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    outer = tmp_path / "col" / "data.geojson"
+    inner = outer.parent / "sub" / "data.geojson"
+    for path in (outer, inner):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    alias = tmp_path / "alias" / "data.geojson"
+    alias.parent.mkdir()
+    alias.symlink_to(inner)
+    result = scan_directory(tmp_path, ScanOptions(max_depth=1, follow_symlinks=True))
+    assert any(issue.issue_type == IssueType.NESTED_COLLECTION for issue in result.issues)
+
+
+@pytest.mark.unit
+def test_scan_below_non_object_collection_document(tmp_path: Path) -> None:
+    from portolan_cli.scan.core import IssueType, scan_directory
+
+    source = tmp_path / "col/sub/data.geojson"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"type":"FeatureCollection","features":[]}')
+    (tmp_path / "col/collection.json").write_text("[]")
+    assert any(
+        issue.issue_type == IssueType.NESTED_COLLECTION for issue in scan_directory(tmp_path).issues
+    )
