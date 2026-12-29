@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.providers import HOST_ROLE, PROVIDER_ROLES
+from portolan_core.collection_facts import quick_start_errors
 from portolan_core.config import load_merged_metadata
 from portolan_core.licensing import OTHER_LICENSE, license_gap
 
@@ -316,6 +317,7 @@ def validate_metadata(metadata: dict[str, Any]) -> list[str]:
     errors.extend(_validate_providers(metadata))
     errors.extend(_validate_doi(metadata))
     errors.extend(_validate_title_description(metadata))
+    errors.extend(quick_start_errors(metadata))
 
     # Validate defaults section if present (optional)
     defaults = metadata.get("defaults")
@@ -556,6 +558,15 @@ known_issues: ""                    # optional - Known limitations or caveats
 #     nodata: 0                     # Uniform nodata for all bands
 #     # Or per-band:
 #     # nodata: [0, 0, 255]         # Per-band nodata values
+
+# -----------------------------------------------------------------------------
+# OPTIONAL: The area that the raster quick start reads
+# [west, south, east, north] in longitude and latitude. The default is a small
+# box at the centre of the first file. The example uses the file that holds the box.
+# -----------------------------------------------------------------------------
+
+# quick_start:
+#   bbox: [103.6, 12.4, 104.6, 13.2]
 
 # -----------------------------------------------------------------------------
 # OPTIONAL: Consumption examples

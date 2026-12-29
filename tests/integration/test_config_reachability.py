@@ -1155,6 +1155,25 @@ def test_publish_public_url_reaches_the_live_check(
     assert "publish.public_url" in result.output
 
 
+@_tests("publish.docs_url")
+@_forms()
+def test_publish_docs_url_reaches_the_readme_links(
+    form: str, catalog: Path, run_cli: RunCli
+) -> None:
+    _add(run_cli, catalog, _copy(POINTS_PARQUET, catalog / "places" / "places.parquet"))
+    configure(
+        run_cli,
+        catalog,
+        form,
+        {"publish.docs_url": ("https://pages.example.org/c", "https://pages.example.org/c")},
+    )
+
+    run_cli("readme", cwd=catalog)
+
+    readme = (catalog / "README.md").read_text(encoding="utf-8")
+    assert "](https://pages.example.org/c/places/README.md)" in readme
+
+
 def test_check_live_needs_no_url_without_the_setting(catalog: Path, run_cli: RunCli) -> None:
     result = run_cli("check", str(catalog), "--live", expect=None)
 

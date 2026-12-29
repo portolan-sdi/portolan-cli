@@ -760,7 +760,7 @@ def _fix_readme(root: Path, dry_run: bool, state: RunState | None = None) -> lis
     )
 
 
-def _fix_agents(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+def _fix_agents(root: Path, dry_run: bool, state: RunState | None = None) -> list[FixResult]:
     """Scaffold AGENTS.md and its rel='agents' link."""
     from portolan_core.agents_md import ensure_agents_md_tree
 
@@ -768,7 +768,7 @@ def _fix_agents(root: Path, dry_run: bool, _state: RunState | None = None) -> li
         root,
         dry_run,
         gap=_agents_gap,
-        repair=ensure_agents_md_tree,
+        repair=lambda directory: ensure_agents_md_tree(directory, state=state),
         message="Scaffolded AGENTS.md and its rel='agents' link",
     )
 
