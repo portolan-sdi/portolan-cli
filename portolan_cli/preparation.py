@@ -817,8 +817,8 @@ def describe_raster_item(
     add_raster_extension(item, metadata)
 
 
-def warn_about_longitudes_past_180(items: list[PreparedItem], state: RunState) -> None:
-    """Say once per run that some web maps cut a raster whose longitudes pass 180 degrees."""
+def warn_about_longitudes(items: list[PreparedItem], state: RunState) -> None:
+    """Say once per run that some web maps cut a raster with longitudes outside -180 to 180."""
     files = {
         path
         for item in items

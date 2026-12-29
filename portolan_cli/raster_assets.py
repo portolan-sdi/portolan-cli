@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.crs import has_longitudes_past_180, shortest_range, transform_bbox_to_wgs84
+from portolan_cli.crs import has_longitudes_outside_180, shortest_range, transform_bbox_to_wgs84
 from portolan_cli.formats import CLOUD_NATIVE_EXTENSIONS, RASTER_EXTENSIONS, parquet_footer
 from portolan_core.bbox import (
     LON_MAX,
@@ -256,20 +256,20 @@ def covering_bbox(boxes: Iterable[Sequence[float] | None]) -> list[float] | None
 
 
 def shift_notice(rasters: Mapping[Path, COGMetadata]) -> str | None:
-    """What a run says about rasters with longitudes past 180 degrees. None when it has none."""
+    """What a run says about rasters with longitudes outside -180 to 180. None when it has none."""
     past = {
         path: header
         for path, header in rasters.items()
-        if has_longitudes_past_180(header.bbox, header.crs)
+        if has_longitudes_outside_180(header.bbox, header.crs, header.resolution)
     }
     if not past:
         return None
     path, header = next(iter(past.items()))
     count = "1 raster has" if len(past) == 1 else f"{len(past)} rasters have"
     return (
-        f"{count} longitudes past 180 degrees, for example {path.name}. Portolan keeps the pixels "
-        "and records the bbox from -180 to 180. Some web maps, such as those on rio-tiler, draw "
-        f"only the part below 180 degrees. {_shift_advice(path, header)}"
+        f"{count} longitudes outside -180 to 180, for example {path.name}. Portolan keeps the "
+        "pixels and records the bbox from -180 to 180. Some web maps, such as those on rio-tiler, "
+        f"draw only the part inside that range. {_shift_advice(path, header)}"
     )
 
 
@@ -278,8 +278,9 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
     west, south, east, north = header.bbox
     cell = header.resolution[0]
     result = "Each value stays the same."
-    if west >= LON_MAX:
-        west, east = west - _TURN, east - _TURN
+    turns = _TURN * ((west - LON_MIN + 1e-6) // _TURN)
+    if east - west < _TURN - 1e-6 and east - turns <= LON_MAX + 1e-6:
+        west, east = west - turns, east - turns
     elif east - west >= _TURN - 1e-6:
         # Move by whole cells, so that no value changes place inside its cell.
         moved = math.ceil((west - LON_MIN) / cell - 1e-3) * cell
@@ -287,7 +288,7 @@ def _shift_advice(path: Path, header: COGMetadata) -> str:
             result = "Each value stays the same, but the first and last meridian become one."
         west, east = west - moved, east - moved
     else:
-        cells = (LON_MAX - west) / cell
+        cells = (LON_MAX - (west - turns)) / cell
         if not math.isclose(cells, round(cells), abs_tol=1e-3):
             result = "180 degrees is inside a cell, so values move by up to half a cell."
         if header.nodata is None:

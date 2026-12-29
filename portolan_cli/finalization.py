@@ -1273,9 +1273,9 @@ def _finalize_batch(
             )
         )
 
-    from portolan_cli.preparation import warn_about_longitudes_past_180
+    from portolan_cli.preparation import warn_about_longitudes
 
-    warn_about_longitudes_past_180(prepared, state)
+    warn_about_longitudes(prepared, state)
 
     from portolan_cli.catalog import (
         apply_catalog_human_titles,

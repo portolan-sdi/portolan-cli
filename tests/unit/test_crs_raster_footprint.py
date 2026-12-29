@@ -53,12 +53,11 @@ def test_a_grid_one_cell_past_the_globe_snaps_to_it(crs: str | None) -> None:
         ((-180.0, -90.0, 180.0 + 2 * CELL, 90.0), CELL),
         # One pixel of 500 km: the overshoot is under a cell, but the cell is in metres.
         ((0.0, 0.0, 500_000.0, 500_000.0), 500_000.0),
-        ((-200.0, 0.0, 100.0, 60.0), 30.0),
+        ((-400.0, 0.0, -100.0, 60.0), 30.0),
         ((500_000.0, 4_400_000.0, 500_100.0, 4_400_100.0), 1.0),
-        # Not global, so data past a pole or west of -180 has the wrong CRS.
+        # Not global, so data past a pole has the wrong CRS.
         ((0.0, 0.0, 181.0, 91.0), 1.0),
         ((0.0, 80.0, 10.0, 91.0), 1.0),
-        ((-181.0, 0.0, -170.0, 10.0), 1.0),
     ],
 )
 def test_coordinates_out_of_range_still_fail(
@@ -97,26 +96,20 @@ def test_a_pole_to_pole_strip_snaps_its_latitude() -> None:
     cell=st.floats(1e-3, 5.0),
     past=st.floats(0.01, 1.5),
     gap=st.floats(1.6, 1e4),
-    lon=st.booleans(),
     high=st.booleans(),
 )
-@example(cell=1.0, past=1.0, gap=200.0, lon=True, high=False)
-@example(cell=1.0, past=1.0, gap=90.0, lon=False, high=True)
-def test_a_grid_that_is_not_global_gets_no_tolerance(
-    cell: float, past: float, gap: float, lon: bool, high: bool
+@example(cell=1.0, past=1.0, gap=90.0, high=True)
+def test_a_grid_that_is_not_global_gets_no_tolerance_in_latitude(
+    cell: float, past: float, gap: float, high: bool
 ) -> None:
-    """The grid passes one limit and stops short of the opposite one by over 1.5 cells."""
-    # A longitude past 180 is valid, because a grid can count from 0 to 360.
-    assume(not (lon and high))
-    limit = 180.0 if lon else 90.0
-    assume(gap * cell < 2 * limit)
-    low_edge, high_edge = -limit + gap * cell, limit + past * cell
+    """The grid passes one pole and stops short of the other one by over 1.5 cells."""
+    assume(gap * cell < 180.0)
+    south, north = -90.0 + gap * cell, 90.0 + past * cell
     if not high:
-        low_edge, high_edge = -high_edge, -low_edge
-    grid = (low_edge, 0.0, high_edge, 10.0) if lon else (0.0, low_edge, 10.0, high_edge)
+        south, north = -north, -south
 
     with pytest.raises(CRSMismatchError):
-        transform_bbox_to_wgs84(grid, "EPSG:4326", cell_size=(cell, cell))
+        transform_bbox_to_wgs84((0.0, south, 10.0, north), "EPSG:4326", cell_size=(cell, cell))
 
 
 @given(cell=st.floats(1e-4, 5.0), extra=st.floats(1.6, 1e6))
@@ -270,6 +263,15 @@ GEOGRAPHIC = ["EPSG:4326", "EPSG:4269", "EPSG:4258", "EPSG:4167", "EPSG:4283"]
         (180.0, 360.0, (-180.0, 0.0)),
         (100.0, 260.0, (100.0, -100.0)),
         (175.0, 181.0, (175.0, -179.0)),
+        # A grid can count from any turn.
+        (300.0, 380.0, (-60.0, 20.0)),
+        (360.0, 370.0, (0.0, 10.0)),
+        (540.0, 720.0, (-180.0, 0.0)),
+        (-190.0, -170.0, (170.0, -170.0)),
+        (-360.0, -190.0, (0.0, 170.0)),
+        (10.0, 370.0, (-180.0, 180.0)),
+        (74.12, 434.12, (-180.0, 180.0)),
+        (-200.0, 160.0, (-180.0, 180.0)),
     ],
 )
 def test_longitudes_past_180_wrap(
@@ -283,7 +285,13 @@ def test_longitudes_past_180_wrap(
 @pytest.mark.parametrize("crs", GEOGRAPHIC)
 @pytest.mark.parametrize(
     "bbox",
-    [(0.0, -10.0, 400.0, 10.0), (200.0, 60.0, 210.0, 113.0), (-179.0, 0.0, 200.0, 10.0)],
+    [
+        (0.0, -10.0, 400.0, 10.0),
+        (200.0, 60.0, 210.0, 113.0),
+        (-179.0, 0.0, 200.0, 10.0),
+        (-370.0, 0.0, -350.0, 10.0),
+        (710.0, 0.0, 730.0, 10.0),
+    ],
 )
 def test_coordinates_that_are_no_longitudes_or_latitudes_fail(
     crs: str, bbox: tuple[float, float, float, float]
@@ -294,7 +302,7 @@ def test_coordinates_that_are_no_longitudes_or_latitudes_fail(
 
 @given(
     crs=st.sampled_from(["EPSG:4326", "EPSG:4269"]),
-    west=st.floats(-180.0, 359.0),
+    west=st.floats(-360.0, 719.0),
     columns=st.integers(1, 720),
     cell=st.floats(1e-3, 5.0),
     south=st.floats(-90.0, 80.0),
@@ -305,7 +313,7 @@ def test_coordinates_that_are_no_longitudes_or_latitudes_fail(
 def test_the_wrapped_bbox_holds_every_cell(
     crs: str, west: float, columns: int, cell: float, south: float
 ) -> None:
-    assume(columns * cell <= 360.0 and west + columns * cell <= 360.0)
+    assume(columns * cell <= 360.0 and west + columns * cell <= 720.0)
     source = (west, south, west + columns * cell, south + 10.0)
 
     left, bottom, right, top = transform_bbox_to_wgs84(source, crs, cell_size=(cell, cell))

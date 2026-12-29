@@ -123,7 +123,7 @@ drop layers (that is data loss).
 
 - `transform_bbox_to_wgs84` takes the raster `cell_size`. A global grid in
   degrees may pass ±180 or ±90 by 1.5 cells, and the bbox snaps to the globe.
-  A local grid gets no tolerance: an overshoot there is data or a wrong CRS.
+  A local grid past a pole gets no tolerance: that is data or a wrong CRS.
 - A projected raster can hold cells outside the domain of its projection (a
   global Mollweide grid). PROJ returns infinity or a wrapped longitude there, so
   test each point with a round trip, not with `isfinite` alone.
@@ -133,8 +133,9 @@ drop layers (that is data loss).
   (EPSG:4258) and NAD83 (EPSG:4269) data and blocks every EU INSPIRE dataset.
 - Re-derive `proj:epsg` from the actual file on **every** add, it goes stale
   after an external reprojection.
-- A raster in degrees can count its longitudes from 0 to 360. `add` accepts it
-  and wraps the bbox, the geometry, and the extent to ±180. It does not change
+- A raster in degrees can count its longitudes from 0 to 360, or from another turn.
+  `add` accepts at most one turn between -360 and 720 in each geographic CRS. It
+  wraps the bbox, the geometry, and the extent to ±180. It does not change
   the pixels, `proj:bbox`, or `proj:transform`. West > east means that the bbox
   crosses the antimeridian, and the geometry is then cut there.
 - A CRS change is a **breaking** version bump (major), per `spec/versions.md`.

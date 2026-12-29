@@ -53,7 +53,14 @@ def _json(path: Path) -> dict[str, Any]:
 
 @pytest.mark.parametrize("crs", ["EPSG:4326", "EPSG:4269"])
 def test_a_raster_past_180_gets_a_wrapped_bbox(root: Path, crs: str) -> None:
-    grids = {"world": (0, 72), "west": (200, 20), "crossing": (100, 32)}
+    grids = {
+        "world": (0, 72),
+        "west": (200, 20),
+        "crossing": (100, 32),
+        "late": (300, 16),
+        "early": (-190, 4),
+        "from_10": (10, 72),
+    }
     pixels = {
         name: _grid(root / "sst" / name / f"{name}.tif", crs, *grid) for name, grid in grids.items()
     }
@@ -61,12 +68,15 @@ def test_a_raster_past_180_gets_a_wrapped_bbox(root: Path, crs: str) -> None:
     result = CliRunner().invoke(cli, ["add", str(root / "sst"), "--portolan-dir", str(root)])
 
     assert result.exit_code == 0, result.output
-    assert result.output.count("past 180 degrees") == 1
-    assert "3 rasters have longitudes past 180 degrees" in result.output
+    assert result.output.count("outside -180 to 180") == 1
+    assert "6 rasters have longitudes outside -180 to 180" in result.output
     items = {name: _json(root / "sst" / name / f"{name}.json") for name in grids}
     assert items["world"]["bbox"] == pytest.approx([-180, -60, 180, 60], abs=1e-4)
     assert items["west"]["bbox"] == pytest.approx([-160, -60, -60, 60], abs=1e-4)
     assert items["crossing"]["bbox"] == pytest.approx([100, -60, -100, 60], abs=1e-4)
+    assert items["late"]["bbox"] == pytest.approx([-60, -60, 20, 60], abs=1e-4)
+    assert items["early"]["bbox"] == pytest.approx([170, -60, -170, 60], abs=1e-4)
+    assert items["from_10"]["bbox"] == pytest.approx([-180, -60, 180, 60], abs=1e-4)
     parts = [ring[0] for ring in items["crossing"]["geometry"]["coordinates"]]
     assert [(min(x), max(x)) for x in ([p[0] for p in ring] for ring in parts)] == [
         pytest.approx((100, 180), abs=1e-4),

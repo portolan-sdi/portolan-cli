@@ -147,8 +147,10 @@ def transform_bbox_to_wgs84(
     # The longitudes of a rotated-pole grid are not from Greenwich, so any turn is valid.
     if _is_in_degrees(src_crs) and not src_crs.is_derived:
         bbox = _snapped_degrees(bbox, cell_size)
-        if not _is_on_the_globe(bbox, _overshoot(cell_size)[0], -_FULL_TURN):
+        if not _is_on_the_globe(bbox, _overshoot(cell_size)[0]):
             _reject_non_wgs84_magnitudes(bbox, label, allow_guess)
+        else:
+            bbox = _from_180(bbox)
 
     # Transform bbox to WGS84 polygon and compute RFC 7946 compliant bbox
     try:
@@ -171,16 +173,14 @@ def _overshoot(cell_size: tuple[float, float] | None) -> tuple[float, float]:
     return (lon, lat)
 
 
-def _is_on_the_globe(
-    bbox: tuple[float, float, float, float], overshoot: float, least: float = LON_MIN
-) -> bool:
-    """Whether a bbox in degrees can be on the globe, with longitudes from ``least`` to 360."""
+def _is_on_the_globe(bbox: tuple[float, float, float, float], overshoot: float) -> bool:
+    """Whether a bbox in degrees can be on the globe: at most one turn, from -360 to 720."""
     west, south, east, north = bbox
     return (
         LAT_MIN <= south <= LAT_MAX
         and LAT_MIN <= north <= LAT_MAX
-        and west >= least
-        and east <= _FULL_TURN + overshoot
+        and west >= -_FULL_TURN - overshoot
+        and east <= 2 * _FULL_TURN + overshoot
         and 0 <= east - west <= _FULL_TURN + overshoot
     )
 
@@ -192,10 +192,18 @@ def _snapped_degrees(
     west, east = bbox[0], bbox[2]
     snapped = _snapped(bbox, _edge_tolerance(bbox, cell_size))
     whole = (west, snapped[1], east, snapped[3])
-    past = _overshoot(cell_size)[0]
-    if east - west >= _WHOLE_TURN and _is_on_the_globe(whole, past, LON_MIN - past):
+    if east - west >= _WHOLE_TURN and _is_on_the_globe(whole, _overshoot(cell_size)[0]):
         return (LON_MIN, snapped[1], LON_MAX, snapped[3])
     return snapped
+
+
+def _from_180(bbox: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    """Move a bbox by whole turns, so that it starts between -180 and 180."""
+    west, south, east, north = bbox
+    if west >= LON_MIN and east <= LON_MAX:
+        return bbox
+    moved = _FULL_TURN * ((west - LON_MIN + WGS84_EDGE_TOLERANCE) // _FULL_TURN)
+    return (max(west - moved, LON_MIN), south, east - moved, north)
 
 
 def _wgs84_range(
@@ -205,21 +213,32 @@ def _wgs84_range(
     allow_guess: bool,
 ) -> tuple[float, float, float, float]:
     """Bring a bbox in WGS84 degrees into ±180 and ±90. West > east crosses the antimeridian."""
-    west, south, east, north = bbox = _snapped_degrees(bbox, cell_size)
-    if east <= LON_MAX or not _is_on_the_globe(bbox, _overshoot(cell_size)[0]):
+    bbox = _snapped_degrees(bbox, cell_size)
+    if not _is_on_the_globe(bbox, _overshoot(cell_size)[0]):
         _reject_non_wgs84_magnitudes(bbox, declared, allow_guess)
         return bbox
-    if west >= LON_MAX - WGS84_EDGE_TOLERANCE:
-        west = max(west - _FULL_TURN, LON_MIN)
-    return (west, south, east - _FULL_TURN, north)
+    west, south, east, north = _from_180(bbox)
+    return (west, south, _snap_east(east), north)
 
 
-def has_longitudes_past_180(
-    bbox: tuple[float, float, float, float], crs: str | dict[str, Any] | None
+def _snap_east(east: float) -> float:
+    """Wrap an east edge past 180 degrees, but not one that a rounding error put there."""
+    if east > LON_MAX + WGS84_EDGE_TOLERANCE:
+        return east - _FULL_TURN
+    return min(east, LON_MAX)
+
+
+def has_longitudes_outside_180(
+    bbox: tuple[float, float, float, float],
+    crs: str | dict[str, Any] | None,
+    cell_size: tuple[float, float],
 ) -> bool:
-    """Whether a raster counts its longitudes past 180 degrees, as a 0 to 360 grid does."""
-    # A grid that starts at -180 passes 180 by a part of a cell only.
-    if bbox[0] <= LON_MIN + WGS84_EDGE_TOLERANCE or bbox[2] <= LON_MAX + WGS84_EDGE_TOLERANCE:
+    """Whether a raster holds longitudes below -180 or above 180, as a 0 to 360 grid does."""
+    west, east, exact = bbox[0], bbox[2], WGS84_EDGE_TOLERANCE
+    # A grid of the whole globe can pass its limits by a part of a cell.
+    slack = _overshoot(cell_size)[0] if east - west >= _WHOLE_TURN else exact
+    is_past_east = west > LON_MIN + exact and east > LON_MAX + exact
+    if not is_past_east and west >= LON_MIN - slack:
         return False
     try:
         parsed = WGS84 if crs is None else CRS.from_user_input(crs)

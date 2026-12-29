@@ -148,6 +148,11 @@ def _grid(west: float, columns: int, cell: float, nodata: float | None = -9.0) -
         (_grid(0, 45, 8), "-te -184 -10 176 10", "(Each value stays the same.)"),
         (_grid(-0.5, 361, 1), "-te -180.5 -10 180.5 10", "first and last meridian become one"),
         (_grid(200, 100, 1), "-te -160 -10 -60 10", "(Each value stays the same.)"),
+        (_grid(300, 80, 1), "-te -60 -10 20 10", "(Each value stays the same.)"),
+        (_grid(-350, 10, 1), "-te 10 -10 20 10", "(Each value stays the same.)"),
+        (_grid(74.5, 360, 1), "-te -180.5 -10 179.5 10", "(Each value stays the same.)"),
+        (_grid(-190, 20, 1), "-te -180 -10 180 10", "(Each value stays the same.)"),
+        (_grid(-190.5, 20, 1), "-te -180 -10 180 10", "up to half a cell"),
         (_grid(100, 160, 1), "-te -180 -10 180 10", "(Each value stays the same.)"),
         (_grid(100, 107, 1.5), "-te -180 -10 180 10", "up to half a cell"),
         (_grid(100, 160, 1, None), "-te -180 -10 180 10", "Empty cells become 0"),
@@ -159,7 +164,7 @@ def test_the_notice_gives_the_command_that_shifts_a_copy(
     notice = shift_notice({Path("a/sst.tif"): header, Path("a/b.tif"): _grid(-180, 360, 1)})
 
     assert notice is not None
-    assert notice.startswith("1 raster has longitudes past 180 degrees, for example sst.tif.")
+    assert notice.startswith("1 raster has longitudes outside -180 to 180, for example sst.tif.")
     assert f"run: gdalwarp {command} sst.tif sst-shifted.tif" in notice
     assert result in notice
 
@@ -172,7 +177,6 @@ def test_the_command_quotes_a_name_with_a_space() -> None:
 
 
 def test_a_raster_that_ends_at_180_needs_no_notice() -> None:
-    assert (
-        shift_notice({Path("a.tif"): _grid(-180.5, 361, 1), Path("b.tif"): _grid(0, 180, 1)})
-        is None
-    )
+    grids = [_grid(-180.5, 361, 1), _grid(-180.5, 360, 1), _grid(0, 180, 1), _grid(-180, 9, 1)]
+
+    assert shift_notice({Path(f"{i}.tif"): grid for i, grid in enumerate(grids)}) is None

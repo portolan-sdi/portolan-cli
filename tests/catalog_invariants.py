@@ -236,16 +236,15 @@ def _segments(box: Bbox) -> list[Bbox]:
 
 
 def _on_the_globe(box: Bbox) -> Bbox:
-    """Bring longitudes that a file counts past 180 degrees into range."""
+    """Bring the longitudes that a file counts from another turn into range."""
     west, south, east, north = box
-    if west > east:
+    if west > east or (west >= -180.0 and east <= 180.0) or not -365.0 <= west <= east <= 725.0:
         return box
-    if west > -180.0 and 180.0 + TOLERANCE < east <= 365.0:
-        if east - west >= 360.0 - TOLERANCE:
-            return (-180.0, south, 180.0, north)
-        return (west - 360.0 if west >= 180.0 else west, south, east - 360.0, north)
-    # A global grid can hold a cell past the antimeridian. The globe ends there.
-    return (max(west, -180.0), south, min(east, 180.0), north)
+    if east - west >= 360.0 - TOLERANCE:
+        return (-180.0, south, 180.0, north)
+    turns = 360.0 * ((west + 180.0 + TOLERANCE) // 360.0)
+    west, east = max(west - turns, -180.0), east - turns
+    return (west, south, east - 360.0 if east > 180.0 + TOLERANCE else min(east, 180.0), north)
 
 
 def _inside(inner: Bbox, outer: Bbox) -> bool:
