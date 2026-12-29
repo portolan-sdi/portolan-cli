@@ -77,7 +77,7 @@ def json_number(number: float) -> int | float:
     return int(number) if number.is_integer() and abs(number) <= _MAX_SAFE_INTEGER else number
 
 
-def _number_text(number: float) -> str:
+def number_text(number: float) -> str:
     """Write a number as MapLibre does when it turns the number into text."""
     text = repr(number + 0.0)
     low, high = _PLAIN_NUMBERS
@@ -194,11 +194,11 @@ class FilterReader:
             if kind is int and isinstance(json_number(number), int):
                 return source, [int(number)]
             # A match label is an integer or a string, so a decimal is compared as text.
-            literal = _number_text(number)
+            literal = number_text(number)
         labels = [literal]
         if kind is None and number is not None:
             # The column can hold the text of the SLD or the number.
-            labels = list(dict.fromkeys([literal, _number_text(number)]))
+            labels = list(dict.fromkeys([literal, number_text(number)]))
         return ["to-string", source], labels
 
     def _order(self, column: str) -> Expression:

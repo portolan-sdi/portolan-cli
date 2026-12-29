@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -435,3 +437,37 @@ def test_resolve_color_for_properties_unmapped_uses_explicit_fallback():
 
     assert mapped == "#ff6b6b"
     assert unmapped == "#3388ff"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("label", "values"),
+    [
+        ("1", [1, 1.0, "1", Decimal("1.00")]),
+        (1, [1, 1.0]),
+        ("0.5", [0.5]),
+        ("1e-7", [1e-7]),
+        ("true", [True]),
+    ],
+)
+def test_a_value_matches_its_label_as_in_maplibre(label: str | int, values: list[Any]) -> None:
+    """MapLibre writes 1.0 as "1" and True as "true"."""
+    geopandas = pytest.importorskip("geopandas")
+    from shapely.geometry import Point
+
+    style = ThumbnailStyle("#000000", 1, None, color_field="v", color_map={label: "#ff0000"})
+
+    for value in values:
+        gdf = geopandas.GeoDataFrame({"v": [value, None]}, geometry=[Point(0, 0)] * 2)
+        assert list(resolve_colors_for_gdf(gdf, style)) == ["#ff0000", "#000000"]
+        assert resolve_color_for_properties({"v": value}, style) == "#ff0000"
+
+
+@pytest.mark.unit
+def test_a_nullable_or_categorical_column_resolves() -> None:
+    pandas = pytest.importorskip("pandas")
+    style = ThumbnailStyle("#000000", 1, None, color_field="v", color_map={"1": "#ff0000"})
+
+    for dtype in ("Int64", "category", "float64"):
+        frame = pandas.DataFrame({"v": pandas.Series([1, None, 2], dtype=dtype)})
+        assert list(resolve_colors_for_gdf(frame, style)) == ["#ff0000", "#000000", "#000000"]

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+from portolan_cli.extract.common.converters.sld_filter import number_text
 
 _MATCH_MIN_LEN = 4
 _GET_EXPR_LEN = 2
@@ -137,6 +141,21 @@ def _extract_first_color_from_interpolate(expr: list[Any]) -> str:
     return "#3388ff"
 
 
+def _label(value: Any) -> str:
+    """Write a value as MapLibre compares it, such as ``1`` for 1.0 and ``true`` for True."""
+    if hasattr(value, "item"):
+        value = value.item()  # a numpy scalar
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, float | Decimal) and math.isfinite(value):
+        return number_text(float(value))
+    return str(value)
+
+
+def _colors_by_label(color_map: dict[Any, str]) -> dict[str, str]:
+    return {_label(value): color for value, color in color_map.items()}
+
+
 def resolve_colors_for_gdf(
     gdf: Any,
     style: ThumbnailStyle,
@@ -159,11 +178,9 @@ def resolve_colors_for_gdf(
     # Map field values to colors, using the fallback as default
     values = gdf[actual_field]
 
-    # Convert color_map keys to strings for consistent matching
-    # (GDF values might be strings, color_map keys might be from JSON)
-    str_color_map = {str(k): v for k, v in style.color_map.items()}
+    colors = _colors_by_label(style.color_map)
 
-    return values.astype(str).map(str_color_map).fillna(default)
+    return values.astype(object).map(lambda value: colors.get(_label(value), default))
 
 
 def _find_column_case_insensitive(
@@ -201,11 +218,4 @@ def resolve_color_for_properties(
     if value is None:
         return default
 
-    # Look up in color_map (try both original and string representation)
-    color = style.color_map.get(value)
-    if color is None:
-        color = style.color_map.get(str(value))
-    if color is None:
-        color = default
-
-    return color
+    return _colors_by_label(style.color_map).get(_label(value), default)
