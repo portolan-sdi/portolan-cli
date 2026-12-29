@@ -212,6 +212,31 @@ def test_the_raster_example_reads_a_small_part_over_http(
     assert 0 < server.sent < path.stat().st_size / 5
 
 
+def test_the_overview_of_a_narrow_raster_has_pixels(root: Path) -> None:
+    import rasterio
+    from rasterio.transform import from_origin
+
+    directory = root / "strip"
+    directory.mkdir()
+    with rasterio.open(
+        directory / "strip.tif",
+        "w",
+        driver="GTiff",
+        width=10240,
+        height=10,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(WEST, NORTH, 0.001, 0.001),
+    ) as dst:
+        dst.write(np.ones((1, 10, 10240), dtype="uint8"))
+    asset = {"href": "./strip.tif", "type": COG, "roles": ["data"], "proj:shape": [10, 10240]}
+    _write_collection(directory, {"data": asset})
+    generate_readmes(root)
+
+    assert "(1, 512)" in _run(_block(directory, "python"), directory)
+
+
 @pytest.mark.skipif(shutil.which("gdallocationinfo") is None, reason="needs the GDAL programs")
 def test_the_gdal_examples_run_over_http(root: Path, server: RangeServer, tmp_path: Path) -> None:
     import rasterio

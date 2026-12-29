@@ -12,9 +12,11 @@ from portolan_core.collection_facts import (
     Site,
     load_collection_stac,
     quick_start_lines,
+    quick_start_window,
     schema_lines,
     spatial_lines,
 )
+from portolan_core.config import load_merged_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import link as markdown_link
 from portolan_core.stac_links import visible_stac_files
@@ -94,9 +96,11 @@ _ACCESS_HEADING = "## Accessing the data"
 _SCHEMA_HEADING = "## Schema & field notes"
 
 
-def collection_sections(stac: dict[str, Any], site: Site) -> dict[str, list[str]]:
+def collection_sections(
+    stac: dict[str, Any], site: Site, window: Sequence[float] | None = None
+) -> dict[str, list[str]]:
     """The facts of a collection by scaffold heading, in the words the README uses."""
-    access = quick_start_lines(stac, site)
+    access = quick_start_lines(stac, site, window)
     if access:
         readme = markdown_link("README.md", "README.md")
         access += ["", f"{readme} lists every published file and has the current example."]
@@ -209,11 +213,19 @@ def ensure_agents_md(
         facts = {}
         if stac_json.name == "collection.json":
             directory = stac_json.parent
-            site = Site.of(catalog_root, directory, state) if catalog_root is not None else Site()
-            facts = collection_sections(load_collection_stac(directory), site)
+            site, window = Site(), None
+            if catalog_root is not None:
+                site = Site.of(catalog_root, directory, state)
+                window = quick_start_window(
+                    load_merged_metadata(directory, catalog_root)
+                    if state is None
+                    else state.metadata(directory)
+                )
+            facts = collection_sections(load_collection_stac(directory), site, window)
         agents_path.write_text(
             scaffold_content(_title_for(data), is_catalog=is_catalog, facts=facts),
             encoding="utf-8",
+            newline="\n",
         )
         changed = True
 

@@ -24,10 +24,10 @@ from portolan_core.collection_facts import (
     format_size,
     load_collection_stac,
     quick_start_lines,
+    quick_start_window,
     read_object,
     schema_lines,
     spatial_lines,
-    stac_bbox,
 )
 from portolan_core.config import load_merged_metadata
 from portolan_core.constants import ROLE_COLLECTION_MIRROR
@@ -373,15 +373,6 @@ def _add_files_section(sections: list[str], stac: dict[str, Any], site: Site) ->
     _add_section(sections, "Files", lines)
 
 
-def _quick_start_window(metadata: dict[str, Any]) -> list[float] | None:
-    """The valid ``quick_start.bbox`` that metadata.yaml sets for the raster example."""
-    from portolan_cli.metadata_yaml import quick_start_errors
-
-    if metadata.get("quick_start") is None or quick_start_errors(metadata):
-        return None
-    return stac_bbox(metadata["quick_start"].get("bbox"))
-
-
 def _add_stac_links_section(sections: list[str], stac: dict[str, Any]) -> None:
     """Add STAC metadata links."""
     lines = [
@@ -638,7 +629,7 @@ def generate_readme(
     _add_children_sections(sections, children)
     _add_files_section(sections, stac, site)
     _add_section(
-        sections, "Quick start", quick_start_lines(stac, site, _quick_start_window(metadata))
+        sections, "Quick start", quick_start_lines(stac, site, quick_start_window(metadata))
     )
     _add_stac_links_section(sections, stac)
 
@@ -947,7 +938,7 @@ def write_readme(readme_path: Path, content: str) -> None:
     """Write a README and re-stamp the collection that holds it."""
     from portolan_cli.stac_parquet import restamp_collection_assets
 
-    readme_path.write_text(content, encoding="utf-8")
+    readme_path.write_text(content, encoding="utf-8", newline="\n")
     restamp_collection_assets(readme_path.parent, only={readme_path})
 
 
@@ -973,7 +964,7 @@ def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> 
                 else generate_catalog_readme(directory, catalog_root=catalog_root, state=state)
             )
             # A README that did not exist backs no asset, so nothing to re-stamp.
-            readme_path.write_text(content, encoding="utf-8")
+            readme_path.write_text(content, encoding="utf-8", newline="\n")
             changed_any = True
 
         if _ensure_readme_link(directory, data):

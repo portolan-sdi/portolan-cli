@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.providers import HOST_ROLE, PROVIDER_ROLES
-from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
+from portolan_core.collection_facts import quick_start_errors
 from portolan_core.config import load_merged_metadata
 from portolan_core.licensing import OTHER_LICENSE, license_gap
 
@@ -291,25 +291,6 @@ def _validate_doi(metadata: dict[str, Any]) -> list[str]:
         errors.append(f"Invalid DOI format: '{doi}'. DOIs should be like '10.5281/zenodo.1234567'")
 
     return errors
-
-
-def quick_start_errors(metadata: dict[str, Any]) -> list[str]:
-    """Validate the optional ``quick_start.bbox`` window of the raster examples."""
-    settings = metadata.get("quick_start")
-    if settings is None:
-        return []
-    if not isinstance(settings, dict):
-        return ["Field 'quick_start' must be a mapping"]
-    bbox = settings.get("bbox")
-    if bbox is None:
-        return []
-    numbers = isinstance(bbox, list) and all(type(value) in (int, float) for value in bbox)
-    if not numbers or len(bbox) != BBOX_2D_LEN:
-        return ["Field 'quick_start.bbox' must be four numbers: [west, south, east, north]"]
-    west, south, east, north = bbox
-    if not (LON_MIN <= west < east <= LON_MAX and LAT_MIN <= south < north <= LAT_MAX):
-        return ["Field 'quick_start.bbox' must be [west, south, east, north] in WGS 84 degrees"]
-    return []
 
 
 def _validate_title_description(metadata: dict[str, Any]) -> list[str]:

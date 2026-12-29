@@ -502,7 +502,7 @@ class TestQuickStartWindow:
     @pytest.mark.unit
     @pytest.mark.parametrize("value", [None, {}, {"bbox": [103.6, 12.4, 104.6, 13.2]}])
     def test_valid(self, value: object) -> None:
-        from portolan_cli.metadata_yaml import quick_start_errors
+        from portolan_core.collection_facts import quick_start_errors
 
         assert quick_start_errors({"quick_start": value}) == []
 
@@ -521,7 +521,7 @@ class TestQuickStartWindow:
         self, value: object, message: str
     ) -> None:
         from portolan_cli.metadata_yaml import validate_metadata
-        from portolan_cli.readme import _quick_start_window
+        from portolan_core.collection_facts import quick_start_window
 
         metadata = {
             "contact": {"name": "A", "email": "a@b.org"},
@@ -531,4 +531,4 @@ class TestQuickStartWindow:
 
         [error] = validate_metadata(metadata)
         assert message in error
-        assert _quick_start_window(metadata) is None
+        assert quick_start_window(metadata) is None

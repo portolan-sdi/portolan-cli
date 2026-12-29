@@ -100,6 +100,25 @@ def test_a_table_without_geometry_uses_pandas() -> None:
     assert "geopandas" not in text
 
 
+@pytest.mark.parametrize(("kind", "module"), [("string", "pandas"), ("binary", "geopandas")])
+def test_a_text_column_named_geometry_is_no_geometry(kind: str, module: str) -> None:
+    columns = [{"name": "geometry", "type": kind}]
+    asset = _asset("d.parquet", PARQUET, "data", **{"file:size": 10, "table:columns": columns})
+
+    assert f"import {module} as" in "\n".join(quick_start_lines({"assets": {"d": asset}}, SITE))
+
+
+@pytest.mark.parametrize("name", ["d.parquet", "d.tif"])
+def test_a_generic_media_type_leaves_the_suffix_to_decide(name: str) -> None:
+    generic = {"assets": {"d": _asset(name, "application/octet-stream", "data")}}
+    untyped = {"assets": {"d": _asset(name, "", "data")}}
+
+    lines = quick_start_lines(generic, SITE)
+
+    assert lines
+    assert lines == quick_start_lines(untyped, SITE)
+
+
 BUCKET = {"partition:glob": "s3://b/c/cell=*/*.parquet"}
 
 
@@ -419,6 +438,32 @@ def test_both_guides_state_the_same_facts(tmp_path: Path) -> None:
     collection_json.write_text(json.dumps(FACTS | {"table:columns": []}), encoding="utf-8")
     ensure_agents_md(collection_json, catalog_root=tmp_path)
     assert (tmp_path / "roads" / AGENTS_MD_FILENAME).read_text(encoding="utf-8") == agents
+
+
+def test_both_guides_open_the_file_in_the_maintainer_window(tmp_path: Path) -> None:
+    from portolan_cli.readme import generate_readme_for_collection
+
+    _catalog(tmp_path, [], "publish:\n  public_url: https://h.org/c\n")
+    directory = tmp_path / "tiles"
+    (directory / ".portolan").mkdir(parents=True)
+    (directory / ".portolan" / "metadata.yaml").write_text(
+        "quick_start:\n  bbox: [10.1, 10.1, 10.2, 10.2]\n", encoding="utf-8"
+    )
+    items = [_tile("a", [0, 0, 1, 1]), _tile("b", [10, 10, 11, 11])]
+    links = [{"rel": "item", "href": f"./{item['id']}/{item['id']}.json"} for item in items]
+    for item in items:
+        (directory / item["id"]).mkdir()
+        (directory / item["id"] / f"{item['id']}.json").write_text(json.dumps(item))
+    collection = {"type": "Collection", "id": "tiles", "links": links}
+    (directory / "collection.json").write_text(json.dumps(collection))
+
+    readme = generate_readme_for_collection(directory, tmp_path)
+    ensure_agents_md(directory / "collection.json", catalog_root=tmp_path)
+    agents = (directory / AGENTS_MD_FILENAME).read_text(encoding="utf-8")
+
+    for text in (readme, agents):
+        assert "box = (10.1, 10.1, 10.2, 10.2)" in text
+        assert "/b.tif" in text
 
 
 def test_malformed_stac_does_not_break_the_facts() -> None:

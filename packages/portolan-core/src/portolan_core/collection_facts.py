@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urljoin
 
 from rashid_core.api import is_pmtiles_asset
 
-from portolan_core.bbox import BBOX_2D_LEN, to_2d_bbox
+from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, to_2d_bbox
 from portolan_core.config import load_publish_url
 from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
 from portolan_core.stac_links import owned_item_hrefs
@@ -89,8 +89,10 @@ class AssetFile:
 
     @property
     def family(self) -> str | None:
-        """The reader family of the media type, or of the suffix when there is no media type."""
+        """The reader family of the media type, or of the suffix when the type says nothing."""
         media = str(self.asset.get("type") or "").lower()
+        if media.partition(";")[0].strip() in {"application/octet-stream", "binary/octet-stream"}:
+            media = ""
         for family, parts, suffixes in _FAMILIES:
             if any(part in media for part in parts) or (not media and self.suffix in suffixes):
                 return family
@@ -326,6 +328,32 @@ def stac_bbox(value: Any) -> list[float] | None:
     return to_2d_bbox(value)
 
 
+def quick_start_errors(metadata: dict[str, Any]) -> list[str]:
+    """Validate the optional ``quick_start.bbox`` window of the raster examples."""
+    settings = metadata.get("quick_start")
+    if settings is None:
+        return []
+    if not isinstance(settings, dict):
+        return ["Field 'quick_start' must be a mapping"]
+    bbox = settings.get("bbox")
+    if bbox is None:
+        return []
+    numbers = isinstance(bbox, list) and all(type(value) in (int, float) for value in bbox)
+    if not numbers or len(bbox) != BBOX_2D_LEN:
+        return ["Field 'quick_start.bbox' must be four numbers: [west, south, east, north]"]
+    west, south, east, north = bbox
+    if not (LON_MIN <= west < east <= LON_MAX and LAT_MIN <= south < north <= LAT_MAX):
+        return ["Field 'quick_start.bbox' must be [west, south, east, north] in WGS 84 degrees"]
+    return []
+
+
+def quick_start_window(metadata: dict[str, Any]) -> list[float] | None:
+    """The valid ``quick_start.bbox`` that metadata.yaml sets for the raster example."""
+    if metadata.get("quick_start") is None or quick_start_errors(metadata):
+        return None
+    return stac_bbox(metadata["quick_start"].get("bbox"))
+
+
 def extent_bbox(stac: dict[str, Any]) -> list[float] | None:
     """The first bbox of the collection extent as four numbers."""
     extent = stac.get("extent")
@@ -444,8 +472,17 @@ def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
     columns = _columns_of(file.asset)
     if primary and not columns:
         return True
-    names = {str(column.get("name")).lower() for column in columns or table_columns(stac)}
-    return not names or bool(names & {"geometry", "geom", "wkb_geometry", str(primary).lower()})
+    types = {
+        str(column.get("name")).lower(): str(column.get("type") or "").lower()
+        for column in columns or table_columns(stac)
+    }
+    if primary and str(primary).lower() in types:
+        return True
+    # A text column with such a name holds WKT, which GeoPandas does not read.
+    return not types or any(
+        name in types and "string" not in types[name] and "utf8" not in types[name]
+        for name in ("geometry", "geom", "wkb_geometry")
+    )
 
 
 def _parquet_blocks(stac: dict[str, Any], file: AssetFile, location: str) -> list[tuple[str, str]]:
@@ -546,7 +583,8 @@ def _cog_blocks(
     overview = (
         "    # An overview read gives the whole extent at low resolution.\n"
         "    step = max(1, max(src.shape) // 512)\n"
-        "    overview = src.read(1, out_shape=(src.height // step, src.width // step))\n"
+        "    shape = (max(1, src.height // step), max(1, src.width // step))\n"
+        "    overview = src.read(1, out_shape=shape)\n"
         "    print(overview.shape)"
     )
     head = f"path = {_python_string(location)}\n"
