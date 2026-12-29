@@ -349,6 +349,11 @@ class TestSourceSLD:
             ("?size=2&#x26;a=b", "?size=2&#x26;a=b"),
             ("?apikey=SEC]RET&amp;size=2", "?apikey=***&amp;size=2"),
             ("?apikey=SECRET&lt;/a&gt;", "?apikey=***&lt;/a&gt;"),
+            ("?apikey=&#83;EC&#82;ET&amp;size=2", "?apikey=***&amp;size=2"),
+            ("?apikey=SEC&#x52;ET&#38;size=2", "?apikey=***&#38;size=2"),
+            ("?apikey=SECRET&#224;&#xE0;&#x3C;b", "?apikey=***&#x3C;b"),
+            ("?api&#107;ey&#61;SECRET", "?apikey=***"),
+            ("?size=&#50;&amp;a=b", "?size=&#50;&amp;a=b"),
         ],
     )
     def test_drops_a_credential_from_a_url_in_the_sld(
@@ -363,17 +368,32 @@ class TestSourceSLD:
 
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
-    @pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "utf-16", "UTF-16BE", "UTF-16LE"])
+    @pytest.mark.parametrize("login", ["u:SEC&#82;ET@", "u:SECR&#224;ET@", "u&#58;SECRET&#64;"])
+    def test_drops_a_login_with_a_character_reference(self, login: str, tmp_path: Path) -> None:
+        kept = _write_source_sld(f"<a>https://{login}h.example/x</a>".encode(), tmp_path, "default")
+
+        assert kept == b"<a>https://h.example/x</a>"
+
+    @pytest.mark.parametrize(
+        ("encoding", "mark"),
+        [
+            ("utf-8", ""),
+            ("latin-1", ""),
+            ("utf-16", ""),
+            ("UTF-16BE", "\N{BOM}"),
+            ("UTF-16LE", "\N{BOM}"),
+            ("UTF-16BE", ""),
+            ("UTF-16LE", ""),
+        ],
+    )
     def test_a_mask_does_not_cut_a_character(
-        self, encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, encoding: str, mark: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The UTF-8 of a no-break space and of an accent can hold a byte that reads as a space."""
 
         def sld(login: str, value: str) -> bytes:
             title = f"<Title>https://{login}h.example/x?key={value} \N{NO-BREAK SPACE}año</Title>"
             head = f'<?xml version="1.0" encoding="{encoding}"?>'
-            # A UTF-16 file starts with a byte order mark. Only the codec "utf-16" writes it.
-            mark = "\N{BOM}" * encoding.startswith("UTF-16")
             return (mark + head + document(rule(title + line("#ff0000")))).encode(encoding)
 
         result = self._extract(tmp_path, sld("u:p\u00e0ss@", "SEC\u00e0RET"), monkeypatch)
@@ -383,13 +403,13 @@ class TestSourceSLD:
 
     @given(
         before=st.dictionaries(st.sampled_from("abc"), st.text("xyz019", min_size=1)),
-        secret=st.text("SECRT]._-:@\u00e0\u00c5", min_size=1).map(lambda text: f"SECRET{text}"),
+        private=st.text("SECRT]._-:@\u00e0\u00c5", min_size=1).map(lambda text: f"SECRET{text}"),
         after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
         ampersand=st.sampled_from(["&", "&amp;", "&#38;", "&amp;amp;"]),
         wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!--{}-->", '<a href="{}"/>']),
     )
     def test_only_the_credential_changes_in_the_kept_sld(
-        self, before: dict[str, str], secret: str, after: dict[str, str], ampersand: str, wrap: str
+        self, before: dict[str, str], private: str, after: dict[str, str], ampersand: str, wrap: str
     ) -> None:
         """This holds for text, CDATA, comments, and attributes, however the ampersand is written."""
 
@@ -399,7 +419,7 @@ class TestSourceSLD:
             return wrap.format(f"https://{login}h.example/i.png?{query}").encode()
 
         with TemporaryDirectory() as folder:
-            _write_source_sld(sld(f"me:{secret}@", secret), Path(folder), "default")
+            _write_source_sld(sld(f"me:{private}@", private), Path(folder), "default")
             kept = (Path(folder) / "styles" / "default.sld").read_bytes()
 
         assert kept == sld("", "***")

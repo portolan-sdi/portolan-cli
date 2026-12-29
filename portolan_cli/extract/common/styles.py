@@ -209,8 +209,9 @@ def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> bytes
     """Keep the publisher's SLD beside the converted style, and return it without credentials."""
     sld_path = collection_path / "styles" / f"{name}.sld"
     sld_path.parent.mkdir(parents=True, exist_ok=True)
-    # These codecs keep the byte order mark as a character, and so the byte order.
+    # These codecs keep a byte order mark as a character. Without one, the first character is "<".
     marks = {BOM_UTF16_LE: "utf-16-le", BOM_UTF16_BE: "utf-16-be"}
+    marks |= {"<".encode(codec): codec for codec in marks.values()}
     encoding = marks.get(sld_xml[:2], "utf-8")
     # A byte that is not UTF-8 comes back as it was, in a file of any other encoding.
     text = mask_credentials(sld_xml.decode(encoding, "surrogateescape"))
