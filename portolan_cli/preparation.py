@@ -126,7 +126,7 @@ from portolan_core.format_families import (
     is_geojson,
 )
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, local_file
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -1116,7 +1116,7 @@ def describe_item_rasters(items: list[PreparedItem], state: RunState, catalog_ro
     for path, group in groups.items():
         item = cast("pystac.Item", group[0].stac_item)
         paths = {
-            key: path.parent / PurePosixPath(asset.href).name
+            key: local_file(path.parent, PurePosixPath(asset.href).name)
             for key, asset in item.assets.items()
             if is_data_asset({"href": asset.href, "roles": asset.roles})
         }

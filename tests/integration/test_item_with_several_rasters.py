@@ -555,6 +555,28 @@ def test_the_thumbnail_search_passes_an_item_with_null_assets(
     assert asset["roles"] == ["thumbnail"]
 
 
+@pytest.mark.parametrize("command", ["repair", "refresh"])
+def test_an_encoded_href_names_the_second_raster(scene: Path, command: str) -> None:
+    root = scene.parents[1]
+    _raster(scene / "a.tif", UTM)
+    _raster(scene / "b c.tif", DEGREES)
+    _portolan("add", str(scene), "--portolan-dir", str(root))
+    whole = _json(scene / "scene.json")["bbox"]
+    text = (scene / "scene.json").read_text(encoding="utf-8").replace("b c.tif", "b%20c.tif")
+    item = json.loads(text)
+    first = raster_footprint(extract_cog_metadata(scene / "a.tif"))
+    assert first is not None
+    item |= {"bbox": first, "geometry": bbox_geometry(first)}
+    (scene / "scene.json").write_text(json.dumps(item), encoding="utf-8")
+
+    if command == "repair":
+        repair_header_facts(root, False)
+    else:
+        update_item_metadata(scene / "scene.json", scene / "a.tif")
+
+    assert _json(scene / "scene.json")["bbox"] == pytest.approx(whole)
+
+
 def _as_an_older_release(scene: Path) -> dict[str, Any]:
     """Drop the grid that each asset states, because older releases wrote none."""
     item = _json(scene / "scene.json")

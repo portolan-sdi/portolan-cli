@@ -27,7 +27,7 @@ from rashid_core.api import (
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
 from portolan_cli.report import emit
 from portolan_cli.validation.remediation import remediation_of
-from portolan_core.stac_links import carry_link_fields
+from portolan_core.stac_links import carry_link_fields, local_file
 
 if TYPE_CHECKING:
     from portolan_cli.metadata.cog import COGMetadata
@@ -159,7 +159,7 @@ def _local_asset_path(node: Node, asset: dict[str, Any]) -> Path | None:
     href = asset.get("href")
     if not isinstance(href, str) or not href or is_absolute_href(href):
         return None
-    candidate = (node.abs_path.parent / href).resolve()
+    candidate = local_file(node.abs_path.parent, href).resolve()
     return candidate if candidate.is_file() else None
 
 

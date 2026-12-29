@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
-from portolan_core.stac_links import data_asset_key, href_names
+from portolan_core.stac_links import data_asset_key, href_names, local_file
 from portolan_core.versions import (
     Asset,
     read_versions,
@@ -156,8 +156,9 @@ def _data_files(item_data: dict[str, Any], item_dir: Path) -> DataFiles:
         if is_data_asset(asset)
     }
     paths = {
-        key: None if is_absolute_href(href) or not (item_dir / href).is_file() else item_dir / href
+        key: None if is_absolute_href(href) or not file.is_file() else file
         for key, href in hrefs.items()
+        for file in (local_file(item_dir, href),)
     }
     return DataFiles.read(paths, find_catalog_root(item_dir), None)
 
