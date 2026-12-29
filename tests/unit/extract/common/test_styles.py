@@ -10,14 +10,19 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import httpx
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from portolan_cli.extract.common.styles import (
+    ExtractedStyle,
     StyleExtractionError,
     _build_wms_getstyles_url,
     extract_esri_style,
     extract_wms_style,
 )
+
+from .converters.sld_builders import document, equal, line, rule
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -224,7 +229,7 @@ class TestExtractWMSStyle:
         collection_path.mkdir()
 
         with patch("portolan_cli.extract.common.styles._fetch_wms_style") as mock_fetch:
-            mock_fetch.return_value = sample_sld
+            mock_fetch.return_value = sample_sld.encode()
 
             result = extract_wms_style(
                 wfs_url="https://example.com/geoserver/wfs",
@@ -233,6 +238,7 @@ class TestExtractWMSStyle:
             )
 
         assert result is not None
+        assert result.path is not None
         assert result.path.exists()
         assert result.source_format == "sld"
 
@@ -252,7 +258,7 @@ class TestExtractWMSStyle:
             caplog.at_level("DEBUG", logger="portolan_cli.extract.common.styles"),
             patch("portolan_cli.extract.common.styles._fetch_wms_style") as mock_fetch,
         ):
-            mock_fetch.return_value = sample_sld
+            mock_fetch.return_value = sample_sld.encode()
 
             extract_wms_style(
                 wfs_url="https://example.com/geoserver/wfs?apikey=SECRET123",
@@ -284,7 +290,7 @@ class TestExtractWMSStyle:
         collection_path.mkdir()
 
         with patch("portolan_cli.extract.common.styles._fetch_wms_style") as mock_fetch:
-            mock_fetch.return_value = sample_sld
+            mock_fetch.return_value = sample_sld.encode()
 
             result = extract_wms_style(
                 wfs_url="https://example.com/geoserver/wfs",
@@ -293,9 +299,117 @@ class TestExtractWMSStyle:
             )
 
         assert result is not None
+        assert result.path is not None
         style = json.loads(result.path.read_text())
         # source-layer should be "mylayer" (stripped prefix), not "geonode:mylayer"
         assert style["layers"][0]["source-layer"] == "mylayer"
+
+
+class TestSourceSLD:
+    """The publisher's SLD stays beside the converted style, and each loss is listed."""
+
+    URL = "https://example.com/geoserver/wfs"
+
+    @staticmethod
+    def _extract(collection: Path, sld: bytes, monkeypatch: pytest.MonkeyPatch) -> ExtractedStyle:
+        monkeypatch.setattr(
+            "portolan_cli.extract.common.styles._guarded_get",
+            lambda url, timeout: httpx.Response(
+                200, content=sld, headers={"content-type": "application/vnd.ogc.sld+xml"}
+            ),
+        )
+        result = extract_wms_style(TestSourceSLD.URL, "ws:roads", collection)
+        assert result is not None
+        return result
+
+    def test_keeps_the_bytes_of_the_sld(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = '<?xml version="1.0" encoding="ISO-8859-1"?>' + document(
+            rule(line("#ff0000"), equal("uso", "año"))
+        )
+
+        result = self._extract(tmp_path, sld.encode("latin-1"), monkeypatch)
+
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld.encode("latin-1")
+        assert result.path is not None
+        style = json.loads(result.path.read_text(encoding="utf-8"))
+        assert style["layers"][0]["filter"] == ["==", ["to-string", ["get", "uso"]], "año"]
+        assert "metadata" not in style
+
+    def test_drops_a_credential_from_a_url_in_the_sld(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        icon = (
+            "<PointSymbolizer><Graphic><ExternalGraphic><OnlineResource "
+            'href="https://h.example/icon.png?apikey=SECRET"/></ExternalGraphic></Graphic>'
+            "</PointSymbolizer>"
+        )
+
+        self._extract(tmp_path, document(rule(icon)).encode(), monkeypatch)
+
+        kept = (tmp_path / "styles" / "default.sld").read_text()
+        assert "SECRET" not in kept
+        assert "https://h.example/icon.png" in kept
+
+    def test_labels_follow_the_types_of_the_extracted_data(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        table = pa.table({"code": pa.array(["227"]), "size": pa.array([1], pa.int64())})
+        pq.write_table(table, tmp_path / "roads.parquet")
+        sld = document(
+            rule(line("#ff0000"), equal("code", 227)), rule(line("#ff0000"), equal("size", 1))
+        )
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        assert result.path is not None
+        layers = json.loads(result.path.read_text())["layers"]
+        assert [layer["filter"] for layer in layers] == [
+            ["==", ["get", "code"], "227"],
+            ["==", ["get", "size"], 1],
+        ]
+
+    def test_the_style_lists_what_it_lost(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = document(rule(line("#ff0000") + "<RasterSymbolizer/>"))
+
+        result = self._extract(tmp_path, sld.encode(), monkeypatch)
+
+        assert result.path is not None
+        losses = ["rule '1': RasterSymbolizer is not supported"]
+        assert result.warnings == losses
+        metadata = json.loads(result.path.read_text())["metadata"]
+        assert metadata == {"portolan:conversion_warnings": losses}
+
+    def test_an_sld_that_nothing_converts_is_kept_and_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sld = document(rule("<RasterSymbolizer/>")).encode()
+
+        result = self._extract(tmp_path, sld, monkeypatch)
+
+        assert result.path is None
+        assert result.warnings == [
+            "The style is not converted: No valid symbolizers found in SLD rules; "
+            "rule '1': RasterSymbolizer is not supported"
+        ]
+        assert [path.name for path in (tmp_path / "styles").iterdir()] == ["default.sld"]
+
+    def test_an_xml_error_page_is_not_a_style(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = b"<?xml version='1.0'?><ServiceExceptionReport><ServiceException/></ServiceExceptionReport>"
+        monkeypatch.setattr(
+            "portolan_cli.extract.common.styles._guarded_get",
+            lambda url, timeout: httpx.Response(
+                200, content=page, headers={"content-type": "application/xml"}
+            ),
+        )
+
+        assert extract_wms_style(self.URL, "roads", tmp_path) is None
+        assert not (tmp_path / "styles").exists()
 
 
 class TestExtractESRIStyle:
@@ -328,6 +442,7 @@ class TestExtractESRIStyle:
         result = extract_esri_style(sample_layer_json, collection_path)
 
         assert result is not None
+        assert result.path is not None
         assert result.path.exists()
         assert result.source_format == "esri"
 
@@ -356,6 +471,7 @@ class TestExtractESRIStyle:
         result = extract_esri_style(sample_layer_json, collection_path)
 
         assert result is not None
+        assert result.path is not None
         style = json.loads(result.path.read_text())
         assert style["layers"][0]["source-layer"] == "TestLayer"
 
@@ -404,6 +520,7 @@ class TestStyleFileOutput:
         result = extract_esri_style(_BLUE_FILL_LAYER, collection_path, style_name="original")
 
         assert result is not None
+        assert result.path is not None
         assert result.path.name == "original.json"
 
 
@@ -555,6 +672,7 @@ class TestExtractWMSLegend:
             )
 
         assert result is not None
+        assert result.path is not None
         assert result.path.exists()
         assert result.path.suffix == ".png"
         assert result.media_type == "image/png"
@@ -603,6 +721,7 @@ class TestExtractWMSLegend:
             )
 
         assert result is not None
+        assert result.path is not None
         assert result.path.name == "original.png"
         assert result.name == "original"
 

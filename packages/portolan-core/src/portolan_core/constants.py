@@ -84,6 +84,7 @@ ROLE_VISUAL: str = "visual"
 ROLE_THUMBNAIL: str = "thumbnail"
 ROLE_STYLE: str = "style"
 ROLE_DEFAULT: str = "default"
+ROLE_SOURCE: str = "source"
 ROLE_COLLECTION_MIRROR: str = "collection-mirror"
 
 # Derived artifacts the spec calls optional: an absent one is a warning, not a failed push.

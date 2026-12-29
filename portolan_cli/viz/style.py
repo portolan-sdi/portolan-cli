@@ -15,6 +15,7 @@ from portolan_core.constants import (
     LEGACY_LEGEND_MANIFEST_FIELD,
     LEGACY_STYLE_MANIFEST_FIELD,
     ROLE_DEFAULT,
+    ROLE_SOURCE,
     ROLE_STYLE,
 )
 from portolan_core.json_io import write_json_atomic
@@ -322,6 +323,9 @@ GENERATED_DEFAULT_STYLE_KEY = "styles/default"
 #: (formats.md), and rashid PTL-VIZ-005 checks the asset says so.
 STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 
+#: Media type of a publisher's SLD, kept as the source of a converted style.
+SLD_MEDIA_TYPE = "application/vnd.ogc.sld+xml"
+
 
 def discover_styles(collection_path: Path) -> list[StyleInfo]:
     """Discover style JSON files in {collection_path}/styles/ directory."""
@@ -428,7 +432,7 @@ def register_style_assets(
     collection_path: Path,
     styles: list[StyleInfo],
 ) -> None:
-    """Register discovered styles as STAC assets on the collection."""
+    """Register discovered styles, and the SLDs they came from, as STAC assets."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
         return
@@ -437,7 +441,8 @@ def register_style_assets(
     assets = data.get("assets", {})
 
     # Remove stale style assets
-    current_keys = {s.key for s in styles}
+    slds = {f"styles/{p.name}": p for p in sorted((collection_path / "styles").glob("*.sld"))}
+    current_keys = {s.key for s in styles} | slds.keys()
     stale_keys = [k for k in assets if k.startswith("styles/") and k not in current_keys]
     for key in stale_keys:
         del assets[key]
@@ -453,6 +458,16 @@ def register_style_assets(
         asset = _merge_style_asset(assets.get(style_info.key), style_info, roles)
         stamp_file_fields(asset, collection_path)
         assets[style_info.key] = asset
+
+    for key, path in slds.items():
+        asset = {
+            "title": f"Original SLD of the {path.stem} style",
+            "description": "The style that the source service publishes for this layer.",
+            **assets.get(key, {}),
+        }
+        asset |= {"href": f"./{key}", "type": SLD_MEDIA_TYPE, "roles": [ROLE_SOURCE]}
+        stamp_file_fields(asset, collection_path)
+        assets[key] = asset
 
     data["assets"] = assets
     data.pop(LEGACY_STYLE_MANIFEST_FIELD, None)

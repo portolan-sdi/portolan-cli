@@ -134,6 +134,8 @@ The WFS, ArcGIS, and Carto sources use the same helper.
 ```
 
 Implement `layer_metadata`, `styles`, and `source_link` on the class too.
+`styles` can return a list of messages that say what a style lost in
+conversion. The extraction report lists them as warnings of the layer.
 Because `portolan extract --help` imports the hook module, import heavy
 libraries inside the hook function.
 

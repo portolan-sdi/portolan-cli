@@ -1243,8 +1243,37 @@ class TestRegisterStyleAssets:
         assert "portolan:styles" not in updated
         assert updated["assets"]["styles/default"]["roles"] == ["style", "default"]
 
+    # Legend Discovery Tests
 
-# Legend Discovery Tests
+    @pytest.mark.unit
+    def test_registers_an_sld_as_a_source_asset(self, tmp_path: Path) -> None:
+        """The SLD is no style, so it takes no part in the choice of the default."""
+        import json
+
+        from portolan_cli.viz.style import discover_styles, register_style_assets
+
+        (tmp_path / "collection.json").write_text(json.dumps({"id": "roads", "assets": {}}))
+        styles_dir = tmp_path / "styles"
+        styles_dir.mkdir()
+        (styles_dir / "default.json").write_text(json.dumps({"version": 8, "name": "Roads"}))
+        (styles_dir / "default.sld").write_text("<StyledLayerDescriptor/>")
+
+        for _ in range(2):
+            register_style_assets(tmp_path, discover_styles(tmp_path))
+
+        assets = json.loads((tmp_path / "collection.json").read_text())["assets"]
+        assert assets["styles/default"]["roles"] == ["style", "default"]
+        sld = assets["styles/default.sld"]
+        assert sld["href"] == "./styles/default.sld"
+        assert sld["type"] == "application/vnd.ogc.sld+xml"
+        assert sld["roles"] == ["source"]
+        assert sld["file:size"] == 24
+        assert "file:checksum" in sld
+
+        (styles_dir / "default.sld").unlink()
+        register_style_assets(tmp_path, discover_styles(tmp_path))
+        assets = json.loads((tmp_path / "collection.json").read_text())["assets"]
+        assert list(assets) == ["styles/default"]
 
 
 class TestLegendInfo:

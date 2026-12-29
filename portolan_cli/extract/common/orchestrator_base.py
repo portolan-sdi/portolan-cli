@@ -143,7 +143,8 @@ def register_collection_styles(
         collection_dir = output_dir / Path(result.output_path).parent
 
         styles = discover_styles(collection_dir)
-        if styles:
+        # An SLD with nothing to convert leaves no style, and is still registered.
+        if styles or any((collection_dir / "styles").glob("*.sld")):
             with reporting(on_message):
                 register_style_assets(collection_dir, styles)
             logger.debug("Registered %d style(s) for %s", len(styles), result.name)
