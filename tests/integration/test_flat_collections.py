@@ -358,6 +358,7 @@ def test_csv_beside_raster_respects_selected_handler(
     )
     assert {p.parent for p in tmp_path.rglob("collection.json")} == {tmp_path / "col"}
     assert any(table.name in p.read_text() for p in raster.parent.glob("*.json"))
+    assert not list(tmp_path.rglob("*.backup"))
 
 
 @pytest.mark.parametrize("file_type", ["csv", "parquet"])
@@ -550,3 +551,32 @@ def test_valid_companion_allows_independent_conversion(
     }
     assert unrelated.with_suffix(".parquet").is_file()
     assert any(table.name in p.read_text() for p in raster.parent.glob("*.json"))
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_late_nested_refusal_preserves_existing_raster_bytes(
+    tmp_path: Path, valid_rgb_cog: Path, valid_points_geojson: Path, workers: int
+) -> None:
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "tabular.enabled", True)
+    outer = _source(tmp_path, "col", valid_points_geojson)
+    invalid = outer.parent / "scene/scene.tif"
+    invalid.parent.mkdir()
+    invalid.write_bytes(b"not a raster")
+    valid = _source(tmp_path, "other/scene", valid_rgb_cog)
+    for raster in (invalid, valid):
+        raster.with_suffix(".csv").write_text("name,value\nA,1\n")
+    before = _snapshot(tmp_path)
+    with pytest.raises(NestedCollectionError, match="col/scene"):
+        run_add(
+            [outer, invalid, invalid.with_suffix(".csv"), valid, valid.with_suffix(".csv")],
+            tmp_path,
+            generate_thumbnails=False,
+            workers=workers,
+        )
+    after = _snapshot(tmp_path)
+    assert {path: after[path] for path in before} == before
+    assert not list(tmp_path.rglob("collection.json"))
+    assert not list(tmp_path.rglob("*.backup"))

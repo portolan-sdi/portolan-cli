@@ -230,8 +230,8 @@ def _seed_collections(output_dir: Path, report: ExtractionReport) -> None:
 
 
 def _staged_relative(path: Path, catalog: Path) -> Path:
-    """Return the path a fetch wrote, relative to its .portolan/staging/<id> tree."""
-    return Path(*path.relative_to(catalog / ".portolan" / "staging").parts[1:])
+    """Return the path a fetch wrote, relative to its layer staging tree."""
+    return Path(*path.relative_to(catalog / ".portolan" / "staging").parts[2:])
 
 
 # slugify tests
@@ -872,7 +872,7 @@ class TestServicesRootExtraction:
         # (not nested: census_2020/block_groups/block_groups.parquet)
         call_args = mock_extract.call_args
         output_path = call_args[0][3]  # Fourth positional arg (after self) is dest
-        # The driver fetches into .portolan/staging/<id>, then moves the file into place.
+        # The driver fetches into a run and layer staging tree, then moves the file.
         relative_path = _staged_relative(output_path, tmp_path)
         assert relative_path.as_posix() == "census_2020/census_2020.parquet"
 
@@ -920,7 +920,7 @@ class TestServicesRootExtraction:
         # NOT nested: service_name/layer_name/layer_name.parquet
         call_args = mock_extract.call_args
         output_path = call_args[0][3]  # Fourth positional arg (after self) is dest
-        # The driver fetches into .portolan/staging/<id>, then moves the file into place.
+        # The driver fetches into a run and layer staging tree, then moves the file.
         relative_path = _staged_relative(output_path, tmp_path)
 
         # Should be: bag_woonfunctie/bag_woonfunctie.parquet (flattened)

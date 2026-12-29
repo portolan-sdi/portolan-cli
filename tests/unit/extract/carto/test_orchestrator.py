@@ -51,7 +51,7 @@ def _record_fetches(monkeypatch: pytest.MonkeyPatch, extracted: list[str]) -> No
 
     def fake_fetch(self: CartoLayerSource, url: str, layer: Any, dest: Path) -> int:
         extracted.append(layer.name)
-        return 1
+        return _named_fetch(self, url, layer, dest)
 
     monkeypatch.setattr(CartoLayerSource, "fetch", fake_fetch)
 
@@ -152,7 +152,7 @@ def test_fallback_to_explicit_tables_on_discovery_error(
         lambda url, names, **k: _result([CartoTableInfo(names[0], id=0)]),
     )
     monkeypatch.setattr(orchestrator, "table_has_geometry", lambda url, name, **k: True)
-    monkeypatch.setattr(CartoLayerSource, "fetch", lambda *a, **k: 1)
+    monkeypatch.setattr(CartoLayerSource, "fetch", _named_fetch)
 
     report = extract_carto_catalog(
         "https://phl.carto.com",

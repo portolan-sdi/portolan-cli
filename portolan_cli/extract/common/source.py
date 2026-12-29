@@ -26,6 +26,7 @@ from portolan_cli.extract.common.completeness import (
     RowCheck,
 )
 from portolan_cli.extract.common.orchestrator_base import (
+    validate_extraction_catalog,
     validate_extraction_destinations,
     validate_extraction_state,
 )
@@ -530,11 +531,15 @@ class _Run:
     # Index of each layer in the run, by data file, for the progress events of a worker.
     positions: dict[str, int] = field(default_factory=dict)
     total: int = 0
-    destinations: dict[Path, Path] = field(default_factory=dict)
+    destinations: dict[Path, bool] = field(default_factory=dict)
+    staging_root: Path = field(init=False)
     # Data files of the layers that timed out. Their retries stop.
     abandoned: set[str] = field(default_factory=set)
     # Set after the fetch step. A late worker then removes the staging root.
     ended: threading.Event = field(default_factory=threading.Event)
+
+    def __post_init__(self) -> None:
+        self.staging_root = self.output_dir / ".portolan" / "staging" / uuid.uuid4().hex
 
     def fetch_layer(self, layer: LayerRef) -> LayerResult:
         """Fetch one layer with retry, move it into place, and return its result."""
@@ -542,16 +547,23 @@ class _Run:
 
     def stage_layer(self, layer: LayerRef) -> _Staged:
         """Stage one layer inside an ``extract.layer`` span."""
-        with span("extract.layer", layer=layer.name) as stage:
-            staged = self._stage_layer(layer)
-            result = staged.result
-            stage.set(
-                status=result.status,
-                features=result.features,
-                duration_seconds=result.duration_seconds,
-                attempts=result.attempts,
-            )
-            return staged
+        root = self.staging_root / uuid.uuid4().hex
+        try:
+            with span("extract.layer", layer=layer.name) as stage:
+                staged = self._stage_layer(layer, root)
+                result = staged.result
+                stage.set(
+                    status=result.status,
+                    features=result.features,
+                    duration_seconds=result.duration_seconds,
+                    attempts=result.attempts,
+                )
+                return staged
+        finally:
+            if layer_path(layer) in self.abandoned or self.ended.is_set():
+                shutil.rmtree(root, ignore_errors=True)
+                if self.ended.is_set():
+                    self.remove_empty_staging()
 
     def _fetch_once(self, layer: LayerRef, staged: Path, *, last: bool) -> LayerFetch:
         """Fetch one layer. A failure that a retry cannot change becomes a ``PermanentError``."""
@@ -580,7 +592,7 @@ class _Run:
             # HTTP 401, 403, 404, or a token error: a retry cannot change it.
             raise PermanentError(f"{err} The server answered {status}. {PERMANENT_NOTE}") from err
 
-    def _stage_layer(self, layer: LayerRef) -> _Staged:
+    def _stage_layer(self, layer: LayerRef, root: Path) -> _Staged:
         """Fetch one layer with retry, and write its styles, into a staging tree."""
         from portolan_cli.extract.common.retry import (
             PermanentError,
@@ -589,7 +601,6 @@ class _Run:
         )
 
         relative = layer_path(layer)
-        root = self.output_dir / ".portolan" / "staging" / uuid.uuid4().hex
         staged = root / relative
 
         attempts = itertools.count(1)
@@ -604,6 +615,8 @@ class _Run:
             if fetched.rows == 0:
                 # A source that writes 0 rows has no features, as one that raises.
                 raise EmptyLayerError(f"Layer {layer.name} has no features")
+            if not staged.is_file():
+                raise FileNotFoundError(f"Layer {layer.name} did not write {staged.name}")
             return fetched, time.monotonic() - start
 
         outcome = retry_with_backoff(
@@ -618,12 +631,6 @@ class _Run:
         if outcome.success and outcome.value is not None and relative not in self.abandoned:
             style_losses = self._styles(layer, staged.parent)
         if relative in self.abandoned:
-            # The run gave up on the layer and can have cleaned up already.
-            shutil.rmtree(root, ignore_errors=True)
-            if self.ended.is_set():
-                # Other workers make their trees under it while the run lasts.
-                with contextlib.suppress(OSError):
-                    root.parent.rmdir()
             return _Staged(_result(layer, "failed", error="Timed out"), None)
         if outcome.success and outcome.value is not None:
             fetched, duration = outcome.value
@@ -689,6 +696,11 @@ class _Run:
             and (collection / "styles" / f"{sld.stem}.json").exists()
         ]
         files = [path for path in sorted(staged.path.parent.rglob("*")) if path.is_file()]
+        if staged.path not in files:
+            raise FileNotFoundError(f"Missing staged layer file: {staged.path}")
+        validate_extraction_destinations(
+            self.staging_root, (path.relative_to(self.staging_root) for path in files)
+        )
         validate_extraction_destinations(
             self.output_dir,
             (
@@ -704,6 +716,12 @@ class _Run:
             path.replace(target)
         collection.mkdir(parents=True, exist_ok=True)
         return result
+
+    def remove_empty_staging(self) -> None:
+        """Remove empty staging directories without affecting other runs."""
+        for directory in (self.staging_root, self.staging_root.parent):
+            with contextlib.suppress(OSError):
+                directory.rmdir()
 
     def _styles(self, layer: LayerRef, collection_dir: Path) -> list[str]:
         """Write the layer's styles, and return what they lost in conversion."""
@@ -1120,17 +1138,14 @@ def run_layer_extraction(
 
 def _validate_layer_destinations(
     output_dir: Path, layers: list[LayerRef], *, raw: bool
-) -> dict[Path, Path]:
+) -> dict[Path, bool]:
     """Check selected output paths and catalog state before fetching layers."""
     destinations = [Path(layer_path(layer)) for layer in layers if not layer.skip_reason]
     planned = validate_extraction_destinations(output_dir, destinations)
-    validate_extraction_state(output_dir, "staging", "extraction-report.json")
+    validate_extraction_state(output_dir, "extraction-report.json", directories=("staging",))
     if not raw:
         collections = [path.parent for path in destinations]
-        validate_extraction_destinations(output_dir, collections, known=planned)
-        validate_extraction_state(output_dir, "metadata.yaml", "config.yaml", ".versions.lock")
-        for collection in collections:
-            validate_extraction_state(output_dir / collection, "metadata.yaml")
+        validate_extraction_catalog(output_dir, collections, known=planned)
         require_flat_collections(output_dir, (path.as_posix() for path in collections))
     return planned
 
@@ -1225,7 +1240,8 @@ def _run_layers(
     finally:
         # A timed-out worker removes its own tree and the empty staging root.
         run.ended.set()
-        shutil.rmtree(output_dir / ".portolan" / "staging", ignore_errors=True)
+        shutil.rmtree(run.staging_root, ignore_errors=True)
+        run.remove_empty_staging()
     collected.sort(key=lambda item: item[0])
 
     with span("extract.report"):

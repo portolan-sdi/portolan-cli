@@ -1885,3 +1885,21 @@ def test_scan_below_non_object_collection_document(tmp_path: Path) -> None:
     assert any(
         issue.issue_type == IssueType.NESTED_COLLECTION for issue in scan_directory(tmp_path).issues
     )
+
+
+@pytest.mark.unit
+def test_scan_missing_shapefile_handler_does_not_report_orphan(tmp_path: Path) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "conversion.handlers.shp", "missing-handler")
+    col = tmp_path / "roads"
+    col.mkdir()
+    for suffix in ("shp", "dbf", "shx"):
+        (col / f"roads.{suffix}").write_bytes(b"data")
+    result = scan_directory(tmp_path)
+    assert [(issue.path, issue.issue_type) for issue in result.issues] == [
+        (col / "roads.shp", IssueType.FORMAT_HANDLER)
+    ]

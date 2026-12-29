@@ -49,6 +49,7 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
 )
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_tile_grid
 from portolan_cli.extract.common.orchestrator_base import (
+    validate_extraction_catalog,
     validate_extraction_destinations,
     validate_extraction_state,
 )
@@ -65,7 +66,7 @@ from portolan_core.licensing import (
 from portolan_core.stac_links import require_flat_collections
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Coroutine, Iterable
 
     from portolan_cli.extract.arcgis.imageserver.discovery import ImageServerMetadata
     from portolan_cli.extract.common.progress import MessageCallback
@@ -732,8 +733,42 @@ def _validate_tile_destinations(
     for tile in tiles:
         tile_id = tile.get_id()
         directory = Path(collection_name) / tile_id
-        paths.extend((directory, directory / f"{tile_id}_raw.tif", directory / f"{tile_id}.tif"))
+        paths.extend((directory / f"{tile_id}_raw.tif", directory / f"{tile_id}.tif"))
     validate_extraction_destinations(output_dir, paths)
+
+
+def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> None:
+    """Check the actual item documents add will use, including reused names."""
+    from portolan_cli.preparation import _item_for, _items_in
+    from portolan_core.run_state import RunState
+
+    root = output_dir.resolve()
+    files = sorted(set(paths))
+    validate_extraction_destinations(root, files)
+    state = RunState.open(root)
+    items = set()
+    for relative in files:
+        data = root / relative
+        item_id = data.parent.name
+        existing = _item_for(data, item_id, _items_in(data.parent, state))
+        item = existing.path if existing is not None else data.parent / f"{item_id}.json"
+        items.add(item.relative_to(root))
+    validate_extraction_destinations(root, sorted(items))
+
+
+def _validate_extraction_tiles(
+    output_dir: Path, collection_name: str, tiles: list[TileSpec], *, raw: bool
+) -> None:
+    """Check tile destinations and catalog item documents before the fetch phase."""
+    _validate_tile_destinations(output_dir, collection_name, tiles)
+    if raw:
+        return
+    existing = (output_dir / collection_name).glob("*/*.tif")
+    _validate_catalog_tile_items(
+        output_dir,
+        [Path(collection_name) / tile.get_id() / f"{tile.get_id()}.tif" for tile in tiles]
+        + [path.relative_to(output_dir) for path in existing],
+    )
 
 
 async def _process_tile(  # noqa: PLR0915, PLR0917 - one ordered sequence over every ImageServer option
@@ -987,6 +1022,8 @@ def _auto_init_catalog(
 
     if not cog_files:
         return False  # Nothing to add
+
+    _validate_catalog_tile_items(output_dir, (path.relative_to(output_dir) for path in cog_files))
 
     # An existing catalog gets the rasters added. It already has a license for the add gate.
     if detect_state(output_dir) is not CatalogState.MANAGED:
@@ -1391,13 +1428,12 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     else:
         collection_name = _validate_collection_name(collection_name)
 
-    validate_extraction_destinations(output_dir, [Path(collection_name)])
+    validate_extraction_destinations(output_dir, [Path(collection_name)], directory=True)
     validate_extraction_state(
         output_dir, "imageserver-resume.json", "extraction-report.json", "metadata.yaml"
     )
     if not config.raw:
-        validate_extraction_state(output_dir, "config.yaml", ".versions.lock")
-        validate_extraction_state(output_dir / collection_name, "metadata.yaml")
+        validate_extraction_catalog(output_dir, [Path(collection_name)])
         require_flat_collections(output_dir, [collection_name])
     start_time = time.monotonic()
 
@@ -1437,7 +1473,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     plan = _plan_tiles(metadata, extent, config, on_message=on_message)
     tiles = plan.tiles
     emit_message(on_message, "info", f"Computed {len(tiles)} tiles to extract")
-    _validate_tile_destinations(output_dir, collection_name, tiles)
+    _validate_extraction_tiles(output_dir, collection_name, tiles, raw=config.raw)
 
     if not tiles:
         emit_message(

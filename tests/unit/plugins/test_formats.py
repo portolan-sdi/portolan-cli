@@ -245,9 +245,10 @@ def test_scan_and_add_report_ambiguous_format_handlers(
         )
 
 
-@pytest.mark.parametrize("bad_output_path", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("handler_error", ["ambiguous", "conversion", "runtime"])
 def test_scan_plain_parquet_handler_failure_preserves_nesting(
-    register_plugin: Callable[..., None], tmp_path: Path, bad_output_path: bool
+    register_plugin: Callable[..., None], tmp_path: Path, handler_error: str, nested: bool
 ) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -257,9 +258,11 @@ def test_scan_plain_parquet_handler_failure_preserves_nesting(
 
     class BrokenOutput(StubHandler):
         def output_path(self, source: Path, output_dir: Path) -> Path:
+            if handler_error == "runtime":
+                raise RuntimeError("cannot plan output")
             raise ConversionError("cannot plan output")
 
-    if bad_output_path:
+    if handler_error != "ambiguous":
         register_plugin(_Plugin(BrokenOutput("broken", frozenset({".parquet"}))), "broken-plugin")
         expected = "cannot plan output"
     else:
@@ -268,22 +271,23 @@ def test_scan_plain_parquet_handler_failure_preserves_nesting(
         expected = "conversion.handlers"
     inner = tmp_path / "col/sub"
     inner.mkdir(parents=True)
-    for directory in (inner.parent, inner):
+    for directory in (inner.parent, inner) if nested else ():
         (directory / "data.geojson").write_text('{"type":"FeatureCollection","features":[]}')
     table = inner.parent / "table.parquet"
     pq.write_table(pa.table({"value": [1]}), table)
     scan = scan_directory(tmp_path)
-    assert {file.path for file in scan.ready} == {
-        inner.parent / "data.geojson",
-        inner / "data.geojson",
-    }
+    expected_ready = {inner.parent / "data.geojson", inner / "data.geojson"} if nested else set()
+    assert {file.path for file in scan.ready} == expected_ready
     assert any(
         issue.path == table
         and issue.issue_type == IssueType.FORMAT_HANDLER
         and expected in issue.message
         for issue in scan.issues
     )
-    assert any("'col/sub'" in issue.message and "'col'" in issue.message for issue in scan.issues)
+    assert (
+        any("'col/sub'" in issue.message and "'col'" in issue.message for issue in scan.issues)
+        == nested
+    )
 
 
 def test_collection_id_reads_the_pin(register_plugin: Callable[..., None], tmp_path: Path) -> None:

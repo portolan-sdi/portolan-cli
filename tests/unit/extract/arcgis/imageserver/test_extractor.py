@@ -2093,3 +2093,72 @@ def test_tile_raw_and_cog_destinations_cannot_alias(tmp_path: Path) -> None:
     with pytest.raises(InputValidationError, match="aliases"):
         _validate_tile_destinations(tmp_path, "tiles", [tile])
     assert target.read_bytes() == b"operator data"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["item", "reused-item", "hardlink", "raw-alias"])
+async def test_imageserver_refuses_aliased_write_before_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    small_extent_metadata: ImageServerMetadata,
+    destination: str,
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    item = out / "tiles/tile_0_0"
+    item.mkdir(parents=True)
+    operator = tmp_path / "operator.json"
+    original = b"{}"
+    if destination == "reused-item":
+        original = b'{"type":"Feature","stac_version":"1.0.0","id":"old","assets":{"data":{"href":"tile_0_0.tif"}}}'
+    if destination == "raw-alias":
+        operator = out / "versions.json"
+    operator.write_bytes(original)
+    if destination == "hardlink":
+        (item / "tile_0_0_raw.tif").hardlink_to(operator)
+    elif destination == "raw-alias":
+        (item / "tile_0_0_raw.tif").symlink_to(operator)
+    else:
+        name = "old.json" if destination == "reused-item" else "tile_0_0.json"
+        (item / name).symlink_to(operator)
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor.discover_imageserver",
+        AsyncMock(return_value=small_extent_metadata),
+    )
+    fetch = AsyncMock(side_effect=AssertionError("Unexpected fetch"))
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.extractor._extract_all_tiles", fetch
+    )
+    with pytest.raises(InputValidationError, match=r"outside|alias|hard link"):
+        await extract_imageserver(
+            "https://example.com/ImageServer",
+            out,
+            config=ExtractionConfig(raw=destination in {"hardlink", "raw-alias"}),
+            license_id="CC0-1.0",
+        )
+    fetch.assert_not_awaited()
+    assert operator.read_bytes() == original
+
+
+@pytest.mark.unit
+def test_catalog_init_validates_actual_item_destination(
+    tmp_path: Path, valid_rgb_cog: Path
+) -> None:
+    import shutil
+
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    item = out / "tiles/tile_0_0"
+    item.mkdir(parents=True)
+    shutil.copyfile(valid_rgb_cog, item / "tile_0_0.tif")
+    operator = tmp_path / "operator.json"
+    operator.write_bytes(b"{}")
+    (item / "tile_0_0.json").symlink_to(operator)
+    with pytest.raises(InputValidationError, match="outside"):
+        _auto_init_catalog(out)
+    assert operator.read_bytes() == b"{}"
+    assert not (out / "catalog.json").exists()

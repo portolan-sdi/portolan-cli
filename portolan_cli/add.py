@@ -25,7 +25,7 @@ from portolan_cli.conversion_config import (
     resolve_partition_settings,
     settings_override,
 )
-from portolan_cli.convert import claim_output, convert_multilayer_file
+from portolan_cli.convert import claim_output, convert_multilayer_file, preserve_cog_replacements
 from portolan_cli.discovery import get_sidecars, iter_files_with_sidecars, iter_geospatial_files
 from portolan_cli.finalization import (
     CompanionAsset,
@@ -949,8 +949,9 @@ def _prepare_batch(
             independent = _collection_targets(
                 files, opts.catalog_root, state, reuse=opts.force and not opts.reconvert
             )
-            result = _phase_process(first, opts, workers=workers, on_progress=on_progress)
-            _require_prepared_flat(result, opts.catalog_root, state, independent=independent)
+            with preserve_cog_replacements():
+                result = _phase_process(first, opts, workers=workers, on_progress=on_progress)
+                _require_prepared_flat(result, opts.catalog_root, state, independent=independent)
     return _phase_process(files, opts, workers=workers, on_progress=on_progress, result=result)
 
 

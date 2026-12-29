@@ -799,9 +799,7 @@ def test_refuses_duplicate_resolved_layer_destinations(tmp_path: Path, raw: bool
 
 
 @pytest.mark.parametrize("raw", [False, True])
-def test_distinct_data_paths_cannot_share_catalog_collection_state(
-    tmp_path: Path, raw: bool
-) -> None:
+def test_distinct_data_paths_cannot_share_a_write_directory(tmp_path: Path, raw: bool) -> None:
     from portolan_cli.input_hardening import InputValidationError
 
     output = tmp_path / "out"
@@ -809,17 +807,9 @@ def test_distinct_data_paths_cannot_share_catalog_collection_state(
     (output / "rail").symlink_to(output / "roads", target_is_directory=True)
     source = _FakeSource(_refs(["roads", "rail"]))
     options = _options(raw=raw, license="CC-BY-4.0")
-    if raw:
-        report = run_layer_extraction(source, "src", output, options)
-        assert [layer.status for layer in report.layers] == ["success", "success"]
-        assert {file.name for file in (output / "roads").glob("*.parquet")} == {
-            "roads.parquet",
-            "rail.parquet",
-        }
-    else:
-        with pytest.raises(InputValidationError, match="aliases"):
-            run_layer_extraction(source, "src", output, options)
-        assert source.fetched == []
+    with pytest.raises(InputValidationError, match="aliases"):
+        run_layer_extraction(source, "src", output, options)
+    assert source.fetched == []
 
 
 def test_raw_refuses_data_alias_into_collection_state(tmp_path: Path) -> None:
@@ -913,3 +903,114 @@ def test_builtin_source_refuses_before_fetch(
     assert fake.fetched == []
     assert list(tmp_path.rglob("*.json")) == [collection]
     assert not (output / ".portolan").exists()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_raw_refuses_planned_file_as_directory(tmp_path: Path, reverse: bool) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    layers = [
+        LayerRef(0, "roads", path="roads"),
+        LayerRef(1, "sub", path="roads/roads.parquet/sub"),
+    ]
+    source = _FakeSource(layers[::-1] if reverse else layers)
+    with pytest.raises(InputValidationError, match="directory"):
+        run_layer_extraction(source, "src", tmp_path, _options())
+    assert source.fetched == []
+    assert not list(tmp_path.iterdir())
+
+
+def test_resume_preserves_retained_layer_style(tmp_path: Path) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    run_layer_extraction(
+        _StyledSource(_refs(["water", "roads"])), "src", tmp_path, _options(layer_filter=["water"])
+    )
+    retained = tmp_path / "water/styles/default.json"
+    retained.write_bytes(b"operator style")
+    (tmp_path / "roads").mkdir()
+    (tmp_path / "roads/styles").symlink_to(retained.parent, target_is_directory=True)
+    source = _StyledSource(_refs(["water", "roads"]))
+    with pytest.raises(InputValidationError, match="alias"):
+        run_layer_extraction(source, "src", tmp_path, _options(resume=True))
+    assert source.fetched == ["roads"]
+    assert retained.read_bytes() == b"operator style"
+    assert not (tmp_path / "roads/roads.parquet").exists()
+
+
+@pytest.mark.parametrize("inner_fails", [False, True])
+def test_run_staging_cleanup_keeps_other_active_run(tmp_path: Path, inner_fails: bool) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    if inner_fails:
+        (tmp_path / "rail").mkdir()
+        (tmp_path / "rail/styles").symlink_to(tmp_path.parent, target_is_directory=True)
+
+    class OverlappingSource(_FakeSource):
+        def fetch(self, source: str, layer: LayerRef, dest: Path) -> int | LayerFetch:
+            fetched = super().fetch(source, layer, dest)
+            inner = _StyledSource(_refs(["rail"]))
+            if inner_fails:
+                with pytest.raises(InputValidationError, match="outside"):
+                    run_layer_extraction(inner, "inner", tmp_path, _options())
+            else:
+                report = run_layer_extraction(inner, "inner", tmp_path, _options())
+                assert report.summary.succeeded == 1
+            return fetched
+
+    result = run_layer_extraction(
+        OverlappingSource(_refs(["roads"])), "outer", tmp_path, _options()
+    )
+    assert result.summary.succeeded == 1
+    assert pq.read_table(tmp_path / "roads/roads.parquet").num_rows == 2
+    assert not (tmp_path / ".portolan/staging").exists()
+
+
+def test_missing_staged_data_cannot_report_success(tmp_path: Path) -> None:
+    class MissingSource(_FakeSource):
+        def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+            return 2
+
+    report = run_layer_extraction(
+        MissingSource(_refs(["roads"])), "src", tmp_path, _options(retries=1)
+    )
+    assert report.layers[0].status == "failed"
+    assert not (tmp_path / "roads/roads.parquet").exists()
+    assert not (tmp_path / ".portolan/staging").exists()
+
+
+def test_output_root_alias_and_unrelated_readonly_file_are_allowed(tmp_path: Path) -> None:
+    output = tmp_path / "actual"
+    (output / "roads").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(output, target_is_directory=True)
+    operator = tmp_path / "readme.txt"
+    operator.write_bytes(b"operator data")
+    (output / "roads/notes.txt").symlink_to(operator)
+    report = run_layer_extraction(_FakeSource(_refs(["roads"])), "src", alias, _options())
+    assert report.summary.succeeded == 1
+    assert pq.read_table(output / "roads/roads.parquet").num_rows == 2
+    assert operator.read_bytes() == b"operator data"
+
+
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_staged_data_cannot_introduce_a_linked_destination(tmp_path: Path, hardlink: bool) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    operator = tmp_path / "operator.parquet"
+    operator.write_bytes(b"operator data")
+
+    class LinkedSource(_FakeSource):
+        def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
+            if hardlink:
+                dest.hardlink_to(operator)
+            else:
+                dest.symlink_to(operator)
+            return 2
+
+    output = tmp_path / "out"
+    with pytest.raises(InputValidationError, match=r"outside|hard link"):
+        run_layer_extraction(LinkedSource(_refs(["roads"])), "src", output, _options())
+    assert operator.read_bytes() == b"operator data"
+    assert not (output / "roads/roads.parquet").exists()
+    assert not (output / ".portolan/staging").exists()

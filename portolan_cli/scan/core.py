@@ -35,7 +35,7 @@ from portolan_cli.formats import (
     is_geoparquet,
     is_valid_parquet,
 )
-from portolan_cli.plugins.formats import extension_of, handler_for, plugin_extensions
+from portolan_cli.plugins.formats import extension_of, plugin_extensions
 from portolan_cli.scan.classify import (
     STAC_FILENAMES,
     FileCategory,
@@ -374,6 +374,7 @@ class _ScanContext:
     formats_by_dir: dict[Path, set[str]] = field(default_factory=lambda: defaultdict(set))
     # Track shapefile sidecars
     shapefile_sidecars: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    shapefile_primaries: set[str] = field(default_factory=set)
     # Track special formats (FileGDB, etc.)
     special_formats: list[SpecialFormat] = field(default_factory=list)
     # Progress callback (called for each directory scanned)
@@ -613,16 +614,9 @@ def _check_broken_symlink(
 
 def _check_orphan_sidecars(ctx: _ScanContext) -> None:
     """Check for sidecar files without a corresponding primary (.shp) file."""
-    # Get all stems that have a .shp file
-    shp_stems: set[str] = set()
-    for scanned in ctx.ready:
-        if scanned.extension == ".shp":
-            key = f"{scanned.path.parent}/{scanned.path.stem}"
-            shp_stems.add(key)
-
     # Check each sidecar group for orphans
     for key, sidecars in ctx.shapefile_sidecars.items():
-        if key not in shp_stems and sidecars:
+        if key not in ctx.shapefile_primaries and sidecars:
             # This is an orphan - sidecars exist but no .shp
             # Extract parent dir and stem from key
             parts = key.rsplit("/", 1)
@@ -688,6 +682,8 @@ def _check_nested_collections(ctx: _ScanContext, pins: dict[str, str]) -> None:
     extensions = plugin_extensions() | pins.keys()
     ambiguous = extensions and any(f.extension in extensions for f in ctx.ready)
     possible = {path.parent for path in tables}
+    if extensions:
+        possible.update(path.parent.parent for path in tables if extension_of(path) in extensions)
     for directory, formats in ctx.formats_by_dir.items():
         if formats != {RASTER} or ambiguous:
             possible.add(directory)
@@ -1198,6 +1194,8 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
     ext = path.suffix.lower()
     name = path.name
     parent = path.parent
+    if ext == ".shp":
+        ctx.shapefile_primaries.add(f"{parent}/{path.stem}")
 
     # Check for zero-byte file first
     if _check_zero_byte_file(ctx, path, size):
@@ -1275,14 +1273,6 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
     ctx.primaries_by_dir[parent].append(path)
     ctx.formats_by_dir[parent].add(format_type)
 
-    # Track shapefile primary for completeness check
-    if ext == ".shp":
-        stem = path.stem
-        key = f"{parent}/{stem}"
-        # Ensure key exists for later checking
-        if key not in ctx.shapefile_sidecars:
-            ctx.shapefile_sidecars[key] = set()
-
 
 def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError) -> None:
     """Report a handler-selection failure on the affected file."""
@@ -1295,6 +1285,37 @@ def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError)
             str(error),
         )
     )
+
+
+def _handler_check(root: Path, pins: dict[str, str]) -> Callable[[Path], None] | None:
+    """Use add's selection and output planning for extensions with custom handlers or pins."""
+    plugins = plugin_extensions()
+    extensions = (plugins | pins.keys()) & (GEOSPATIAL_EXTENSIONS | plugins)
+    if not extensions:
+        return None
+
+    from portolan_cli.add import _ignore_reason
+    from portolan_core.config import get_ignored_files
+    from portolan_core.run_state import RunState
+
+    state = RunState.open(root)
+    patterns = get_ignored_files(root, state=state)
+
+    def check(path: Path) -> None:
+        candidate = path.resolve() if path.is_symlink() else path
+        extension = extension_of(candidate)
+        if extension not in extensions or _is_sidecar_extension(extension):
+            return
+        if extension == ".json" and _json_skip(candidate, candidate.name, root) is not None:
+            return
+        try:
+            _ignore_reason(candidate, root, patterns, state)
+        except ConversionError:
+            raise
+        except Exception as error:  # an outside handler must not stop the scan
+            raise ConversionError(f"Cannot plan output for {candidate}: {error}") from error
+
+    return check
 
 
 def scan_directory(
@@ -1326,19 +1347,17 @@ def scan_directory(
 
     root = ctx.catalog_root or ctx.root
     pins = get_handler_pins(root)
-    unchecked_pins = pins.keys() & (GEOSPATIAL_EXTENSIONS | plugin_extensions()) if pins else set()
+    check_handler = _handler_check(root, pins)
 
     # Discover and process files
     for file_path, file_size in _discover_files(ctx):
         try:
-            if unchecked_pins:
-                candidate = file_path.resolve() if file_path.is_symlink() else file_path
-                extension = extension_of(candidate)
-                if extension in unchecked_pins and candidate.name not in STAC_FILENAMES:
-                    handler_for(candidate, root)
-                    unchecked_pins.remove(extension)
+            if check_handler is not None:
+                check_handler(file_path)
             _process_file(ctx, file_path, file_size)
         except ConversionError as error:
+            if file_path.suffix.lower() == ".shp":
+                ctx.shapefile_primaries.add(f"{file_path.parent}/{file_path.stem}")
             _report_handler_error(ctx, file_path, error)
 
     # Check incomplete shapefiles
