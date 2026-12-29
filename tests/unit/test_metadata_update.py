@@ -572,6 +572,26 @@ class TestUpdateItemMetadata:
         assert properties["proj:transform"] == pytest.approx([pixel, 0, -122.5, 0, -pixel, 37.85])
         assert properties["raster:spatial_resolution"] == pytest.approx(pixel)
 
+    @pytest.mark.unit
+    def test_update_item_metadata_drops_the_grid_of_a_raster_with_no_crs(
+        self, tmp_path: Path
+    ) -> None:
+        item_path, data_file = _raster_item(tmp_path, ONE_BAND_RASTER)
+        update_item_metadata(item_path, data_file)
+        before = json.loads(item_path.read_text(encoding="utf-8"))
+        assert before["properties"]["proj:code"] == "EPSG:4326"
+        with rasterio.open(data_file) as src:
+            profile, pixels = src.profile, src.read()
+        with rasterio.open(data_file, "w", **(profile | {"crs": None})) as dst:
+            dst.write(pixels)
+
+        update_item_metadata(item_path, data_file)
+
+        after = json.loads(item_path.read_text(encoding="utf-8"))
+        assert not [key for key in after["properties"] if key.startswith("proj:")]
+        assert not [url for url in after["stac_extensions"] if "projection" in url]
+        assert after["bbox"] == before["bbox"]
+
 
 class TestPrepareMissingItem:
     """Tests for prepare_missing_item function."""

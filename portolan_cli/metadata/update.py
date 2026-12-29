@@ -105,15 +105,19 @@ def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
     properties = item_data["properties"]
     if "raster:spatial_resolution" in properties:
         properties["raster:spatial_resolution"] = sum(raster.resolution) / 2
-    fields = projection_properties(raster)
-    if not fields:
-        return
-    properties.pop("proj:code", None)
-    properties.pop("proj:projjson", None)
-    properties.update(fields)
+    # The old fields go first, because a raster without a CRS gives none.
+    for name in ("code", "projjson", "bbox", "shape", "transform"):
+        properties.pop(f"proj:{name}", None)
+    properties.update(projection_properties(raster))
+
+    url = EXTENSION_URLS["projection"]
     extensions = item_data.setdefault("stac_extensions", [])
-    if EXTENSION_URLS["projection"] not in extensions:
-        extensions.append(EXTENSION_URLS["projection"])
+    holders = [properties, *item_data["assets"].values()]
+    declared = any(key.startswith("proj:") for holder in holders for key in holder)
+    if declared and url not in extensions:
+        extensions.append(url)
+    elif not declared and url in extensions:
+        extensions.remove(url)
 
 
 def _refresh_raster_bands(
