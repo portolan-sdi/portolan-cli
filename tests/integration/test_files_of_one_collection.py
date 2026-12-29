@@ -447,6 +447,30 @@ def test_a_raster_and_a_vector_in_one_directory_record_the_files_on_disk(
     assert _assert_records_match_the_disk(root) >= 6
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"type": "Feature", "stac_version": "1.1.0", "id": "example", "assets": {}},
+        {"type": "Feature", "stac_version": "1.1.0", "id": "x", "assets": {"d": {"href": "b.tif"}}},
+        {"type": "Collection", "stac_version": "1.1.0", "id": "example"},
+        {"note": "The files follow this version.", "stac_version": "1.1.0"},
+    ],
+)
+def test_a_published_json_file_stays_an_asset(tmp_path: Path, document: dict[str, Any]) -> None:
+    root = _catalog(tmp_path / "c")
+    _write_vector(root / "v" / "dutch.parquet")
+    (root / "v" / "example.json").write_text(json.dumps(document), encoding="utf-8")
+    _add(root, root / "v" / "dutch.parquet")
+
+    _write_vector(root / "v" / "utm.parquet")
+    _add(root, root / "v" / "utm.parquet")
+
+    hrefs = {Path(asset["href"]).name for asset in _collection(root)["assets"].values()}
+    assert "example.json" in hrefs
+    versions = json.loads((root / "v" / "versions.json").read_text("utf-8"))
+    assert "example.json" in versions["versions"][-1]["assets"]
+
+
 @pytest.mark.parametrize("flat", [False, True])
 def test_one_worker_prepares_all_rasters_of_an_item(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flat: bool

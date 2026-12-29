@@ -92,6 +92,7 @@ from portolan_core.checksums import (
     compute_dir_size,
     file_fields_from,
 )
+from portolan_core.collection_facts import read_object
 from portolan_core.config import get_ignored_files, get_setting
 from portolan_core.constants import ROLE_SOURCE, ROLE_VISUAL
 from portolan_core.errors import (
@@ -186,12 +187,24 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
-def is_stac_document(path: Path) -> bool:
-    """Whether a local JSON file is a STAC document, from its first bytes."""
+def is_item_document(path: Path) -> bool:
+    """Whether a JSON file is the item of files beside it: ``<id>.json`` with a local asset."""
     if path.suffix.lower() != ".json" or not path.is_file():
         return False
     with path.open("rb") as file:
-        return b'"stac_version"' in file.read(4096)
+        # A large data file must not be parsed.
+        if b'"stac_version"' not in file.read(4096):
+            return False
+    item = read_object(path) or {}
+    if item.get("type") != "Feature" or "stac_version" not in item or item.get("id") != path.stem:
+        return False
+    assets = item.get("assets")
+    hrefs = [
+        asset["href"].removeprefix("./")
+        for asset in (assets.values() if isinstance(assets, dict) else ())
+        if isinstance(asset, dict) and isinstance(asset.get("href"), str)
+    ]
+    return any(href and "/" not in href and (path.parent / href).is_file() for href in hrefs)
 
 
 def _scan_item_assets(
@@ -229,7 +242,7 @@ def _scan_item_assets(
         if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
             continue
         # A later pass writes the item of another collection again, so no size stays right.
-        if is_stac_document(file_path):
+        if is_item_document(file_path):
             continue
         # The primary is the file this add publishes. The input filter already
         # accepted its source, so a pattern never drops it here.
