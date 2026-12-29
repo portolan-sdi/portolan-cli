@@ -38,6 +38,12 @@ def _layer(bbox: Box | None = MOLDOVA, crs: list[str] | None = None) -> LayerInf
     return LayerInfo(name="a:places", typename="a:places", bbox=bbox, crs_list=crs or [])
 
 
+def _check(
+    layer: LayerInfo, requested: CRS | None, found: Placement, declared: str | None = None
+) -> str:
+    return check_placement(layer, requested, found, lambda: declared)
+
+
 def _turned(box: Box) -> Box:
     return (box[1], box[0], box[3], box[2])
 
@@ -65,26 +71,26 @@ def test_data_inside_the_layer_is_verified_and_its_transpose_is_not(
     extents: tuple[Box, Box],
 ) -> None:
     box, data = extents
-    assert check_placement(_layer(box), WGS84, Placement(WGS84, data)) == "verified"
+    assert _check(_layer(box), WGS84, Placement(WGS84, data)) == "verified"
 
     assume(data[0] >= -90 and data[2] <= 90)
     assume(fit(_turned(data), box) < 0.5)
     with pytest.raises(MisplacedLayerError, match="latitude and longitude swapped"):
-        check_placement(_layer(box), WGS84, Placement(WGS84, _turned(data)))
+        _check(_layer(box), WGS84, Placement(WGS84, _turned(data)))
 
 
 def test_a_projected_extent_is_compared_in_lon_lat() -> None:
     moldref = CRS.from_epsg(4026)
     found = Placement(moldref, transform_box((28.0, 47.0, 28.5, 47.5), WGS84, moldref))
 
-    assert check_placement(_layer(), moldref, found) == "verified"
+    assert _check(_layer(), moldref, found) == "verified"
 
 
 def test_degrees_with_a_projected_label_fail() -> None:
     found = Placement(CRS.from_epsg(4026), (28.0, 47.0, 28.5, 47.5))
 
     with pytest.raises(MisplacedLayerError, match="do not fit its CRS"):
-        check_placement(_layer(), CRS.from_epsg(4026), found)
+        _check(_layer(), CRS.from_epsg(4026), found)
 
 
 def test_a_guessed_crs_that_moves_the_layer_fails() -> None:
@@ -92,28 +98,30 @@ def test_a_guessed_crs_that_moves_the_layer_fails() -> None:
     chur = transform_box((9.4, 46.7, 9.7, 46.9), WGS84, swiss)
     layer = _layer((8.6, 46.1, 10.5, 47.1), ["EPSG:2056"])
 
-    assert check_placement(layer, swiss, Placement(swiss, chur)) == "verified"
+    assert _check(layer, swiss, Placement(swiss, chur)) == "verified"
     with pytest.raises(MisplacedLayerError, match="came back in EPSG:3035"):
-        check_placement(layer, swiss, Placement(CRS.from_epsg(3035), chur))
+        _check(layer, swiss, Placement(CRS.from_epsg(3035), chur))
 
 
 def test_a_server_that_advertises_swapped_bounds_does_not_fail_correct_data() -> None:
     """The area of use of the default CRS is a second witness."""
     layer = _layer(_turned(MOLDOVA), ["EPSG:4026"])
 
-    assert check_placement(layer, WGS84, Placement(WGS84, (28.0, 47.0, 28.5, 47.5))) == "verified"
+    assert _check(layer, WGS84, Placement(WGS84, (28.0, 47.0, 28.5, 47.5))) == "verified"
 
 
 @pytest.mark.parametrize("bounds", [None, (28.0, 47.0, 28.5, 47.5)])
 def test_a_layer_without_an_advertised_extent_is_unverified(bounds: Box | None) -> None:
-    assert check_placement(_layer(None), WGS84, Placement(WGS84, bounds)) == "unverified"
+    assert _check(_layer(None), WGS84, Placement(WGS84, bounds)) == "unverified"
 
 
 def test_a_declared_crs_without_an_advertised_extent_is_not_a_failure() -> None:
     swiss = CRS.from_epsg(2056)
     found = Placement(swiss, transform_box((9.4, 46.7, 9.7, 46.9), WGS84, swiss))
 
-    assert check_placement(_layer(None), WGS84, found) == "unverified"
+    assert _check(_layer(None), WGS84, found, "urn:ogc:def:crs:EPSG::2056") == "unverified"
+    with pytest.raises(MisplacedLayerError, match="declares no CRS and no extent"):
+        _check(_layer(None), WGS84, found)
 
 
 def test_rows_outside_a_box_that_crosses_the_antimeridian(tmp_path: Path) -> None:

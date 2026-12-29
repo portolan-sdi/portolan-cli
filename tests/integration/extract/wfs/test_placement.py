@@ -128,11 +128,21 @@ def test_rows_of_the_swapped_area_are_not_rows_of_the_bbox(tmp_path: Path) -> No
     assert "1 rows of a:places lie outside the bbox" in (layer.error or "")
 
 
-def test_an_unknown_output_crs_stops_before_any_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["EPSG4326", "+proj=laea +lat_0=10 +lon_0=20 +units=m"])
+def test_an_unknown_output_crs_stops_before_any_request(tmp_path: Path, name: str) -> None:
     server = _places()
-    with pytest.raises(InputValidationError, match="'EPSG4326' is not a known CRS"):
-        _extract(server, tmp_path, output_crs="EPSG4326")
+    with pytest.raises(InputValidationError, match="is not a known CRS"):
+        _extract(server, tmp_path, output_crs=name)
     assert server.requests == []
+
+
+def test_a_server_that_rejects_the_other_bbox_label_leaves_the_layer_empty(tmp_path: Path) -> None:
+    def rejects_urn(query: dict[str, str]) -> Answer | None:
+        return (400, "text/xml", "<bad/>") if "EPSG::" in query.get("bbox", "") else None
+
+    layer = _extract(_places(fail=rejects_urn), tmp_path, bbox=(10.0, 10.0, 11.0, 11.0))
+
+    assert (layer.status, layer.attempts) == ("empty", 1)
 
 
 def test_no_match_keeps_the_previous_file(tmp_path: Path) -> None:

@@ -31,6 +31,7 @@ class WFSQuery:
     page_size: int
     axis_order: str = "auto"
     advertised_formats: tuple[str, ...] = ()
+    sort_by: str | None = None
 
     def requested_format(self) -> str | None:
         """Return the outputFormat that geoparquet-io picks. None takes the server's default."""
@@ -138,7 +139,7 @@ class WFSQuery:
             page_size=self.page_size,
             axis_order=self.axis_order,
             extract_fid=True,
-            sort_by=info.sortable_attribute if self.version != "1.0.0" else None,
+            sort_by=self.sort_by or (None if self.version == "1.0.0" else info.sortable_attribute),
             total_count=rows,
             output_format=_detect_best_output_format(info.available_formats),
         )

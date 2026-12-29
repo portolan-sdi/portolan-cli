@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.extract.common.completeness import check_rows
+from portolan_cli.extract.common.completeness import IncompleteLayerError, check_rows
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
 from portolan_cli.extract.common.retry import PermanentError
@@ -75,6 +74,7 @@ class ExtractionOptions:
     limit: int | None = None
     page_size: int = 100000
     auto_tile: bool = True
+    sort_by: str | None = None
     license: str | None = None
     license_url: str | None = None
     catalog_id: str | None = None
@@ -111,8 +111,11 @@ class WFSLayerSource:
     def discover(self, source: str, options: LayerSourceOptions) -> Discovery:  # noqa: ARG002 - LayerSource signature
         """Negotiate the version, list the layers, and read the service metadata."""
         output_crs = self.options.output_crs
-        if output_crs and parse_crs(output_crs) is None:
-            raise InputValidationError(f"The output CRS {output_crs!r} is not a known CRS.")
+        target = parse_crs(output_crs) if output_crs else None
+        if output_crs and (target is None or not target.to_authority()):
+            raise InputValidationError(
+                f"The output CRS {output_crs!r} is not a known CRS. Use a code such as EPSG:4326."
+            )
         version = _negotiate_version(source, self.options.wfs_version)
         logger.debug("Using WFS version: %s", version)
         return self.discovery_from(source, discover_layers(source, version=version), version)
@@ -157,8 +160,13 @@ class WFSLayerSource:
         except (EmptyLayerError, MisreadBboxError):
             # A server can read the bbox in an axis order that its label does not say.
             for other in query.other_bbox_forms():
-                with contextlib.suppress(EmptyLayerError, MisreadBboxError):
+                try:
                     return self._download(other, layer, dest)
+                except Exception as err:
+                    if _is_timeout(err) or isinstance(err, IncompleteLayerError):
+                        raise
+                    shown = redact_credentials(str(err))
+                    logger.debug("No rows with bbox %s: %s", other.bbox_parameter(), shown)
             raise
 
     def _download(self, query: WFSQuery, layer: LayerRef, dest: Path) -> LayerFetch:
@@ -202,14 +210,17 @@ class WFSLayerSource:
         target = parse_crs(output_crs) if output_crs else None
         requested = parse_crs(query.crs)
         found = Placement.read(dest)
-        outcome = check_placement(info, requested, found)
+        reprojected = target is not None and same_crs(target, found.crs)
+        outcome = check_placement(
+            info, target if reprojected else requested, found, query.declared_crs
+        )
         if query.bbox and requested and found.bounds:
             self._check_bbox(query, dest, transform_box(query.bbox, requested, found.crs))
         returned = found.label
         if target is not None:
             # gpio reprojects a response in another CRS, so ask the server what it declares.
             returned = query.declared_crs() or returned
-        if output_crs and target is not None and not same_crs(target, found.crs):
+        if target is not None and not reprojected:
             logger.warning(
                 "Layer %s does not offer %s. Reprojecting it from %s.",
                 info.name,
@@ -227,6 +238,8 @@ class WFSLayerSource:
         }
         if query.bbox:
             facts["bbox"] = query.bbox_parameter()
+        if query.sort_by:
+            facts["sort_by"] = query.sort_by
         return facts
 
     @staticmethod
@@ -262,6 +275,7 @@ class WFSLayerSource:
             limit=options.limit,
             page_size=self._page_sizes.get(typename, options.page_size),
             advertised_formats=tuple(layer.info.output_formats),
+            sort_by=options.sort_by,
         )
 
     def _shrink_pages(self, query: WFSQuery, rows: int | None) -> None:
@@ -292,6 +306,7 @@ class WFSLayerSource:
                 limit=query.limit,
                 page_size=query.page_size,
                 auto_tile=options.auto_tile,
+                sort_by=query.sort_by,
                 overwrite=True,  # Resume decides what to fetch again
             )
         except Exception as err:

@@ -215,7 +215,11 @@ class TestWFSDiscoveryError:
     "operation",
     [
         SimpleNamespace(name="GetFeature", formatOptions=["{http://www.opengis.net/wfs}GML2"]),
-        SimpleNamespace(name="GetFeature", parameters={"outputFormat": {"values": ["GML2"]}}),
+        SimpleNamespace(
+            name="GetFeature",
+            formatOptions=["text/xml"],
+            parameters={"outputFormat": {"values": ["GML2"]}},
+        ),
     ],
 )
 def test_output_formats_of_each_wfs_version(operation: SimpleNamespace) -> None:

@@ -13,6 +13,7 @@ from portolan_cli.extract.common.retry import PermanentError
 from portolan_core.errors import CRSMismatchError, CRSTransformError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from portolan_cli.extract.wfs.discovery import LayerInfo
@@ -127,10 +128,15 @@ def _witnesses(info: LayerInfo) -> list[Box]:
     return boxes
 
 
-def check_placement(info: LayerInfo, requested: CRS | None, found: Placement) -> str:
+def check_placement(
+    info: LayerInfo,
+    requested: CRS | None,
+    found: Placement,
+    declared: Callable[[], str | None],
+) -> str:
     """Compare the published CRS and extent with the server's own. Raise when they disagree.
 
-    The result is ``verified``, or ``unverified`` when the server gives nothing to compare.
+    The result is ``unverified`` when the server gives no extent. ``declared`` reads its CRS then.
     """
     if found.bounds is None:
         return "unverified"
@@ -160,6 +166,13 @@ def check_placement(info: LayerInfo, requested: CRS | None, found: Placement) ->
             f"puts it at {_text(data)}, but the server places it in {_text(witnesses[0])}. Pass --output-crs with a CRS of the layer: "
             f"{', '.join(info.crs_list[:5]) or 'none listed'}."
         )
+    if relabelled:
+        stated = parse_crs(declared() or "")
+        if stated is None or not same_crs(stated, found.crs):
+            raise MisplacedLayerError(
+                f"Layer {info.name} was requested in {asked}, and its coordinates look like "
+                f"{found.label}. The server declares no CRS and no extent to confirm it."
+            )
     return "unverified"
 
 

@@ -136,9 +136,11 @@ def _output_formats(wfs: Any) -> list[str]:
     for operation in getattr(wfs, "operations", None) or []:
         if getattr(operation, "name", None) != "GetFeature":
             continue
-        if options := getattr(operation, "formatOptions", None):  # WFS 1.0.0, as XML tags
-            return [str(option).split("}")[-1] for option in options]
-        for name, parameter in (getattr(operation, "parameters", None) or {}).items():
+        parameters = getattr(operation, "parameters", None)
+        if parameters is None:  # WFS 1.0.0 lists XML tags. Later versions have a dummy list.
+            tags = getattr(operation, "formatOptions", None) or []
+            return [str(tag).split("}")[-1] for tag in tags]
+        for name, parameter in parameters.items():
             if name.lower() == "outputformat":
                 return [str(value) for value in parameter.get("values", [])]
     return []
