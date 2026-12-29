@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import rasterio
+import rasterio.shutil
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from rasterio.transform import from_origin
@@ -21,6 +22,8 @@ from shapely.geometry import LineString, Point
 
 from portolan_cli.add import add_files
 from portolan_cli.finalization import finalize_items
+from portolan_cli.metadata.fix import fix_metadata
+from portolan_cli.metadata.scan import scan_catalog_metadata
 from portolan_cli.preparation import prepare_item
 from portolan_cli.readme import generate_readmes
 from portolan_core.collection_facts import spatial_lines
@@ -273,6 +276,28 @@ def test_a_second_add_describes_every_raster(
     assert _data_file(item) == "s1_nir.tif"
     for name, asset in _raster_assets(item).items():
         assert asset["file:checksum"].endswith(sha256((item / name).read_bytes()).hexdigest())
+
+
+@pytest.mark.parametrize(("name", "changed"), [("nir", (800,)), ("red", (None, 800))])
+def test_check_fix_refreshes_a_changed_raster(
+    tmp_path: Path, name: str, changed: tuple[int | None, ...]
+) -> None:
+    root = _catalog(tmp_path / "c")
+    exact = "statistics:\n  raster_mode: exact\n"
+    (root / ".portolan" / "config.yaml").write_text(exact, encoding="utf-8")
+    item = _scene(root, 100, 9000)
+    _add(root, item)
+    path = item / f"s1_{name}.tif"
+    _scene(root, *changed)
+    # The changed file is a COG already, so only its metadata is stale.
+    rasterio.shutil.copy(path, tmp_path / "new.tif", driver="COG")
+    (tmp_path / "new.tif").replace(path)
+
+    results = fix_metadata(root, scan_catalog_metadata(root)).results
+
+    assert [(r.file_path.name, r.success) for r in results] == [(path.name, True)]
+    assert _highest(item) == {"s1_nir.tif": 100, "s1_red.tif": 9000} | {path.name: 800}
+    assert _data_file(item) == "s1_nir.tif"
 
 
 def test_the_collection_setting_turns_off_the_statistics_of_each_raster(tmp_path: Path) -> None:

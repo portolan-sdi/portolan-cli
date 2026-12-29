@@ -49,20 +49,23 @@ def update_item_metadata(
     # scope is dropped.
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
 
-    # Extract fresh metadata from file
-    bbox, geometry = _extract_geometry_from_file(file_path)
-    item_data["bbox"] = bbox
-    item_data["geometry"] = geometry
+    assets: dict[str, Any] = item_data.setdefault("assets", {})
+    data_key = _find_data_asset_key(assets)
+    asset_key = _asset_key_naming(assets, file_path) or data_key
+
+    # Extract fresh metadata from file. The data asset gives the item its footprint.
+    if asset_key == data_key:
+        bbox, geometry = _extract_geometry_from_file(file_path)
+        item_data["bbox"] = bbox
+        item_data["geometry"] = geometry
 
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
     properties = item_data.setdefault("properties", {})
     properties.setdefault("datetime", None)
 
-    # Refresh the data asset's href/type in place, leaving any human-authored
+    # Refresh the href/type of the file's asset in place, leaving any human-authored
     # title and all other assets untouched.
-    assets: dict[str, Any] = item_data.setdefault("assets", {})
-    data_key = _find_data_asset_key(assets)
-    data_asset = assets.setdefault(data_key, {})
+    data_asset = assets.setdefault(asset_key, {})
     # Keep the href spelling when it already names this file.
     if not _href_names(data_asset.get("href"), file_path):
         data_asset["href"] = file_path.name
@@ -195,6 +198,14 @@ def _href_names(href: Any, file_path: Path) -> bool:
         return False
     resolved = (file_path.parent / href).resolve()
     return resolved == file_path.resolve()
+
+
+def _asset_key_naming(assets: dict[str, Any], file_path: Path) -> str | None:
+    """The key of the asset whose href names ``file_path``, or None."""
+    for key, asset in assets.items():
+        if isinstance(asset, dict) and _href_names(asset.get("href"), file_path):
+            return key
+    return None
 
 
 def _find_data_asset_key(assets: dict[str, Any]) -> str:
