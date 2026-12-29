@@ -16,13 +16,14 @@ from click.testing import CliRunner
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from pyproj import CRS
-from rasterio.transform import Affine
+from rasterio.transform import Affine, array_bounds
+from rasterio.warp import transform_bounds
 from shapely.geometry import box
 
 from portolan_cli.cli import cli
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import extract_raster_bands
-from portolan_cli.raster_assets import GRID_FIELDS, raster_footprint
+from portolan_cli.raster_assets import GRID_FIELDS
 
 pytestmark = pytest.mark.integration
 
@@ -81,11 +82,14 @@ def _polygon(bbox: list[float]) -> dict[str, Any]:
 
 def _as_an_older_release(item: dict[str, Any], first: str, scene: Path) -> None:
     """The facts as release 0.10.0 wrote them, for an item that describes the raster ``first``."""
-    crs, transform, _shape = GRIDS[first]
+    crs, transform, shape = GRIDS[first]
     properties = item["properties"]
     header = extract_cog_metadata(scene / "d0.tif")
-    if (footprint := raster_footprint(header)) is not None:
-        item["bbox"], item["geometry"] = footprint, _polygon(footprint)
+    if crs is not None:
+        # GDAL gives the bbox here, so that the expected value does not come from the code under test.
+        bounds = array_bounds(*shape, transform)
+        item["bbox"] = list(transform_bounds(crs, "EPSG:4326", *bounds))
+        item["geometry"] = _polygon(item["bbox"])
     for asset in item["assets"].values():
         for field in GRID_FIELDS:
             asset.pop(field, None)
