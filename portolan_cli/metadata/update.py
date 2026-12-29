@@ -105,12 +105,18 @@ def refresh_raster_bands(
 
 
 def merge_raster_bands(
-    fresh: list[dict[str, Any]], existing: object, *, stats_enabled: bool | None = None
+    fresh: list[dict[str, Any]],
+    existing: object,
+    *,
+    stats_enabled: bool | None = None,
+    statistics_read: bool = False,
 ) -> list[dict[str, Any]]:
     """Keep authored band fields, respecting add's statistics and nodata settings when supplied."""
     if isinstance(existing, list) and len(existing) == len(fresh):
         return [
-            _merge_band(new, old, stats_enabled=stats_enabled) if isinstance(old, dict) else new
+            _merge_band(new, old, stats_enabled=stats_enabled, statistics_read=statistics_read)
+            if isinstance(old, dict)
+            else new
             for new, old in zip(fresh, existing, strict=True)
         ]
     return fresh
@@ -122,6 +128,13 @@ def extract_raster_bands(
     scope: tuple[Path, Path] | None = None,
 ) -> list[dict[str, Any]]:
     """The ``bands`` array ``portolan add`` would write for this raster."""
+    return read_raster_bands(file_path, state, scope)[0]
+
+
+def read_raster_bands(
+    file_path: Path, state: ConfigSource | None, scope: tuple[Path, Path] | None = None
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read the bands and whether statistics were successfully inspected."""
     # Imported here: `preparation` imports this package (cycle), and `portolan check` must not load rasterio early.
     import rasterio
 
@@ -136,8 +149,9 @@ def extract_raster_bands(
             stac_properties = extract_cog_metadata(file_path).to_stac_properties()
         except Exception:
             logger.warning("Raster metadata extraction failed for '%s'", file_path, exc_info=True)
-            return []
+            return [], False
 
+        statistics_read = False
         # Statistics are a configured enrichment, so they need the catalog whose
         # settings gate them. A raster outside any catalog gets the band shape only.
         catalog_root, collection_dir = scope or _statistics_scope(file_path)
@@ -145,6 +159,7 @@ def extract_raster_bands(
             band_stats, parquet_stats = _extract_statistics_best_effort(
                 file_path, RASTER, catalog_root, collection_path=collection_dir, state=state
             )
+            statistics_read = band_stats is not None
             # The statistics.enabled gate already ran, so the flag is always True.
             _add_statistics_to_properties(
                 stac_properties, RASTER, band_stats, parquet_stats, stats_enabled=True
@@ -152,8 +167,8 @@ def extract_raster_bands(
 
     bands = stac_properties.get("bands")
     if not isinstance(bands, list):
-        return []
-    return [band for band in bands if isinstance(band, dict)]
+        return [], False
+    return [band for band in bands if isinstance(band, dict)], statistics_read
 
 
 def _statistics_scope(file_path: Path) -> tuple[Path | None, Path | None]:
@@ -173,13 +188,17 @@ def _statistics_scope(file_path: Path) -> tuple[Path | None, Path | None]:
 
 
 def _merge_band(
-    fresh: dict[str, Any], existing: dict[str, Any], *, stats_enabled: bool | None
+    fresh: dict[str, Any],
+    existing: dict[str, Any],
+    *,
+    stats_enabled: bool | None,
+    statistics_read: bool = False,
 ) -> dict[str, Any]:
     """Fresh band values over the recorded ones, keeping what pixels cannot say."""
     merged = {**existing, **fresh}
     if stats_enabled is not None and "nodata" not in fresh:
         merged.pop("nodata", None)
-    if stats_enabled is False:
+    if stats_enabled is False or (statistics_read and "statistics" not in fresh):
         merged.pop("statistics", None)
 
     name = existing.get("name")

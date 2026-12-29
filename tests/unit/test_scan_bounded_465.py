@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 import portolan_cli.preparation as prep_mod
-from portolan_cli.add import _batch_sibling_names, add_files
+from portolan_cli.add import _batch_sibling_paths, add_files
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -134,16 +134,22 @@ def test_loose_non_geo_companions_are_not_dropped(
     )
 
 
-def test_batch_sibling_names_includes_multilayer_outputs(fixtures_dir: Path) -> None:
+def test_batch_sibling_paths_includes_multilayer_outputs(fixtures_dir: Path) -> None:
     gpkg = fixtures_dir / "multilayer" / "multilayer.gpkg"
-    names = _batch_sibling_names([gpkg])
+    paths = _batch_sibling_paths([gpkg], fixtures_dir)[gpkg]
 
-    # Source + its single-file output form (always added).
-    assert "multilayer.gpkg" in names
-    assert "multilayer.parquet" in names
-    # Per-layer outputs, matching convert_multilayer_file's `{stem}_{layer}.parquet`.
-    assert {
-        "multilayer_lines.parquet",
-        "multilayer_points.parquet",
-        "multilayer_polygons.parquet",
-    } <= names
+    assert paths == {
+        gpkg,
+        gpkg.with_name("multilayer_lines.parquet"),
+        gpkg.with_name("multilayer_points.parquet"),
+        gpkg.with_name("multilayer_polygons.parquet"),
+    }
+
+
+def test_batch_sibling_paths_reserve_only_the_actual_conversion_output(tmp_path: Path) -> None:
+    source = tmp_path / "a.tiff"
+    occupied = tmp_path / "a.tif"
+    source.write_bytes(b"source")
+    occupied.write_bytes(b"other file")
+
+    assert _batch_sibling_paths([source], tmp_path)[source] == {source, tmp_path / "a-tiff.tif"}

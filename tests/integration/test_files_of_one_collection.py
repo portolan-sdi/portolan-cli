@@ -2245,7 +2245,7 @@ def test_changed_shared_companion_refreshes_every_owned_item(  # noqa: PLR0915 -
 
 
 @pytest.mark.parametrize("same_document", [False, True])
-def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: PLR0915 - linked owner and mirror assertions
+def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: PLR0914, PLR0915 - linked owner and mirror assertions
     tmp_path: Path, same_document: bool
 ) -> None:
     root = _catalog(tmp_path / "c")
@@ -2312,6 +2312,41 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: P
         assert document["geometry"]["coordinates"][0][2] == pytest.approx([9, 53])
         assert any("/projection/" in url for url in document["stac_extensions"])
         assert any("/raster/" in url for url in document["stac_extensions"])
+
+    if not same_document:
+        config = directory / ".portolan" / "config.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text("statistics:\n  enabled: false\n", "utf-8")
+        config.with_name("metadata.yaml").write_text(
+            "defaults:\n  raster:\n    nodata: -2\n", "utf-8"
+        )
+        assert not run_add([raster], catalog_root=root, force=True).failures
+        [row] = pq.read_table(directory / "items.parquet").to_pylist()
+        for band in (
+            row["assets"]["data"]["bands"][0],
+            json.loads(second.read_text("utf-8"))["assets"]["data"]["bands"][0],
+        ):
+            assert band.get("statistics") is None
+            assert band["nodata"] == -2
+        assert (
+            json.loads(first.read_text("utf-8"))["assets"]["data"]["bands"][0]["statistics"][
+                "maximum"
+            ]
+            == 200
+        )
+        assert sha256(raster.read_bytes()).hexdigest() == checksum
+        before = version_path.read_bytes()
+        mirror_before = (directory / "items.parquet").read_bytes()
+        assert not run_add([raster], catalog_root=root, force=True).failures
+        assert version_path.read_bytes() == before
+        assert (directory / "items.parquet").read_bytes() == mirror_before
+    else:
+        document = json.loads(first.read_text("utf-8"))
+        document["assets"]["data"]["title"] = "Authored after publishing"
+        first.write_text(json.dumps(document), "utf-8")
+        assert not run_add([raster], catalog_root=root, force=True).failures
+        [row] = pq.read_table(directory / "items.parquet").to_pylist()
+        assert row["assets"]["data"]["title"] == "Authored after publishing"
 
     provider = second.parent / "provider.json"
     provider.write_text('{"provider": "keep"}', "utf-8")
@@ -3123,3 +3158,212 @@ def test_linked_refresh_reads_tracked_assets_once_per_owner(tmp_path: Path) -> N
         refresh_linked_items(prepared, state)
     assert tracked.call_count == 1
     assert validate.call_count == len(measured)
+
+
+@pytest.mark.parametrize("case", ["other_collection", "converted", "converted_unlisted", "visual"])
+def test_flat_batch_refresh_preserves_recorded_raster_identity(tmp_path: Path, case: str) -> None:
+    root = _catalog(tmp_path / "c")
+    nested = _scene(root, 100, 9000)
+    directory = nested.parent
+    primary = (nested / "s1_red.tif").rename(directory / "z.tif")
+    source = (nested / "s1_nir.tif").rename(
+        directory / ("a.tiff" if case.startswith("converted") else "a.tif")
+    )
+    _add(root, primary, collection_id="scenes")
+    if case.startswith("converted"):
+        _add(root, source, collection_id="scenes", force=True)
+    path = directory / "z.json"
+    document = json.loads(path.read_text("utf-8"))
+    secondary = source.with_suffix(".tif")
+    key = next(k for k, a in document["assets"].items() if Path(a["href"]).name == secondary.name)
+    document["assets"]["provider-band"] = document["assets"].pop(key)
+    if case == "converted_unlisted":
+        document["assets"] = {
+            k: a for k, a in document["assets"].items() if Path(a["href"]).name != source.name
+        }
+    for key in ("data", "provider-band"):
+        document["assets"][key].update(title=key, **{"provider:detail": key})
+    if case == "visual":
+        document["assets"]["provider-band"]["roles"] = ["visual"]
+    path.write_text(json.dumps(document), "utf-8")
+
+    _scene(root, 800, 12000)
+    (nested / "s1_nir.tif").replace(source)
+    if case == "other_collection":
+        other = root / "other" / primary.name
+        other.parent.mkdir()
+        (nested / "s1_red.tif").replace(other)
+        _add(root, other, collection_id="other")
+        paths = [source, other]
+    else:
+        (nested / "s1_red.tif").replace(primary)
+        paths = [primary, source]
+    assert not run_add(
+        paths, catalog_root=root, force=True, reconvert=case.startswith("converted"), workers=2
+    ).failures
+
+    after = json.loads(path.read_text("utf-8"))["assets"]
+    for key in ("data", "provider-band"):
+        assert after[key]["href"] == document["assets"][key]["href"]
+        assert after[key]["title"] == key
+        assert after[key]["provider:detail"] == key
+        assert after[key]["roles"] == document["assets"][key]["roles"]
+    assert after["provider-band"]["bands"][0]["statistics"]["maximum"] == 800
+    if case == "other_collection":
+        assert after["data"]["bands"][0]["statistics"]["maximum"] == 9000
+    else:
+        assert after["data"]["bands"][0]["statistics"]["maximum"] == 12000
+
+
+def test_refresh_raster_secondary_of_vector_drops_unused_raster_extension(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    vector = directory / "dutch.parquet"
+    _write_vector(vector)
+    _add(root, vector, collection_id="scenes")
+    path = directory / "s1.json"
+    before = json.loads(path.read_text("utf-8"))
+    assert not any("/raster/" in url for url in before["stac_extensions"])
+    before["stac_extensions"].append("https://example.org/authored/schema.json")
+    path.write_text(json.dumps(before), "utf-8")
+
+    _add(root, directory / "s1_nir.tif", force=True)
+
+    after = json.loads(path.read_text("utf-8"))
+    assert after["assets"]["data"]["href"] == before["assets"]["data"]["href"]
+    assert "raster:spatial_resolution" not in after["properties"]
+    assert not any("/raster/" in url for url in after["stac_extensions"])
+    assert "https://example.org/authored/schema.json" in after["stac_extensions"]
+
+
+def test_force_refresh_unchanged_shared_raster_uses_current_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _catalog(tmp_path / "c")
+    metadata = root / ".portolan" / "metadata.yaml"
+    metadata.write_text("license: CC-BY-4.0\ndefaults:\n  raster:\n    nodata: -1\n", "utf-8")
+    directory = _scene(root, 100)
+    _add(root, directory)
+    path = directory / "s1.json"
+    linked = directory.parent / "s2" / "s2.json"
+    linked.parent.mkdir()
+    document = json.loads(path.read_text("utf-8"))
+    document["id"] = "s2"
+    document["assets"]["data"]["href"] = "../s1/s1_nir.tif"
+    linked.write_text(json.dumps(document), "utf-8")
+    collection = directory.parent / "collection.json"
+    manifest = json.loads(collection.read_text("utf-8"))
+    manifest["links"].append({"rel": "item", "href": "s2/s2.json"})
+    collection.write_text(json.dumps(manifest), "utf-8")
+    assert document["assets"]["data"]["bands"][0]["nodata"] == -1
+    assert document["assets"]["data"]["bands"][0]["statistics"]["maximum"] == 100
+    metadata.write_text("license: CC-BY-4.0\n", "utf-8")
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nstatistics:\n  enabled: false\n", "utf-8"
+    )
+    raster = directory / "s1_nir.tif"
+    checksum = sha256(raster.read_bytes()).hexdigest()
+
+    monkeypatch.chdir(root)
+    result = CliRunner().invoke(cli, ["add", str(raster), "--force"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+
+    assert sha256(raster.read_bytes()).hexdigest() == checksum
+    for item in (path, linked):
+        band = json.loads(item.read_text("utf-8"))["assets"]["data"]["bands"][0]
+        assert "statistics" not in band
+        assert "nodata" not in band
+    for row in pq.read_table(directory.parent / "items.parquet").to_pylist():
+        band = row["assets"]["data"]["bands"][0]
+        assert band.get("statistics") is None
+        assert band.get("nodata") is None
+
+    linked_before = linked.read_bytes()
+    versions = directory.parent / "versions.json"
+    version_before = versions.read_bytes()
+    mirror_before = (directory.parent / "items.parquet").read_bytes()
+    result = CliRunner().invoke(cli, ["add", str(raster), "--force"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert linked.read_bytes() == linked_before
+    assert versions.read_bytes() == version_before
+    assert (directory.parent / "items.parquet").read_bytes() == mirror_before
+
+
+def test_cached_refresh_clears_absent_secondary_statistics(tmp_path: Path) -> None:
+    root, path, document = _added_scene_document(tmp_path)
+    directory = path.parent
+    assert document["assets"]["s1_red"]["bands"][0]["statistics"]["maximum"] == 9000
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nstatistics:\n  raster_mode: cached\n", "utf-8"
+    )
+    _scene(root, None, 200)
+    with rasterio.open(directory / "s1_red.tif") as data:
+        assert "STATISTICS_MAXIMUM" not in data.tags(1)
+
+    _add(root, directory / "s1_nir.tif", force=True)
+
+    band = json.loads(path.read_text("utf-8"))["assets"]["s1_red"]["bands"][0]
+    assert "statistics" not in band
+
+
+def test_cached_refresh_does_not_shift_statistics_between_bands(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    secondary = directory / "s1_red.tif"
+    with rasterio.open(directory / "s1_nir.tif") as data:
+        profile = data.profile
+    profile.update(count=2)
+    with rasterio.open(secondary, "w", **profile) as data:
+        data.write(np.full((1000, 1000), 10, dtype="int16"), 1)
+        data.write(np.full((1000, 1000), 20, dtype="int16"), 2)
+    _add(root, directory)
+    path = directory / "s1.json"
+    before = json.loads(path.read_text("utf-8"))["assets"]["s1_red"]["bands"]
+    assert [band["statistics"]["maximum"] for band in before] == [10, 20]
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nstatistics:\n  raster_mode: cached\n", "utf-8"
+    )
+    with rasterio.open(secondary, "w", **profile) as data:
+        data.write(np.full((1000, 1000), 30, dtype="int16"), 1)
+        data.write(np.full((1000, 1000), 40, dtype="int16"), 2)
+        data.update_tags(
+            2,
+            STATISTICS_MINIMUM="40",
+            STATISTICS_MAXIMUM="40",
+            STATISTICS_MEAN="40",
+            STATISTICS_STDDEV="0",
+        )
+
+    _add(root, directory / "s1_nir.tif", force=True)
+
+    first, second = json.loads(path.read_text("utf-8"))["assets"]["s1_red"]["bands"]
+    assert "statistics" not in first
+    assert second["statistics"]["maximum"] == 40
+
+
+def test_successor_keeps_explicit_nondata_roles(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 200)
+    provider = directory / "provider.csv"
+    provider.write_text("name\nprovider\n", "utf-8")
+    _add(root, directory / "s1_nir.tif")
+    path = directory / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    document["assets"]["provider"]["roles"] = ["metadata"]
+    document["assets"]["visual-band"] = {
+        **document["assets"]["s1_red"],
+        "roles": ["visual"],
+        "title": "Authored alias",
+    }
+    path.write_text(json.dumps(document), "utf-8")
+
+    remove_files(paths=[directory / "s1_nir.tif"], catalog_root=root)
+
+    after = json.loads(path.read_text("utf-8"))
+    assert after["assets"]["provider"]["roles"] == ["metadata"]
+    assert after["assets"]["visual-band"]["roles"] == ["visual"]
+    assert after["assets"]["visual-band"]["title"] == "Authored alias"
+    assert after["assets"]["data"]["roles"] == ["data"]
+    remove_files(paths=[directory / "s1_red.tif"], catalog_root=root)
+    assert not path.exists()
+    assert provider.read_text("utf-8") == "name\nprovider\n"

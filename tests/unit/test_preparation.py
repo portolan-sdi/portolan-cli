@@ -1358,7 +1358,7 @@ def test_a_scan_keeps_an_unlinked_json_with_a_batch_sibling_name(tmp_path: Path)
         primary_file=tmp_path / "b.parquet",
         collection_dir=tmp_path,
         collection_id="land",
-        exclude_names=frozenset({"a.parquet", "b.parquet"}),
+        exclude_paths=frozenset({tmp_path / "a.parquet", tmp_path / "b.parquet"}),
     )
 
     assert set(files) == {"a.json", "b.parquet"}

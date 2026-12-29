@@ -1188,7 +1188,7 @@ class TestAddFilesCodePaths:
             item_datetime=None,
             force=False,
             reconvert=False,
-            exclude_sibling_names=frozenset(),
+            exclude_sibling_paths=frozenset(),
             state=None,
             recorded_item=None,
         ):
