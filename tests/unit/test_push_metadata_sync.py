@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import obstore as obs
 import pytest
@@ -738,15 +738,12 @@ class TestPushNoVersionChangeMetadataSync:
         (collection_dir / "AGENTS.md").write_text("# Agent guide\nUse the new query.")
 
         # Remote versions.json is identical to local, so the version diff is empty.
-        local_versions = json.loads((collection_dir / "versions.json").read_text())
+        manifest = (collection_dir / "versions.json").read_bytes()
 
         with (
             memory_remote("prefix") as store,
-            patch(
-                "portolan_cli.sync.push._fetch_remote_versions_async",
-                new=AsyncMock(return_value=(local_versions, "etag-1")),
-            ),
         ):
+            obs.put(store, "prefix/collection1/versions.json", manifest)
             result = asyncio.run(
                 push_async(
                     catalog_root=catalog_with_metadata,
@@ -832,7 +829,7 @@ class TestPushNoVersionChangeMetadataSync:
         (collection_dir / "AGENTS.md").write_text("# Agent guide\nUse the new query.")
 
         # Remote versions.json is identical to local, so the version diff is empty.
-        local_versions = json.loads((collection_dir / "versions.json").read_text())
+        manifest = (collection_dir / "versions.json").read_bytes()
 
         real_put = obs.put_async
 
@@ -844,13 +841,10 @@ class TestPushNoVersionChangeMetadataSync:
         warnings: list[str] = []
 
         with (
-            memory_remote("prefix"),
-            patch(
-                "portolan_cli.sync.push._fetch_remote_versions_async",
-                new=AsyncMock(return_value=(local_versions, "etag-1")),
-            ),
+            memory_remote("prefix") as store,
             patch("portolan_cli.sync.push.obs.put_async", side_effect=failing_put_async),
         ):
+            obs.put(store, "prefix/collection1/versions.json", manifest)
             result = asyncio.run(
                 push_async(
                     catalog_root=catalog_with_metadata,
@@ -862,8 +856,9 @@ class TestPushNoVersionChangeMetadataSync:
                 )
             )
 
-        assert result.success is True
+        assert result.success is False
         assert result.versions_pushed == 0
-        assert len(result.metadata_errors) > 0
+        assert len(result.metadata_errors) == 1
+        assert result.errors == result.metadata_errors
         # The summary warn reports the failed metadata file count.
         assert any("metadata file(s) failed to upload" in message for message in warnings)

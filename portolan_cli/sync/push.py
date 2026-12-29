@@ -1834,8 +1834,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
             )
             files_uploaded += metadata_uploaded
 
-        # Metadata errors are warnings, not fatal (push continues)
-        # But we surface them in PushResult so callers can act on partial sync
+        # A metadata error does not stop the push, but the push reports a failure at the end.
         all_metadata_errors: list[str] = list(metadata_errors)
 
         # Upload versions.json (async, manifest-last)
@@ -1887,25 +1886,31 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
             report=report,
         )
         files_uploaded += readme_uploaded
-    # README errors are also non-fatal metadata issues
     all_metadata_errors.extend(readme_errors)
-
-    # Log metadata warnings (after push succeeds, so user sees them)
     if all_metadata_errors:
-        tell(report, "warn", f"{len(all_metadata_errors)} metadata file(s) failed to upload:")
-        for err in all_metadata_errors:
-            tell(report, "warn", f" {err}")
+        tell(report, "warn", f"{len(all_metadata_errors)} metadata file(s) failed to upload")
 
+    # The new version is live. A document that did not upload still fails the push.
+    errors = [*backup_errors, *all_metadata_errors]
     return PushResult(
-        success=not backup_errors,
+        success=not errors,
         files_uploaded=files_uploaded,
         versions_pushed=len(diff.local_only),
         conflicts=[],
-        errors=backup_errors,
+        errors=errors,
         metadata_errors=all_metadata_errors,
         metrics=metrics,
         landed=True,
     )
+
+
+async def _refuse_newer_manifest(
+    store: ObjectStore, prefix: str, collection: str, etag: str | None
+) -> None:
+    """Raise when another writer changed the versions.json since this push read it."""
+    key = f"{prefix}/{collection}/versions.json".lstrip("/")
+    if await _remote_etag(store, key) != etag:
+        raise PushConflictError("Remote changed during push, re-run push to try again")
 
 
 async def _sync_collection_metadata_only(
@@ -1914,6 +1919,7 @@ async def _sync_collection_metadata_only(
     prefix: str,
     collection: str,
     *,
+    etag: str | None,
     destination: str,
     include_catalog_root: bool,
     concurrency: int,
@@ -1931,6 +1937,9 @@ async def _sync_collection_metadata_only(
         concurrency=concurrency,
         report=report,
     )
+    if metadata_files or any(stac_files.values()):
+        # This path writes no versions.json, so its condition cannot detect another writer.
+        await _refuse_newer_manifest(store, prefix, collection, etag)
     uploaded, stac_errors, _ = await _upload_stac_files_async(
         store,
         catalog_root,
@@ -1963,16 +1972,17 @@ async def _sync_collection_metadata_only(
         )
         uploaded += count_uploaded
         metadata_errors += errors
-    # Warn with a summary count, the same as the normal upload path.
     if metadata_errors:
-        tell(report, "warn", f"{len(metadata_errors)} metadata file(s) failed to upload:")
-        for err in metadata_errors:
-            tell(report, "warn", f" {err}")
+        tell(report, "warn", f"{len(metadata_errors)} metadata file(s) failed to upload")
+    if uploaded:
+        await _refuse_newer_manifest(store, prefix, collection, etag)
     return PushResult(
-        success=True,
+        success=not metadata_errors,
         files_uploaded=uploaded,
         versions_pushed=0,
+        errors=list(metadata_errors),
         metadata_errors=metadata_errors,
+        landed=True,
     )
 
 
@@ -1984,6 +1994,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     local_data: dict[str, Any],
     reupload: frozenset[str],
     *,
+    etag: str | None,
     destination: str,
     include_catalog_root: bool,
     concurrency: int,
@@ -2025,6 +2036,7 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
         catalog_root,
         prefix,
         collection,
+        etag=etag,
         destination=destination,
         include_catalog_root=include_catalog_root,
         concurrency=concurrency,
@@ -2133,6 +2145,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
                 collection,
                 local_data,
                 reupload,
+                etag=etag,
                 destination=destination,
                 include_catalog_root=include_catalog,
                 concurrency=concurrency,
@@ -2149,6 +2162,7 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
                 catalog_root,
                 prefix,
                 collection,
+                etag=etag,
                 destination=destination,
                 include_catalog_root=include_catalog,
                 concurrency=concurrency,
@@ -2457,6 +2471,7 @@ async def _upload_root_files(
     root_etags: dict[str, str | None] | None = None,
     *,
     destination: str,
+    concurrency: int | None = None,
     force: bool = False,
     report: Report | None = None,
 ) -> None:
@@ -2471,7 +2486,7 @@ async def _upload_root_files(
             prefix,
             [*present, *root_metadata, *intermediate_files],
             destination=destination,
-            concurrency=get_default_concurrency(),
+            concurrency=concurrency or get_default_concurrency(),
         )
     )
     root_metadata = [path for path in root_metadata if path in stale]
@@ -2548,6 +2563,7 @@ async def _push_all_upload_root_files(
     collections: list[str] | None = None,
     root_etags: dict[str, str | None] | None = None,
     *,
+    concurrency: int | None = None,
     force: bool = False,
     report: Report | None = None,
 ) -> bool:
@@ -2583,6 +2599,7 @@ async def _push_all_upload_root_files(
             stats,
             root_etags,
             destination=destination,
+            concurrency=concurrency,
             force=force,
             report=report,
         )
@@ -2711,6 +2728,7 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
         stats,
         collections,
         root_etags,
+        concurrency=file_concurrency,
         force=force,
         report=report,
     )

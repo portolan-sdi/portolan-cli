@@ -98,6 +98,11 @@ new version, without one, and with `--force`.
   `collection.json`, `catalog.json`, metadata, READMEs) and writes no
   `versions.json`. A failed STAC upload stops the later phases and fails the
   push.
+- That push cannot use the `versions.json` write to detect another writer. It
+  reads the `versions.json` ETag again before its first write and after its last
+  one, and a change raises `PushConflictError`.
+- A metadata file or a README that fails to upload fails the push. With a new
+  version, the version stays live (`landed`).
 
 ## `push` diffs against the remote, it does not re-upload everything
 

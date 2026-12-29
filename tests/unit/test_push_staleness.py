@@ -12,7 +12,13 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from portolan_cli.sync.push import PushAllResult, PushResult, push_all_collections, push_async
+from portolan_cli.sync.push import (
+    PushAllResult,
+    PushConflictError,
+    PushResult,
+    push_all_collections,
+    push_async,
+)
 from tests.memory_remote import memory_remote, record_puts, stored_json, stored_keys
 
 if TYPE_CHECKING:
@@ -360,3 +366,88 @@ def test_push_without_a_collection_json_fails(catalog: Path) -> None:
 
         with pytest.raises(FileNotFoundError, match=r"collection\.json not found for 'roads'"):
             push_one(catalog)
+
+
+@pytest.mark.parametrize("moment", ["before the first write", "during the last write"])
+def test_metadata_only_push_detects_a_concurrent_version(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    """Another writer publishes a version after this push read the versions.json."""
+    with memory_remote() as store:
+        push_one(catalog)
+        (catalog / "README.md").write_text("new", encoding="utf-8")
+
+        def other_writer() -> None:
+            obs.put(store, "catalog/roads/versions.json", b'{"versions": []}')
+
+        real_get = obs.get_async
+
+        async def get(target: Any, key: str, **options: Any) -> Any:
+            if key == "catalog/roads/collection.json":
+                other_writer()
+            return await real_get(target, key, **options)
+
+        async def write_during_put(_key: str) -> None:
+            other_writer()
+
+        early = moment == "before the first write"
+        if early:
+            monkeypatch.setattr(obs, "get_async", get)
+        puts = record_puts(monkeypatch, before=None if early else write_during_put)
+
+        with pytest.raises(PushConflictError, match="Remote changed during push"):
+            push_one(catalog)
+
+    assert puts == ([] if early else ["catalog/README.md"])
+
+
+@PUSHES
+@pytest.mark.parametrize("new_version", [False, True], ids=["same-version", "new-version"])
+def test_failed_readme_upload_fails_the_push(
+    catalog: Path, push: Any, new_version: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail_readme(key: str) -> None:
+        if key == "catalog/roads/README.md":
+            raise OSError("injected")
+
+    with memory_remote() as store:
+        push(catalog)
+        (catalog / "roads" / "README.md").write_text("new", encoding="utf-8")
+        (catalog / "README.md").write_text("new", encoding="utf-8")
+        if new_version:
+            assets = {"roads/north/north.parquet": DATA}
+            write_versions(catalog, assets, assets)
+        record_puts(monkeypatch, before=fail_readme)
+
+        result = push(catalog)
+
+        assert result.success is False
+        errors = result.errors if push is push_one else result.collection_errors["roads"]
+        assert [message for message in errors if "injected" in message] == errors != []
+        assert len(stored_json(store, "catalog/roads/versions.json")["versions"]) == (
+            2 if new_version else 1
+        )
+        # The collection is live, so the root files still upload.
+        assert stored(store, "README.md") == b"new"
+
+
+def test_root_comparison_keeps_the_concurrency_limit(
+    catalog: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with memory_remote():
+        push_all(catalog)
+        active = peak = 0
+        real_get = obs.get_async
+
+        async def get(store: Any, key: str, **options: Any) -> Any:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.001)
+            active -= 1
+            return await real_get(store, key, **options)
+
+        monkeypatch.setattr(obs, "get_async", get)
+        push_all(catalog, workers=1, file_concurrency=1)
+
+    assert peak == 1
