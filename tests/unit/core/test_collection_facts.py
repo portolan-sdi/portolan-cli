@@ -90,9 +90,10 @@ def test_a_large_or_unmeasured_file_gets_only_bounded_queries(size: int | None) 
     assert "geopandas" not in text
 
 
-def test_a_table_without_geometry_uses_pandas() -> None:
+@pytest.mark.parametrize("name", ["id", "none"])
+def test_a_table_without_geometry_uses_pandas(name: str) -> None:
     asset = _asset("d.parquet", PARQUET, "data", **{"file:size": 10})
-    stac = {"assets": {"d": asset}, "table:columns": [{"name": "id", "type": "int64"}]}
+    stac = {"assets": {"d": asset}, "table:columns": [{"name": name, "type": "int64"}]}
 
     text = "\n".join(quick_start_lines(stac, SITE))
 

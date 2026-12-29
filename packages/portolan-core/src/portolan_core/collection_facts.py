@@ -480,7 +480,7 @@ def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
     # A text column with such a name holds WKT, which GeoPandas does not read.
     return not types or any(
         name in types and not _TEXT_TYPE.search(types[name])
-        for name in ("geometry", "geom", "wkb_geometry", str(primary).lower())
+        for name in ("geometry", "geom", "wkb_geometry", str(primary or "").lower())
     )
 
 
