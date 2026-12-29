@@ -17,7 +17,7 @@ from rashid_core.api import is_pmtiles_asset
 from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, to_2d_bbox
 from portolan_core.config import load_publish_url
 from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
-from portolan_core.stac_links import owned_item_hrefs
+from portolan_core.stac_links import contained_path, owned_item_hrefs
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -108,8 +108,10 @@ def with_item_id(text: str, item: dict[str, Any]) -> str:
     return re.sub(rf"(?<![^\W_]){re.escape(item_id)}(?![^\W_])", "{item}", text)
 
 
-def read_object(path: Path) -> dict[str, Any] | None:
+def read_object(path: Path, *, boundary: Path | None = None) -> dict[str, Any] | None:
     """Parse a JSON object, or return None when it is missing or unreadable."""
+    if boundary is not None and contained_path(boundary, path) is None:
+        return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -125,18 +127,22 @@ def rebase_href(href: str, directory: str) -> str:
     return posixpath.normpath(f"{quote(directory)}/{encoded}")
 
 
-def load_collection_stac(collection_path: Path) -> dict[str, Any]:
+def load_collection_stac(collection_path: Path, *, boundary: Path | None = None) -> dict[str, Any]:
     """Load ``collection.json`` with its items attached.
 
     Each item gains its own ``href``. That one and the asset hrefs are collection-relative.
     """
     collection_json = collection_path / "collection.json"
-    if not collection_json.exists():
+    if (
+        boundary is not None and contained_path(boundary, collection_json) is None
+    ) or not collection_json.exists():
         return {}
     stac: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
     items = []
-    for _href, item_path in owned_item_hrefs(collection_json):
-        item = read_object(item_path)
+    for _href, item_path in owned_item_hrefs(
+        collection_json, catalog_root=boundary, logical=boundary is not None
+    ):
+        item = read_object(item_path, boundary=boundary)
         if item is not None:
             directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
             document = rebase_href(quote(item_path.name), directory)
@@ -171,11 +177,22 @@ class Site:
     docs_url: str | None = None  # this directory, for the links that a person clicks
 
     @classmethod
-    def of(cls, catalog_root: Path, directory: Path, state: ConfigSource | None = None) -> Site:
+    def of(
+        cls,
+        catalog_root: Path,
+        directory: Path,
+        state: ConfigSource | None = None,
+        *,
+        boundary: Path | None = None,
+    ) -> Site:
         """Read ``publish.public_url``, or the root self link, and ``publish.docs_url``."""
-        root_url = _http_url(load_publish_url(catalog_root, "public_url", state=state))
-        root_url = root_url or _self_url(catalog_root)
-        docs_url = _http_url(load_publish_url(catalog_root, "docs_url", state=state))
+        root_url = _http_url(
+            load_publish_url(catalog_root, "public_url", state=state, boundary=boundary)
+        )
+        root_url = root_url or _self_url(catalog_root, boundary=boundary)
+        docs_url = _http_url(
+            load_publish_url(catalog_root, "docs_url", state=state, boundary=boundary)
+        )
         try:
             # The published path follows a symlink's name, not its target.
             relative = directory.relative_to(catalog_root).as_posix()
@@ -206,9 +223,9 @@ def _http_url(value: str | None) -> str | None:
     return value.rstrip("/") if value and value.startswith(("https://", "http://")) else None
 
 
-def _self_url(catalog_root: Path) -> str | None:
+def _self_url(catalog_root: Path, *, boundary: Path | None = None) -> str | None:
     """The directory URL that the ``self`` link of the root catalog names."""
-    links = (read_object(catalog_root / "catalog.json") or {}).get("links")
+    links = (read_object(catalog_root / "catalog.json", boundary=boundary) or {}).get("links")
     for link in links if isinstance(links, list) else []:
         if isinstance(link, dict) and link.get("rel") == "self":
             href = _http_url(str(link.get("href") or ""))

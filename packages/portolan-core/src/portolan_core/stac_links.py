@@ -174,10 +174,13 @@ def contained_path(catalog_root: Path, path: Path) -> Path | None:
         return None
 
 
-def _local_link_path(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
+def _local_link_path(
+    catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
+) -> Path | None:
     """Resolve an href against the tree, before following any symlinks in its target."""
     from rashid_core.api import is_absolute_href, resolve_local_href
 
+    href = _href_path(href)
     if href.startswith("//"):
         return None
     if is_absolute_href(href):
@@ -185,15 +188,29 @@ def _local_link_path(catalog_root: Path, base_dir: Path, href: str) -> Path | No
     base = contained_path(catalog_root, base_dir)
     if base is None:
         return None
-    document = (base.relative_to(catalog_root.resolve()) / "_").as_posix()
+    root = catalog_root.resolve()
+    if logical and base_dir.absolute().is_relative_to(catalog_root.absolute()):
+        base, root = base_dir.absolute(), catalog_root.absolute()
+    document = (base.relative_to(root) / "_").as_posix()
     target = resolve_local_href(document, href)
     return catalog_root / target if target is not None else None
 
 
-def contained_link_target(catalog_root: Path, base_dir: Path, href: str) -> Path | None:
-    """Return the local file that a link names, or None for a malformed or off-tree href."""
-    path = _local_link_path(catalog_root, base_dir, href)
-    return contained_path(catalog_root, path) if path is not None else None
+def contained_link_target(
+    catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
+) -> Path | None:
+    """Return a contained local target, preserving the link's logical path when requested."""
+    path = _local_link_path(catalog_root, base_dir, href, logical=logical)
+    if path is None:
+        return None
+    target = contained_path(catalog_root, path)
+    if not logical or target is None:
+        return target
+    if path.absolute().is_relative_to(catalog_root.absolute()):
+        return path
+    root = catalog_root.resolve()
+    relative = path.relative_to(root) if path.is_relative_to(root) else target.relative_to(root)
+    return catalog_root / relative
 
 
 def is_glob_href(href: str) -> bool:
@@ -394,32 +411,35 @@ def iter_links(
 
 
 def owned_item_hrefs(
-    node_json_path: Path, *, catalog_root: Path | None = None
+    node_json_path: Path, *, catalog_root: Path | None = None, logical: bool = False
 ) -> list[tuple[str, Path]]:
-    """Every (href, path) for local items the object owns, including missing local files."""
-    return _owned_item_hrefs(node_json_path, set(), catalog_root or node_json_path.parent)
+    """Every (href, path) for local items the object owns, including missing local files.
+
+    With ``logical``, paths retain the linked name of a contained symlink.
+    """
+    return _owned_item_hrefs(node_json_path, set(), catalog_root or node_json_path.parent, logical)
 
 
 def _owned_item_hrefs(
-    node_json_path: Path, active: set[Path], catalog_root: Path
+    node_json_path: Path, active: set[Path], catalog_root: Path, logical: bool
 ) -> list[tuple[str, Path]]:
     """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
-    if contained_path(catalog_root, node_json_path) is None or not node_json_path.exists():
+    key = contained_path(catalog_root, node_json_path)
+    if key is None or key in active or not node_json_path.exists():
         return []
 
     data = json.loads(node_json_path.read_text(encoding="utf-8"))
     owned: list[tuple[str, Path]] = []
-    key = node_json_path.resolve()
     active.add(key)
 
     for link, href, _ in iter_links(data, node_json_path.parent, ("item", "child")):
-        path = contained_link_target(catalog_root, node_json_path.parent, href)
+        path = contained_link_target(catalog_root, node_json_path.parent, href, logical=logical)
         if path is None:
             continue
         if link["rel"] == "item":
             owned.append((href, path))
-        elif path.name == "catalog.json" and path not in active:
-            owned.extend(_owned_item_hrefs(path, active, catalog_root))
+        elif path.name == "catalog.json":
+            owned.extend(_owned_item_hrefs(path, active, catalog_root, logical))
 
     active.discard(key)
     return owned

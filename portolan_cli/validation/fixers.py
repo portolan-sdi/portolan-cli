@@ -32,6 +32,7 @@ from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
     in_link_order,
+    iter_stac_objects,
 )
 
 if TYPE_CHECKING:
@@ -87,12 +88,18 @@ class _Graph(CatalogGraph):
 
     public_url: str | None = None
 
+    @cached_property
+    def _native_nodes(self) -> dict[Path, Node]:
+        """Index node paths using the filesystem's case comparison."""
+        return {Path(path): node for path, node in self.nodes.items()}
+
     def resolve_structural_link(self, node: Node, href: str) -> tuple[bool, Node | None]:
         root = self.root
         native_href = Path(href.replace("\\", "/"))
         if native_href.is_absolute() and native_href.is_relative_to(self.root_path):
             relative = native_href.relative_to(self.root_path).as_posix()
-            return True, self.resolve_link(root, relative) if root else None
+            path = self.local_path(root, relative) if root else None
+            return True, self._native_nodes.get(Path(path)) if path is not None else None
         local, target = super().resolve_structural_link(node, href)
         if target is not None or not is_absolute_href(href) or root is None:
             return local, target
@@ -1207,25 +1214,23 @@ def _fix_markdown_requirement(
     message: str,
 ) -> list[FixResult]:
     """Scaffold a required sibling markdown file and its link, and say so honestly."""
-    gapped = [
-        node
-        for node in _graph(root).iter("catalog", "collection")
-        if gap(root, node.abs_path, node.data)
-    ]
+    gapped = sorted(
+        path
+        for path, data in iter_stac_objects(root.resolve())
+        if data.get("type") in ("Catalog", "Collection") and gap(root, path, data)
+    )
     if not gapped or dry_run:
-        return [_updated(node, message) for node in gapped]
+        return [FixResult(path, FixAction.UPDATED, True, message) for path in gapped]
     repair(root)
     results = []
-    for node in gapped:
-        data = _reload(node.abs_path)
-        if data is None or gap(root, node.abs_path, data):
+    for path in gapped:
+        data = _reload(path) if contained_path(root, path) is not None else None
+        if data is None or gap(root, path, data):
             results.append(
-                _skipped(
-                    node.abs_path, f"{message}, but the link still does not conform; fix it by hand"
-                )
+                _skipped(path, f"{message}, but the link still does not conform; fix it by hand")
             )
         else:
-            results.append(_updated(node, message))
+            results.append(FixResult(path, FixAction.UPDATED, True, message))
     return results
 
 
