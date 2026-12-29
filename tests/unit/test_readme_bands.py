@@ -6,6 +6,8 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -299,37 +301,101 @@ class TestBandsAbsentAndLegacy:
         assert "stale" not in block
 
 
+def _tiles(*bands: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """A collection with one item per argument, whose data asset holds those bands."""
+    items = []
+    for number, listed in enumerate(bands):
+        asset = {"href": f"t{number}/t{number}.tif", "roles": ["data"], "type": "image/tiff"}
+        items.append(
+            {"id": f"t{number}", "assets": {"data": asset | ({"bands": listed} if listed else {})}}
+        )
+    return {"type": "Collection", "id": "tiles", "items": items}
+
+
+def _stat_band(minimum: float, maximum: float, **fields: Any) -> dict[str, Any]:
+    statistics = {"minimum": minimum, "maximum": maximum, "mean": minimum + 1, "stddev": 1.0}
+    return {"name": "dem", "statistics": statistics, **fields}
+
+
+class TestBandsOfManyItems:
+    """A collection table never presents the statistics of one item as its own."""
+
+    pytestmark = pytest.mark.unit
+
+    def _block(self, stac: dict[str, Any]) -> str:
+        from portolan_cli.readme import generate_readme
+
+        return _bands_block(generate_readme(stac=stac, metadata={}))
+
+    def test_min_and_max_cover_every_item(self) -> None:
+        block = self._block(_tiles([_stat_band(5, 9)], [_stat_band(-3, 7)], [_stat_band(0, 40)]))
+
+        assert "| Band | Name | Min | Max |" in block
+        assert "| 1 | dem | -3 | 40 |" in block
+        assert "Mean" not in block
+
+    @pytest.mark.parametrize("gap", [None, [{"name": "dem"}]], ids=["no bands", "no statistics"])
+    def test_one_item_without_statistics_removes_the_range(self, gap: Any) -> None:
+        from portolan_cli.readme import generate_readme
+
+        readme = generate_readme(stac=_tiles([_stat_band(5, 9)], gap), metadata={})
+
+        assert "Max" not in readme
+
+    def test_a_field_that_differs_between_items_says_so(self) -> None:
+        block = self._block(_tiles([_stat_band(5, 9, nodata=0)], [_stat_band(1, 2, nodata=255)]))
+
+        assert "| 1 | dem | varies | 1 | 9 |" in block
+
+    def test_a_summary_with_statistics_wins(self) -> None:
+        stac = _tiles([_stat_band(5, 9)], [_stat_band(1, 2)])
+        stac["summaries"] = {"bands": [_stat_band(-500, 8850)]}
+
+        assert "| 1 | dem | -500 | 8850 | -499 | 1.0 |" in self._block(stac)
+
+    @given(st.lists(st.tuples(st.integers(-999, 999), st.integers(0, 999)), min_size=2, max_size=8))
+    def test_the_range_holds_every_item_and_ignores_their_order(
+        self, ranges: list[tuple[int, int]]
+    ) -> None:
+        tiles = [[_stat_band(low, low + span)] for low, span in ranges]
+        low = min(low for low, _ in ranges)
+        high = max(low + span for low, span in ranges)
+
+        assert f"| 1 | dem | {low} | {high} |" in self._block(_tiles(*tiles))
+        assert self._block(_tiles(*tiles)) == self._block(_tiles(*reversed(tiles)))
+
+
 class TestItemAssetHrefs:
     """Item asset hrefs are rebased onto the collection the README sits in."""
 
     @pytest.mark.unit
     def test_item_relative_href_gains_the_item_directory(self) -> None:
         """An item's ./scene-a.tif must render as scene-a/scene-a.tif."""
-        from portolan_cli.readme import _collection_relative_href
+        from portolan_core.collection_facts import rebase_href
 
-        assert _collection_relative_href("./scene-a.tif", "scene-a") == "scene-a/scene-a.tif"
+        assert rebase_href("./scene-a.tif", "scene-a") == "scene-a/scene-a.tif"
 
     @pytest.mark.unit
     def test_flat_layout_keeps_the_bare_name(self) -> None:
         """An item JSON beside collection.json has no directory to prepend."""
-        from portolan_cli.readme import _collection_relative_href
+        from portolan_core.collection_facts import rebase_href
 
-        assert _collection_relative_href("./scene-a.tif", ".") == "scene-a.tif"
+        assert rebase_href("./scene-a.tif", ".") == "scene-a.tif"
 
     @pytest.mark.unit
     def test_url_is_untouched(self) -> None:
         """A remote href already resolves and must not be prefixed."""
-        from portolan_cli.readme import _collection_relative_href
+        from portolan_core.collection_facts import rebase_href
 
         url = "https://data.example.org/scene-a.tif"
-        assert _collection_relative_href(url, "scene-a") == url
+        assert rebase_href(url, "scene-a") == url
 
     @pytest.mark.unit
     def test_absolute_path_is_untouched(self) -> None:
         """An absolute path must not be turned into a relative one."""
-        from portolan_cli.readme import _collection_relative_href
+        from portolan_core.collection_facts import rebase_href
 
-        assert _collection_relative_href("/data/scene-a.tif", "scene-a") == "/data/scene-a.tif"
+        assert rebase_href("/data/scene-a.tif", "scene-a") == "/data/scene-a.tif"
 
     @pytest.mark.unit
     def test_collection_asset_href_is_untouched(self) -> None:
@@ -344,7 +410,7 @@ class TestItemAssetHrefs:
 
         readme = generate_readme(stac=stac, metadata={})
 
-        assert "| boundaries.parquet |" in readme
+        assert "| [boundaries.parquet](boundaries.parquet) |" in readme
 
 
 def _write_raster_collection(catalog_root: Path) -> Path:
@@ -434,4 +500,7 @@ class TestBandsFromDisk:
 
         readme = generate_readme_for_collection(collection_dir, catalog_root)
 
-        assert "| scene-a/scene-a.tif | 200.3 KB |" in readme
+        assert (
+            "| [scene-a/scene-a.tif](scene-a/scene-a.tif) | data | COG | 200.3 KB | not recorded |"
+            in readme
+        )

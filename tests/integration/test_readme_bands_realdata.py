@@ -86,4 +86,4 @@ class TestReadmeBandsRealData:
     ) -> None:
         """The same dead item walk kept the data file out of Files entirely."""
         readme = _add_and_render(raster_catalog, rapidai4eo_path, run_cli)
-        assert "| scene-a/scene-a.tif |" in readme
+        assert "| [scene-a/scene-a.tif](scene-a/scene-a.tif) | data | COG |" in readme

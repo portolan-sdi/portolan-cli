@@ -19,7 +19,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.parametrize("fixer", ["readme", "required_files"])
 def test_readme_fix_reuses_the_run_metadata(tmp_path: Path, fixer: str) -> None:
-    """Scaffolding must reuse the metadata already read by the title sweep."""
+    """Scaffolding must reuse the config and the metadata that the run has already read."""
     collection = tmp_path / "roads"
     collection.mkdir()
     (tmp_path / "catalog.json").write_text(
@@ -55,6 +55,7 @@ def test_readme_fix_reuses_the_run_metadata(tmp_path: Path, fixer: str) -> None:
 
     state = RunState.open(tmp_path)
     with trace.tracing():
+        state.config(tmp_path)
         state.metadata(tmp_path)
         state.metadata(collection)
         before = trace.counters()

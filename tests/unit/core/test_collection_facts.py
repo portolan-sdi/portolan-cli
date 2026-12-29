@@ -10,6 +10,7 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
+from portolan_core.agents_md import AGENTS_MD_FILENAME, ensure_agents_md
 from portolan_core.collection_facts import (
     Site,
     asset_files,
@@ -308,6 +309,26 @@ def test_columns_of_the_data_asset_are_used_when_the_collection_has_none() -> No
     stac = {"assets": {"d": _asset("d.parquet", PARQUET, "data", **{"table:columns": columns})}}
 
     assert schema_lines(stac)[-1] == "| id | `int64` | - |"
+
+
+def test_both_guides_state_the_same_facts(tmp_path: Path) -> None:
+    from portolan_cli.readme import generate_readme_for_collection
+
+    _catalog(tmp_path, [], "publish:\n  public_url: https://h.org/c\n")
+    (tmp_path / "roads").mkdir()
+    collection_json = tmp_path / "roads" / "collection.json"
+    collection_json.write_text(json.dumps(FACTS), encoding="utf-8")
+
+    readme = generate_readme_for_collection(tmp_path / "roads", tmp_path)
+    ensure_agents_md(collection_json, catalog_root=tmp_path)
+    agents = (tmp_path / "roads" / AGENTS_MD_FILENAME).read_text(encoding="utf-8")
+
+    for block in (spatial_lines(FACTS), schema_lines(FACTS), quick_start_lines(FACTS, SITE)):
+        assert block
+        assert "\n".join(block) in readme
+        assert "\n".join(block) in agents
+    assert "| geo_change | `string` | One \\| two<br>- a<br>- `b\\|c` |" in readme
+    assert "- [Original source](https://up.org/roads)" in agents
 
 
 def test_malformed_stac_does_not_break_the_facts() -> None:

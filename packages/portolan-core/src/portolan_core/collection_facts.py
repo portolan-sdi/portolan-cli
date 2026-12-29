@@ -163,6 +163,10 @@ class Site:
         """The URL of a data file, or its relative href when the catalog has no URL."""
         return join_url(self.url, href)
 
+    def page_href(self, href: str) -> str:
+        """The target of a link to a page, absolute when the catalog has a documentation URL."""
+        return join_url(self.docs_url, href)
+
     def is_upstream(self, href: str) -> bool:
         """True for a file on another host, which this catalog names and does not publish."""
         return is_url(href) and not (self.root_url and href.startswith(f"{self.root_url}/"))

@@ -4354,6 +4354,12 @@ def readme(
     plus .portolan/metadata.yaml (human enrichment). Never hand-edit the README;
     edit metadata.yaml instead and regenerate.
 
+    The examples and the file links use publish.public_url from config.yaml, or
+    else the absolute self link of the root catalog.json. Without either they use
+    relative paths. Set publish.docs_url when readers open the READMEs on another
+    site than the data; the links between READMEs then point there. Set
+    quick_start.bbox in metadata.yaml to choose the area that a raster example reads.
+
     Use --check in CI to verify READMEs are up-to-date:
 
     \b
