@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import json
 import os
 import posixpath
 import re
@@ -25,7 +23,6 @@ from portolan_core.collection_facts import (
     load_collection_stac,
     quick_start_lines,
     quick_start_window,
-    read_object,
     schema_lines,
     spatial_lines,
 )
@@ -36,8 +33,14 @@ from portolan_core.extension_registry import field_map
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import ABSENT, is_url, summarize, table, table_cell, tidy
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import contained_link_target, contained_path, file_href, iter_links
-from portolan_core.stac_links import visible_stac_files as _visible_stac_files
+from portolan_core.stac_links import (
+    contained_link_target,
+    contained_path,
+    file_href,
+    iter_links,
+    iter_stac_objects,
+    read_object,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -668,18 +671,6 @@ def check_readme_freshness(
     return expected == actual
 
 
-def _merged_metadata(
-    directory: Path, root: Path, state: ConfigSource | None, *, boundary: Path | None
-) -> dict[str, Any]:
-    """The merged metadata.yaml of ``directory`` below ``root``."""
-    if state is not None and root.resolve() == state.catalog_root.resolve():
-        if boundary is None:
-            return state.metadata(directory)
-        if root.absolute() == state.catalog_root.absolute():
-            return state.metadata(directory, boundary=boundary)
-    return load_merged_metadata(directory, root, boundary=boundary)
-
-
 def generate_readme_for_collection(
     collection_path: Path,
     catalog_root: Path,
@@ -692,10 +683,10 @@ def generate_readme_for_collection(
     With ``contain_links``, every file read must remain within the catalog.
     """
     boundary = catalog_root if contain_links else None
-    stac = load_collection_stac(collection_path, boundary=boundary)
+    stac = load_collection_stac(collection_path, catalog_root=catalog_root, boundary=boundary)
 
     # Load merged metadata from hierarchy
-    metadata = _merged_metadata(collection_path, catalog_root, state, boundary=boundary)
+    metadata = load_merged_metadata(collection_path, catalog_root, state=state, boundary=boundary)
 
     site = Site.of(catalog_root, collection_path, state, boundary=boundary)
     children = _child_objects(
@@ -720,11 +711,18 @@ def _child_links(
 ) -> Iterator[tuple[dict[str, Any], str, Path]]:
     """Follow child links within the repair boundary, retaining external URL references."""
     for entry, href, path in iter_links(data, directory, ("child",)):
-        if boundary is None or is_url(href):
+        if is_url(href):
             yield entry, href, path
-        elif (target := contained_link_target(boundary, directory, href, logical=True)) is not None:
+            continue
+        root = boundary or Path(path.absolute().anchor)
+        target = contained_link_target(root, directory, href, logical=True)
+        if target is None:
+            continue
+        try:
             relative = Path(os.path.relpath(target, directory)).as_posix()
-            yield entry, file_href(relative), target
+        except ValueError:
+            relative = target.as_posix()
+        yield entry, file_href(relative), target
 
 
 def _child_objects(
@@ -746,7 +744,9 @@ def _child_objects(
             stac = read_object(path, boundary=boundary) or {}
             # A malformed metadata.yaml must not abort the parent README; fall back to STAC.
             try:
-                metadata = _merged_metadata(path.parent, catalog_root, state, boundary=boundary)
+                metadata = load_merged_metadata(
+                    path.parent, catalog_root, state=state, boundary=boundary
+                )
             except (ConfigInvalidStructureError, OSError):
                 metadata = {}
             readme = posixpath.join(posixpath.dirname(href), README_FILENAME)
@@ -758,7 +758,7 @@ def _child_objects(
         children.setdefault(
             target,
             Child(
-                is_collection=PurePosixPath(href).name != "catalog.json",
+                is_collection=path.name != "catalog.json",
                 title=title,
                 description=summarize(description, _MAX_DESCRIPTION_LEN),
                 license=license_id if isinstance(license_id, str) else None,
@@ -858,15 +858,10 @@ def generate_catalog_readme(
 
     # Load catalog.json
     catalog_json = catalog_path / "catalog.json"
-    catalog: dict[str, Any] = {}
-    if boundary is not None:
-        catalog = read_object(catalog_json, boundary=boundary) or {}
-    elif catalog_json.exists():
-        with contextlib.suppress(json.JSONDecodeError, OSError):
-            catalog = json.loads(catalog_json.read_text(encoding="utf-8"))
+    catalog = read_object(catalog_json, boundary=boundary) or {}
 
     # Load merged metadata
-    metadata = _merged_metadata(catalog_path, catalog_path, state, boundary=boundary)
+    metadata = load_merged_metadata(catalog_path, catalog_path, state=state, boundary=boundary)
 
     # Title and description
     title = (
@@ -991,16 +986,7 @@ def write_readme(readme_path: Path, content: str) -> None:
 def ensure_readmes(catalog_root: Path, *, state: ConfigSource | None = None) -> bool:
     """Scaffold README.md and its ``describedby`` link across a catalog tree."""
     changed_any = False
-    stac_files = _visible_stac_files(catalog_root)
-
-    for stac_file in stac_files:
-        try:
-            data = json.loads(stac_file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-
+    for stac_file, data in iter_stac_objects(catalog_root):
         directory = stac_file.parent
         readme_path = directory / README_FILENAME
         if contained_path(catalog_root, readme_path) is None:

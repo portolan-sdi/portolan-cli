@@ -1144,12 +1144,18 @@ def load_merged_metadata(
     path: Path,
     catalog_root: Path,
     *,
+    state: ConfigSource | None = None,
     boundary: Path | None = None,
 ) -> dict[str, Any]:
     """Load merged metadata.yaml from hierarchy.
 
     With a boundary, inherit along logical paths and omit off-tree YAML files.
     """
+    if state is not None and catalog_root.resolve() == state.catalog_root.resolve():
+        if boundary is None:
+            return state.metadata(path)
+        if catalog_root.absolute() == state.catalog_root.absolute():
+            return state.metadata(path, boundary=boundary)
     return copy.deepcopy(
         merge_metadata_files(
             path,

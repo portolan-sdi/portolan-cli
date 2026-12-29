@@ -52,6 +52,51 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
 
 
 @pytest.mark.unit
+def test_document_generation_does_not_make_mirror_traversal_tolerant(
+    collection_with_items: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.readme import generate_readme_for_collection
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    collection = collection_with_items
+    document = collection / "collection.json"
+    data = json.loads(document.read_text())
+    hidden = next(link for link in data["links"] if link["href"].endswith("scene-004.json"))
+    data["links"].remove(hidden)
+    data["links"].insert(0, {"rel": "child", "href": "broken/catalog.json"})
+    document.write_text(json.dumps(data))
+    bad = collection / "broken/catalog.json"
+    bad.parent.mkdir()
+    bad.write_text(
+        json.dumps(
+            {
+                "type": "Catalog",
+                "id": "broken",
+                "description": "Organizer",
+                "stac_version": "1.1.0",
+                "links": [{"rel": "item", "href": "../scene-004/scene-004.json"}],
+            }
+        )
+    )
+    mirror = generate_items_parquet(collection)
+    assert pq.read_table(mirror).num_rows == 5
+    before = mirror.read_bytes()
+    bad.write_text("{", encoding="utf-8")
+
+    readme = generate_readme_for_collection(collection, collection.parent)
+
+    for index in range(4):
+        asset = f"scene-{index:03d}/scene-{index:03d}.tif"
+        assert f"[{asset}]({asset})" in readme
+    assert "scene-004/scene-004.tif" not in readme
+    with pytest.raises(ValueError, match="Expecting property name"):
+        generate_items_parquet(collection)
+    assert mirror.read_bytes() == before
+
+
+@pytest.mark.unit
 def test_mirror_replaces_a_symlink_without_overwriting_its_target(
     collection_with_items: Path,
 ) -> None:

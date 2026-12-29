@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path, PurePath, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +18,7 @@ from portolan_core.collection_facts import (
 from portolan_core.config import load_merged_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import contained_path, visible_stac_files
+from portolan_core.stac_links import contained_path, read_object, visible_stac_files
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -193,7 +192,11 @@ def _title_for(data: dict[str, Any]) -> str:
 
 
 def ensure_agents_md(
-    stac_json: Path, *, catalog_root: Path | None = None, state: ConfigSource | None = None
+    stac_json: Path,
+    *,
+    catalog_root: Path | None = None,
+    state: ConfigSource | None = None,
+    contain_links: bool = False,
 ) -> bool:
     """Ensure a STAC object has an ``AGENTS.md`` file and a well-formed link.
 
@@ -201,14 +204,14 @@ def ensure_agents_md(
     """
     root = catalog_root or stac_json.parent
     # An explicitly selected collection may live behind a symlink.
-    if contained_path(root, stac_json.parent) is None:
+    if not contain_links and contained_path(root, stac_json.parent) is None:
         root = stac_json.parent
     agents_path = stac_json.parent / AGENTS_MD_FILENAME
     if any(contained_path(root, path) is None for path in (stac_json, agents_path)):
         return False
-    try:
-        data = json.loads(stac_json.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    boundary = root if contain_links else None
+    data = read_object(stac_json, boundary=boundary)
+    if data is None:
         return False
 
     changed = False
@@ -221,13 +224,15 @@ def ensure_agents_md(
             directory = stac_json.parent
             site, window = Site(), None
             if catalog_root is not None:
-                site = Site.of(catalog_root, directory, state)
+                site = Site.of(catalog_root, directory, state, boundary=boundary)
                 window = quick_start_window(
-                    load_merged_metadata(directory, catalog_root)
-                    if state is None
-                    else state.metadata(directory)
+                    load_merged_metadata(directory, catalog_root, state=state, boundary=boundary)
                 )
-            facts = collection_sections(load_collection_stac(directory), site, window)
+            facts = collection_sections(
+                load_collection_stac(directory, catalog_root=catalog_root, boundary=boundary),
+                site,
+                window,
+            )
         agents_path.write_text(
             scaffold_content(_title_for(data), is_catalog=is_catalog, facts=facts),
             encoding="utf-8",
@@ -257,6 +262,6 @@ def ensure_agents_md_tree(catalog_root: Path, *, state: ConfigSource | None = No
     """Scaffold ``AGENTS.md`` and its link across a whole catalog tree."""
     changed_any = False
     for stac_json in visible_stac_files(catalog_root):
-        if ensure_agents_md(stac_json, catalog_root=catalog_root, state=state):
+        if ensure_agents_md(stac_json, catalog_root=catalog_root, state=state, contain_links=True):
             changed_any = True
     return changed_any

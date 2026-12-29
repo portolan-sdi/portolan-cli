@@ -18,6 +18,7 @@ from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, 
 from portolan_core.config import load_publish_url
 from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
 from portolan_core.stac_links import contained_path, owned_item_hrefs
+from portolan_core.stac_links import read_object as read_object
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -108,17 +109,6 @@ def with_item_id(text: str, item: dict[str, Any]) -> str:
     return re.sub(rf"(?<![^\W_]){re.escape(item_id)}(?![^\W_])", "{item}", text)
 
 
-def read_object(path: Path, *, boundary: Path | None = None) -> dict[str, Any] | None:
-    """Parse a JSON object, or return None when it is missing or unreadable."""
-    if boundary is not None and contained_path(boundary, path) is None:
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
 def rebase_href(href: str, directory: str) -> str:
     """Rebase an href that is relative to ``directory`` onto the parent of ``directory``."""
     encoded = encode_href(href)
@@ -127,22 +117,25 @@ def rebase_href(href: str, directory: str) -> str:
     return posixpath.normpath(f"{quote(directory)}/{encoded}")
 
 
-def load_collection_stac(collection_path: Path, *, boundary: Path | None = None) -> dict[str, Any]:
-    """Load ``collection.json`` with its items attached.
+def load_collection_stac(
+    collection_path: Path, *, catalog_root: Path | None = None, boundary: Path | None = None
+) -> dict[str, Any]:
+    """Load ``collection.json`` with its items attached, skipping unreadable organizers.
 
     Each item gains its own ``href``. That one and the asset hrefs are collection-relative.
     """
     collection_json = collection_path / "collection.json"
-    if (
-        boundary is not None and contained_path(boundary, collection_json) is None
-    ) or not collection_json.exists():
+    stac = read_object(collection_json, boundary=boundary)
+    if stac is None:
         return {}
-    stac: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
+    walk_root = boundary or catalog_root or collection_path
+    if boundary is None and contained_path(walk_root, collection_json) is None:
+        walk_root = collection_path
     items = []
     for _href, item_path in owned_item_hrefs(
-        collection_json, catalog_root=boundary, logical=boundary is not None
+        collection_json, catalog_root=walk_root, logical=True, tolerate_invalid=True
     ):
-        item = read_object(item_path, boundary=boundary)
+        item = read_object(item_path, boundary=walk_root)
         if item is not None:
             directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
             document = rebase_href(quote(item_path.name), directory)

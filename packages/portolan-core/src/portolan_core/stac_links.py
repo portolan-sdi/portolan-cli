@@ -174,6 +174,17 @@ def contained_path(catalog_root: Path, path: Path) -> Path | None:
         return None
 
 
+def read_object(path: Path, *, boundary: Path | None = None) -> dict[str, Any] | None:
+    """Parse a JSON object, or return None when it is missing or unreadable."""
+    if boundary is not None and contained_path(boundary, path) is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _local_link_path(
     catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
 ) -> Path | None:
@@ -184,7 +195,16 @@ def _local_link_path(
     if href.startswith("//"):
         return None
     if is_absolute_href(href):
-        return Path(href) if Path(href).is_absolute() else None
+        literal = Path(href)
+        if not literal.is_absolute():
+            return None
+        decoded = Path(unquote(href))
+        # Prefer the decoded URI target; an existing native spelling can contain literal escapes.
+        if contained_path(catalog_root, decoded) is not None and decoded.exists():
+            return decoded
+        if contained_path(catalog_root, literal) is not None and literal.exists():
+            return literal
+        return decoded
     base = contained_path(catalog_root, base_dir)
     if base is None:
         return None
@@ -411,24 +431,41 @@ def iter_links(
 
 
 def owned_item_hrefs(
-    node_json_path: Path, *, catalog_root: Path | None = None, logical: bool = False
+    node_json_path: Path,
+    *,
+    catalog_root: Path | None = None,
+    logical: bool = False,
+    tolerate_invalid: bool = False,
 ) -> list[tuple[str, Path]]:
     """Every (href, path) for local items the object owns, including missing local files.
 
-    With ``logical``, paths retain the linked name of a contained symlink.
+    With ``logical``, paths retain symlink names; ``tolerate_invalid`` skips unreadable organizers.
     """
-    return _owned_item_hrefs(node_json_path, set(), catalog_root or node_json_path.parent, logical)
+    return _owned_item_hrefs(
+        node_json_path, set(), catalog_root or node_json_path.parent, logical, tolerate_invalid
+    )
 
 
 def _owned_item_hrefs(
-    node_json_path: Path, active: set[Path], catalog_root: Path, logical: bool
+    node_json_path: Path,
+    active: set[Path],
+    catalog_root: Path,
+    logical: bool,
+    tolerate_invalid: bool,
 ) -> list[tuple[str, Path]]:
     """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
     key = contained_path(catalog_root, node_json_path)
-    if key is None or key in active or not node_json_path.exists():
+    if key is None or key in active:
         return []
 
-    data = json.loads(node_json_path.read_text(encoding="utf-8"))
+    if tolerate_invalid:
+        data = read_object(node_json_path, boundary=catalog_root)
+        if data is None:
+            return []
+    elif not node_json_path.exists():
+        return []
+    else:
+        data = json.loads(node_json_path.read_text(encoding="utf-8"))
     owned: list[tuple[str, Path]] = []
     active.add(key)
 
@@ -439,7 +476,7 @@ def _owned_item_hrefs(
         if link["rel"] == "item":
             owned.append((href, path))
         elif path.name == "catalog.json":
-            owned.extend(_owned_item_hrefs(path, active, catalog_root, logical))
+            owned.extend(_owned_item_hrefs(path, active, catalog_root, logical, tolerate_invalid))
 
     active.discard(key)
     return owned
@@ -470,11 +507,8 @@ def _visible_files(catalog_root: Path, name: str) -> list[Path]:
 def iter_stac_objects(catalog_root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Yield ``(path, data)`` for each visible catalog and collection that parses."""
     for path in visible_stac_files(catalog_root):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
+        data = read_object(path, boundary=catalog_root)
+        if data is not None:
             yield path, data
 
 
