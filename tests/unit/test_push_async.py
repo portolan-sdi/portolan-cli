@@ -12,6 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from portolan_cli.async_utils import (
+    AdaptiveConcurrencyManager,
     AsyncIOExecutor,
     AsyncProgressReporter,
     CircuitBreaker,
@@ -359,6 +360,31 @@ class TestCircuitBreaker:
 
         # Circuit should trip after threshold failures
         assert fail_count >= 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("adaptive", [False, True])
+    async def test_queued_items_do_not_start_after_the_breaker_opens(self, adaptive: bool) -> None:
+        """Items that wait for a slot when the breaker opens never run, and the running ones end."""
+        started: list[str] = []
+        ended: list[str] = []
+
+        async def operation(item: str) -> str:
+            started.append(item)
+            await asyncio.sleep(0.05 if item == "1" else 0.001)
+            ended.append(item)
+            if item == "1":
+                return item
+            raise ValueError("store is down")
+
+        manager = AdaptiveConcurrencyManager(max_concurrency=2) if adaptive else None
+        executor = AsyncIOExecutor[str](
+            concurrency=2, circuit_breaker_threshold=3, adaptive_manager=manager
+        )
+        with pytest.raises(CircuitBreakerError):
+            await executor.execute([str(i) for i in range(50)], operation)
+
+        assert len(started) <= 5
+        assert sorted(ended) == sorted(started)
 
 
 # AsyncProgressReporter Tests

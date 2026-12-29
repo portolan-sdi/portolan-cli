@@ -7,10 +7,10 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Generic, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
     from types import TracebackType
 
     from rich.progress import Progress, TaskID
@@ -187,6 +187,25 @@ class AsyncIOExecutor(Generic[T]):
         # For adaptive mode: track in-flight operations
         self._in_flight = 0
         self._in_flight_lock: asyncio.Lock | None = None
+        self._stopped = False
+
+    def _record_failure(self) -> None:
+        self._circuit_breaker.record_failure()
+        self._stopped = self._stopped or self._circuit_breaker.is_open
+        if self._adaptive_manager:
+            self._adaptive_manager.record_error()
+
+    def _admit(self) -> None:
+        """Refuse an item that got its slot after the breaker opened.
+
+        A late success closes the breaker, but the run stays stopped.
+        """
+        if self._stopped:
+            threshold = self._circuit_breaker.failure_threshold
+            raise CircuitBreakerError(
+                f"Circuit breaker open after {threshold} consecutive failures"
+            )
+        self._circuit_breaker.check()
 
     async def _acquire_adaptive_permit(self) -> None:
         """Acquire permission to start work under adaptive concurrency."""
@@ -231,23 +250,23 @@ class AsyncIOExecutor(Generic[T]):
         total = len(items)
         completed = 0
         completed_lock = asyncio.Lock()
+        self._stopped = False
 
         async def execute_one(item: str) -> AsyncExecutionResult[T]:
             """Execute operation on a single item with concurrency control."""
             nonlocal completed
 
-            # Check circuit breaker before attempting
-            self._circuit_breaker.check()
-
             # Gate admission based on mode
             if self._adaptive_manager is not None:
                 await self._acquire_adaptive_permit()
                 try:
+                    self._admit()
                     return await _do_operation(item)
                 finally:
                     await self._release_adaptive_permit()
             else:
                 async with self._semaphore:  # type: ignore[union-attr]
+                    self._admit()
                     return await _do_operation(item)
 
         async def _do_operation(item: str) -> AsyncExecutionResult[T]:
@@ -270,9 +289,7 @@ class AsyncIOExecutor(Generic[T]):
                 raise
             except Exception as e:
                 duration = time.perf_counter() - start
-                self._circuit_breaker.record_failure()
-                if self._adaptive_manager:
-                    self._adaptive_manager.record_error()
+                self._record_failure()
                 return AsyncExecutionResult(
                     item=item,
                     result=None,
@@ -303,7 +320,19 @@ class AsyncIOExecutor(Generic[T]):
 
         # Execute all items concurrently with bounded concurrency
         tasks = [execute_with_callback(item) for item in items]
-        return await asyncio.gather(*tasks, return_exceptions=False)
+        return await _gather_ended(tasks)
+
+
+async def _gather_ended(
+    tasks: list[Coroutine[Any, Any, AsyncExecutionResult[T]]],
+) -> list[AsyncExecutionResult[T]]:
+    """Gather ``tasks``, and raise the first error after every running task ended."""
+    results: list[AsyncExecutionResult[T]] = []
+    for outcome in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(outcome, BaseException):
+            raise outcome
+        results.append(outcome)
+    return results
 
 
 class AsyncProgressReporter:
