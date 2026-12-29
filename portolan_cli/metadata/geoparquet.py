@@ -157,9 +157,6 @@ def geoparquet_metadata_of(pf: pq.ParquetFile) -> GeoParquetMetadata:
 
     # Extract CRS
     crs = _extract_crs(column_meta)
-    if column_meta and "crs" not in column_meta:
-        # GeoParquet: no key means OGC:CRS84, and an explicit null means an undefined CRS.
-        crs = "OGC:CRS84"
 
     # Extract geometry type
     geometry_type = _extract_geometry_type(column_meta)
@@ -379,6 +376,9 @@ def _extract_bbox(column_meta: dict[str, Any]) -> tuple[float, float, float, flo
 
 def _extract_crs(column_meta: dict[str, Any]) -> str | dict[str, Any] | None:
     """Extract CRS from column metadata."""
+    if column_meta and "crs" not in column_meta:
+        # GeoParquet: no key means OGC:CRS84, and an explicit null means an undefined CRS.
+        return "OGC:CRS84"
     crs = column_meta.get("crs")
     if crs is None:
         return None
