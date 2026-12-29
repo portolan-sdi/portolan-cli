@@ -325,6 +325,14 @@ def _scene(root: Path, *highest: int | None) -> Path:
     return item
 
 
+def _added_scene_document(tmp_path: Path) -> tuple[Path, Path, dict[str, Any]]:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 9000)
+    _add(root, directory)
+    path = directory / "s1.json"
+    return root, path, json.loads(path.read_text("utf-8"))
+
+
 def _raster_assets(item: Path) -> dict[str, dict[str, Any]]:
     assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"].values()
     return {Path(a["href"]).name: a for a in assets if "data" in a["roles"]}
@@ -2254,6 +2262,16 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: P
     second.parent.mkdir()
     document = json.loads(first.read_text("utf-8"))
     document["id"] = "custom"
+    document["properties"] = {
+        key: value
+        for key, value in document["properties"].items()
+        if not key.startswith(("proj:", "raster:"))
+    }
+    document["stac_extensions"] = [
+        url
+        for url in document["stac_extensions"]
+        if not any(prefix in url for prefix in ("/projection/", "/raster/"))
+    ]
     for asset in document["assets"].values():
         asset["href"] = "../" + asset["href"]
     second.write_text(json.dumps(document), "utf-8")
@@ -2292,6 +2310,8 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: P
         assert document["bbox"] == pytest.approx([7, 51, 9, 53])
         assert document["properties"]["proj:transform"][1] == pytest.approx(0.002)
         assert document["geometry"]["coordinates"][0][2] == pytest.approx([9, 53])
+        assert any("/projection/" in url for url in document["stac_extensions"])
+        assert any("/raster/" in url for url in document["stac_extensions"])
 
     provider = second.parent / "provider.json"
     provider.write_text('{"provider": "keep"}', "utf-8")
@@ -2707,14 +2727,23 @@ def test_secondary_refresh_keeps_a_nonlocal_primary(tmp_path: Path, primary_key:
     assert shared.read_bytes() == shared_bytes
 
 
-def test_raster_statistics_follow_the_asset_when_data_key_is_reserved(tmp_path: Path) -> None:
-    root = _catalog(tmp_path / "c")
-    directory = _scene(root, 100, 9000)
-    _add(root, directory)
-    path = directory / "s1.json"
-    document = json.loads(path.read_text("utf-8"))
+@pytest.mark.parametrize(
+    ("colocated", "role"), [(False, "metadata"), (True, "metadata"), (True, "source")]
+)
+def test_raster_statistics_follow_the_asset_when_data_key_is_reserved(
+    tmp_path: Path, colocated: bool, role: str
+) -> None:
+    root, path, document = _added_scene_document(tmp_path)
+    directory = path.parent
     assets = document["assets"]
-    metadata = {"href": "../provider.csv", "roles": ["metadata"], "title": "Provider"}
+    provider_href = "provider.csv" if colocated else "../provider.csv"
+    metadata = {
+        "href": provider_href,
+        "roles": [role],
+        "title": "Provider",
+    }
+    if colocated:
+        (directory / "provider.csv").write_text("name\nprovider\n", "utf-8")
     primary = assets.pop("data")
     document["assets"] = {"nir": primary, **assets, "data": metadata}
     path.write_text(json.dumps(document), "utf-8")
@@ -2724,7 +2753,9 @@ def test_raster_statistics_follow_the_asset_when_data_key_is_reserved(tmp_path: 
 
     assert _highest(directory) == {"s1_nir.tif": 200, "s1_red.tif": 9000}
     after = json.loads(path.read_text("utf-8"))["assets"]
-    assert after["data"] == metadata
+    assert after["data"]["roles"] == metadata["roles"]
+    assert after["data"]["title"] == metadata["title"]
+    assert (directory / after["data"]["href"]).resolve() == (directory / provider_href).resolve()
     assert after["nir"]["href"] == primary["href"]
 
 
@@ -2852,3 +2883,243 @@ def test_batch_refresh_keeps_a_colocated_shared_reference(
         assert updated["file:checksum"] == asset["file:checksum"]
     else:
         assert updated["file:checksum"] == "1220" + sha256(primary.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("primary_first", [False, True])
+def test_flat_batch_refresh_keeps_original_primary_and_asset_metadata(
+    tmp_path: Path, primary_first: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    nested = _scene(root, 100, 9000)
+    directory = nested.parent
+    primary = (nested / "s1_red.tif").rename(directory / "z.tif")
+    secondary = (nested / "s1_nir.tif").rename(directory / "a.tif")
+    _add(root, primary, collection_id="scenes", item_id="scene")
+    path = directory / "scene.json"
+    document = json.loads(path.read_text("utf-8"))
+    for asset in document["assets"].values():
+        asset["title"] = Path(asset["href"]).stem
+        asset["provider:detail"] = asset["title"]
+    path.write_text(json.dumps(document), "utf-8")
+    before = {
+        key: asset for key, asset in document["assets"].items() if asset["href"].endswith(".tif")
+    }
+    assert {Path(asset["href"]).name for asset in before.values()} == {"a.tif", "z.tif"}
+
+    _scene(root, 800, 12000)
+    (nested / "s1_red.tif").replace(primary)
+    (nested / "s1_nir.tif").replace(secondary)
+    with rasterio.open(primary, "r+") as data:
+        data.transform = from_origin(7, 53, 0.002, 0.002)
+    paths = [primary, secondary] if primary_first else [secondary, primary]
+    assert not run_add(paths, catalog_root=root, force=True, workers=2).failures
+
+    after = json.loads(path.read_text("utf-8"))
+    assert after["assets"]["data"]["href"] == before["data"]["href"]
+    assert Path(before["data"]["href"]).name == "z.tif"
+    for key, asset in before.items():
+        assert after["assets"][key]["title"] == asset["title"]
+        assert after["assets"][key]["provider:detail"] == asset["provider:detail"]
+    assert after["bbox"] == pytest.approx([7, 51, 9, 53])
+    assert {
+        Path(asset["href"]).name: asset["bands"][0]["statistics"]["maximum"]
+        for asset in after["assets"].values()
+        if asset["href"].endswith(".tif")
+    } == {"a.tif": 800, "z.tif": 12000}
+
+
+def test_refresh_published_item_uses_local_asset_hrefs(tmp_path: Path) -> None:
+    root, path, document = _added_scene_document(tmp_path)
+    directory = path.parent
+    document["links"] = [
+        {"rel": "self", "href": "https://example.invalid/scenes/s1/s1.json"},
+        {"rel": "root", "href": "https://example.invalid/catalog.json"},
+        {"rel": "via", "href": "https://example.org/source", "title": "Source"},
+        *[link for link in document["links"] if link["rel"] not in ("self", "root")],
+    ]
+    document["assets"]["s1_red"]["title"] = "Authored red"
+    path.write_text(json.dumps(document), "utf-8")
+    _scene(root, 200)
+
+    with patch(
+        "urllib3.PoolManager.request", side_effect=AssertionError("network access")
+    ) as remote:
+        assert not run_add([directory / "s1_nir.tif"], catalog_root=root, force=True).failures
+    remote.assert_not_called()
+    after = json.loads(path.read_text("utf-8"))
+    assert after["assets"]["data"]["href"] == document["assets"]["data"]["href"]
+    assert after["assets"]["s1_red"]["href"] == document["assets"]["s1_red"]["href"]
+    assert after["assets"]["s1_red"]["title"] == "Authored red"
+    assert document["links"][2] in after["links"]
+    assert (
+        next(link["href"] for link in after["links"] if link["rel"] == "root")
+        == "../../catalog.json"
+    )
+
+
+@pytest.mark.parametrize("mode", ["disabled", "enabled", "failed"])
+def test_refresh_raster_drops_absent_measured_band_fields(tmp_path: Path, mode: str) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    raster = directory / "s1_nir.tif"
+    with rasterio.open(raster, "r+") as data:
+        data.nodata = -1
+    _add(root, directory)
+    path = directory / "s1.json"
+    document = json.loads(path.read_text("utf-8"))
+    band = document["assets"]["data"]["bands"][0]
+    assert band["nodata"] == -1
+    assert band["statistics"]["maximum"] == 100
+    band.update(name="nir", description="Authored band")
+    path.write_text(json.dumps(document), "utf-8")
+    if mode == "disabled":
+        (root / ".portolan" / "config.yaml").write_text(
+            "version: 1\nstatistics:\n  enabled: false\n", "utf-8"
+        )
+    elif mode == "failed":
+        (root / ".portolan" / "config.yaml").write_text(
+            "version: 1\nstatistics:\n  raster_mode: exact\n", "utf-8"
+        )
+    _scene(root, 200)
+
+    if mode == "failed":
+        with patch(
+            "portolan_cli.preparation.extract_band_statistics", side_effect=OSError("bad stats")
+        ):
+            assert not run_add([raster], catalog_root=root, force=True).failures
+    else:
+        assert not run_add([raster], catalog_root=root, force=True).failures
+
+    after = json.loads(path.read_text("utf-8"))["assets"]["data"]["bands"][0]
+    assert "nodata" not in after
+    assert after["name"] == "nir"
+    assert after["description"] == "Authored band"
+    if mode == "disabled":
+        assert "statistics" not in after
+    else:
+        assert after["statistics"]["maximum"] == (100 if mode == "failed" else 200)
+
+
+def test_refresh_linked_vector_primary_updates_footprint_and_count(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = root / "v" / "first"
+    directory.mkdir(parents=True)
+    vector = directory / "points.parquet"
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(vector)
+    _add(root, vector, collection_id="v")
+    path = directory / "first.json"
+    linked = directory.parent / "second" / "second.json"
+    linked.parent.mkdir()
+    document = json.loads(path.read_text("utf-8"))
+    document["id"] = "second"
+    document["assets"]["data"].update(href="../first/points.parquet", title="Shared")
+    document["properties"]["description"] = "Authored"
+    document["properties"]["table:row_count"] = 1
+    document["properties"]["table:columns"] = [
+        {"name": "geometry", "type": "binary", "description": "Authored geometry"}
+    ]
+    linked.write_text(json.dumps(document), "utf-8")
+    collection = directory.parent / "collection.json"
+    manifest = json.loads(collection.read_text("utf-8"))
+    manifest["links"].append({"rel": "item", "href": "second/second.json"})
+    collection.write_text(json.dumps(manifest), "utf-8")
+    geopandas.GeoDataFrame(geometry=[Point(7, 51), Point(9, 53)], crs="EPSG:4326").to_parquet(
+        vector
+    )
+
+    assert not run_add([vector], catalog_root=root, force=True).failures
+
+    after = json.loads(linked.read_text("utf-8"))
+    assert after["bbox"] == pytest.approx([7, 51, 9, 53])
+    assert after["properties"]["geoparquet:feature_count"] == 2
+    assert after["properties"]["table:row_count"] == 2
+    assert (
+        next(
+            column["description"]
+            for column in after["properties"]["table:columns"]
+            if column["name"] == "geometry"
+        )
+        == "Authored geometry"
+    )
+    assert after["properties"]["description"] == "Authored"
+    assert after["assets"]["data"]["title"] == "Shared"
+    assert (
+        after["assets"]["data"]["file:checksum"] == "1220" + sha256(vector.read_bytes()).hexdigest()
+    )
+    rows = pq.read_table(directory.parent / "items.parquet").to_pylist()
+    assert next(row for row in rows if row["id"] == "second")["geoparquet:feature_count"] == 2
+    assert json.loads(collection.read_text("utf-8"))["extent"]["spatial"]["bbox"][
+        0
+    ] == pytest.approx([7, 51, 9, 53])
+
+
+def test_refresh_vector_after_ignored_raster_drops_obsolete_extension(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    vector = directory / "points.parquet"
+    geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(vector)
+    _add(root, directory / "s1_nir.tif")
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nignored_files: ['*.tif']\n", "utf-8"
+    )
+
+    _add(root, vector, collection_id="scenes", force=True)
+
+    after = json.loads((directory / "s1.json").read_text("utf-8"))
+    assert "raster:spatial_resolution" not in after["properties"]
+    assert not any("/raster/" in url for url in after["stac_extensions"])
+
+
+@pytest.mark.parametrize("colocated", [False, True])
+def test_secondary_refresh_keeps_null_geometry(tmp_path: Path, colocated: bool) -> None:
+    root, path, document = _added_scene_document(tmp_path)
+    directory = path.parent
+    document["geometry"] = None
+    document.pop("bbox")
+    if not colocated:
+        document["assets"]["data"]["href"] = "../shared.tif"
+        (directory / "s1_nir.tif").rename(directory.parent / "shared.tif")
+    path.write_text(json.dumps(document), "utf-8")
+    _scene(root, None, 200)
+
+    assert not run_add([directory / "s1_red.tif"], catalog_root=root, force=True).failures
+
+    after = json.loads(path.read_text("utf-8"))
+    assert after["geometry"] is None
+    assert "bbox" not in after
+    assert after["assets"]["data"]["href"] == document["assets"]["data"]["href"]
+
+
+def test_linked_refresh_reads_tracked_assets_once_per_owner(tmp_path: Path) -> None:
+    from portolan_cli.preparation import refresh_linked_items
+
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100, 200)
+    _add(root, directory)
+    other = directory.parent / "s2" / "s2_nir.tif"
+    other.parent.mkdir()
+    other.write_bytes((directory / "s1_nir.tif").read_bytes())
+    _add(root, other, collection_id="scenes")
+    linked = directory / "linked.json"
+    document = json.loads((directory / "s1.json").read_text("utf-8"))
+    document["id"] = "linked"
+    linked.write_text(json.dumps(document), "utf-8")
+    collection = directory.parent / "collection.json"
+    manifest = json.loads(collection.read_text("utf-8"))
+    manifest["links"].append({"rel": "item", "href": "s1/linked.json"})
+    collection.write_text(json.dumps(manifest), "utf-8")
+    state = RunState.open(root)
+    prepared = [
+        prepare_item(path=file, catalog_root=root, collection_id="scenes", state=state)
+        for file in (directory / "s1_nir.tif", other)
+    ]
+    measured = {file.resolve() for item in prepared for file, _, _ in item.asset_files.values()}
+    with (
+        patch.object(state, "tracked_assets", wraps=state.tracked_assets) as tracked,
+        patch.object(
+            state, "require_local_asset_key", wraps=state.require_local_asset_key
+        ) as validate,
+    ):
+        refresh_linked_items(prepared, state)
+    assert tracked.call_count == 1
+    assert validate.call_count == len(measured)

@@ -15,7 +15,7 @@ import yaml
 from portolan_core import config as _config
 from portolan_core.checksums import compute_checksum, compute_dir_checksum
 from portolan_core.constants import MTIME_TOLERANCE_SECONDS
-from portolan_core.stac_links import catalog_item_owners, local_item_path
+from portolan_core.stac_links import ItemFile, catalog_item_owners, local_item_path
 from portolan_core.versions import (
     SPEC_VERSION,
     Asset,
@@ -153,6 +153,7 @@ class RunState:
         self._lock = threading.Lock()
         self._output_claims: dict[Path, Path] = {}
         self._item_owners: dict[Path, set[Path]] | None = None
+        self._original_items: dict[Path, ItemFile | None] = {}
         # One event per key that a worker loads now. See _once.
         self._flights: dict[tuple[str, Any, _StatKey, int], tuple[threading.Event, int]] = {}
         self._invalidations: dict[Path, int] = {}
@@ -202,6 +203,14 @@ class RunState:
         if local is not None:
             with self._lock:
                 self._owned_items().setdefault(local, set()).add(collection_dir.resolve())
+
+    def original_item(self, path: Path) -> ItemFile | None:
+        """Snapshot the item before the first preparation can rewrite it."""
+        local = path.resolve()
+        with self._lock:
+            if local not in self._original_items:
+                self._original_items[local] = ItemFile.read_stac(local)
+            return self._original_items[local]
 
     def reserve_output(self, source: Path, output: Path) -> bool:
         """Reserve an output for one source until this run ends; a repeat claim by that source passes.
@@ -288,14 +297,16 @@ class RunState:
                     assets.pop(key, None)
         return assets
 
-    def require_local_asset_key(self, path: Path, collection_dir: Path) -> str:
+    def require_local_asset_key(
+        self, path: Path, collection_dir: Path, *, tracked: dict[str, Asset] | None = None
+    ) -> str:
         """Return the exact local version key, refusing a foreign record at that key."""
         try:
             key = path.resolve().relative_to(collection_dir.resolve()).as_posix()
             href = path.resolve().relative_to(self._resolved_root).as_posix()
         except ValueError as err:
             raise ValueError(f"File '{path}' is not inside collection '{collection_dir}'") from err
-        record = self.tracked_assets(collection_dir).get(key)
+        record = (self.tracked_assets(collection_dir) if tracked is None else tracked).get(key)
         if record is not None and record.href != href:
             raise ValueError(f"Version key '{key}' holds '{record.href}', expected '{href}'")
         return key

@@ -528,10 +528,18 @@ _RecordedItem = tuple[Path, str, str]
 
 class _RecordedPreparation(TypedDict, total=False):
     recorded_item: tuple[Path, str]
+    batch_files: set[Path]
 
 
-def _recorded_preparation(item: _RecordedItem | None) -> _RecordedPreparation:
-    return {"recorded_item": (item[0], item[2])} if item is not None else {}
+def _recorded_preparation(
+    item: _RecordedItem | None, batch_files: set[Path] | None = None
+) -> _RecordedPreparation:
+    if item is None:
+        return {}
+    options: _RecordedPreparation = {"recorded_item": (item[0], item[2])}
+    if batch_files:
+        options["batch_files"] = batch_files
+    return options
 
 
 def _recorded_items(
@@ -875,6 +883,7 @@ class _PrepareOptions:
     #: The ``conversion.vector`` settings of the catalog, resolved once per batch.
     vector_settings: VectorSettings | None = None
     recorded_items: dict[Path, list[_RecordedItem]] = field(default_factory=dict)
+    batch_item_files: dict[Path, set[Path]] = field(default_factory=dict)
 
 
 @dataclass
@@ -1004,6 +1013,19 @@ def _prepare_single_file(
         return _prepare_file(file_path, coll_id, opts)
 
 
+def _selected_recorded_item(
+    file: Path, collection_id: str, opts: _PrepareOptions
+) -> _RecordedItem | None:
+    return next(
+        (
+            item
+            for item in opts.recorded_items.get(file, ())
+            if item[1] == collection_id and (opts.item_id is None or opts.item_id == item[2])
+        ),
+        None,
+    )
+
+
 def _prepare_file(
     file_path: Path,
     coll_id: str,
@@ -1022,14 +1044,7 @@ def _prepare_file(
             and _has_no_tabular_geometry(file_path)
         ):
             return ([], [], (file_path, file_path.parent, coll_id), {})
-        recorded = next(
-            (
-                item
-                for item in opts.recorded_items.get(file_path, ())
-                if item[1] == coll_id and (opts.item_id is None or opts.item_id == item[2])
-            ),
-            None,
-        )
+        recorded = _selected_recorded_item(file_path, coll_id, opts)
         prepared = prepare_item(
             path=file_path,
             catalog_root=opts.catalog_root,
@@ -1040,7 +1055,9 @@ def _prepare_file(
             reconvert=opts.reconvert,
             exclude_sibling_names=opts.batch_exclude_names,
             state=opts.state,
-            **_recorded_preparation(recorded),
+            **_recorded_preparation(
+                recorded, opts.batch_item_files.get(recorded[0]) if recorded else None
+            ),
         )
         # Partitioning returns several PreparedItems; otherwise [prepared].
         partitioned = _maybe_partition_large_file(
@@ -1144,6 +1161,10 @@ def _phase_process(
     from portolan_cli.convert import _batch_has_output_inputs
 
     result = _ProcessResult()
+    for file, collection_id in files_to_process:
+        recorded = _selected_recorded_item(file, collection_id, opts)
+        if recorded is not None:
+            opts.batch_item_files.setdefault(recorded[0], set()).add(file.resolve())
     if workers > 1 and _batch_has_output_inputs(
         [path for path, _ in files_to_process], opts.catalog_root, opts.state
     ):

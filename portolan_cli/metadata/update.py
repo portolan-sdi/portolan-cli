@@ -104,11 +104,13 @@ def refresh_raster_bands(
     data_asset["bands"] = merge_raster_bands(fresh, data_asset.get("bands"))
 
 
-def merge_raster_bands(fresh: list[dict[str, Any]], existing: object) -> list[dict[str, Any]]:
-    """Keep authored band fields alongside newly measured values."""
+def merge_raster_bands(
+    fresh: list[dict[str, Any]], existing: object, *, stats_enabled: bool | None = None
+) -> list[dict[str, Any]]:
+    """Keep authored band fields, respecting add's statistics and nodata settings when supplied."""
     if isinstance(existing, list) and len(existing) == len(fresh):
         return [
-            _merge_band(new, old) if isinstance(old, dict) else new
+            _merge_band(new, old, stats_enabled=stats_enabled) if isinstance(old, dict) else new
             for new, old in zip(fresh, existing, strict=True)
         ]
     return fresh
@@ -170,9 +172,15 @@ def _statistics_scope(file_path: Path) -> tuple[Path | None, Path | None]:
     return catalog_root, None
 
 
-def _merge_band(fresh: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:
+def _merge_band(
+    fresh: dict[str, Any], existing: dict[str, Any], *, stats_enabled: bool | None
+) -> dict[str, Any]:
     """Fresh band values over the recorded ones, keeping what pixels cannot say."""
     merged = {**existing, **fresh}
+    if stats_enabled is not None and "nodata" not in fresh:
+        merged.pop("nodata", None)
+    if stats_enabled is False:
+        merged.pop("statistics", None)
 
     name = existing.get("name")
     if isinstance(name, str) and name and not _GENERATED_BAND_NAME.match(name):
