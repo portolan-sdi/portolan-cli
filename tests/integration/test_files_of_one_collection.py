@@ -519,6 +519,24 @@ def test_a_raster_in_the_collection_directory_lists_no_other_raster(tmp_path: Pa
         assert hrefs == {f"{stem}.tif"}
 
 
+def test_the_item_of_a_removed_raster_is_no_asset(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 9000)
+    flat = root / "scenes"
+    paths = [path.rename(flat / path.name) for path in sorted(item.glob("*.tif"))]
+    item.rmdir()
+    _add(root, *paths, collection_id="scenes")
+    remove_files(paths=[paths[0]], catalog_root=root)
+    assert (flat / "s1_nir.json").is_file()
+
+    _add(root, paths[1], collection_id="scenes", force=True)
+
+    assets = json.loads((flat / "s1_red.json").read_text("utf-8"))["assets"].values()
+    assert "s1_nir.json" not in {Path(asset["href"]).name for asset in assets}
+    versions = json.loads((flat / "versions.json").read_text("utf-8"))
+    assert "s1_nir.json" not in versions["versions"][-1]["assets"]
+
+
 @pytest.mark.parametrize("together", [True, False])
 def test_an_item_id_joins_the_rasters_of_the_collection_directory(
     tmp_path: Path, together: bool

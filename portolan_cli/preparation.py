@@ -188,7 +188,7 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
 
 
 def is_item_document(path: Path) -> bool:
-    """Whether a JSON file is the item of files beside it: ``<id>.json`` with a local asset."""
+    """Whether a JSON file is a STAC item, ``<id>.json``, that names a file beside it."""
     if path.suffix.lower() != ".json" or not path.is_file():
         return False
     with path.open("rb") as file:
@@ -204,7 +204,8 @@ def is_item_document(path: Path) -> bool:
         for asset in (assets.values() if isinstance(assets, dict) else ())
         if isinstance(asset, dict) and isinstance(asset.get("href"), str)
     ]
-    return any(href and "/" not in href and (path.parent / href).is_file() for href in hrefs)
+    # The file itself can be gone, because portolan rm leaves the item of a flat raster.
+    return any(href and "/" not in href for href in hrefs)
 
 
 def _scan_item_assets(
