@@ -77,19 +77,12 @@ CREDENTIAL_QUERY_PARAMS = frozenset(
     }
 )
 
-# A credential parameter anywhere in a text, also in a URL with no scheme,
-# such as "phl.carto.com/api/v2/sql?api_key=K". XML ends an ampersand with ";".
+# A credential parameter in a text, also with no scheme ("h.example/sql?api_key=K") or in a
+# percent-encoded URL ("next=%2Fwfs%3Ftoken%3DK"). XML ends an ampersand with ";".
 _CREDENTIAL_VALUE = re.compile(
-    r"([?&;](?:"
+    r"((?:[?&;]|%(?:25)*(?:3F|26|3B))(?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")=)(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
-    re.IGNORECASE,
-)
-# The same parameter in a percent-encoded URL, such as "/login?next=%2Fwfs%3Ftoken%3DK".
-_ENCODED_CREDENTIAL = re.compile(
-    r"((?:%3F|%26|%3B)(?:"
-    + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")%3D)(?:(?!%26)[^&\s<>\"'`])+",
+    + r")(?:=|%(?:25)*3D))(?:(?!\]\]>|-->)[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
 _URL_IN_TEXT = re.compile(
@@ -108,8 +101,7 @@ def redact_credentials(text: str) -> str:
     """Return ``text`` with no credential in any URL that it quotes."""
     text = _QUOTED_USERINFO.sub(_drop_userinfo, text)
     text = _URL_IN_TEXT.sub(lambda match: sanitize_url(match.group()), text)
-    text = _CREDENTIAL_VALUE.sub(r"\1***", text)
-    return _ENCODED_CREDENTIAL.sub(r"\1***", text)
+    return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
 # One character of an XML text, as it is or as a numeric reference.

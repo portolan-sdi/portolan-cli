@@ -52,7 +52,15 @@ def test_arcgis_token_reaches_no_log(
     assert SECRET not in every_record.text
 
 
-@pytest.mark.parametrize("encode", [str, lambda path: f"/login?next={quote(path)}%26x%3D1"])
+@pytest.mark.parametrize(
+    "encode",
+    [
+        str,
+        lambda path: f"/login?next={quote(path)}%26x%3D1",
+        lambda path: f"/login?next={quote(path, safe='/?')}",
+        lambda path: f"/login?next={quote(quote(path))}",
+    ],
+)
 def test_a_redirect_that_repeats_the_token_reaches_no_log(
     every_record: pytest.LogCaptureFixture, encode: Callable[[str], str]
 ) -> None:
