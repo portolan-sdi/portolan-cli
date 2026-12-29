@@ -2219,14 +2219,13 @@ class TestYamlLoader:
         else:
             monkeypatch.delattr(yaml, "CSafeLoader")
         loaders: list[type] = []
-        expected = yaml.CSafeLoader if with_libyaml else yaml.SafeLoader
-        real_init = expected.__init__
+        real_load = yaml.load
 
-        def spy(self: Any, stream: str) -> None:
-            loaders.append(type(self))
-            real_init(self, stream)
+        def spy(stream: str, Loader: type) -> object:  # noqa: N803 - the PyYAML name
+            loaders.append(Loader)
+            return real_load(stream, Loader=Loader)
 
-        monkeypatch.setattr(expected, "__init__", spy)
+        monkeypatch.setattr(yaml, "load", spy)
         _write_config(tmp_path, "pmtiles:\n  min_zoom: 2\nconversion.vector.sort: none\n")
 
         assert config.load_config(tmp_path) == {
@@ -2234,7 +2233,8 @@ class TestYamlLoader:
             "conversion": {"vector": {"sort": "none"}},
         }
         assert config.safe_load("[1, 2]") == [1, 2]
-        assert loaders == [expected, expected]
+        expected = yaml.CSafeLoader if with_libyaml else yaml.SafeLoader
+        assert [loader.__mro__[1] for loader in loaders] == [expected, expected]
 
     @pytest.mark.unit
     def test_both_loaders_build_the_same_dates_merges_and_anchors(self) -> None:

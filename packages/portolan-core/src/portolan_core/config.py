@@ -11,6 +11,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
@@ -293,22 +294,27 @@ def _reject_repeated_key(mapping: yaml.MappingNode) -> None:
         keys.add((key.tag, key.value))
 
 
+@lru_cache
+def _unique_key_loader(base: Any) -> Any:
+    """Return a loader like ``base`` that rejects a repeated key. Plain YAML keeps the last value."""
+
+    def get_single_node(self: Any) -> yaml.Node | None:
+        document: yaml.Node | None = base.get_single_node(self)
+        _reject_repeated_keys(document)
+        return document
+
+    return type("UniqueKeyLoader", (base,), {"get_single_node": get_single_node})
+
+
 def safe_load(text: str) -> Any:
     """Parse YAML text with the safe loader, through libyaml when PyYAML has it.
 
     A mapping that repeats a key raises a ``yaml.YAMLError`` with the key name.
     """
-    base: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    loader: Any = _unique_key_loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     # Count at the shared parser: callers can parse text without parse_yaml.
     count("config.yaml_parses")
-    loader = base(text)
-    try:
-        # Plain YAML keeps the last value of a repeated key in silence.
-        document = loader.get_single_node()
-        _reject_repeated_keys(document)
-        return None if document is None else loader.construct_document(document)
-    finally:
-        loader.dispose()
+    return yaml.load(text, Loader=loader)  # noqa: S506 (a safe loader, chosen above)
 
 
 def parse_yaml(file_path: Path) -> Any:

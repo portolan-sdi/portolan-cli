@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 
 from portolan_cli.cli import cli
 from portolan_core.config import load_config, safe_load
-from portolan_core.errors import ConfigParseError
+from portolan_core.errors import ConfigInvalidStructureError, ConfigParseError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -100,3 +100,11 @@ def test_metadata_yaml_with_a_repeated_key_fails_the_command(
     result = CliRunner().invoke(cli, ["metadata", "validate"])
     assert result.exit_code == 1
     assert "duplicate key 'title'" in result.output
+
+
+def test_collection_bbox_is_not_lost_to_a_repeated_key(tmp_path: Path) -> None:
+    from portolan_cli.collection import _get_metadata_yaml_bbox
+
+    (tmp_path / "metadata.yaml").write_text("bbox: [0, 0, 1, 1]\ntitle: a\ntitle: b\n")
+    with pytest.raises(ConfigInvalidStructureError, match="duplicate key 'title'"):
+        _get_metadata_yaml_bbox(tmp_path)
