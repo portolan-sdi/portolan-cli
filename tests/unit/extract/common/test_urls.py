@@ -169,6 +169,7 @@ class TestRedactCredentials:
             ("Failed 'https://al'ice:pw@h.example/x'", "Failed 'https://h.example/x'"),
             ("'https://alice:12'34@h.example/x'", "'https://h.example/x'"),
             ("'https://alice:12',secret@h.example/x'", "'https://h.example/x'"),
+            ("'https://us',er:pw@h.example/x'", "'https://h.example/x'"),
             ("'https://secret'token@h.example/x'", "'https://h.example/x'"),
             ("'https://secret'-token@h.example/x'", "'https://h.example/x'"),
             ("'https://secret'.token@h.example/x'", "'https://h.example/x'"),
@@ -195,6 +196,20 @@ class TestRedactCredentials:
     def test_quoted_url_before_an_address_is_unchanged(self, text: str) -> None:
         """A quote that closes a quoted URL ends it, so a later @ is not its userinfo."""
         assert redact_credentials(text) == text
+
+    @pytest.mark.parametrize("suffix", [",bob@example.com", ",'bob@example.com'"])
+    def test_quoted_url_with_a_login_keeps_the_separate_address(self, suffix: str) -> None:
+        text = f"'https://user:p@ssword@h.example'{suffix}"
+        clean = f"'https://h.example'{suffix}"
+        assert redact_credentials(text) == clean
+        assert mask_credentials(text) == clean
+
+    @pytest.mark.parametrize("suffix", ["/x'", "'"])
+    def test_a_quote_and_comma_inside_a_login_do_not_end_the_url(self, suffix: str) -> None:
+        text = f"'https://user:p@ss',word@h.example{suffix}"
+        clean = f"'https://h.example{suffix}"
+        assert redact_credentials(text) == clean
+        assert mask_credentials(text) == clean
 
 
 @pytest.mark.parametrize(
@@ -234,6 +249,7 @@ def test_redaction_takes_linear_time_on_a_long_input(text: str) -> None:
         "a://b:",
         "a://b@/",
         "&#38;",
+        "https://outer/?url=http://inner/https://u:p@ss'word@h&email=ops@example.com ",
     ],
 )
 def test_the_time_of_a_redaction_grows_with_the_length(

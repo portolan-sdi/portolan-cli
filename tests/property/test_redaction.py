@@ -7,10 +7,10 @@ from typing import NamedTuple
 from urllib.parse import quote
 
 import pytest
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
-from portolan_cli.utils import redact_credentials
+from portolan_cli.utils import mask_credentials, redact_credentials
 
 pytestmark = pytest.mark.unit
 
@@ -87,3 +87,72 @@ def test_text_without_a_url_or_a_query_does_not_change(text: str) -> None:
     """Text with no ``://``, ``?``, ``&``, or ``;`` holds no credential to redact."""
     assume("://" not in text)
     assert redact_credentials(text) == text
+
+
+_LABEL = st.text("abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=12)
+# The nested login encodes delimiters of the outer query, including ampersands.
+_LOGIN = st.text(SECRET, min_size=1, max_size=30).map(
+    lambda value: quote(value, safe="!$'()*+,;=:@\"`")
+)
+_PARAMS = st.dictionaries(
+    _LABEL, st.text("abcdefghijklmnopqrstuvwxyz@.0123456789", max_size=12), max_size=5
+)
+
+
+@given(
+    user=_LOGIN,
+    password=_LOGIN,
+    host=_LABEL,
+    proxy=_LABEL,
+    params=_PARAMS,
+    path=st.sampled_from(["", "/x"]),
+    prefix=st.sampled_from(["https://", "http://inner/https://", "/proxy/https://"]),
+)
+@example(
+    user="user",
+    password="p@ss'word",
+    host="h",
+    proxy="proxy",
+    params={},
+    path="/x",
+    prefix="https://",
+)
+@example(
+    user="user",
+    password="p@ss",
+    host="h",
+    proxy="proxy",
+    params={"email": "ops@example.com"},
+    path="",
+    prefix="https://",
+)
+@example(
+    user="user",
+    password="p@ss'word",
+    host="h",
+    proxy="proxy",
+    params={"email": "ops@example.com"},
+    path="",
+    prefix="http://inner/https://",
+)
+@example(
+    user="user",
+    password="p@ss',word",
+    host="h",
+    proxy="proxy",
+    params={"email": "ops@example.com"},
+    path="'",
+    prefix="'https://",
+)
+def test_nested_login_is_removed_and_outer_parameters_are_preserved(
+    user: str, password: str, host: str, proxy: str, params: dict[str, str], path: str, prefix: str
+) -> None:
+    suffix = "".join(f"&p_{key}={value}" for key, value in params.items())
+    outer = f"https://{proxy}.example/?url={prefix}"
+    clean = f"{outer}{host}.example{path}{suffix}"
+    text = f"{outer}{user}:{password}@{host}.example{path}{suffix}"
+
+    assert redact_credentials(text) == clean
+    assert mask_credentials(text) == clean
+    assert redact_credentials(clean) == clean
+    assert mask_credentials(clean) == clean
