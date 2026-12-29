@@ -296,11 +296,7 @@ def test_check_compares_the_partition_schemas_on_disk(
 
 @pytest.mark.parametrize("on_disk", [True, False], ids=["on disk", "already deleted"])
 def test_rm_lowers_the_file_count(plain: Path, run_cli: RunCli, on_disk: bool) -> None:
-    print(
-        sorted(p.name for p in (plain / "state_fips=01").iterdir()),
-        _load(plain / "state_fips=01" / "state_fips=01.json")["assets"],
-    )
-    """The item goes with its last data file, and so does the thumbnail link that it held."""
+    """The item goes with its data file, and so does each link to a deleted file."""
     before = _load(plain / "collection.json")["partition:file_count"]
     path = plain / "state_fips=01" / "01.parquet"
     if not on_disk:
@@ -332,6 +328,46 @@ def test_rm_of_a_missing_file_deletes_no_data(plain: Path, run_cli: RunCli, opti
     others[0].parent.rmdir()
     assert kept == [True, True, True]
     assert len(_items(plain)) == len(STATES) - 1
+
+
+@pytest.mark.parametrize("on_disk", [True, False], ids=["on disk", "already deleted"])
+def test_rm_updates_an_item_beside_the_collection(
+    tmp_path: Path, run_cli: RunCli, on_disk: bool
+) -> None:
+    root = _build(tmp_path / "catalog", run_cli).parent
+    scene = root / "scenes" / "scene.parquet"
+    scene.parent.mkdir()
+    shutil.copy(root / "blocks" / "state_fips=01" / "01.parquet", scene)
+    run_cli("add", "--portolan-dir", str(root), "--item-id", "scene", str(scene))
+    assert (scene.parent / "scene.json").is_file()
+    if not on_disk:
+        scene.unlink()
+
+    run_cli("rm", "--portolan-dir", str(root), "--force", str(scene))
+
+    assert not (scene.parent / "scene.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("missing", "kept", "still_tracked"),
+    [("01.parquet", False, set()), ("notes.xml", True, {"01.parquet"})],
+    ids=["the data", "a companion"],
+)
+def test_rm_of_a_missing_file_untracks_what_no_item_names(
+    plain: Path, run_cli: RunCli, missing: str, kept: bool, still_tracked: set[str]
+) -> None:
+    directory = plain / "state_fips=01"
+    (directory / "notes.xml").write_text("<notes/>", encoding="utf-8")
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(directory))
+    (directory / missing).unlink()
+
+    run_cli("rm", "--portolan-dir", str(plain.parent), "--force", str(directory / missing))
+
+    assets = _load(plain / "versions.json")["versions"][-1]["assets"].values()
+    names = {a["href"].rpartition("/")[2] for a in assets if "state_fips=01" in a["href"]}
+    assert (directory / "state_fips=01.json").exists() is kept
+    assert names & {"01.parquet", "notes.xml"} == still_tracked
+    assert (directory / "notes.xml").exists() is not kept
 
 
 def test_rm_repairs_an_item_whose_file_is_no_longer_tracked(plain: Path, run_cli: RunCli) -> None:
