@@ -100,12 +100,25 @@ def test_a_table_without_geometry_uses_pandas() -> None:
     assert "geopandas" not in text
 
 
-@pytest.mark.parametrize(("kind", "module"), [("string", "pandas"), ("binary", "geopandas")])
-def test_a_text_column_named_geometry_is_no_geometry(kind: str, module: str) -> None:
+@pytest.mark.parametrize("collection", [{}, {"table:primary_geometry": "geometry"}])
+@pytest.mark.parametrize(
+    ("kind", "module"),
+    [
+        ("string", "pandas"),
+        ("large_string", "pandas"),
+        ("binary", "geopandas"),
+        ("extension<geoarrow.linestring>", "geopandas"),
+    ],
+)
+def test_a_text_column_named_geometry_is_no_geometry(
+    kind: str, module: str, collection: dict[str, str]
+) -> None:
     columns = [{"name": "geometry", "type": kind}]
     asset = _asset("d.parquet", PARQUET, "data", **{"file:size": 10, "table:columns": columns})
 
-    assert f"import {module} as" in "\n".join(quick_start_lines({"assets": {"d": asset}}, SITE))
+    text = "\n".join(quick_start_lines({"assets": {"d": asset}, **collection}, SITE))
+
+    assert f"import {module} as" in text
 
 
 @pytest.mark.parametrize("name", ["d.parquet", "d.tif"])

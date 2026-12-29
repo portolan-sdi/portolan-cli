@@ -40,6 +40,7 @@ _FAMILIES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("geojson", ("geo+json", "geojson"), (".geojson",)),
 )
 _FAMILY_ORDER = {family: rank for rank, (family, _, _) in enumerate(_FAMILIES)}
+_TEXT_TYPE = re.compile(r"\b(large_)?(string|utf8)(_view)?\b")
 _VSI_PREFIX = {"http": "/vsicurl/", "https": "/vsicurl/", "s3": "/vsis3/", "gs": "/vsigs/"}
 
 
@@ -476,12 +477,10 @@ def _has_geometry(stac: dict[str, Any], file: AssetFile) -> bool:
         str(column.get("name")).lower(): str(column.get("type") or "").lower()
         for column in columns or table_columns(stac)
     }
-    if primary and str(primary).lower() in types:
-        return True
     # A text column with such a name holds WKT, which GeoPandas does not read.
     return not types or any(
-        name in types and "string" not in types[name] and "utf8" not in types[name]
-        for name in ("geometry", "geom", "wkb_geometry")
+        name in types and not _TEXT_TYPE.search(types[name])
+        for name in ("geometry", "geom", "wkb_geometry", str(primary).lower())
     )
 
 
