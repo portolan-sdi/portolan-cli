@@ -498,6 +498,9 @@ class TestPaint:
             (point("circle") + line(RED), {"LineString"}, ["line"], [MARK]),
             (polygon(RED) + line(RED), {"LineString"}, ["line"], [FILL]),
             (ALONG, {"Point", "LineString"}, ["symbol"], [LABEL]),
+            (polygon(RED), {"Point", "GeometryCollection"}, ["fill"], [FILL]),
+            (point("circle"), {"Polygon", "GeometryCollection"}, ["circle"], [MARK]),
+            (point("circle"), {"GeometryCollection"}, ["circle"], []),
         ],
     )
     def test_a_layer_fits_the_geometry_of_the_data(

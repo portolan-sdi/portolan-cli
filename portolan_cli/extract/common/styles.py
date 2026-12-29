@@ -249,10 +249,9 @@ def _read_schema(collection_path: Path) -> tuple[dict[str, type], set[str]]:
     schema = pq.read_schema(data_file)
     geo = json.loads((schema.metadata or {}).get(b"geo", b"{}"))
     column = geo.get("columns", {}).get(geo.get("primary_column"), {})
-    # Such as ``MultiPolygon Z``. The parts of a GeometryCollection have no kind here.
+    # Such as ``MultiPolygon Z``.
     kinds = {kind.split()[0].removeprefix("Multi") for kind in column.get("geometry_types", [])}
-    types = {field.name: python_type(field.type) for field in schema}
-    return types, kinds - {"GeometryCollection"}
+    return {field.name: python_type(field.type) for field in schema}, kinds
 
 
 def extract_wms_style(

@@ -752,6 +752,8 @@ def _fit_geometry(
 
     MapLibre draws a circle on each vertex of a line or polygon. An SLD draws one mark.
     """
+    # The parts of a collection can be of any kind, so no layer is left out for one.
+    mixed, geometries = "GeometryCollection" in geometries, geometries - {"GeometryCollection"}
     types = {layer["type"] for layer in layers}
     others = geometries - {"Point"} if geometries else types & {"line", "fill"}
     if "circle" in types and others:
@@ -777,7 +779,7 @@ def _fit_geometry(
         placement = layer.get("layout", {}).get("symbol-placement")
         return bool(needs.get(placement or layer["type"], geometries) & geometries)
 
-    return [layer for layer in layers if draws(layer)]
+    return [layer for layer in layers if mixed or draws(layer)]
 
 
 def _pick_user_style(root: Element, warn: Warn) -> Element | None:
@@ -828,7 +830,7 @@ def convert_sld(
 ) -> dict[str, Any] | tuple[dict[str, Any], list[str]]:
     """Convert SLD XML to a MapLibre GL style, with one warning for each lost construct.
 
-    ``columns`` types the data columns. ``geometries`` holds its kinds: Point, LineString, Polygon.
+    ``columns`` types the data columns. ``geometries`` holds its kinds, such as ``Polygon``.
     """
     try:
         root = ET.fromstring(sld_xml)
