@@ -92,6 +92,48 @@ def test_a_raster_past_180_gets_a_wrapped_bbox(root: Path, crs: str) -> None:
             np.testing.assert_array_equal(src.read(1), pixels[name])
 
 
+@pytest.mark.parametrize(
+    ("west", "columns", "old"),
+    [
+        # What release 0.10.0 wrote for these grids.
+        (0, 72, [0.0, -60.0, 0.0, 60.0]),
+        (-2.5, 72, [-2.5, -60.3247868, -2.5, 60.3247868]),
+        (-2.5, 73, [-2.5, -60.0, 2.5, 60.0]),
+    ],
+)
+def test_check_fix_gives_a_whole_turn_its_width(
+    root: Path, run_cli: RunCli, west: float, columns: int, old: list[float]
+) -> None:
+    _grid(root / "sst" / "world" / "world.tif", "EPSG:4269", west, columns)
+    run_cli("add", str(root / "sst"), "--portolan-dir", str(root))
+    path = root / "sst" / "world" / "world.json"
+    item, (a, b, c, d) = _json(path), old
+    ring = [[a, b], [a, d], [c, d], [c, b], [a, b]]
+    broken = {"bbox": old, "geometry": {"type": "Polygon", "coordinates": [ring]}}
+    path.write_text(json.dumps(item | broken), encoding="utf-8")
+
+    run_cli("check", str(root), "--fix", expect=None)
+
+    assert _json(path)["bbox"] == pytest.approx([-180, -60, 180, 60], abs=1e-6)
+    assert _json(path)["geometry"] == item["geometry"]
+    extent = _json(root / "sst" / "collection.json")["extent"]["spatial"]["bbox"]
+    assert extent[0] == pytest.approx([-180, -60, 180, 60], abs=1e-6)
+
+
+def test_check_fix_keeps_a_narrow_bbox_that_a_person_wrote(root: Path, run_cli: RunCli) -> None:
+    _grid(root / "sst" / "world" / "world.tif", "EPSG:4269", 0, 72)
+    run_cli("add", str(root / "sst"), "--portolan-dir", str(root))
+    path = root / "sst" / "world" / "world.json"
+    west, south, east, north = box = [10.0, -60.0, 30.0, 60.0]
+    ring = [[west, south], [east, south], [east, north], [west, north], [west, south]]
+    mine = {"bbox": box, "geometry": {"type": "Polygon", "coordinates": [ring]}}
+    path.write_text(json.dumps(_json(path) | mine), encoding="utf-8")
+
+    run_cli("check", str(root), "--fix", expect=None)
+
+    assert {key: _json(path)[key] for key in mine} == mine
+
+
 def test_the_shift_in_the_notice_keeps_the_pixels(root: Path, run_cli: RunCli) -> None:
     """``gdalwarp -te`` and ``reproject`` are the same GDAL warper."""
     values = _grid(root / "sst" / "world" / "world.tif", "EPSG:4326", 0, 72)

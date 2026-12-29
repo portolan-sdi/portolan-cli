@@ -462,12 +462,20 @@ def _add_asset_grids(node: Node, first: COGMetadata, files: DataFiles) -> str | 
 
 
 def _cover_every_file(node: Node, first: COGMetadata, files: DataFiles) -> str | None:
-    """Widen a bbox that holds only the raster that the item properties describe."""
-    from portolan_cli.raster_assets import covering_bbox, is_about, is_box_of, raster_footprint
+    """Widen a bbox that holds only the raster that the item describes, or that lost a whole turn."""
+    from portolan_cli.raster_assets import (
+        covering_bbox,
+        is_about,
+        is_box_of,
+        lost_a_turn,
+        raster_footprint,
+    )
     from portolan_core.bbox import bbox_geometry
 
     stored, footprint = node.data.get("bbox"), raster_footprint(first)
-    if footprint is None or not isinstance(stored, list) or not is_about(stored, footprint):
+    if footprint is None or not isinstance(stored, list):
+        return None
+    if not is_about(stored, footprint) and not lost_a_turn(stored, first, footprint):
         return None
     # The stored bbox is the only record of a file that was not read.
     bbox = covering_bbox([*files.boxes.values(), *([stored] if files.unread else [])])

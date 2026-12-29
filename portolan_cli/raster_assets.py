@@ -317,6 +317,19 @@ def is_box_of(geometry: object, bbox: Sequence[float]) -> bool:
     )
 
 
+def lost_a_turn(box: Sequence[Any], header: COGMetadata, footprint: Sequence[float]) -> bool:
+    """Whether a bbox is what older releases wrote for a grid of the whole globe: 0 to 0 for 0 to 360."""
+    if list(footprint[::2]) != [LON_MIN, LON_MAX]:
+        return False
+    if not is_about([LON_MIN, *box[1:2], LON_MAX, *box[3:]], footprint):
+        return False
+    # A grid with an extra cell kept the width of that cell.
+    rest = header.bbox[2] - header.bbox[0] - _TURN
+    west, east = box[0], box[2]
+    is_numeric = isinstance(west, (int, float)) and isinstance(east, (int, float))
+    return is_numeric and math.isclose(east - west, rest, abs_tol=1e-3)
+
+
 def is_about(box: object, other: Sequence[float]) -> bool:
     """Whether two bboxes agree within 1% of their size, as two releases can compute them."""
     west, south, east, north = other
