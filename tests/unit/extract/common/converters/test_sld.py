@@ -527,6 +527,16 @@ class TestPaint:
         with pytest.raises(SLDConverterError, match=loss):
             convert_sld(document(rule(body)), "x", geometries={geometry})
 
+    @pytest.mark.parametrize(("geometry", "lossy"), [("LineString", True), ("Polygon", False)])
+    def test_a_thin_outline_on_lines_is_reported(self, geometry: str, lossy: bool) -> None:
+        """A fill layer draws a thin outline, and a fill layer draws no line."""
+        body = polygon(RED, css(stroke=BLUE)) + line(GREY)
+        _, warnings = convert_sld(
+            document(rule(body)), "x", geometries={geometry}, return_warnings=True
+        )
+
+        assert ("a thin polygon outline is not drawn on lines" in warnings) == lossy
+
     def test_a_mark_with_only_a_stroke_is_hollow(self) -> None:
         layers, _ = convert(rule(point(f"<Stroke>{css(stroke=BLUE)}</Stroke>")))
 

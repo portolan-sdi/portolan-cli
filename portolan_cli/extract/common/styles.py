@@ -209,7 +209,9 @@ def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> bytes
     """Keep the publisher's SLD beside the converted style, and return it without credentials."""
     sld_path = collection_path / "styles" / f"{name}.sld"
     sld_path.parent.mkdir(parents=True, exist_ok=True)
-    encoding = "utf-16" if sld_xml.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "utf-8"
+    # These codecs keep the byte order mark as a character, and so the byte order.
+    marks = {BOM_UTF16_LE: "utf-16-le", BOM_UTF16_BE: "utf-16-be"}
+    encoding = marks.get(sld_xml[:2], "utf-8")
     # A byte that is not UTF-8 comes back as it was, in a file of any other encoding.
     text = mask_credentials(sld_xml.decode(encoding, "surrogateescape"))
     kept = text.encode(encoding, "surrogateescape")
@@ -247,11 +249,10 @@ def _read_schema(collection_path: Path) -> tuple[dict[str, type], set[str]]:
     schema = pq.read_schema(data_file)
     geo = json.loads((schema.metadata or {}).get(b"geo", b"{}"))
     column = geo.get("columns", {}).get(geo.get("primary_column"), {})
-    # Such as ``MultiPolygon Z``. A tile splits a GeometryCollection into the other kinds.
+    # Such as ``MultiPolygon Z``. The parts of a GeometryCollection have no kind here.
     kinds = {kind.split()[0].removeprefix("Multi") for kind in column.get("geometry_types", [])}
-    if "GeometryCollection" in kinds:
-        kinds = set()
-    return {field.name: python_type(field.type) for field in schema}, kinds
+    types = {field.name: python_type(field.type) for field in schema}
+    return types, kinds - {"GeometryCollection"}
 
 
 def extract_wms_style(

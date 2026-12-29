@@ -363,7 +363,7 @@ class TestSourceSLD:
 
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
-    @pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "utf-16"])
+    @pytest.mark.parametrize("encoding", ["utf-8", "latin-1", "utf-16", "UTF-16BE", "UTF-16LE"])
     def test_a_mask_does_not_cut_a_character(
         self, encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -372,7 +372,9 @@ class TestSourceSLD:
         def sld(login: str, value: str) -> bytes:
             title = f"<Title>https://{login}h.example/x?key={value} \N{NO-BREAK SPACE}año</Title>"
             head = f'<?xml version="1.0" encoding="{encoding}"?>'
-            return (head + document(rule(title + line("#ff0000")))).encode(encoding)
+            # A UTF-16 file starts with a byte order mark. Only the codec "utf-16" writes it.
+            mark = "\N{BOM}" * encoding.startswith("UTF-16")
+            return (mark + head + document(rule(title + line("#ff0000")))).encode(encoding)
 
         result = self._extract(tmp_path, sld("u:p\u00e0ss@", "SEC\u00e0RET"), monkeypatch)
 
@@ -418,7 +420,13 @@ class TestSourceSLD:
 
     @pytest.mark.parametrize(
         ("kinds", "lossy"),
-        [(["Point"], False), (["Point Z", "MultiPolygon"], True), ([], False)],
+        [
+            (["Point"], False),
+            (["Point Z", "MultiPolygon"], True),
+            (["Point", "MultiPolygon", "GeometryCollection"], True),
+            (["GeometryCollection"], False),
+            ([], False),
+        ],
     )
     def test_a_mark_on_polygons_in_the_data_is_reported(
         self, kinds: list[str], lossy: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

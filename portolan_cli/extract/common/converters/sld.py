@@ -764,6 +764,8 @@ def _fit_geometry(
         return layers
     if "fill" in types and geometries != {"Polygon"}:
         warn("PolygonSymbolizer fills polygon features only, and not lines or points")
+    if "LineString" in geometries and any("fill-outline-color" in la["paint"] for la in layers):
+        warn("a thin polygon outline is not drawn on lines")
     along = any(layer.get("layout", {}).get("symbol-placement") == "line" for layer in layers)
     if along and "Point" in geometries:
         warn("a label along a line is not drawn on point features")
