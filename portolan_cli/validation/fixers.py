@@ -314,14 +314,18 @@ def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list
 # --- proj:transform: no rashid rule, so check --fix runs it on every catalog ---
 
 
-def _raster_transforms(node: Node, state: RunState | None) -> list[tuple[float, ...]]:
-    """The affine transform in the header of each local raster asset of an item."""
+def _raster_transforms(node: Node, state: RunState | None) -> tuple[list[tuple[float, ...]], bool]:
+    """The transform in each raster header of an item, and whether every raster was read."""
     from portolan_cli.metadata.cog import extract_cog_metadata
 
     found: list[tuple[float, ...]] = []
+    complete = True
     for asset in _assets_of(node).values():
+        if not str(asset.get("href")).lower().endswith((".tif", ".tiff")):
+            continue
         path = _local_asset_path(node, asset)
-        if path is None or path.suffix.lower() not in (".tif", ".tiff"):
+        if path is None:
+            complete = False
             continue
         try:
             metadata = (
@@ -331,10 +335,11 @@ def _raster_transforms(node: Node, state: RunState | None) -> list[tuple[float, 
             )
         except Exception as exc:  # any reader failure means the header is unknown
             logger.warning("Cannot read the transform of %s: %s", path.name, exc)
+            complete = False
             continue
         if metadata.transform is not None:
             found.append(metadata.transform)
-    return found
+    return found, complete
 
 
 def _same_numbers(stored: list[Any], expected: Sequence[float]) -> bool:
@@ -364,9 +369,7 @@ def repair_raster_transforms(
         stored = properties.get("proj:transform") if isinstance(properties, dict) else None
         if not isinstance(stored, list) or len(stored) != _AFFINE_LEN:
             continue
-        headers = _raster_transforms(node, state)
-        if not headers and not _is_north_up(stored):
-            unchecked += 1
+        headers, complete = _raster_transforms(node, state)
         if any(_same_numbers(stored, header) for header in headers):
             continue
         for a, b, c, d, e, f in headers:
@@ -375,6 +378,8 @@ def repair_raster_transforms(
                 _write_node(node, dry_run=dry_run)
                 results.append(_updated(node, "Put proj:transform in STAC order"))
                 break
+        else:
+            unchecked += not complete and not _is_north_up(stored)
     if unchecked:
         items = "1 item has" if unchecked == 1 else f"{unchecked} items have"
         emit(

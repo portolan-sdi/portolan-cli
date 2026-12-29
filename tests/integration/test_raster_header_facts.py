@@ -45,6 +45,13 @@ def _strict_json(path: Path) -> dict[str, Any]:
     return document
 
 
+def _added_item(catalog: Path, run_cli: RunCli) -> tuple[Path, dict[str, Any]]:
+    raster = _scene(catalog / "grid" / "a" / "a.tif")
+    run_cli("add", str(raster), "--portolan-dir", str(catalog))
+    item_path = raster.with_suffix(".json")
+    return item_path, _strict_json(item_path)
+
+
 def _to_gdal_order(item_path: Path) -> list[float]:
     """Write the transform as Portolan wrote it before, and return the STAC order."""
     item = _strict_json(item_path)
@@ -112,10 +119,7 @@ def test_check_fix_repairs_gdal_order(catalog: Path, run_cli: RunCli, transform:
 
 
 def test_check_fix_keeps_a_transform_it_cannot_explain(catalog: Path, run_cli: RunCli) -> None:
-    raster = _scene(catalog / "grid" / "a" / "a.tif")
-    run_cli("add", str(raster), "--portolan-dir", str(catalog))
-    item_path = raster.with_suffix(".json")
-    item = _strict_json(item_path)
+    item_path, item = _added_item(catalog, run_cli)
     foreign = [1.0, 0.0, 7.0, 0.0, -1.0, 9.0]
     item["properties"]["proj:transform"] = foreign
     item_path.write_text(json.dumps(item, indent=2), encoding="utf-8")
@@ -153,6 +157,18 @@ def test_check_fix_reports_a_transform_it_cannot_check(catalog: Path, run_cli: R
     assert "have a proj:transform" not in result.output
     assert _strict_json(gone)["properties"]["proj:transform"][0] == 30
     assert _strict_json(far)["properties"]["proj:transform"][0] == 30
+
+
+def test_check_fix_counts_an_item_with_one_raster_missing(catalog: Path, run_cli: RunCli) -> None:
+    item_path, item = _added_item(catalog, run_cli)
+    # A raster on another grid is local. The one that the transform describes is remote.
+    item["properties"]["proj:transform"] = [0.0, 5.0, 0.0, 9.0, 0.0, -5.0]
+    item["assets"]["far"] = {"href": "https://example.invalid/far.tif", "roles": ["data"]}
+    item_path.write_text(json.dumps(item, indent=2), encoding="utf-8")
+
+    result = run_cli("check", str(catalog), "--fix", "--no-data", expect=None)
+
+    assert "1 item has a proj:transform that was not checked" in result.output
 
 
 def test_a_south_up_raster_has_a_sorted_bbox(catalog: Path, run_cli: RunCli) -> None:
