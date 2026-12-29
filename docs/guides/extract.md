@@ -23,8 +23,9 @@ last one. The `next_row` field records the answer:
 - `none`: the server has no more rows.
 - `found`: the server has more rows, and the layer is `short`.
 - `no_answer`: the server gave an error, or it ignores the request to skip rows.
-- `unclear`: the server gave a row in an unstable or unknown order, or an error
-  when the order is unknown. The layer is `unverified`, because it may miss rows.
+- `unclear`: the server gave a row with no geometry, a row in an unstable or
+  unknown order, or an error when the order is unknown. The layer is
+  `unverified`, because it may miss rows.
 - `null`: the run did not ask. It asks an ArcGIS layer that has object ids. It
   asks a WFS when the number of rows is a multiple of 10 or above the count.
 

@@ -404,6 +404,19 @@ def test_an_error_after_a_row_of_the_download_does_not_fail_the_layer(tmp_path: 
     )
 
 
+def test_a_limited_layer_with_no_geometry_in_the_next_row_is_not_verified(tmp_path: Path) -> None:
+    rows = moldova_rows(25)
+    rows[10]["geometry"] = None
+
+    layer = _wfs(_places(rows, cap=10, counts=["10"]), tmp_path)
+
+    assert layer.completeness is not None
+    assert (layer.completeness["outcome"], layer.completeness["next_row"]) == (
+        "unverified",
+        "unclear",
+    )
+
+
 def test_a_repaired_geometry_does_not_look_like_a_row_after_the_last(tmp_path: Path) -> None:
     """The file holds the repaired shape, so the row that comes back is not in the file."""
     rows = moldova_rows(40)

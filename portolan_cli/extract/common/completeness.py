@@ -49,7 +49,7 @@ class RowCheck:
             )
         if self.outcome == "unverified" and self.next_row == "unclear":
             return (
-                "The server sends its rows in an unstable or unknown order, and it can have more "
+                "The answer to a request for one more row is not clear, so the server can have more "
                 "rows than it counts. The layer may miss rows, so the download is not verified.",
             )
         if self.outcome == "unverified":

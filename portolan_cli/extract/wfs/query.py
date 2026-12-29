@@ -149,14 +149,16 @@ class WFSQuery:
                 return "none"
             shape = found.column("geometry")[0].as_py()
             # A server that ignores startIndex sends its first row, which gpio can have repaired.
-            held = shape is None or holds(path, "geometry", shape)
+            if shape is None:
+                return "unclear"
+            held = holds(path, "geometry", shape)
             try:
                 first = row_at(0, sort_by).column("geometry")[0].as_py()
             except Exception:
                 if held:
                     return "unclear"
                 raise
-            if shape is None or shape == first:
+            if shape == first:
                 return "no_answer"
             # In another order, a row of the download can stand for a missing one.
             return "unclear" if held else "found"
