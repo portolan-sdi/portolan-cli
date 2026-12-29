@@ -1570,7 +1570,7 @@ def _update_item_with_asset(
     # Re-scan assets
     stac_assets, asset_files, _ = _scan_item_assets(
         item_dir=item_dir,
-        item_id=item_id,
+        item_id=item_json_path.stem,
         primary_file=primary_file,
         collection_dir=collection_dir,
         collection_id=collection_id,

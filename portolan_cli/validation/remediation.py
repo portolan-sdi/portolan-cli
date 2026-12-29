@@ -501,7 +501,8 @@ PARTITION_URL_REMEDIATION = Remediation(
     Bucket.INSTRUCT,
     "partition",
     "partition:glob is the bucket URL of the partition files. Set PORTOLAN_REMOTE and run "
-    "`portolan check --fix`, or run `portolan push`, which writes it to the published copy.",
+    "`portolan check --fix`, or run `portolan push`, which writes it to the published copy. Add "
+    "--force when the collection has no new version.",
 )
 
 

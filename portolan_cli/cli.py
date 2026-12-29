@@ -1201,10 +1201,9 @@ def check(
 
     from portolan_cli.extract.common.cli_helpers import print_message
     from portolan_cli.report import reporting
-    from portolan_cli.scan.check import resolve_catalog_root_for_check
 
     # A repair writes partition:glob below PORTOLAN_REMOTE.
-    load_dotenv_from_catalog(resolve_catalog_root_for_check(path) or path)
+    load_dotenv_from_catalog(find_catalog_root(path))
     try:
         # The conversion steps report their notices through this scope.
         with reporting(print_message):

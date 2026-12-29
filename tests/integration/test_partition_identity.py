@@ -170,6 +170,60 @@ def _workflow(blocks: Path, run_cli: RunCli) -> dict[str, Any]:
     return workflow
 
 
+def test_a_companion_does_not_track_the_item_file(plain: Path, run_cli: RunCli) -> None:
+    """The item file is no asset, also when its name is not the id."""
+    partition = plain / "state_fips=01"
+    (partition / "state_fips=01.json").rename(partition / "01.json")
+    collection = (plain / "collection.json").read_text(encoding="utf-8")
+    collection = collection.replace("state_fips=01/state_fips=01.json", "state_fips=01/01.json")
+    (plain / "collection.json").write_text(collection, encoding="utf-8")
+    (partition / "notes.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(plain))
+
+    hrefs = {asset["href"] for asset in _load(partition / "01.json")["assets"].values()}
+    assert "notes.csv" in {href.removeprefix("./") for href in hrefs}
+    assert not [href for href in hrefs if href.endswith(".json")]
+    versions = _load(plain / "versions.json")["versions"][-1]["assets"]
+    assert not [key for key in versions if key.startswith("state_fips=01/01.json")]
+
+
+def test_a_changed_companion_keeps_the_footprint(plain: Path, run_cli: RunCli) -> None:
+    from portolan_cli.metadata.update import update_item_metadata
+
+    partition = plain / "state_fips=01"
+    item_path = partition / "state_fips=01.json"
+    item = _load(item_path)
+    _write_partition(partition / "labels.parquet", 70)
+    extra = {**item, "assets": {**item["assets"], "labels": {"href": "labels.parquet"}}}
+    _dump(item_path, extra)
+
+    update_item_metadata(item_path, partition / "labels.parquet")
+
+    assert _load(item_path)["bbox"] == item["bbox"]
+    (partition / "labels.parquet").unlink()
+    _dump(item_path, item)
+
+
+def test_repair_in_a_sub_catalog_uses_the_managed_root(
+    tmp_path: Path, run_cli: RunCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bucket URL holds the path from the root that is published."""
+    root = tmp_path / "catalog"
+    run_cli("init", str(root), "--auto", "--license", "CC-BY-4.0")
+    blocks = root / "census" / "blocks"
+    for i, state in enumerate(STATES):
+        _write_partition(blocks / f"state_fips={state}" / f"{state}.parquet", i)
+    run_cli("add", "--portolan-dir", str(root), "--datetime", DATETIME, str(blocks))
+    assert (root / "census" / "catalog.json").is_file()
+    monkeypatch.setenv("PORTOLAN_REMOTE", REMOTE)
+
+    run_cli("check", str(root / "census"), "--fix", "--no-data", expect=None)
+
+    glob = _load(blocks / "collection.json")["partition:glob"]
+    assert glob == f"{REMOTE}/census/blocks/state_fips=*/*.parquet"
+
+
 @contextmanager
 def _without(*paths: Path) -> Iterator[None]:
     """Take files away for one block. The catalog checks at teardown need them back."""

@@ -648,14 +648,6 @@ def _is_partitioned(node: Node) -> bool:
     return has_glob and detect_partitioning(node.abs_path.parent) is not None
 
 
-def _remote_of(root: Path, collection_dir: Path, state: RunState | None) -> object:
-    from portolan_core.config import get_setting
-
-    if state is not None:
-        return state.setting("remote", collection_dir=collection_dir)
-    return get_setting("remote", catalog_path=root, collection_path=collection_dir)
-
-
 def _populate_partition_fields(node: Node) -> bool:
     """Fill each missing partition: field that the Hive layout on disk shows."""
     from portolan_cli.partitioning import detect_partitioning
@@ -674,21 +666,25 @@ def _populate_partition_fields(node: Node) -> bool:
     return changed
 
 
-def _fix_partition(root: Path, dry_run: bool, state: RunState | None = None) -> list[FixResult]:
+def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
     """Populate the partition: fields, and drop a glob asset that repeats them."""
+    from portolan_cli.catalog import find_catalog_root
     from portolan_cli.partitioning import has_listable_glob, reference_partitions
+    from portolan_core.config import get_setting
 
+    # A check can start in a sub-catalog. The remote holds the tree of the managed root.
+    publish_root = find_catalog_root(root) or root.resolve()
     results: list[FixResult] = []
     for node in _graph(root).iter("collection"):
         if not _is_partitioned(node):
             continue
-        collection_dir = node.abs_path.parent
+        collection_dir = node.abs_path.parent.resolve()
         changed = _populate_partition_fields(node)
         changed |= reference_partitions(
             node.data,
             collection_dir,
-            node.path.parent.as_posix(),
-            _remote_of(root, collection_dir, state),
+            collection_dir.relative_to(publish_root.resolve()).as_posix(),
+            get_setting("remote", catalog_path=publish_root, collection_path=collection_dir),
         )
         if changed:
             _write_node(node, dry_run=dry_run)
@@ -705,7 +701,8 @@ def _fix_partition(root: Path, dry_run: bool, state: RunState | None = None) -> 
                 _skipped(
                     node.abs_path,
                     "partition:glob needs a bucket URL: set PORTOLAN_REMOTE and run this again, "
-                    "or run `portolan push`, which writes it to the published copy",
+                    "or run `portolan push`, which writes it to the published copy (add --force "
+                    "when the collection has no new version)",
                 )
             )
     return results

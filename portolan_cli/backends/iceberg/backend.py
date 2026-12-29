@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -73,6 +74,18 @@ def _is_fetchable(href: str) -> bool:
 
     scheme = urlparse(href).scheme
     return scheme in ("", "https")
+
+
+def _item_document(item_dir: Path, item_id: str) -> Path | None:
+    """The file in ``item_dir`` of the item with this id, whatever the file is called."""
+    named = item_dir / f"{item_id}.json"
+    if named.exists():
+        return named
+    for path in sorted(item_dir.glob("*.json")):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            if json.loads(path.read_text(encoding="utf-8")).get("id") == item_id:
+                return path
+    return None
 
 
 class IcebergBackend:
@@ -415,12 +428,17 @@ class IcebergBackend:
             return
 
         # Support batch context (items list) and single-item backward compat
-        items = context.get("items", [{"item_id": context["item_id"]}])
+        items = context.get(
+            "items", [{"item_id": context["item_id"], "item_dir": context["item_dir"]}]
+        )
         for item_info in items:
             self._upload_stac_metadata(
                 catalog_root=context["catalog_root"],
                 collection_id=collection_id,
-                item_id=item_info["item_id"],
+                item_json=_item_document(
+                    item_info["item_dir"],
+                    item_info["item_id"],
+                ),
                 remote=remote,
             )
 
@@ -428,7 +446,7 @@ class IcebergBackend:
         self,
         catalog_root: Path,
         collection_id: str,
-        item_id: str,
+        item_json: Path | None,
         remote: str,
     ) -> None:
         """Upload STAC metadata JSON files to remote storage."""
@@ -436,11 +454,10 @@ class IcebergBackend:
 
         remote = remote.rstrip("/")
 
-        item_json = catalog_root / collection_id / item_id / f"{item_id}.json"
-        if item_json.exists():
+        if item_json is not None:
             upload_file(
                 source=item_json,
-                destination=f"{remote}/{collection_id}/{item_id}/{item_id}.json",
+                destination=f"{remote}/{item_json.relative_to(catalog_root).as_posix()}",
                 report=_print_line,
             )
 

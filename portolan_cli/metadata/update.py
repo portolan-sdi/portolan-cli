@@ -50,11 +50,6 @@ def update_item_metadata(
     # scope is dropped.
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
 
-    # Extract fresh metadata from file
-    bbox, geometry = _extract_geometry_from_file(file_path)
-    item_data["bbox"] = bbox
-    item_data["geometry"] = geometry
-
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
     properties = item_data.setdefault("properties", {})
     properties.setdefault("datetime", None)
@@ -72,7 +67,11 @@ def update_item_metadata(
         ),
         None,
     )
-    data_asset = assets.setdefault(data_key or data_asset_key(assets) or "data", {})
+    primary = data_asset_key(assets) or "data"
+    if data_key in (None, primary):
+        # A companion, such as a mask, does not set the footprint of the item.
+        item_data["bbox"], item_data["geometry"] = _extract_geometry_from_file(file_path)
+    data_asset = assets.setdefault(data_key or primary, {})
     if data_key is None:
         data_asset["href"] = file_path.name
     # Keep the registered media type; the local map lacks the COG profile suffix (PORTO-CORE-026).
