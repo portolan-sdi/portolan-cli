@@ -762,6 +762,7 @@ async def _prepare_pull_plan(
     """Read the selected snapshots and structural paths before any collection writes."""
     if plan.remote:
         return
+    plan.remote_url = remote_url
     plan.read_local()
     semaphore = asyncio.Semaphore(concurrency)
 
@@ -1512,7 +1513,7 @@ class _DocumentRefresh:
                 self.returned.append(rel)
         elif self._keeps_local(side := self._side(rel, target, remote)):
             self.writer.validate(rel, content, kind)
-            self._note_kept(rel, remote, side)
+            self._note_kept(rel, target, remote, side)
             return
         elif side == "both" and self.unpushed:
             self.writer.validate(rel, content, kind)
@@ -1541,7 +1542,7 @@ class _DocumentRefresh:
         remote = (await stat_object_async(self.store, key)).sha256
         if remote is None or not self._keeps_local(side := self._side(rel, target, remote)):
             return False
-        self._note_kept(rel, remote, side)
+        self._note_kept(rel, target, remote, side)
         return True
 
     def _keeps_local(self, side: Side) -> bool:
@@ -1549,11 +1550,15 @@ class _DocumentRefresh:
             return side == "same"
         return side == "local" or (side == "unknown" and not self.new_version)
 
-    def _note_kept(self, rel: str, remote: str, side: Side) -> None:
+    def _note_kept(self, rel: str, target: Path, remote: str, side: Side) -> None:
         if side == "same":
             self.seen[rel] = remote
         elif side == "unknown":
             self.unknown.append(rel)
+        elif self.writer.plan is not None:
+            retired = self.writer.plan.retired_asset_digest(target)
+            if retired is not None:
+                self.seen[rel] = retired
 
     def finish(self) -> None:
         self.writer.save_record(self.seen, force=self.force)

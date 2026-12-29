@@ -900,6 +900,27 @@ def require_conditional_restoration(store: ObjectStore, size: int | None) -> Non
         )
 
 
+async def backup_object_async(store: ObjectStore, src: str, dst: str) -> tuple[int, str] | None:
+    """Copy the exact generation returned by GET, or record that the source is absent."""
+    try:
+        source = await obs.get_async(store, src)
+    except FileNotFoundError:
+        return None
+    size = int(source.meta["size"])
+    require_conditional_restoration(store, size)
+    generation = etag_of(source.meta)
+    if generation is None:
+        raise ValueError("conditional restoration requires an object ETag")
+    await obs.put_async(
+        store,
+        dst,
+        source.stream(),
+        attributes=source.attributes,
+        chunk_size=multipart_chunk_size(size),
+    )
+    return size, generation
+
+
 async def copy_object_async(
     store: ObjectStore,
     src: str,

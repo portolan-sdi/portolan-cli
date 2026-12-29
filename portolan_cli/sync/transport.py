@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from portolan_cli.catalog import init_catalog, intermediate_catalog_ids
 from portolan_cli.sync.download import download_file
@@ -258,6 +258,56 @@ def _relative_child_href(root_url: str, directory: str, href: str) -> str | None
     if not name.startswith(f"{base}/"):
         return None
     return posixpath.relpath(name.removeprefix(f"{base}/"), directory or ".")
+
+
+def _relative_document_hrefs(
+    document: dict[str, Any], rel: str, *, root: Path | None = None, remote_url: str = ""
+) -> dict[str, Any]:
+    """Normalize absolute hrefs contained by this catalog, leaving external references intact."""
+    directory = posixpath.dirname(rel) or "."
+    base = urlsplit(safe_remote_url(remote_url))
+
+    def relative(href: str) -> str:
+        parts = urlsplit(href)
+        if base.scheme in {"s3", "gs", "az"} and parts.scheme == base.scheme and "://" in href:
+            if href.rstrip("/") == remote_url.rstrip("/"):
+                return href
+            contained = _relative_child_href(remote_url, directory, href)
+            return contained if contained is not None else href
+        if parts.scheme and (parts.scheme, parts.netloc.rsplit("@", 1)[-1].casefold()) == (
+            base.scheme,
+            base.netloc.casefold(),
+        ):
+            path = posixpath.normpath(unquote(parts.path))
+            prefix = posixpath.normpath(unquote(base.path) or "/").rstrip("/")
+            if path.startswith(f"{prefix}/"):
+                return quote(
+                    posixpath.relpath(path.removeprefix(f"{prefix}/"), directory), safe="/"
+                )
+        local_file = not parts.scheme and not parts.netloc and parts.path.startswith("/")
+        file_uri = parts.scheme == "file" and parts.netloc in ("", "localhost")
+        if root is not None and (local_file or file_uri):
+            target = Path(unquote(href if local_file else parts.path)).resolve()
+            if target.is_relative_to(root.resolve()):
+                return quote(
+                    posixpath.relpath(target.relative_to(root.resolve()).as_posix(), directory),
+                    safe="/",
+                )
+        return href
+
+    def normalize(entry: Any) -> Any:
+        if isinstance(entry, dict) and isinstance(entry.get("href"), str):
+            return {**entry, "href": relative(entry["href"])}
+        return entry
+
+    links, assets = document.get("links"), document.get("assets")
+    return {
+        **document,
+        "links": [normalize(link) for link in links] if isinstance(links, list) else links,
+        "assets": {name: normalize(asset) for name, asset in assets.items()}
+        if isinstance(assets, dict)
+        else assets,
+    }
 
 
 async def _list_remote_collections_recursive(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -103,6 +104,9 @@ class PullPlan:
     backup_dir: Path | None = None
     backups: dict[Path, Path | None] = field(default_factory=dict)
     written: dict[Path, str] = field(default_factory=dict)
+    retained: set[Path] = field(default_factory=set)
+    document_baseline: dict[Path, str] = field(default_factory=dict)
+    remote_url: str = ""
     exclude_patterns: list[str] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -118,6 +122,8 @@ class PullPlan:
         self.structural.clear()
         self.named.clear()
         self.documents.clear()
+        self.document_baseline.clear()
+        self.retained.clear()
         self.trees.clear()
         self.replacing.clear()
         self.installed.clear()
@@ -177,8 +183,20 @@ class PullPlan:
             for target in sorted(manifests):
                 self._restore(target, set(), problems)
             protected = self._current_claims(report) if self.written.keys() - manifests else {}
+            structural = (self.backups.keys() & self.structural.keys()) - manifests
+            for target in sorted(
+                structural,
+                key=lambda path: (
+                    any(kind == "Feature" for _, kind in self.structural[path]),
+                    len(path.parts),
+                    path,
+                ),
+            ):
+                self._restore(target, protected.get(target, set()), problems)
+                if target in self.retained:
+                    protected = self._current_claims(report)
             for target in reversed(self.backups):
-                if target not in manifests:
+                if target not in manifests and target not in structural:
                     self._restore(target, protected.get(target, set()), problems)
         if self.backup_dir is not None and not problems:
             try:
@@ -206,29 +224,27 @@ class PullPlan:
             else:
                 backup.replace(target)
         except (OSError, ValueError) as error:
+            self.retained.add(target)
             problems.append(f"Could not restore {target}: {error}. Backups: {self.backup_dir}")
 
     def _current_claims(self, report: Report) -> dict[Path, set[str | None]]:
         """Find claims of manifests that could not be restored or changed concurrently."""
         protected: dict[Path, set[str | None]] = defaultdict(set)
-        documents: set[Path] = set()
-        named: set[Path] = set()
+        surviving: dict[str, bool] = {}
         try:
             for collection in sorted(set(versioned_collections(self.root)) | self.local.keys()):
                 current = read_versions(
                     destination_path(self.root, f"{collection}/versions.json", "versions")
                 )
-                if current == self.local.get(collection):
-                    continue
-                structural, dependencies = self._current_documents(collection)
-                documents.update(structural)
-                named.update(dependencies)
-                if current.current_snapshot is not None:
+                changed = current != self.local.get(collection)
+                surviving[collection] = changed
+                if changed and current.current_snapshot is not None:
                     for asset in current.current_snapshot.assets.values():
                         with suppress(UnpublishedPathError):
                             protected[safe_path(self.root, asset.href)].add(
                                 normalized_sha256(asset.sha256)
                             )
+            documents, named = self._current_documents(surviving)
         except (OSError, ValueError, RuntimeError) as error:
             report(
                 "error", f"Could not recheck current manifest ownership during rollback: {error}"
@@ -240,25 +256,53 @@ class PullPlan:
             protected[target].add(None)
         return protected
 
-    def _current_documents(self, collection: str) -> tuple[set[Path], set[Path]]:
-        """Walk the documents of a surviving publication and the files they name."""
+    def _current_documents(self, collections: dict[str, bool]) -> tuple[set[Path], set[Path]]:
+        """Walk changed documents and the dependencies their surviving links name."""
+        from portolan_cli.sync.transport import _relative_document_hrefs
+
         documents: set[Path] = set()
         named: set[Path] = set()
-        pending = [(f"{collection}/collection.json", "Collection", True)]
-        for parent in Path(collection).parents:
-            rel = (parent / "catalog.json").as_posix()
-            if (self.root / rel).is_file():
-                pending.append((rel, "Catalog", False))
+        pending = [
+            (f"{c}/collection.json", "Collection", True, changed)
+            for c, changed in collections.items()
+        ]
+        if (self.root / "catalog.json").is_file():
+            pending.append(("catalog.json", "Catalog", False, False))
+        for collection, changed in collections.items():
+            for parent in Path(collection).parents:
+                rel = (parent / "catalog.json").as_posix()
+                if (self.root / rel).is_file():
+                    pending.append((rel, "Catalog", False, changed))
+        visited: set[tuple[Path, bool, bool]] = set()
         while pending:
-            rel, kind, inside = pending.pop()
-            with suppress(UnpublishedPathError):
+            rel, kind, inside, protect = pending.pop()
+            try:
                 target = destination_path(self.root, rel, kind)
-                if target in documents:
-                    continue
+            except UnpublishedPathError:
+                continue
+            visit = (target, inside, protect)
+            if visit in visited:
+                continue
+            visited.add(visit)
+            content = target.read_bytes()
+            document = validate_stac_document(json.loads(content), kind)
+            digest = hashlib.sha256(content).hexdigest()
+            edited = digest != self.document_baseline.get(target) and (
+                digest != self.written.get(target) or target in self.retained
+            )
+            protect = protect or edited
+            files, below = published_files_with_types(
+                _relative_document_hrefs(document, rel, root=self.root, remote_url=self.remote_url),
+                rel,
+                in_collection=inside,
+                catalog_children=edited and not inside,
+            )
+            pending.extend(
+                (name, role, inside or role == "Collection", protect)
+                for name, role in below.items()
+            )
+            if protect:
                 documents.add(target)
-                document = validate_stac_document(json.loads(target.read_bytes()), kind)
-                files, below = published_files_with_types(document, rel, in_collection=inside)
-                pending.extend((name, role, inside) for name, role in below.items())
                 for name in files:
                     if "*" not in name:
                         with suppress(UnpublishedPathError):
@@ -301,6 +345,12 @@ class PullPlan:
             document = validate_stac_document(document, kind)
         elif not isinstance(document, dict):
             raise ValueError(f"Invalid local STAC document: {rel}")
+        if local:
+            from portolan_cli.sync.transport import _relative_document_hrefs
+
+            document = _relative_document_hrefs(
+                document, rel, root=self.root, remote_url=self.remote_url
+            )
         named, below = published_files_with_types(document, rel, in_collection=in_collection)
         named = {name for name in named if "*" not in name}
         for name in named:
@@ -326,7 +376,9 @@ class PullPlan:
             with suppress(ValueError, OSError, RecursionError):
                 self._claim_document(rel, kind)
                 path = destination_path(self.root, rel, kind)
-                tree = self._names(path.read_bytes(), rel, kind, inside, local=True)
+                content = path.read_bytes()
+                self.document_baseline[path] = hashlib.sha256(content).hexdigest()
+                tree = self._names(content, rel, kind, inside, local=True)
                 pending.extend((name, role, inside) for name, role in tree.below.items())
 
         # An existing unlinked canonical item is also a document, unless the

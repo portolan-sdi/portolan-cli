@@ -1177,7 +1177,7 @@ def test_no_list_asset_creation_uses_condition_and_skips_equal_bytes(
         assert written == ([] if scenario == "equal" else ["create"])
 
 
-@pytest.mark.parametrize("collection", [None, "roads"])
+@pytest.mark.parametrize("collection", [None, "roads", "roads/"])
 def test_cli_dry_run_refuses_malformed_empty_manifest(
     catalog: Path, collection: str | None
 ) -> None:
@@ -1194,3 +1194,25 @@ def test_cli_dry_run_refuses_malformed_empty_manifest(
         assert result.exit_code == 1, result.output
         assert "versions.json" in result.output
         assert not stored_keys(store)
+
+
+def test_recovery_href_normalization_keeps_literal_object_store_prefix() -> None:
+    from portolan_cli.sync.transport import _relative_document_hrefs
+
+    base = "s3://bucket/catalog?token=literal"
+    external = "s3://bucket/catalog/roads/other.json"
+    document = {
+        "links": [
+            {"rel": "item", "href": f"{base}/roads/../roads/item.json"},
+            {"rel": "style", "href": f"{base}/roads/style%23night.json"},
+            {"rel": "style", "href": external},
+            {"rel": "root", "href": f"{base}/"},
+        ]
+    }
+    normalized = _relative_document_hrefs(document, "roads/collection.json", remote_url=base)
+    assert [link["href"] for link in normalized["links"]] == [
+        "item.json",
+        "style%23night.json",
+        external,
+        f"{base}/",
+    ]
