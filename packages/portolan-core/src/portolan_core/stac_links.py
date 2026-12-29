@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import itertools
 import json
 import os
 import posixpath
+import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import quote, unquote
@@ -219,6 +221,19 @@ def _document_exists(path: Path) -> bool:
     return True
 
 
+def _regular_document(path: Path, *, strict: bool) -> bool:
+    """Check a document target without opening it, retaining filesystem errors in strict walks."""
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        if strict:
+            raise
+        return False
+    if strict and stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), path)
+    return stat.S_ISREG(mode)
+
+
 def read_object(
     path: Path, *, boundary: Path | None = None, strict: bool = False
 ) -> dict[str, Any] | None:
@@ -231,6 +246,10 @@ def read_object(
     if strict and not _document_exists(path):
         return None
     try:
+        if not _regular_document(path, strict=strict):
+            if strict:
+                raise InvalidStacObjectError(str(path), "expected a regular file")
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         if strict:
@@ -649,23 +668,21 @@ def _owned_item_hrefs(
             continue
         if "\x00" in unquote(_href_path(href)):
             path = None
-        elif link["rel"] == "child" and not _local_organizer(href):
-            if not tolerate_invalid:
-                target = contained_link_target(
-                    catalog_root, node_json_path.parent, href, logical=True
-                )
-                if target is not None and target.is_dir():
-                    raise InvalidStacObjectError(href, "structural link names a directory")
-            continue
         else:
             path = contained_link_target(catalog_root, node_json_path.parent, href, logical=True)
+        if (
+            path is not None
+            and link["rel"] == "child"
+            and not _regular_document(path, strict=not tolerate_invalid)
+        ):
+            path = None
         if path is None or (link["rel"] == "item" and path.is_dir()):
             if not tolerate_invalid:
                 raise InvalidStacObjectError(href, "invalid or uncontained local structural link")
             continue
         if link["rel"] == "item":
             owned.append((href, path if logical else path.resolve()))
-        else:
+        elif _local_organizer(href):
             owned.extend(_owned_item_hrefs(path, active, catalog_root, logical, tolerate_invalid))
 
     active.discard(key)

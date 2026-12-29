@@ -87,6 +87,9 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
         "dot_dot_href",
         "encoded_dot_href",
         "existing_directory_href",
+        "misspelled_child",
+        "dangling_child",
+        "outside_child",
         "starting_null_href",
         "starting_padded_rel",
         "organizer_nul_item",
@@ -96,7 +99,7 @@ def test_mirror_refreshes_after_item_edit_with_restored_mtime(collection_with_it
         "organizer_existing_directory_item",
     ],
 )
-def test_document_generation_does_not_make_mirror_traversal_tolerant(
+def test_document_generation_does_not_make_mirror_traversal_tolerant(  # noqa: PLR0915 - shared damage cases
     collection_with_items: Path, tmp_path: Path, damage: str
 ) -> None:
     import pyarrow.parquet as pq
@@ -152,6 +155,9 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         "dot_dot_href",
         "encoded_dot_href",
         "existing_directory_href",
+        "misspelled_child",
+        "dangling_child",
+        "outside_child",
     }:
         data["links"][0]["href"] = {
             "nul": "broken/%00/catalog.json",
@@ -169,7 +175,15 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
             "dot_dot_href": "broken/..",
             "encoded_dot_href": "broken/%2E",
             "existing_directory_href": "broken",
+            "misspelled_child": "broken/catalog.jso",
+            "dangling_child": "broken/catalog.jso",
+            "outside_child": "broken/catalog.jso",
         }[damage]
+        alternative = bad.with_suffix(".jso")
+        if damage == "dangling_child":
+            alternative.symlink_to(bad.parent / "missing.json")
+        elif damage == "outside_child":
+            alternative.symlink_to(tmp_path / "missing.json")
         document.write_text(json.dumps(data))
     elif damage.startswith("starting_"):
         data["links"][-1].update(
@@ -230,12 +244,20 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(
         "dot_dot_href": r"collection\.json",
         "encoded_dot_href": r"collection\.json",
         "existing_directory_href": r"broken",
+        "misspelled_child": r"broken/catalog\.jso",
+        "dangling_child": r"broken/catalog\.jso",
+        "outside_child": r"broken/catalog\.jso",
         "starting_null_href": r"collection\.json",
         "starting_padded_rel": r"collection\.json",
         "organizer_nul_item": r"%00",
         "organizer_existing_directory_item": r"scene-004",
     }.get(damage, r"broken[/\\].*catalog\.json")
-    with pytest.raises((ValueError, FileNotFoundError, InvalidStacObjectError), match=match):
+    errors = (
+        (IsADirectoryError,)
+        if damage == "existing_directory_href"
+        else (ValueError, FileNotFoundError, InvalidStacObjectError)
+    )
+    with pytest.raises(errors, match=match):
         generate_items_parquet(collection)
     assert mirror.read_bytes() == before
     if damage.startswith("no_links"):
@@ -899,6 +921,43 @@ class TestOwnedItemHrefs:
         from portolan_core.stac_links import owned_item_hrefs
 
         assert owned_item_hrefs(tmp_path / "collection.json") == []
+
+    @pytest.mark.unit
+    def test_child_target_must_be_a_regular_file(
+        self, collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from typing import Any
+
+        from portolan_cli.readme import generate_readme_for_collection
+        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_core.errors import InvalidStacObjectError
+        from portolan_core.stac_links import owned_item_hrefs
+
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFOs are unavailable")
+        collection = collection_with_items
+        mirror = generate_items_parquet(collection)
+        before = mirror.read_bytes()
+        child = collection / "other.json"
+        os.mkfifo(child)
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["links"].append({"rel": "child", "href": "other.json"})
+        document.write_text(json.dumps(data))
+        original_read = type(child).read_text
+
+        def read_text(path: Path, **kwargs: Any) -> str:
+            assert path != child, "Must not open a FIFO as a document"
+            return original_read(path, **kwargs)
+
+        monkeypatch.setattr(type(child), "read_text", read_text)
+        readme = generate_readme_for_collection(collection, collection.parent)
+        assert "[scene-004/scene-004.tif](scene-004/scene-004.tif)" in readme
+
+        assert len(owned_item_hrefs(document, tolerate_invalid=True)) == 5
+        with pytest.raises(InvalidStacObjectError, match=r"other\.json"):
+            generate_items_parquet(collection)
+        assert mirror.read_bytes() == before
 
     @pytest.mark.unit
     def test_child_link_cycle_terminates(self, tmp_path: Path) -> None:
