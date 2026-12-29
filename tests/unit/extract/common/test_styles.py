@@ -11,7 +11,6 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
-import defusedxml.ElementTree as ET
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -344,12 +343,12 @@ class TestSourceSLD:
     @pytest.mark.parametrize(
         ("query", "kept"),
         [
-            ("?apikey=SECRET", ""),
-            ("?size=2&amp;apikey=SECRET", "?size=2"),
-            ("?apikey=SECRET&amp;size=2&#38;a=b", "?size=2&amp;a=b"),
+            ("?apikey=SECRET", "?apikey=***"),
+            ("?size=2&amp;apikey=SECRET", "?size=2&amp;apikey=***"),
+            ("?apikey=SECRET&amp;size=2&#38;Token=SECRET", "?apikey=***&amp;size=2&#38;Token=***"),
             ("?size=2&#x26;a=b", "?size=2&#x26;a=b"),
-            ("?apikey=SEC]RET&amp;size=2", "?size=2"),
-            ("?apikey=SECRET&lt;/a&gt;", "&lt;/a&gt;"),
+            ("?apikey=SEC]RET&amp;size=2", "?apikey=***&amp;size=2"),
+            ("?apikey=SECRET&lt;/a&gt;", "?apikey=***&lt;/a&gt;"),
         ],
     )
     def test_drops_a_credential_from_a_url_in_the_sld(
@@ -366,35 +365,26 @@ class TestSourceSLD:
 
     @given(
         before=st.dictionaries(st.sampled_from("abc"), st.text("xyz019", min_size=1)),
-        secret=st.text("SECRT]._-", min_size=1).map(lambda text: f"SECRET{text}Z"),
+        secret=st.text("SECRT]._-:", min_size=1).map(lambda text: f"SECRET{text}"),
         after=st.dictionaries(st.sampled_from("def"), st.text("xyz019", min_size=1)),
-        cdata=st.booleans(),
+        ampersand=st.sampled_from(["&", "&amp;", "&#38;"]),
+        wrap=st.sampled_from(["{}", "<![CDATA[{}]]>", "<!-- {} -->", '<a href="{}"/>']),
     )
-    def test_the_kept_sld_parses_and_holds_no_credential(
-        self, before: dict[str, str], secret: str, after: dict[str, str], cdata: bool
+    def test_only_the_credential_changes_in_the_kept_sld(
+        self, before: dict[str, str], secret: str, after: dict[str, str], ampersand: str, wrap: str
     ) -> None:
-        def note(parameters: dict[str, str]) -> str:
-            query = "&".join(f"{name}={value}" for name, value in parameters.items())
-            return "see https://h.example/i.png" + (f"?{query}" if query else "")
+        """This holds for text, CDATA, comments, and attributes, however the ampersand is written."""
 
-        text = note({**before, "token": secret, **after})
-        body = f"<![CDATA[{text}]]>" if cdata else text.replace("&", "&amp;")
+        def sld(login: str, value: str) -> bytes:
+            parameters = {**before, "token": value, **after}
+            query = ampersand.join(f"{name}={text}" for name, text in parameters.items())
+            return wrap.format(f"https://{login}h.example/i.png?{query}").encode()
+
         with TemporaryDirectory() as folder:
-            _write_source_sld(f"<Abstract>{body}</Abstract>".encode(), Path(folder), "default")
-            kept = ET.fromstring((Path(folder) / "styles" / "default.sld").read_bytes()).text
+            _write_source_sld(sld(f"me:{secret}@", secret), Path(folder), "default")
+            kept = (Path(folder) / "styles" / "default.sld").read_bytes()
 
-        assert kept == note({**before, **after})
-
-    def test_a_url_in_cdata_stays_well_formed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def sld(query: str) -> bytes:
-            note = f"<Abstract><![CDATA[https://h.example/i.png{query}]]></Abstract>"
-            return document(rule(note + line("#ff0000"))).encode()
-
-        self._extract(tmp_path, sld("?a=1&apikey=SECRET&size=2"), monkeypatch)
-
-        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld("?a=1&size=2")
+        assert kept == sld("", "***")
 
     def test_labels_follow_the_types_of_the_extracted_data(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
