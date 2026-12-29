@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import shutil
 import tempfile
 import time
 import warnings
@@ -604,16 +605,32 @@ def _is_tracked_second_output(
     return _has_the_columns_of(output, source, earlier)
 
 
+def _keep_copy(output: Path, state: RunState) -> None:
+    """Copy a table with no source record aside, because it can be the work of the user."""
+    root = state.catalog_root.resolve()
+    kept = Path(".portolan", "replaced", state.checksum(output)[:16])
+    target = root / kept / output.resolve().relative_to(root)
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(output, target)
+        emit("info", f"add replaces {output.name}. The old file is in {kept.as_posix()}/")
+
+
+def _columns(table: Path) -> list[str]:
+    import pyarrow.parquet as pq
+
+    count("parquet.opens")
+    return list(pq.read_schema(table).names)
+
+
 def _has_the_columns_of(output: Path, source: Path, earlier: Path | None) -> bool:
     """Report whether ``output`` has the columns of a CSV or TSV ``source``, or of ``earlier``."""
     import csv
 
-    import pyarrow.parquet as pq
-
     if source.suffix.lower() not in {".csv", ".tsv"}:
         return False
-    names = pq.read_schema(output).names
-    if earlier is not None and pq.read_schema(earlier).names == names:
+    names = _columns(output)
+    if earlier is not None and _columns(earlier) == names:
         return True
     with source.open(encoding="utf-8-sig", errors="replace", newline="") as lines:
         header = lines.readline()
@@ -660,9 +677,15 @@ def claim_output(source: Path, output: Path, *, state: RunState | None = None) -
             not candidate.exists()
             or candidate.resolve() == source.resolve()
             or _produced_by(candidate, source, state)
-            or (candidate != output and _is_tracked_second_output(candidate, source, output, state))
         )
-        if available and (state is None or state.reserve_output(source, candidate)):
+        guessed = (
+            not available
+            and candidate != output
+            and _is_tracked_second_output(candidate, source, output, state)
+        )
+        if (available or guessed) and (state is None or state.reserve_output(source, candidate)):
+            if guessed and state is not None:
+                _keep_copy(candidate, state)
             return candidate
     raise OutputExistsError(source.name, output.name)
 
@@ -703,7 +726,6 @@ def _convert_to(
     target: Path,
 ) -> Path:
     """Convert ``source`` with its handler and store the output at ``target``."""
-    import shutil
     import tempfile
 
     stem = handler.output_path(source, output_dir).stem

@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 import shutil
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -15,9 +16,9 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from tests.catalog_invariants import RunCli
+    from tests.integration.conftest import Bucket
 
 pytestmark = pytest.mark.integration
 
@@ -124,12 +125,16 @@ def test_changed_table_beside_a_stray_second_output(
     for path in directory.glob("*.parquet"):
         pq.write_table(pq.read_table(path).replace_schema_metadata(None), path)
     run_cli("add", "--portolan-dir", str(table), str(directory))
+    old = (directory / "t-csv.parquet").read_bytes()
     (directory / "t.csv").write_text(text, encoding="utf-8")
     if follow_with == "check":
         run_cli("check", "--fix", str(table), expect=None)
 
     follow(table)
     assert parquet_rows(table)["t-csv.parquet"] == len(text.splitlines()) - 1
+    # No record proves that add wrote the old file, so a copy stays.
+    (kept,) = (table / ".portolan" / "replaced").rglob("t-csv.parquet")
+    assert kept.read_bytes() == old
 
 
 @pytest.mark.parametrize("name", ["t.parquet", "README.md", "AGENTS.md"])
@@ -257,3 +262,61 @@ def test_add_never_replaces_a_file_that_portolan_may_not_have_written(
     own.unlink()
     for path, content in clean.items():
         path.write_bytes(content)
+
+
+@pytest.mark.parametrize("changed", [["nir"], ["red"], ["nir", "red"]], ids="-".join)
+def test_check_fix_records_changed_rasters_of_one_item_in_one_version(
+    build_conformant_catalog: Callable[..., Path],
+    bucket: Bucket,
+    run_cli: RunCli,
+    tmp_path: Path,
+    changed: list[str],
+) -> None:
+    root = build_conformant_catalog(tmp_path / "scenes")
+    item = root / "scenes" / "s1"
+    item.mkdir(parents=True)
+    for name in ("nir", "red", "tir"):
+        write_scene(item / f"s1_{name}.tif", 1)
+    run_cli("add", "--portolan-dir", str(root), str(item))
+    run_cli("push", bucket.url, "--catalog", str(root))
+    manifest = root / "scenes" / "versions.json"
+    published = json.loads(manifest.read_text(encoding="utf-8"))["versions"]
+    for name in changed:
+        write_scene(item / f"s1_{name}.tif", 2)
+    assert "PRTLN-SYN002" in run_cli("push", bucket.url, "--catalog", str(root), expect=1).output
+
+    run_cli("check", "--fix", str(root), expect=None)
+
+    versions = json.loads(manifest.read_text(encoding="utf-8"))["versions"]
+    assert versions[:-1] == published
+    names = {f"s1/s1_{name}.tif" for name in changed}
+    assert names <= set(versions[-1]["changes"])
+    document = json.loads((item / "s1.json").read_text(encoding="utf-8"))
+    for asset in document["assets"].values():
+        if asset["href"].endswith(".tif"):
+            digest = hashlib.sha256((item / asset["href"]).read_bytes()).hexdigest()
+            assert asset["file:checksum"].endswith(digest)
+            assert versions[-1]["assets"][f"s1/{Path(asset['href']).name}"]["sha256"] == digest
+    run_cli("push", bucket.url, "--catalog", str(root))
+    for name in ("nir", "red", "tir"):
+        rel = f"scenes/s1/s1_{name}.tif"
+        held = bucket.client.get_object(Bucket=bucket.name, Key=bucket.key(rel))["Body"].read()
+        assert held == (root / rel).read_bytes()
+
+
+def write_scene(path: Path, value: int) -> None:
+    """Write a COG in which each pixel has ``value``."""
+    import numpy as np
+    import rasterio
+    from rasterio.io import MemoryFile
+    from rasterio.shutil import copy
+    from rasterio.transform import from_origin
+
+    profile = {"driver": "GTiff", "width": 600, "height": 600, "count": 1, "dtype": "int16"}
+    with MemoryFile() as memory:
+        with memory.open(
+            **profile, crs="EPSG:4326", transform=from_origin(5, 52, 0.001, 0.001)
+        ) as raster:
+            raster.write(np.full((1, 600, 600), value, dtype="int16"))
+        with memory.open() as raster, rasterio.Env(GDAL_PAM_ENABLED="NO"):
+            copy(raster, path, driver="COG")

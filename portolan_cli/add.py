@@ -514,7 +514,8 @@ SKIP_LONE_PMTILES = (
 SKIP_EXCEL = (
     "add cannot convert Excel files. Save each sheet as a CSV file and add that. A table with no "
     "geometry also needs 'tabular.enabled: true' in .portolan/config.yaml. To publish the workbook "
-    "as it is, keep it beside a data file and add that file."
+    "as it is, keep it beside a geospatial file and add that file, with --force if the catalog "
+    "already tracks it."
 )
 SKIPS_THAT_TRACK = frozenset({SKIP_UNCHANGED, SKIP_COMPANION, SKIP_ITEM_MIRROR})
 
@@ -1150,6 +1151,18 @@ class AddOutcome:
         }
 
 
+def _is_tracked(path: Path, state: RunState) -> bool:
+    """Report whether the catalog tracks a file once this run commits."""
+    from portolan_cli.remove import _resolve_collection_dir
+
+    directory = _resolve_collection_dir(path, state.catalog_root)
+    if directory is None:
+        return False
+    root = state.catalog_root.resolve()
+    assets = state.tracked_assets(directory).values()
+    return any((root / asset.href).resolve() == path.resolve() for asset in assets)
+
+
 def _collections_to_refresh(
     added: list[ItemInfo], skips: list[tuple[Path, str]], catalog_root: Path
 ) -> tuple[set[str], set[str]]:
@@ -1222,6 +1235,9 @@ def run_add(  # noqa: PLR0913 - each add option is a keyword argument
                 state=state,
             )
         # add_files gives every skip a reason. A path without one reads as unchanged.
+        for path in skipped:
+            if skip_reasons.get(path) == SKIP_EXCEL and _is_tracked(path, state):
+                skip_reasons[path] = SKIP_COMPANION
         skips = [(p, skip_reasons.get(p, SKIP_UNCHANGED)) for p in skipped]
         affected, versioned = _collections_to_refresh(added, skips, catalog_root)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -14,6 +15,7 @@ from portolan_cli import cli
 from portolan_cli.add import add_files
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -154,4 +156,30 @@ def test_directory_with_an_excel_file_stays_quiet(tmp_path: Path) -> None:
     result = CliRunner().invoke(
         cli, ["add", str(tmp_path / "tables"), "--portolan-dir", str(tmp_path)]
     )
+    assert "Skipping" not in result.output
+
+
+@pytest.mark.parametrize("tracked_first", [False, True])
+def test_workbook_beside_a_named_geospatial_file_is_not_reported_as_skipped(
+    build_conformant_catalog: Callable[..., Path],
+    tmp_path: Path,
+    valid_points_geojson: Path,
+    tracked_first: bool,
+) -> None:
+    root = build_conformant_catalog(tmp_path / "geo")
+    data = root / "tab" / "points.geojson"
+    data.parent.mkdir()
+    shutil.copy(valid_points_geojson, data)
+    book = data.with_name("codebook.xlsx")
+    add = ["add", "--portolan-dir", str(root)]
+    if tracked_first:
+        assert CliRunner().invoke(cli, [*add, str(data)]).exit_code == 0
+        add.append("--force")
+    book.write_bytes(b"PK")
+
+    result = CliRunner().invoke(cli, [*add, str(data), str(book)])
+
+    assert result.exit_code == 0, result.output
+    versions = json.loads((data.parent / "versions.json").read_text())["versions"]
+    assert "codebook.xlsx" in versions[-1]["assets"]
     assert "Skipping" not in result.output
