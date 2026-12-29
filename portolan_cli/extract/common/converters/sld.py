@@ -759,9 +759,9 @@ def _pick_user_style(root: Element, warn: Warn) -> Element | None:
     styles = list(root.iter("UserStyle"))
     default = [s for s in styles if (s.findtext("IsDefault") or "").strip() in ("1", "true")]
     chosen = next(iter(default or styles), None)
-    for style in styles:
-        if style is not chosen:
-            warn(f"alternative style '{style.findtext('Name') or ''}' is not converted")
+    others = [style.findtext("Name") or "unnamed" for style in styles if style is not chosen]
+    if others:
+        warn(f"the SLD has other styles that are not converted: {', '.join(others)}")
     return chosen
 
 

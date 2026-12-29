@@ -359,6 +359,17 @@ class TestSourceSLD:
 
         assert (tmp_path / "styles" / "default.sld").read_bytes() == sld(kept)
 
+    def test_a_url_in_cdata_stays_well_formed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def sld(query: str) -> bytes:
+            note = f"<Abstract><![CDATA[https://h.example/i.png{query}]]></Abstract>"
+            return document(rule(note + line("#ff0000"))).encode()
+
+        self._extract(tmp_path, sld("?a=1&apikey=SECRET&size=2"), monkeypatch)
+
+        assert (tmp_path / "styles" / "default.sld").read_bytes() == sld("?a=1&size=2")
+
     def test_labels_follow_the_types_of_the_extracted_data(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

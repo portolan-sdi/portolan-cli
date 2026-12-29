@@ -127,7 +127,7 @@ class TestDrawingOrder:
         style, warnings = convert_sld(sld, "x", return_warnings=True)
 
         assert [layer["paint"]["line-color"] for layer in style["layers"]] == [BLUE]
-        assert warnings == ["alternative style '' is not converted"]
+        assert warnings == ["the SLD has other styles that are not converted: unnamed"]
 
 
 class TestCategories:
@@ -229,9 +229,10 @@ class TestCategories:
 
     @pytest.mark.parametrize("columns", [{}, {"a": str}, {"a": float}])
     def test_an_empty_literal_does_not_select_a_null(self, columns: dict[str, type]) -> None:
-        layers, _ = convert(rule(line(RED), equal("a", "")), **columns)
+        for test in (equal("a", ""), compare("NotEqualTo", "a", "")):
+            layers, _ = convert(rule(line(RED), test), **columns)
 
-        assert drawn({"layers": layers}, {"a": None}) == []
+            assert drawn({"layers": layers}, {"a": None}) == []
 
     def test_only_some_classes_have_an_outline(self) -> None:
         outline = css(stroke=GREY, stroke_width=3)

@@ -179,7 +179,10 @@ class FilterReader:
     def _compare(self, column: str, operator: str, literal: str) -> Expression:
         if operator in ("==", "!="):
             source, label = self._equality(column, literal)
-            return [operator, source, label]
+            compared: Expression = [operator, source, label]
+            # ``<> ''`` asks for a value, and a null has none.
+            has_value = operator == "!=" and not literal
+            return ["all", ["!=", source, None], compared] if has_value else compared
         number = parse_number(literal)
         test: Expression = (
             [operator, ["to-string", ["get", column]], literal]

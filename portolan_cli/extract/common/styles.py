@@ -215,11 +215,14 @@ def _write_source_sld(sld_xml: bytes, collection_path: Path, name: str) -> None:
         # XML writes the ampersand between two query parameters as an entity.
         plain = _XML_AMPERSAND.sub("&", token[0])
         clean = redact_credentials(plain)
-        return token[0] if clean == plain else clean.replace("&", "&amp;")
+        if clean == plain:
+            return token[0]
+        # A CDATA section writes the ampersand as it is.
+        return clean if plain == token[0] else re.sub(r"&(?![#\w]+;)", "&amp;", clean)
 
     # Latin-1 maps each byte to one character, so every other byte stays as it was.
     encoding = "utf-16" if sld_xml.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "latin-1"
-    text = re.sub(r"[^\s\"'<>]+", redact, sld_xml.decode(encoding))
+    text = re.sub(r"[^\s\"'<>\]]+", redact, sld_xml.decode(encoding))
     sld_path.write_bytes(text.encode(encoding))
 
 
