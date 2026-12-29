@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from portolan_cli.partitioning import (
@@ -33,7 +33,9 @@ VALUES = st.text(st.sampled_from("abz019-_. %é[]"), min_size=1, max_size=6).fil
 )
 
 
-def _document(columns: list[str], *, items: bool = True, **extra: Any) -> dict[str, Any]:
+def _document(
+    columns: list[str], *, items: bool = True, glob: str | None = None, **extra: Any
+) -> dict[str, Any]:
     return {
         "type": "Collection",
         "id": "blocks",
@@ -41,6 +43,7 @@ def _document(columns: list[str], *, items: bool = True, **extra: Any) -> dict[s
         "partition:keys": [{"name": column, "type": "string"} for column in columns],
         "links": [{"rel": "item", "href": "./x/x.json"}] if items else [],
         "assets": {},
+        **({} if glob is None else {"partition:glob": glob}),
         **extra,
     }
 
@@ -58,10 +61,10 @@ def _write_item(path: Path, **hrefs: str) -> None:
 
 
 @given(columns=COLUMNS, first=REMOTES, second=REMOTES, items=st.booleans())
-def test_the_reference_follows_the_remote_and_is_stable(
+def test_the_reference_follows_the_first_remote_and_is_stable(
     columns: list[str], first: str, second: str, items: bool
 ) -> None:
-    """One writer: a second run changes nothing, and the glob asset always goes."""
+    """A second run changes nothing. A later remote does not overwrite the value, and says so."""
     pattern = build_glob_pattern(partition_columns=columns)
     document = _document(columns, items=items, assets={"all": _asset(pattern)})
     collection_path = "group/blocks"
@@ -70,51 +73,167 @@ def test_the_reference_follows_the_remote_and_is_stable(
         partition = directory.joinpath(*(f"{column}=1" for column in columns))
         partition.mkdir(parents=True)
         (partition / "part.parquet").write_bytes(b"x")
-        for remote in (first, second):
-            assert reference_partitions(document, directory, collection_path, remote) or (
-                remote == second
-            )
-            suffix = f"{collection_path}/{pattern.removeprefix('./')}"
-            assert document["partition:glob"] == f"{remote.rstrip('/')}/{suffix}"
-            assert document["assets"] == {}
-            assert not reference_partitions(document, directory, collection_path, remote)
+        done = reference_partitions(document, directory, collection_path, first)
+        glob = f"{first.rstrip('/')}/{collection_path}/{pattern.removeprefix('./')}"
+        assert document["partition:glob"] == glob
+        assert document["assets"] == {}
+        assert done.removed == (("all", pattern),)
+        assert "'all'" in done.messages()[0]
+
+        before = copy.deepcopy(document)
+        assert not reference_partitions(document, directory, collection_path, first).changed
+        moved = reference_partitions(document, directory, collection_path, second)
+        assert document == before
+        assert moved.kept_glob == (None if first == second else glob)
+        assert [glob in line for line in moved.messages()] == [True] * (first != second)
 
 
 @pytest.mark.parametrize("remote", [None, "", "https://host/cat", "file:///cat"])
 def test_a_remote_that_cannot_list_writes_no_glob(tmp_path: Path, remote: str | None) -> None:
     document = _document(["year"])
-    assert not reference_partitions(document, tmp_path, "blocks", remote)
+    assert not reference_partitions(document, tmp_path, "blocks", remote).changed
     assert "partition:glob" not in document
 
 
-def test_an_external_glob_stays(tmp_path: Path) -> None:
-    """The publisher's glob names data that this catalog does not hold."""
-    document = _document(["year"], items=False)
-    document["partition:glob"] = "s3://other/data/year=*/*.parquet"
+@pytest.mark.parametrize(
+    "glob",
+    [
+        "s3://public-mirror/census/blocks/year=*/*.parquet",
+        "s3://other/data/year=*/*.parquet",
+        "https://cdn.example.org/blocks/year=*/*.parquet",
+        "../shared/year=*/*.parquet",
+    ],
+)
+def test_the_glob_of_an_author_stays(tmp_path: Path, glob: str) -> None:
+    """Also when the local files match its pattern, and the result says that it stays."""
+    (tmp_path / "year=1").mkdir()
+    (tmp_path / "year=1" / "part.parquet").write_bytes(b"x")
+    document = _document(["year"], glob=glob)
     before = copy.deepcopy(document)
-    assert not reference_partitions(document, tmp_path, "blocks", "s3://bucket")
+    done = reference_partitions(document, tmp_path, "blocks", "s3://bucket")
     assert document == before
+    assert done.kept_glob == glob
+
+
+def test_a_relative_glob_keeps_its_pattern(tmp_path: Path) -> None:
+    document = _document(["year"], glob="./year=*/2*.parquet")
+    assert reference_partitions(document, tmp_path, "blocks", "s3://bucket").changed
+    assert document["partition:glob"] == "s3://bucket/blocks/year=*/2*.parquet"
 
 
 def test_the_only_reference_stays_without_a_remote(tmp_path: Path) -> None:
     """With no item and no bucket glob, the glob asset is all that names the files."""
     document = _document(["year"], items=False, assets={"all": _asset("./year=*/*.parquet")})
     before = copy.deepcopy(document)
-    assert not reference_partitions(document, tmp_path, "blocks", None)
+    assert not reference_partitions(document, tmp_path, "blocks", None).changed
     assert document == before
 
 
-def test_the_pattern_of_an_author_moves_to_the_reference(tmp_path: Path) -> None:
-    document = _document(["zone"], assets={"utm": _asset("./zone=*/utm*.parquet")})
-    assert reference_partitions(document, tmp_path, "blocks", "s3://bucket")
-    assert document["partition:glob"] == "s3://bucket/blocks/zone=*/utm*.parquet"
-    assert document["assets"] == {}
+PARTITIONS = ("s=1/01.parquet", "s=1/02.parquet", "s=2/01.parquet")
+SIDECARS = ("s=1/01.pmtiles", "s=2/01.thumb.jpg", "s=1/01.csv", "extra/x.parquet")
+MIRROR = "s3://other/mirror/blocks/s=*/*.parquet"
+# Whether a pattern names every partition file, whatever the remote is.
+LOCAL_GLOBS = {
+    "./s=*/*.parquet": True,
+    "s=*/*.parquet": True,
+    "./s=[12]/*.parquet": True,
+    "./s=*/01*.parquet": False,
+    "./s=1/*.parquet": False,
+    "./s=*/none*.parquet": False,
+    "./extra/*.parquet": False,
+    "../blocks/s=*/*.parquet": False,
+    "./s=*/*.pmtiles": False,
+    "./s=*/*.thumb.jpg": False,
+    "./s=*/*.csv": False,
+    "https://cdn.example.org/blocks/s=*/*.parquet": False,
+    MIRROR: False,
+}
+OWN_GLOB = "s3://bucket/cat/blocks/s=*/*.parquet"
+GLOB_ASSETS = st.dictionaries(
+    st.sampled_from(["data", "tiles", "thumbs", "raw", "mirror"]),
+    st.fixed_dictionaries(
+        {"href": st.sampled_from([*LOCAL_GLOBS, OWN_GLOB])},
+        optional={
+            "roles": st.sampled_from([["data"], ["data", "source"], ["source"], ["visual"], []]),
+            "type": st.sampled_from(["application/vnd.apache.parquet", "application/vnd.pmtiles"]),
+            "title": st.just("A title"),
+        },
+    ),
+    min_size=1,
+)
+
+
+@given(
+    assets=GLOB_ASSETS,
+    remote=st.sampled_from([None, "s3://bucket/cat", "s3://bucket/cat/"]),
+    declared=st.sampled_from([None, "./s=*/*.parquet", OWN_GLOB, MIRROR]),
+    item_count=st.integers(0, len(PARTITIONS)),
+)
+@example(  # tiles beside the partitions
+    assets={"tiles": {"href": "./s=*/*.pmtiles", "roles": ["visual"]}},
+    remote="s3://bucket/cat",
+    declared=None,
+    item_count=3,
+)
+@example(  # one asset for each file name
+    assets={
+        "a": {"href": "./s=*/01*.parquet", "roles": ["data"]},
+        "b": {"href": "./s=*/02*.parquet", "roles": ["data"]},
+    },
+    remote="s3://bucket/cat",
+    declared=None,
+    item_count=3,
+)
+@example(  # a mirror on another bucket
+    assets={"mirror": {"href": MIRROR, "roles": ["data"]}},
+    remote="s3://bucket/cat",
+    declared=None,
+    item_count=3,
+)
+def test_only_a_repeat_of_the_partition_data_goes(
+    assets: dict[str, dict[str, Any]], remote: str | None, declared: str | None, item_count: int
+) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "blocks"
+        for name in (*PARTITIONS, *SIDECARS):
+            (directory / name).parent.mkdir(parents=True, exist_ok=True)
+            (directory / name).write_bytes(b"x")
+        links = []
+        for name in PARTITIONS[:item_count]:
+            _write_item(directory / name.replace(".parquet", ".json"), data=f"./{Path(name).name}")
+            links.append({"rel": "item", "href": f"./{name.replace('.parquet', '.json')}"})
+        document = _document(["s"], glob=declared, links=links, assets=copy.deepcopy(assets))
+
+        done = reference_partitions(document, directory, "blocks", remote)
+
+        glob = document.get("partition:glob")
+        named_elsewhere = item_count == len(PARTITIONS) or (remote and glob == OWN_GLOB)
+        expected = {
+            key
+            for key, asset in assets.items()
+            if asset.get("roles") == ["data"]
+            and asset.get("type") != "application/vnd.pmtiles"
+            and (
+                asset["href"] == glob != "./s=*/*.parquet"
+                or (
+                    named_elsewhere
+                    and (LOCAL_GLOBS.get(asset["href"]) or (remote and asset["href"] == OWN_GLOB))
+                )
+            )
+        }
+        assert {key for key, _href in done.removed} == expected
+        assert document["assets"] == {k: v for k, v in assets.items() if k not in expected}
+        assert all((directory / name).is_file() for name in (*PARTITIONS, *SIDECARS))
+        if declared in (OWN_GLOB, MIRROR):
+            assert glob == declared
+        assert not reference_partitions(document, directory, "blocks", remote).changed
 
 
 @pytest.mark.parametrize("content", [b"not json {", b"[]", b'{"type": "Collection"}'])
 def test_push_leaves_other_documents_alone(tmp_path: Path, content: bytes) -> None:
-    published = reference_published_partitions(content, tmp_path, "blocks", "s3://bucket")
+    published, done = reference_published_partitions(content, tmp_path, "blocks", "s3://bucket")
     assert published == content
+    assert done.messages() == []
 
 
 @given(tree=st.lists(st.tuples(COLUMNS, VALUES, st.booleans()), max_size=5))

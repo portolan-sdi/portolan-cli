@@ -1378,9 +1378,11 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
                 content = file_path.read_bytes()
 
                 if file_path.name == "collection.json":
-                    content = reference_published_partitions(
+                    content, reference = reference_published_partitions(
                         content, file_path.parent, rel_path.parent.as_posix(), destination
                     )
+                    for line in reference.messages():
+                        tell(report, "info", line)
 
                 put = await _put_file(store, target_key, content, root_etags, report=report)
                 if put is not None:

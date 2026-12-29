@@ -670,6 +670,7 @@ def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) ->
     """Populate the partition: fields, and drop a glob asset that repeats them."""
     from portolan_cli.catalog import find_catalog_root
     from portolan_cli.partitioning import has_listable_glob, reference_partitions
+    from portolan_cli.report import emit
     from portolan_core.config import get_setting
 
     # A check can start in a sub-catalog. The remote holds the tree of the managed root.
@@ -680,15 +681,21 @@ def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) ->
             continue
         collection_dir = node.abs_path.parent.resolve()
         changed = _populate_partition_fields(node)
-        changed |= reference_partitions(
+        reference = reference_partitions(
             node.data,
             collection_dir,
             collection_dir.relative_to(publish_root.resolve()).as_posix(),
             get_setting("remote", catalog_path=publish_root, collection_path=collection_dir),
         )
-        if changed:
+        notes = reference.messages(dry_run=dry_run)
+        for note in notes:
+            emit("info", note)
+        if changed or reference.changed:
             _write_node(node, dry_run=dry_run)
-            results.append(_updated(node, "Aligned the partition reference with the disk layout"))
+            message = "Aligned the partition reference with the disk layout"
+            results.append(_updated(node, ". ".join([message, *notes])))
+        elif notes:
+            results.append(_skipped(node.abs_path, ". ".join(notes)))
         if not (node.data.get("partition:scheme") and node.data.get("partition:keys")):
             results.append(
                 _skipped(

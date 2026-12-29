@@ -6,12 +6,17 @@ import fnmatch
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from portolan_core.stac_links import is_glob_href, owned_item_hrefs, resolve_href
+from portolan_core.stac_links import (
+    is_glob_href,
+    iter_links,
+    owned_item_hrefs,
+    resolve_href,
+)
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -274,24 +279,16 @@ def _pattern_in(collection_path: str, glob: str) -> str | None:
     return None if pattern.startswith(("/", "../")) else pattern or None
 
 
-def _patterns(document: dict[str, Any], collection_path: str) -> list[str]:
-    """The local patterns of a collection's partitions: declared, on a glob asset, from the keys."""
-    found: list[str] = []
-    declared = document.get("partition:glob")
-    if isinstance(declared, str) and (pattern := _pattern_in(collection_path, declared)):
-        found.append(pattern)
+def _layout_pattern(document: dict[str, Any]) -> str | None:
+    """The local pattern of every partition file, from the partition keys."""
     keys = document.get("partition:keys")
-    names = [key.get("name") for key in keys if isinstance(key, dict)] if _is_list(keys) else []
+    names = (
+        [key.get("name") for key in keys if isinstance(key, dict)] if isinstance(keys, list) else []
+    )
     columns = [name for name in names if isinstance(name, str) and name]
-    if columns:
-        layout = build_glob_pattern(partition_columns=columns).removeprefix("./")
-        # A glob asset can pick files of the same Hive layout, such as zone=*/utm*.parquet.
-        for href in _glob_hrefs(document):
-            pattern = _pattern_in(collection_path, href)
-            if pattern and pattern.rpartition("/")[0] == layout.rpartition("/")[0]:
-                found.append(pattern)
-        found.append(layout)
-    return found
+    if not columns:
+        return None
+    return build_glob_pattern(partition_columns=columns).removeprefix("./")
 
 
 def _glob_hrefs(document: dict[str, Any]) -> list[str]:
@@ -303,10 +300,6 @@ def _glob_hrefs(document: dict[str, Any]) -> list[str]:
         if isinstance(asset, dict)
     ]
     return [href for href in hrefs if isinstance(href, str) and is_glob_href(href)]
-
-
-def _is_list(value: object) -> TypeGuard[list[Any]]:
-    return isinstance(value, list)
 
 
 def _matches(collection_dir: Path, pattern: str) -> bool:
@@ -328,67 +321,155 @@ def has_listable_glob(document: dict[str, Any]) -> bool:
     return isinstance(glob, str) and glob.startswith(_LISTABLE_SCHEMES)
 
 
+@dataclass(frozen=True)
+class PartitionReference:
+    """What ``reference_partitions`` did to one collection."""
+
+    collection: str
+    changed: bool = False
+    removed: tuple[tuple[str, str], ...] = ()
+    """The key and href of each glob asset that it removed."""
+
+    kept_glob: str | None = None
+    """A ``partition:glob`` that names files outside the remote."""
+
+    def messages(self, *, dry_run: bool = False) -> list[str]:
+        """One line for the user per removed asset, and one for a glob that stays."""
+        verb = "Would remove" if dry_run else "Removed"
+        lines = [
+            f"{verb} asset '{key}' ({href}) of '{self.collection}': the partition reference "
+            "names the same files. No data file changes"
+            for key, href in self.removed
+        ]
+        if self.kept_glob is not None:
+            lines.append(
+                f"Kept partition:glob of '{self.collection}': {self.kept_glob} is not below the "
+                "remote. To point it at the remote, delete the field and run this again"
+            )
+        return lines
+
+
+def _files_of(collection_dir: Path, pattern: str) -> set[Path]:
+    """The local files that ``pattern`` matches, with symlinks resolved."""
+    try:
+        return {path.resolve() for path in collection_dir.glob(pattern) if path.is_file()}
+    except (NotImplementedError, ValueError):  # not a relative pattern pathlib accepts
+        return set()
+
+
+def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
+    """The partition files that the items of a collection name."""
+    root = collection_dir.resolve()
+    item_paths: list[Path] = []
+    for link, _href, path in iter_links(document, collection_dir, ("item", "child")):
+        if link["rel"] == "item":
+            item_paths.append(path)
+        elif path.name == "catalog.json" and path.is_file():
+            item_paths.extend(item for _href, item in owned_item_hrefs(path))
+    return {
+        root / name
+        for path in item_paths
+        for names in _partition_files_of(path, root)
+        for name in names
+    }
+
+
+def _is_data_glob(asset: object) -> bool:
+    """Whether an asset is a pattern of Parquet data, the kind of asset that can repeat partitions."""
+    if not isinstance(asset, dict):
+        return False
+    href, roles, media_type = asset.get("href"), asset.get("roles"), asset.get("type")
+    return (
+        isinstance(href, str)
+        and is_glob_href(href)
+        and href.lower().endswith(".parquet")
+        and isinstance(roles, list)
+        and "data" in roles
+        and "source" not in roles
+        and (media_type is None or "parquet" in str(media_type).lower())
+    )
+
+
 def reference_partitions(
     document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object
-) -> bool:
-    """Reference partitions by ``partition:glob`` and drop each glob asset that repeats it.
+) -> PartitionReference:
+    """Point ``partition:glob`` below ``remote``, and drop each asset that repeats the partitions.
 
-    The glob is a URL below ``remote``. Without a remote, ``partition:glob`` stays as it is.
+    An absolute ``partition:glob`` stays, because its author can name another host.
     """
     if not is_partitioned(document):
-        return False
-    patterns = _patterns(document, collection_path)
-    declared = document.get("partition:glob")
-    assets = document.get("assets")
-    links = document.get("links")
+        return PartitionReference(collection_path)
+    base = None
+    if isinstance(remote, str) and remote.startswith(_LISTABLE_SCHEMES):
+        base = f"{remote.rstrip('/')}/{collection_path}/"
+    declared = document.get("partition:glob") or None
+    pattern = _layout_pattern(document)
+    kept_glob = None
     changed = False
+    if base is not None and isinstance(declared, str) and _pattern_below(declared, None) is None:
+        kept_glob = None if declared.startswith(base) else declared
+    elif base is not None and (own := _pattern_below(declared, None) or pattern):
+        document["partition:glob"] = base + own
+        changed = True
 
-    # An absolute glob that matches no local file can name data that lives elsewhere.
-    keep = has_listable_glob(document) and not (
-        patterns
-        and _pattern_in(collection_path, str(declared))
-        and _matches(collection_dir, patterns[0])
-    )
-    if patterns and not keep and isinstance(remote, str) and remote.startswith(_LISTABLE_SCHEMES):
-        glob = f"{remote.rstrip('/')}/{collection_path}/{patterns[0]}"
-        if glob != declared:
-            document["partition:glob"] = glob
-            changed = True
+    glob = document.get("partition:glob") if has_listable_glob(document) else None
+    published = _pattern_below(glob, base) if glob and base and glob.startswith(base) else None
+    item_files: set[Path] | None = None
 
-    has_items = _is_list(links) and any(
-        isinstance(link, dict) and link.get("rel") == "item" for link in links
-    )
-    # Without items, partition:glob is the only other reference, so the asset must repeat it.
-    repeated = set(patterns)
-    if not has_items:
-        glob = str(document["partition:glob"]) if has_listable_glob(document) else ""
-        repeated = {_pattern_in(collection_path, glob) or ""}
-    if isinstance(assets, dict):
-        for key, asset in list(assets.items()):
-            href = asset.get("href") if isinstance(asset, dict) else None
-            if not isinstance(href, str) or not is_glob_href(href):
-                continue
-            if _pattern_in(collection_path, href) in repeated or (
-                href == declared and has_listable_glob(document)
-            ):
-                del assets[key]
-                changed = True
-    return changed
+    def repeats(href: str) -> bool:
+        """Whether the partition reference names every file that ``href`` names, and no others."""
+        nonlocal item_files
+        if href == glob:
+            return True
+        local = _pattern_below(href, base)
+        if local is None or not (published or pattern):
+            return False
+        files = _files_of(collection_dir, local)
+        whole = published or str(pattern)
+        if local != whole and (not files or files != _files_of(collection_dir, whole)):
+            return False
+        if published:
+            return True
+        if item_files is None:
+            item_files = _item_files(document, collection_dir)
+        return bool(item_files) and files <= item_files
+
+    found = document.get("assets")
+    assets: dict[str, Any] = found if isinstance(found, dict) else {}
+    removed = []
+    for key, asset in list(assets.items()):
+        if _is_data_glob(asset) and repeats(asset["href"]):
+            del assets[key]
+            removed.append((key, asset["href"]))
+    return PartitionReference(collection_path, changed or bool(removed), tuple(removed), kept_glob)
+
+
+def _pattern_below(glob: object, base: str | None) -> str | None:
+    """The part of ``glob`` below the collection: a relative glob, or one that starts with ``base``."""
+    if not isinstance(glob, str):
+        return None
+    if base is not None and glob.startswith(base):
+        glob = glob[len(base) :]
+    pattern = glob.removeprefix("./")
+    outside = "://" in pattern or pattern.startswith(("/", "../"))
+    return None if outside else pattern or None
 
 
 def reference_published_partitions(
     content: bytes, collection_dir: Path, collection_path: str, destination: str
-) -> bytes:
+) -> tuple[bytes, PartitionReference]:
     """The bytes of a ``collection.json`` with its partition reference below ``destination``."""
+    unchanged = PartitionReference(collection_path)
     try:
         document = json.loads(content)
     except ValueError:
-        return content
-    if not isinstance(document, dict) or not reference_partitions(
-        document, collection_dir, collection_path, destination
-    ):
-        return content
-    return json.dumps(document, indent=2).encode("utf-8")
+        return content, unchanged
+    if not isinstance(document, dict):
+        return content, unchanged
+    reference = reference_partitions(document, collection_dir, collection_path, destination)
+    if reference.changed:
+        content = json.dumps(document, indent=2).encode("utf-8")
+    return content, reference
 
 
 def unmatched_patterns(
@@ -412,7 +493,9 @@ def unmatched_patterns(
         and not found
         and not any(isinstance(k, dict) and k.get("rel") == "item" for k in links or ())
     ):
-        found = _patterns(document, collection_path)[:1]
+        declared = document.get("partition:glob")
+        pattern = _pattern_in(collection_path, declared) if isinstance(declared, str) else None
+        found = [found for found in (pattern or _layout_pattern(document),) if found]
     return [
         pattern
         for pattern in dict.fromkeys(found)

@@ -1082,6 +1082,9 @@ class TestPartitionFixer:
         (collection / "year=2024").mkdir()
         (collection / "year=2024" / "part.parquet").write_bytes(b"x")
         data = _read_json(collection / "collection.json")
+        item: dict[str, Any] = {"type": "Feature", "id": "year=2024", "links": []}
+        item["assets"] = {"data": {"href": "./part.parquet", "roles": ["data"]}}
+        _write_json(collection / "year=2024" / "year=2024.json", item)
         data["links"] = [{"rel": "item", "href": "./year=2024/year=2024.json"}]
         data["assets"] = {"all": {"href": href, "roles": ["data"]}}
         _write_json(collection / "collection.json", data)
@@ -1111,11 +1114,28 @@ class TestPartitionFixer:
     def test_a_glob_asset_that_repeats_the_partitions_goes(self, tmp_path: Path) -> None:
         collection = self._with_glob_asset(tmp_path, "./year=*/*.parquet")
 
-        FIXERS["partition"](tmp_path, False)
+        messages = [result.message for result in FIXERS["partition"](tmp_path, False)]
 
+        assert any("asset 'all'" in message for message in messages), messages
         fixed = _read_json(collection / "collection.json")
         assert fixed["assets"] == {}
         assert (collection / "year=2024" / "part.parquet").read_bytes() == b"x"
+
+    def test_a_mirror_glob_stays_and_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PORTOLAN_REMOTE", "s3://bucket/cat")
+        collection = self._with_glob_asset(tmp_path, "./extra/*.csv")
+        data = _read_json(collection / "collection.json")
+        data["partition:glob"] = "s3://mirror/roads/year=*/*.parquet"
+        _write_json(collection / "collection.json", data)
+        FIXERS["partition"](tmp_path, False)
+        before = _snapshot(tmp_path)
+
+        (result,) = FIXERS["partition"](tmp_path, False)
+
+        assert "s3://mirror/roads" in result.message
+        assert _snapshot(tmp_path) == before
 
     def test_a_glob_asset_for_other_files_stays(self, tmp_path: Path) -> None:
         collection = self._with_glob_asset(tmp_path, "./extra/*.csv")

@@ -433,15 +433,44 @@ def test_check_separates_no_file_from_no_metadata(plain: Path, run_cli: RunCli) 
     assert workflow["unmatched_patterns"] == ["blocks/old/*.parquet"]
 
 
-def test_repair_drops_the_glob_asset_and_keeps_the_files(plain: Path, run_cli: RunCli) -> None:
-    collection = _load(plain / "collection.json")
-    assert not [a for a in collection["assets"].values() if "*" in a["href"]]
-    collection["assets"]["partitioned_data"] = {
+def _add_glob_asset(blocks: Path, key: str) -> None:
+    collection = _load(blocks / "collection.json")
+    collection["assets"][key] = {
         "href": "./state_fips=*/*.parquet",
         "type": "application/vnd.apache.parquet",
         "roles": ["data"],
     }
-    _dump(plain / "collection.json", collection)
+    _dump(blocks / "collection.json", collection)
+
+
+@pytest.mark.parametrize("command", ["add", "check", "push"])
+def test_each_removed_asset_is_named(plain: Path, run_cli: RunCli, command: str) -> None:
+    from tests.memory_remote import memory_remote, stored_json
+
+    _add_glob_asset(plain, "every_state")
+    root = str(plain.parent)
+    arguments = {
+        "add": ("add", "--portolan-dir", root, "--force", str(plain)),
+        "check": ("check", root, "--fix", "--no-data"),
+        "push": ("push", REMOTE, "--catalog", root, "--collection", "blocks"),
+    }[command]
+
+    with memory_remote() as store:
+        result = run_cli(*arguments, expect=None if command == "check" else 0)
+        if command == "push":
+            written = stored_json(store, "catalog/blocks/collection.json")
+        else:
+            written = _load(plain / "collection.json")
+
+    assert "every_state" not in written["assets"]
+    assert "'every_state'" in result.output
+    run_cli("check", root, "--fix", "--no-data", expect=None)
+
+
+def test_repair_drops_the_glob_asset_and_keeps_the_files(plain: Path, run_cli: RunCli) -> None:
+    collection = _load(plain / "collection.json")
+    assert not [a for a in collection["assets"].values() if "*" in a["href"]]
+    _add_glob_asset(plain, "partitioned_data")
     files = {path: path.read_bytes() for path in plain.rglob("*.parquet")}
 
     run_cli("check", str(plain.parent), "--fix", expect=None)

@@ -269,6 +269,10 @@ change there reaches both paths. Do not add a second render function.
   `partitioning.reference_partitions` is the one writer of `partition:glob`.
   `add`, `check --fix`, and `push` call it. It needs an `s3://`, `gs://`, or
   `az://` remote (PORTO-FMT-064), so a catalog with no remote gets the field at push.
+  It never overwrites an absolute `partition:glob`, because its author can name
+  another bucket. It removes a glob asset only when the asset is Parquet with the
+  role `data`, and the partition reference names the same set of files. A partial
+  glob, a sidecar glob, and a glob on another host stay, and `check` reports them.
 - `detect_partitioning` declares a key only when a Parquet file sits below it.
   `require_partitions` stops a push whose partition files are neither on disk
   nor in the current remote version.

@@ -1122,7 +1122,9 @@ def _finalize_collection(
     # Save collection.json ONCE for all items in this collection
     def finish(data: dict[str, Any]) -> None:
         remote = state.setting("remote", collection_dir=collection_dir)
-        reference_partitions(data, collection_dir, collection_id, remote)
+        reference = reference_partitions(data, collection_dir, collection_id, remote)
+        for line in reference.messages():
+            emit("info", line)
         if companions:
             add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 
