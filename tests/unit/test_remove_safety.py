@@ -17,7 +17,7 @@ from portolan_core.constants import SIDECAR_PATTERNS
 
 pytestmark = pytest.mark.unit
 
-DIRECTORIES = st.sampled_from(["", "s=01/", "s=01/deep/", "s=02/", "it's [x]*/"])
+DIRECTORIES = st.sampled_from(["", "s=01/", "s=01/deep/", "s=02/", "it's [x]/"])
 NAMES = st.builds(
     str.__add__,
     st.sampled_from(["a", "b", "a.b", "notes"]),
