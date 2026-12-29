@@ -208,3 +208,28 @@ def test_a_removal_works_without_a_valid_collection(tmp_path: Path) -> None:
 
     assert removed == [path]
     assert not path.exists()
+
+
+@pytest.mark.parametrize("spatial", [True, False])
+def test_a_first_parquet_file_keeps_the_fields_of_a_flatgeobuf_file(
+    tmp_path: Path, spatial: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    _add(root, _write(root, "b", "fgb"))
+    column = {"name": "id", "type": "int64"}
+    _edit(root, {"table:columns": [column], "table:primary_geometry": "geom"})
+    if spatial:
+        path = _write(root, "a")
+    else:
+        path = root / "v" / "plain.parquet"
+        pq.write_table(pa.table({"code": [1, 2]}), path)
+
+    _add(root, path)
+    assert column in _read(root)["table:columns"]
+    assert _read(root)["table:row_count"] == 2
+
+    remove_files(paths=[path], catalog_root=root)
+    stac = _read(root)
+    assert stac["table:columns"] == [column]
+    # A spatial Parquet file replaces the name, and takes its own name away again.
+    assert stac.get("table:primary_geometry") == (None if spatial else "geom")

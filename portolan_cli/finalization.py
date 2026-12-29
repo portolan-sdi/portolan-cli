@@ -47,6 +47,7 @@ from portolan_cli.stac import (
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
 from portolan_cli.utils import href_root, relative_href
+from portolan_core.collection_facts import read_object
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
@@ -941,7 +942,13 @@ def add_companion_assets(
         metadata = extract_tabular_metadata(path)
         if metadata is None:
             continue
-        document_tabular_table(collection_data, key, metadata, merge_strategy)
+        document_tabular_table(
+            collection_data,
+            key,
+            metadata,
+            merge_strategy,
+            first_parquet=not _holds_parquet(collection_dir),
+        )
         if metadata.temporal_interval is not None:
             set_temporal_extent(collection_data, metadata.temporal_interval)
     sync_file_extension(collection_data, assets, collection_dir / "collection.json")
@@ -1043,6 +1050,15 @@ _PARQUET_FACTS = (
 )
 
 
+def _holds_parquet(collection_dir: Path) -> bool:
+    """Whether the saved collection has a Parquet asset, before this run changes it."""
+    assets = (read_object(collection_dir / "collection.json") or {}).get("assets")
+    return isinstance(assets, dict) and any(
+        isinstance(asset, dict) and str(asset.get("href")).lower().endswith(".parquet")
+        for asset in assets.values()
+    )
+
+
 def aggregate_table_extension(
     collection: pystac.Collection, metadata: list[Any], context: FormatContext
 ) -> None:
@@ -1065,7 +1081,12 @@ def aggregate_table_extension(
     )
     if all_parquet_metadata:
         aggregated = aggregate_table_metadata(all_parquet_metadata)
-        add_table_extension(collection, aggregated, merge_strategy=context.merge_strategy)
+        add_table_extension(
+            collection,
+            aggregated,
+            merge_strategy=context.merge_strategy,
+            first_parquet=not _holds_parquet(context.collection_dir),
+        )
         add_geoparquet_facts(collection, all_parquet_metadata)
 
 
@@ -1125,9 +1146,10 @@ def refresh_table_facts(collection_dir: Path, before: ParquetFacts) -> bool:
         return False
     data = json.loads(path.read_text(encoding="utf-8"))
     updated = dict(data)
-    # Each add of a Parquet file writes these keys, so no value of a person is in them.
     for key in _PARQUET_FACTS:
-        updated.pop(key, None)
+        # Each add of a Parquet file writes the row count. Only a spatial file writes the others.
+        if key == "table:row_count" or key in before.fields or not before.complete:
+            updated.pop(key, None)
         if key in after.fields:
             updated[key] = after.fields[key]
     columns = _remaining_columns(data, before, after)

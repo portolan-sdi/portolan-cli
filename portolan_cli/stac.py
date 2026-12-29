@@ -779,6 +779,7 @@ def merge_table_columns(
     strategy: MergeStrategy,
     *,
     keep_others: bool = False,
+    first_parquet: bool = False,
 ) -> list[dict[str, object]]:
     """Build table:columns from the schema, keeping the human fields of each column."""
     if strategy == MergeStrategy.OVERWRITE:
@@ -806,10 +807,12 @@ def merge_table_columns(
             merged_columns.append({"name": name, "type": dtype})
 
     if keep_others:
+        # Before the first Parquet file, Portolan wrote no column at all.
         merged_columns += [
             col
             for col in existing_columns
-            if is_hand_written_column(col) and col.get("name") not in new_schema
+            if (first_parquet or is_hand_written_column(col))
+            and not (isinstance(col, dict) and col.get("name") in new_schema)
         ]
     return merged_columns
 
@@ -838,6 +841,7 @@ def add_table_extension(
     metadata: object,
     *,
     merge_strategy: MergeStrategy = MergeStrategy.SMART,
+    first_parquet: bool = False,
 ) -> None:
     """Add Table extension fields to a collection from GeoParquet metadata.
 
@@ -845,6 +849,7 @@ def add_table_extension(
         collection: The collection to add extension fields to.
         metadata: A GeoParquetMetadata-like object with feature_count, geometry_column, and schema attributes.
         merge_strategy: How to handle conflicts with existing metadata.
+        first_parquet: Whether the saved collection holds no Parquet file yet.
     """
     # Set row count (machine-derivable: always update in SMART/OVERWRITE)
     if hasattr(metadata, "feature_count") and metadata.feature_count is not None:
@@ -864,6 +869,7 @@ def add_table_extension(
             keep_others=holds_other_vectors(
                 {key: asset.to_dict() for key, asset in collection.assets.items()}
             ),
+            first_parquet=first_parquet,
         )
 
     # Update stac_extensions if not already present
@@ -891,6 +897,8 @@ def document_tabular_table(
     asset_key: str,
     metadata: TabularMetadata,
     merge_strategy: MergeStrategy,
+    *,
+    first_parquet: bool = False,
 ) -> None:
     """Document a plain-Parquet asset's columns with the table extension."""
     assets = collection_data.get("assets", {})
@@ -908,6 +916,7 @@ def document_tabular_table(
         metadata.schema,
         merge_strategy,
         keep_others=target is collection_data and holds_other_vectors(assets),
+        first_parquet=first_parquet,
     )
     target["table:row_count"] = metadata.row_count
 
