@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import functools
+import json
 import logging
 import shutil
 from dataclasses import dataclass, field
@@ -113,6 +114,8 @@ if TYPE_CHECKING:
     from portolan_core.config import ConfigSource
 
 logger = logging.getLogger(__name__)
+
+_TIME_PROPERTIES = ("datetime", "start_datetime", "end_datetime")
 
 
 # Structural STAC/Portolan files, not user data. AGENTS.md is a rel="agents" link, not an asset.
@@ -393,8 +396,6 @@ def _pre_validate_geometry(path: Path) -> None:
 
     # GeoJSON: check for features with geometry
     if ext in {".geojson", ".json"}:
-        import json
-
         try:
             # Per RFC 7946: GeoJSON MUST be encoded as UTF-8
             with Path(path).open(encoding="utf-8") as f:
@@ -684,6 +685,20 @@ def _add_statistics_to_properties(
             stac_properties["table:column_statistics"] = col_stats
 
 
+def _stored_times(item_json_path: Path) -> dict[str, Any]:
+    """The temporal properties of the item on disk, or none when they are not a valid set."""
+    try:
+        stored = json.loads(item_json_path.read_text(encoding="utf-8"))["properties"]
+        times = {key: stored[key] for key in _TIME_PROPERTIES if key in stored}
+        if times["datetime"] is not None:
+            times["datetime"] = pystac.utils.str_to_datetime(times["datetime"])
+        elif len(times) < len(_TIME_PROPERTIES):
+            return {}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+    return times
+
+
 def _create_and_save_item(
     *,
     item_id: str,
@@ -695,7 +710,11 @@ def _create_and_save_item(
     metadata: AllMetadata,
     item_json_path: Path,
 ) -> pystac.Item:
-    """Create a STAC item, let the format handler describe it, and save it."""
+    """Create a STAC item, let the format handler describe it, and save it.
+
+    Without ``item_datetime``, a new version of an item keeps the times that it already has.
+    """
+    kept = {} if item_datetime is not None else _stored_times(item_json_path)
     item = create_item(
         item_id=item_id,
         bbox=bbox,
@@ -703,6 +722,11 @@ def _create_and_save_item(
         properties=stac_properties,
         assets=stac_assets,
     )
+    if kept:
+        item.datetime = kept.pop("datetime")
+        for key in _TIME_PROPERTIES[1:]:
+            item.properties.pop(key, None)
+        item.properties.update(kept)
     add_projection_extension(item, metadata)
     describe(item)
     # The item carries file:* on its assets and may carry table:* statistics, so it declares those extensions.

@@ -159,6 +159,56 @@ def test_a_second_add_reuses_the_item(blocks: Path, run_cli: RunCli) -> None:
     _assert_one_item_each(blocks)
 
 
+@pytest.mark.parametrize("change", ["forced", "changed file"])
+@pytest.mark.parametrize(
+    ("option", "default_year", "expected"),
+    [
+        ((), None, "2020-04-01T00:00:00Z"),
+        (("--datetime", "2021-01-01"), 2019, "2021-01-01T00:00:00Z"),
+        ((), 2019, "2019-01-01T00:00:00Z"),
+    ],
+)
+def test_a_new_version_of_an_item_keeps_its_datetime(
+    plain: Path,
+    run_cli: RunCli,
+    change: str,
+    option: tuple[str, ...],
+    default_year: int | None,
+    expected: str,
+) -> None:
+    """The option wins, then metadata.yaml, then the datetime that the item has."""
+    if default_year is not None:
+        text = f"defaults:\n  temporal:\n    year: {default_year}\n"
+        (plain / ".portolan").mkdir(exist_ok=True)
+        (plain / ".portolan" / "metadata.yaml").write_text(text, encoding="utf-8")
+    target = plain / "state_fips=01"
+    if change == "changed file":
+        _write_partition(target / "01.parquet", 7, rows=9)
+        os.utime(target / "01.parquet", (2e9, 2e9))
+    force = ("--force",) if change == "forced" else ()
+
+    run_cli("add", "--portolan-dir", str(plain.parent), *option, *force, str(target))
+
+    assert _load(target / "state_fips=01.json")["properties"]["datetime"] == expected
+
+
+def test_a_new_version_of_an_item_keeps_its_time_range(plain: Path, run_cli: RunCli) -> None:
+    times = {
+        "datetime": None,
+        "start_datetime": "2020-01-01T00:00:00Z",
+        "end_datetime": "2020-12-31T00:00:00Z",
+    }
+    path = plain / "state_fips=01" / "state_fips=01.json"
+    item = _load(path)
+    item["properties"].update(times)
+    _dump(path, item)
+
+    run_cli("add", "--portolan-dir", str(plain.parent), "--force", str(path.parent))
+
+    properties = _load(path)["properties"]
+    assert {key: properties[key] for key in times} == times
+
+
 def test_the_item_index_holds_each_partition_once(blocks: Path, run_cli: RunCli) -> None:
     import pyarrow.parquet as pq
 

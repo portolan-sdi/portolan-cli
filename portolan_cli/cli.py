@@ -2399,9 +2399,10 @@ def add_cmd(
             portolan add census/2020/ --datetime 2020-04-01
             portolan add census/2023/ --datetime 2023-04-01
 
-        If --datetime is omitted, items have a null temporal extent and carry
-        the sentinel start/end range. Run 'portolan check' to find items
-        needing dates.
+        If --datetime is omitted, an item takes defaults.temporal from
+        metadata.yaml, then the times it already has. A new item with neither
+        has a null temporal extent and carries the sentinel start/end range.
+        Run 'portolan check' to find items needing dates.
 
     \b
     Examples:
