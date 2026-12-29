@@ -198,6 +198,15 @@ def derive_cog_defaults(source: Path | Any) -> tuple[int, str]:
     return FALLBACK_PREDICTOR, FALLBACK_RESAMPLING
 
 
+def overview_levels(width: int, height: int, tile_size: int) -> int:
+    """Count the power-of-two overviews until the coarsest one fits in one tile."""
+    longest, levels = max(width, height), 0
+    # Round up as build_overviews does. The COG driver rounds down, which also fits.
+    while -(-longest // 2**levels) > tile_size:
+        levels += 1
+    return levels
+
+
 def resolve_cog_settings(settings: CogSettings, source: Path | Any) -> CogSettings:
     """Replace any "auto" field in ``settings`` with a value read off ``source``."""
     if AUTO not in (settings.predictor, settings.resampling):

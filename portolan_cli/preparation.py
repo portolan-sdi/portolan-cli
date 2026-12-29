@@ -16,6 +16,7 @@ from pyproj import CRS
 
 from portolan_cli.collection_id import normalize_collection_id, validate_collection_id
 from portolan_cli.conversion_config import (
+    CogSettings,
     VectorSettings,
     get_cog_settings,
     get_vector_settings,
@@ -1362,7 +1363,6 @@ def convert_raster(
     """
     import rasterio
 
-    from portolan_cli.conversion_config import get_cog_settings
     from portolan_cli.convert import place_cog, read_cog, remember_cog, write_cog
 
     claim_state = (
@@ -1379,8 +1379,11 @@ def convert_raster(
         embedded = embedded_statistics(src)
         # Read before the rewrite. It computes statistics that src then holds.
         read = read_cog(src)
-        if embedded == "missing":
+        needs_pyramid = _is_large_striped(src)
+        if embedded == "missing" and not needs_pyramid:
             scratch = _embed_statistics(src, source, output_path)
+    if needs_pyramid:
+        return write_cog(source, dest_dir, get_cog_settings(catalog_root), target=output_path)
     if scratch is not None and _warn_on_failure(source, lambda: place_cog(scratch, output_path)):
         return output_path
     if embedded == "lossy":
@@ -1404,6 +1407,18 @@ _LOSSLESS_COG_CODECS = frozenset({"DEFLATE", "LZW", "ZSTD", "LZMA", "NONE"})
 
 #: The PREDICTOR tag values of a GeoTIFF, as the GDAL COG driver names them.
 _COG_PREDICTOR_NAMES = {"1": "NO", "2": "STANDARD", "3": "FLOATING_POINT"}
+
+
+def _is_large_striped(src: Any) -> bool:
+    """Whether a raster over one tile has neither tiles nor overviews.
+
+    rio-cogeo accepts such a file as a COG when its shorter side is 512 pixels or less.
+    """
+    return (
+        max(src.width, src.height) > CogSettings.tile_size
+        and not src.profile.get("tiled", False)
+        and not src.overviews(1)
+    )
 
 
 def _embed_statistics(src: Any, source: Path, output: Path) -> Path | None:
