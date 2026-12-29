@@ -11,7 +11,6 @@ from portolan_cli.extract.common.converters.base import (
     make_mapbox_style,
     make_match_expression,
     make_step_expression,
-    make_symbol_layer,
 )
 from portolan_cli.extract.common.converters.esri import (
     ESRIConverterError,
@@ -39,5 +38,4 @@ __all__ = [
     "make_mapbox_style",
     "make_match_expression",
     "make_step_expression",
-    "make_symbol_layer",
 ]

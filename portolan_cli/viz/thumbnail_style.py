@@ -37,8 +37,10 @@ def parse_match_expression(
     if expr[0] != "match":
         return None
 
-    # expr[1] should be ["get", "field_name"]
+    # expr[1] should be ["get", "field_name"], as it is or inside ["to-string", ...]
     get_expr = expr[1]
+    if isinstance(get_expr, list) and len(get_expr) == _GET_EXPR_LEN and get_expr[0] == "to-string":
+        get_expr = get_expr[1]
     if not isinstance(get_expr, list) or len(get_expr) != _GET_EXPR_LEN or get_expr[0] != "get":
         return None
 

@@ -71,6 +71,14 @@ def test_parse_match_expression_numeric_values():
 
 
 @pytest.mark.unit
+def test_parse_match_expression_on_text_of_a_column() -> None:
+    """The SLD converter compares a column of unknown type as text."""
+    expr = ["match", ["to-string", ["get", "zone"]], "1", "#ff0000", "#cccccc"]
+
+    assert parse_match_expression(expr) == ("zone", {"1": "#ff0000"}, "#cccccc")
+
+
+@pytest.mark.unit
 def test_parse_match_expression_invalid_format():
     """Return None for invalid match expression format."""
     # Not a list
