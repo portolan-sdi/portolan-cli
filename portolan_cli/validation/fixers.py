@@ -198,9 +198,12 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
 def _with_own_hrefs(
     made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
 ) -> list[dict[str, Any]]:
-    """Without a published base, match an absolute link to an unlinked own object by its path."""
+    """Match an absolute link to an unlinked own object by its path, unless a base shows its host."""
     if _has_published_base(graph.language_root_of(node)):
         return existing
+    # A translation without a self link is under the base of the main root.
+    base = (graph.published_base() or "").rstrip("/")
+    prefix = f"{base}/" if base else ""
     linked = {
         (link.get("rel"), _target(graph, node, href))
         for link in existing
@@ -219,6 +222,7 @@ def _with_own_hrefs(
         if (
             rel in _CONTAINED
             and isinstance(href, str)
+            and href.startswith(prefix)
             and not graph.resolve_structural_link(node, href)[0]
         ):
             parts = _url_path(href).split("/")
