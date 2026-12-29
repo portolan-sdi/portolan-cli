@@ -24,7 +24,7 @@ from rashid_core.api import (
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
 from portolan_cli.validation.remediation import remediation_of
-from portolan_core.stac_links import carry_link_fields, iter_links, iter_stac_objects
+from portolan_core.stac_links import carry_link_fields, is_stac_item, iter_links, iter_stac_objects
 
 if TYPE_CHECKING:
     from portolan_core.run_state import RunState
@@ -73,7 +73,12 @@ def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> CatalogGra
         if not path.is_symlink()
     }
     for path in owned_items:
-        if path.is_file() and path.resolve() == path and (data := _reload(path)) is not None:
+        if (
+            path.is_file()
+            and path.resolve() == path
+            and (data := _reload(path)) is not None
+            and is_stac_item(data)
+        ):
             documents[path.relative_to(root).as_posix()] = data
     return CatalogGraph.from_documents(root, documents)
 
@@ -962,34 +967,84 @@ def _collection_dir_of(path: Path, root: Path) -> Path | None:
     return None
 
 
+def _retire_mirror(collection: Path, root: Path, state: RunState | None) -> None:
+    """Remove an empty collection's obsolete mirror and version record."""
+    from portolan_cli.stac_parquet import remove_mirror_from_collection
+    from portolan_cli.version_ops import owned_run
+
+    with owned_run(root, state) as run:
+        target = collection / _MIRROR_FILENAME
+        href = target.relative_to(root.resolve()).as_posix()
+        removed = {
+            key for key, asset in run.tracked_assets(collection).items() if asset.href == href
+        }
+        if removed:
+            if run.backend(collection) == "file":
+                run.stage(collection.relative_to(root.resolve()).as_posix(), removed=removed)
+            else:
+                from portolan_core.versions import add_version, next_version, write_versions
+
+                versions = run.versions(collection, include_staged=False)
+                updated = add_version(
+                    versions,
+                    version=next_version(versions),
+                    assets={},
+                    breaking=False,
+                    removed=removed,
+                    message="Retired empty items.parquet",
+                )
+                versions_path = collection / "versions.json"
+                write_versions(versions_path, updated)
+                run.invalidate(versions_path)
+        remove_mirror_from_collection(collection)
+        target.unlink(missing_ok=True)
+        run.invalidate(target)
+
+
 def _refresh_mirrors(
-    root: Path, changed: Iterable[Path], *, dry_run: bool, state: RunState | None
+    root: Path,
+    collections: Iterable[Path],
+    *,
+    dry_run: bool,
+    state: RunState | None,
+    owned_only: bool,
 ) -> list[FixResult]:
-    """Rewrite ``items.parquet`` for every collection whose items just changed."""
-    collections = {
-        collection
-        for path in changed
-        if (collection := _collection_dir_of(path, root)) is not None
-        and (collection / _MIRROR_FILENAME).exists()
-    }
+    """Refresh existing mirrors and retire those with no remaining owned items."""
+    from portolan_cli.stac_parquet import count_items, has_mirror_asset
+
     results: list[FixResult] = []
     for collection in sorted(collections):
         target = collection / _MIRROR_FILENAME
+        if not (collection / "collection.json").is_file():
+            continue
+        registered = has_mirror_asset(collection)
+        if owned_only:
+            href = target.relative_to(root.resolve()).as_posix()
+            tracked = state is not None and any(
+                asset.href == href for asset in state.tracked_assets(collection).values()
+            )
+            if not (registered or tracked):
+                continue
+        elif not (target.exists() or registered):
+            continue
         if dry_run:
             results.append(
                 FixResult(target, FixAction.UPDATED, True, "Would refresh the items.parquet mirror")
             )
             continue
         try:
-            _write_mirror(collection, root, state)
+            if count_items(collection, catalog_root=root):
+                _write_mirror(collection, root, state)
+                message = "Refreshed the items.parquet mirror"
+            else:
+                _retire_mirror(collection, root, state)
+                message = "Retired the empty items.parquet mirror"
         except (ImportError, ValueError, OSError) as exc:
             results.append(
-                FixResult(target, FixAction.SKIPPED, True, f"Cannot refresh the mirror: {exc}")
+                FixResult(target, FixAction.SKIPPED, False, f"Cannot refresh the mirror: {exc}")
             )
             continue
-        results.append(
-            FixResult(target, FixAction.UPDATED, True, "Refreshed the items.parquet mirror")
-        )
+        results.append(FixResult(target, FixAction.UPDATED, True, message))
     return results
 
 
@@ -1000,6 +1055,7 @@ def repair_written_items(
     dry_run: bool,
     state: RunState | None = None,
     owned_items: frozenset[Path] | None = None,
+    collections: set[Path] | None = None,
 ) -> list[FixResult]:
     """Bring items a freshness pass just wrote up to the same standard as the rest."""
     changed = list(changed)
@@ -1019,20 +1075,27 @@ def repair_written_items(
             results.append(
                 FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")
             )
-    results.extend(_refresh_collection_fields(root, changed, dry_run=dry_run, state=state))
-    results.extend(_refresh_mirrors(root, changed, dry_run=dry_run, state=state))
+    if collections is None:
+        collections = {
+            collection
+            for path in changed
+            if (collection := _collection_dir_of(path, root)) is not None
+        }
+    results.extend(_refresh_collection_fields(root, collections, dry_run=dry_run, state=state))
+    results.extend(
+        _refresh_mirrors(
+            root, collections, dry_run=dry_run, state=state, owned_only=owned_items is not None
+        )
+    )
     return results
 
 
 def _refresh_collection_fields(
-    root: Path, changed: Iterable[Path], *, dry_run: bool, state: RunState | None
+    root: Path, collections: Iterable[Path], *, dry_run: bool, state: RunState | None
 ) -> list[FixResult]:
     """Derive the extent and summaries again for each collection whose items changed."""
     from portolan_cli.finalization import refresh_collection_fields
 
-    collections = {
-        collection for path in changed if (collection := _collection_dir_of(path, root)) is not None
-    }
     results: list[FixResult] = []
     for collection in sorted(collections):
         target = collection / "collection.json"

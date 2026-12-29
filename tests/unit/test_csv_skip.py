@@ -887,8 +887,9 @@ class TestUpdateItemWithAsset:
     """Unit tests for _update_item_with_asset helper function."""
 
     @pytest.mark.unit
-    def test_updates_item_json_with_new_asset(self, tmp_path: Path) -> None:
-        """_update_item_with_asset should add new asset to existing item.json."""
+    @pytest.mark.parametrize("owner", ["collection", "other", None])
+    def test_updates_item_json_with_new_asset(self, tmp_path: Path, owner: str | None) -> None:
+        """Only an owned item may be updated with a new asset."""
         # Create catalog structure
         catalog_root = tmp_path
         collection_id = "collection"
@@ -915,6 +916,24 @@ class TestUpdateItemWithAsset:
             },
         )
         item_json_path.write_text(json.dumps(initial_item, indent=2))
+        before = item_json_path.read_bytes()
+        if owner is not None:
+            owner_dir = catalog_root / owner
+            owner_dir.mkdir(exist_ok=True)
+            href = (
+                f"./{item_id}/{item_id}.json"
+                if owner == collection_id
+                else f"../{collection_id}/{item_id}/{item_id}.json"
+            )
+            (owner_dir / "collection.json").write_text(
+                json.dumps(
+                    {
+                        "type": "Collection",
+                        "id": owner,
+                        "links": [{"rel": "item", "href": href}],
+                    }
+                )
+            )
 
         # Create versions.json with correct schema (dict-based assets, not list)
         versions_path = collection_dir / "versions.json"
@@ -951,6 +970,9 @@ class TestUpdateItemWithAsset:
             state=RunState.open(catalog_root),
         )
 
+        if owner != collection_id:
+            assert item_json_path.read_bytes() == before
+            return
         # Verify item.json was updated
         updated_item = json.loads(item_json_path.read_text())
         assert "metadata" in updated_item["assets"] or "metadata.csv" in str(
@@ -999,6 +1021,15 @@ class TestUpdateItemWithAsset:
         # Create item.json but no data files
         item_json_path = item_dir / f"{item_id}.json"
         item_json_path.write_text(json.dumps(_minimal_item(item_id, {})))
+        (item_dir.parent / "collection.json").write_text(
+            json.dumps(
+                {
+                    "type": "Collection",
+                    "id": collection_id,
+                    "links": [{"rel": "item", "href": f"./{item_id}/{item_id}.json"}],
+                }
+            )
+        )
 
         with caplog.at_level(logging.WARNING):
             _update_item_with_asset(

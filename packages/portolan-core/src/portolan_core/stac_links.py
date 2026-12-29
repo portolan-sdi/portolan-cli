@@ -212,6 +212,19 @@ def data_asset_key(assets: dict[str, Any]) -> str | None:
     return "data" if "data" in keys else next(iter(keys), None)
 
 
+def is_stac_item(data: object) -> bool:
+    """Whether a JSON document identifies itself as a STAC Item."""
+    return (
+        isinstance(data, dict)
+        and data.get("type") == "Feature"
+        and isinstance(data.get("assets"), dict)
+        and (
+            (isinstance(data.get("stac_version"), str) and bool(data["stac_version"]))
+            or (isinstance(data.get("id"), str) and bool(data["id"]))
+        )
+    )
+
+
 class ItemFile:
     """An item on disk, with its asset keys by the file names that the hrefs give."""
 
@@ -237,6 +250,14 @@ class ItemFile:
         if not isinstance(document, dict) or document.get("type") != "Feature":
             return None
         return cls(path, document)
+
+    @classmethod
+    def read_stac(cls, path: Path) -> ItemFile | None:
+        """Read a recognizable STAC Item, rather than a plain GeoJSON feature."""
+        item = cls.read(path)
+        if item is None or not is_stac_item(item.item):
+            return None
+        return item
 
     def keys_of(self, file_path: Path) -> list[str]:
         """The keys of the assets that name ``file_path``."""
@@ -351,6 +372,23 @@ def iter_links(
             yield link, href, path
 
 
+def local_item_path(root: Path, path: Path) -> Path | None:
+    """Normalize a catalog-root alias without transferring ownership through other symlinks."""
+    absolute_root = root.absolute()
+    root = root.resolve()
+    path = path.absolute()
+    try:
+        if path.is_relative_to(absolute_root):
+            path = root / path.relative_to(absolute_root)
+        elif not path.is_relative_to(root):
+            alias = next((parent for parent in path.parents if parent.resolve() == root), None)
+            if alias is not None:
+                path = root / path.relative_to(alias)
+        return path if path.is_relative_to(root) and path.resolve() == path else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def _structural_path(
     root: Path, base_dir: Path, href: str, published_base: str | None
 ) -> Path | None:
@@ -366,11 +404,10 @@ def _structural_path(
     local = resolve_local_href(document, href)
     if local is None:
         return None
-    target = root / local
-    return target if target.resolve() == target else None
+    return local_item_path(root, root / local)
 
 
-def _published_base(root: Path) -> str | None:
+def published_base(root: Path) -> str | None:
     """Read the root's published base with Rashid's structural URL policy."""
     from rashid_core.api import CatalogGraph
 
@@ -378,25 +415,46 @@ def _published_base(root: Path) -> str | None:
         data = json.loads((root / "catalog.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return CatalogGraph.from_documents(root, {"catalog.json": data}).published_base()
+    return (
+        CatalogGraph.from_documents(root, {"catalog.json": data}).published_base()
+        if isinstance(data, dict)
+        else None
+    )
 
 
-def owned_item_hrefs(node_json_path: Path, *, within: Path | None = None) -> list[tuple[str, Path]]:
-    """Every (href, path) pair for the items the object at ``node_json_path`` owns."""
-    if within is None:
-        return _owned_item_hrefs(node_json_path, set(), None, None)
-    root = within.resolve()
-    path = node_json_path.absolute()
-    if path.is_relative_to(within.absolute()):
-        path = root / path.relative_to(within.absolute())
-    return _owned_item_hrefs(path, set(), root, _published_base(root))
-
-
-def _owned_item_hrefs(
-    node_json_path: Path, active: set[Path], within: Path | None, published_base: str | None
+def owned_item_hrefs(
+    node_json_path: Path, *, within: Path | None = None, strict: bool = False
 ) -> list[tuple[str, Path]]:
-    """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
-    if not node_json_path.exists():
+    """Every (href, path) pair for the items the object at ``node_json_path`` owns."""
+    return [
+        (href, path)
+        for href, path, _parent in owned_item_links(node_json_path, within=within, strict=strict)
+    ]
+
+
+def owned_item_links(
+    node_json_path: Path, *, within: Path | None = None, strict: bool = False
+) -> list[tuple[str, Path, Path]]:
+    """Every (href, target, linking document) for the items below a collection."""
+    if within is None:
+        return _owned_item_links(node_json_path, set(), None, None, strict=strict)
+    root = within.resolve()
+    path = local_item_path(within, node_json_path)
+    if path is None:
+        return []
+    return _owned_item_links(path, set(), root, published_base(root), strict=strict)
+
+
+def _owned_item_links(
+    node_json_path: Path,
+    active: set[Path],
+    within: Path | None,
+    published_base: str | None,
+    *,
+    strict: bool = False,
+) -> list[tuple[str, Path, Path]]:
+    """Walk items with the catalogs in the current branch as the cycle guard."""
+    if not node_json_path.exists() and not strict:
         return []
     if within is not None and (
         node_json_path.resolve() != node_json_path or not node_json_path.is_relative_to(within)
@@ -405,13 +463,27 @@ def _owned_item_hrefs(
 
     try:
         data = json.loads(node_json_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Cannot read {node_json_path}: {exc}") from exc
         if within is None:
             raise
         return []
     if within is not None and not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"{node_json_path} does not contain a STAC object")
         return []
-    owned: list[tuple[str, Path]] = []
+    if strict and not isinstance(data.get("links"), list):
+        raise ValueError(f"{node_json_path} has no STAC links array")
+    if (
+        within is not None
+        and node_json_path.name == "catalog.json"
+        and data.get("type") != "Catalog"
+    ):
+        if strict:
+            raise ValueError(f"{node_json_path} does not contain a STAC Catalog")
+        return []
+    owned: list[tuple[str, Path, Path]] = []
     key = node_json_path.resolve()
     active.add(key)
 
@@ -419,26 +491,28 @@ def _owned_item_hrefs(
         data, node_json_path.parent, ("item", "child"), within=within, published_base=published_base
     ):
         if link["rel"] == "item":
-            owned.append((href, path))
+            owned.append((href, path, node_json_path))
         elif path.name == "catalog.json" and path.resolve() not in active:
-            owned.extend(_owned_item_hrefs(path, active, within, published_base))
+            owned.extend(_owned_item_links(path, active, within, published_base, strict=strict))
 
     active.discard(key)
     return owned
 
 
-def catalog_item_paths(root: Path) -> set[Path]:
-    """The resolved paths of items linked from collections in this catalog."""
+def catalog_item_owners(root: Path) -> dict[Path, set[Path]]:
+    """Each recognizable local item and the collection directories that link to it."""
     root = root.resolve()
-    paths: set[Path] = set()
-    published_base = _published_base(root)
+    owners: dict[Path, set[Path]] = {}
+    base = published_base(root)
     for collection in _visible_files(root, "collection.json"):
         try:
-            owned = _owned_item_hrefs(collection, set(), root, published_base)
-            paths.update(path for _href, path in owned)
+            owned = _owned_item_links(collection, set(), root, base)
+            for _href, path, _parent in owned:
+                if path in owners or ItemFile.read_stac(path) is not None:
+                    owners.setdefault(path, set()).add(collection.parent)
         except (OSError, ValueError, RuntimeError):
             continue
-    return paths
+    return owners
 
 
 def visible_stac_files(catalog_root: Path) -> list[Path]:

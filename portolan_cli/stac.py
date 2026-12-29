@@ -1347,6 +1347,7 @@ class CollectionMember:
     start: datetime | None = None
     end: datetime | None = None
     properties: Mapping[str, Any] = field(default_factory=dict)
+    extensions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1356,6 +1357,7 @@ class CollectionFields:
     spatial: pystac.SpatialExtent | None
     temporal: pystac.TemporalExtent | None
     summaries: dict[str, Any]
+    item_extensions: tuple[str, ...] = ()
 
 
 def build_spatial_extent(
@@ -1418,6 +1420,9 @@ def derive_collection_fields(
         spatial=spatial,
         temporal=_temporal_extent(members),
         summaries=summarize_properties(m.properties for m in members if m.properties),
+        item_extensions=tuple(
+            dict.fromkeys(url for member in members for url in member.extensions)
+        ),
     )
 
 
@@ -1432,13 +1437,14 @@ def _declared_extensions(
     stored: Mapping[str, Any],
     derived: Mapping[str, Any],
     other_keys: Iterable[str],
+    item_extensions: Sequence[str] = (),
 ) -> list[str]:
     """The extension URLs a collection declares once its summaries are derived."""
-    needed = build_stac_extensions(dict(derived))
+    needed = [*build_stac_extensions(dict(derived)), *item_extensions]
     in_use = set(needed) | set(build_stac_extensions(dict.fromkeys(other_keys)))
     stale = set(build_stac_extensions(dict(stored))) - in_use
     result = [url for url in declared if url not in stale]
-    result.extend(url for url in needed if url not in result)
+    result.extend(url for url in dict.fromkeys(needed) if url not in result)
     return result
 
 
@@ -1455,7 +1461,7 @@ def apply_collection_fields(collection: pystac.Collection, fields: CollectionFie
         *(key for asset in collection.assets.values() for key in asset.extra_fields),
     ]
     collection.stac_extensions = _declared_extensions(
-        collection.stac_extensions, stored, fields.summaries, other_keys
+        collection.stac_extensions, stored, fields.summaries, other_keys, fields.item_extensions
     )
 
 
@@ -1478,15 +1484,21 @@ def apply_collection_fields_to_dict(data: dict[str, Any], fields: CollectionFiel
         *(key for asset in assets.values() if isinstance(asset, dict) for key in asset),
     ]
     declared = _declared_extensions(
-        data.get("stac_extensions") or [], stored, fields.summaries, other_keys
+        data.get("stac_extensions") or [],
+        stored,
+        fields.summaries,
+        other_keys,
+        fields.item_extensions,
     )
     if declared or "stac_extensions" in data:
         data["stac_extensions"] = declared
 
 
-def declare_file_extension(collection: pystac.Collection) -> None:
+def declare_file_extension(
+    collection: pystac.Collection, *, items: Iterable[pystac.Item] | None = None
+) -> None:
     """Declare the STAC file extension when an asset under the collection uses it."""
-    if not _any_asset_declares_file_fields(collection):
+    if not _any_asset_declares_file_fields(collection, items=items):
         return
 
     file_ext_url = EXTENSION_URLS["file"]
@@ -1494,13 +1506,15 @@ def declare_file_extension(collection: pystac.Collection) -> None:
         collection.stac_extensions.append(file_ext_url)
 
 
-def _any_asset_declares_file_fields(collection: pystac.Collection) -> bool:
+def _any_asset_declares_file_fields(
+    collection: pystac.Collection, *, items: Iterable[pystac.Item] | None = None
+) -> bool:
     """Whether any asset on the collection or its items carries ``file:size``."""
     if any(_has_file_size(asset) for asset in collection.assets.values()):
         return True
     return any(
         _has_file_size(asset)
-        for item in collection.get_items(recursive=True)
+        for item in (collection.get_items(recursive=True) if items is None else items)
         for asset in item.assets.values()
     )
 

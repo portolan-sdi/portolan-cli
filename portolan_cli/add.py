@@ -501,22 +501,32 @@ def _ignore_reason(
     return f"its output {output.name} matches ignored_files pattern {pattern!r}"
 
 
-def _unchanged_for_add(
-    file_path: Path, collection_dir: Path, catalog_root: Path, state: RunState | None
-) -> bool:
+def _recorded_item_owner(path: Path, state: RunState, *, primary_only: bool = False) -> Path | None:
+    """The owner of a local item that records this asset."""
+    from portolan_core.stac_links import ItemIndex, item_of
+
+    index = state.memo(
+        "owned.item.index",
+        path.parent,
+        lambda directory: ItemIndex(directory, owns=state.owns_item),
+    )
+    found = item_of(path, index=index, primary_only=primary_only)
+    if found is not None:
+        return min(state.item_collections(found[0]), default=None)
+    return None
+
+
+def _unchanged_for_add(file_path: Path, collection_dir: Path, state: RunState | None) -> bool:
     """Check a tabular item companion against its owner's record as well."""
     if is_current(file_path, collection_dir / "versions.json", state=state):
         return True
     if state is None or file_path.suffix.lower() not in TABULAR_EXTENSIONS:
         return False
-    for owner in file_path.parent.parents:
-        if owner.resolve() == catalog_root.resolve():
-            break
-        if not (owner / "versions.json").exists():
-            continue
-        record = state.tracked_assets(owner).get(versions_asset_key(file_path, owner))
-        return record is not None and state.unchanged(file_path, record)
-    return False
+    owner = _recorded_item_owner(file_path, state)
+    if owner is None or not file_path.resolve().is_relative_to(owner):
+        return False
+    record = state.tracked_assets(owner).get(versions_asset_key(file_path, owner))
+    return record is not None and state.unchanged(file_path, record)
 
 
 def _collect_files_for_add(
@@ -578,7 +588,16 @@ def _collect_files_for_add(
             coll_id = collection_id
             if coll_id is None:
                 try:
-                    coll_id = infer_nested_collection_id(file_path, catalog_root, state=state)
+                    owner = (
+                        _recorded_item_owner(file_path, state, primary_only=True)
+                        if state is not None
+                        else None
+                    )
+                    coll_id = (
+                        owner.relative_to(catalog_root.resolve()).as_posix()
+                        if owner is not None
+                        else infer_nested_collection_id(file_path, catalog_root, state=state)
+                    )
                 except ValueError as err:
                     skip(file_path, str(err))
                     continue
@@ -587,7 +606,7 @@ def _collect_files_for_add(
             if not force:
                 collection_dir = catalog_root / Path(*coll_id.split("/"))
                 # The run state reads each versions.json once.
-                if _unchanged_for_add(file_path, collection_dir, catalog_root, state):
+                if _unchanged_for_add(file_path, collection_dir, state):
                     skip(file_path, SKIP_UNCHANGED)
                     continue
 
@@ -642,6 +661,7 @@ class _PrepareOptions:
     state: RunState | None = None
     #: The ``conversion.vector`` settings of the catalog, resolved once per batch.
     vector_settings: VectorSettings | None = None
+    infer_collection: bool = True
 
 
 @dataclass
@@ -683,6 +703,7 @@ def _prepare_multilayer_file(
             item_id,
             reuse=not collection_level,
             collection_level=collection_level,
+            collection_dir=collection_dir,
             state=state,
         )
 
@@ -780,7 +801,11 @@ def _prepare_file(
         prepared_list, failure_list, skips = _prepare_multilayer_file(file_path, coll_id, opts)
         return (prepared_list, failure_list, None, skips)
 
-    # Single-layer file - original behavior
+    # An explicit item ID can name an item whose owning collection is higher in the tree.
+    if opts.infer_collection and opts.item_id is not None and opts.state is not None:
+        owners = opts.state.item_collections(file_path.parent / f"{opts.item_id}.json")
+        if owners:
+            coll_id = min(owners).relative_to(opts.catalog_root.resolve()).as_posix()
     try:
         prepared = prepare_item(
             path=file_path,
@@ -824,12 +849,11 @@ def _fold_prepared(
     result: _ProcessResult,
     outcome: _FileOutcome,
     file_path: Path,
-    coll_id: str,
     catalog_root: Path,
 ) -> None:
     """Fold the outcome of one file's preparation into the phase-2 accumulator."""
     prepared_list, failure_list, deferred, skips = outcome
-    _record_prepared(result, prepared_list, file_path, coll_id, catalog_root)
+    _record_prepared(result, prepared_list, file_path, catalog_root)
     result.failures.extend(failure_list)
     result.skips.update(skips)
     if deferred is not None:
@@ -840,13 +864,13 @@ def _record_prepared(
     result: _ProcessResult,
     prepared_list: list[PreparedItem],
     file_path: Path,
-    coll_id: str,
     catalog_root: Path,
 ) -> None:
     """Fold one file's prepared items into the running phase-2 accumulator."""
     source_dir = file_path.parent
-    collection_dir = catalog_root / Path(*coll_id.split("/"))
     for prepared in prepared_list:
+        coll_id = prepared.collection_id
+        collection_dir = catalog_root / Path(*coll_id.split("/"))
         result.prepared_items.append(prepared)
         if prepared.is_collection_level_asset:
             # Collection-level: map the source to the collection dir.
@@ -911,7 +935,6 @@ def _phase_process(
                 result,
                 _prepare_single_file(file_path, coll_id, opts),
                 file_path,
-                coll_id,
                 opts.catalog_root,
             )
         return result
@@ -928,13 +951,13 @@ def _phase_process(
         }
         # Process results as they complete (main thread)
         for future in as_completed(future_to_file):
-            for (file_path, coll_id), outcome in zip(
+            for (file_path, _coll_id), outcome in zip(
                 future_to_file[future], future.result(), strict=True
             ):
                 # The main thread calls this, so the CLI reporter needs no lock.
                 if on_progress is not None:
                     on_progress(file_path)
-                _fold_prepared(result, outcome, file_path, coll_id, opts.catalog_root)
+                _fold_prepared(result, outcome, file_path, opts.catalog_root)
 
     return result
 
@@ -1041,6 +1064,7 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
             batch_exclude_names=_batch_sibling_names([fp for fp, _ in files_to_process]),
             state=run_state,
             vector_settings=get_vector_settings(catalog_root, state=run_state),
+            infer_collection=collection_id is None,
         )
 
         # Phase 2: prepare each file (GDAL work), accumulating prepared items.
@@ -1129,7 +1153,10 @@ class AddOutcome:
 
 
 def _collections_to_refresh(
-    added: list[ItemInfo], skips: list[tuple[Path, str]], catalog_root: Path
+    added: list[ItemInfo],
+    skips: list[tuple[Path, str]],
+    catalog_root: Path,
+    state: RunState | None = None,
 ) -> tuple[set[str], set[str]]:
     """Warn about each file that stayed out of the catalog, and find the collections to refresh."""
     from portolan_cli.remove import _resolve_collection_dir
@@ -1141,7 +1168,8 @@ def _collections_to_refresh(
             emit("warn", f"Skipping {p.name}: {reason}")
             continue
         # A nested collection id spans several path segments.
-        collection_dir = _resolve_collection_dir(p, catalog_root)
+        owner = _recorded_item_owner(p, state) if state is not None and p.parent.is_dir() else None
+        collection_dir = owner or _resolve_collection_dir(p, catalog_root)
         if collection_dir is not None:
             affected.add(collection_dir.relative_to(catalog_root.resolve()).as_posix())
     return affected, versioned
@@ -1201,7 +1229,7 @@ def run_add(  # noqa: PLR0913 - each add option is a keyword argument
             )
         # add_files gives every skip a reason. A path without one reads as unchanged.
         skips = [(p, skip_reasons.get(p, SKIP_UNCHANGED)) for p in skipped]
-        affected, versioned = _collections_to_refresh(added, skips, catalog_root)
+        affected, versioned = _collections_to_refresh(added, skips, catalog_root, state)
 
         try:
             with trace.span("add.mirrors"):
@@ -1305,10 +1333,13 @@ def _map_recorded_geo_dirs(
 
     root = catalog_root.resolve()
     item_paths: dict[Path, dict[Path, Path]] = {}
-    for _file, source_dir, _coll_id in deferred_non_geo:
+    for _file, source_dir, requested_id in deferred_non_geo:
         if source_dir in source_to_item_dir or source_dir in source_to_collection_dir:
             continue
-        for collection_dir in (source_dir, *source_dir.parents):
+        candidates = dict.fromkeys(
+            (state.collection_dir(requested_id), source_dir, *source_dir.parents)
+        )
+        for collection_dir in candidates:
             if collection_dir.resolve() == root:
                 break
             if not (collection_dir / "versions.json").exists():
@@ -1327,7 +1358,10 @@ def _map_recorded_geo_dirs(
                 if collection_dir not in item_paths:
                     item_paths[collection_dir] = {
                         path.parent.resolve(): path
-                        for _href, path in owned_item_hrefs(collection_dir / "collection.json")
+                        for _href, path in owned_item_hrefs(
+                            collection_dir / "collection.json", within=root
+                        )
+                        if state.owns_item(path)
                     }
                 item_path = item_paths[collection_dir].get(source_dir.resolve())
                 if item_path is None or not item_path.is_file():
@@ -1569,13 +1603,17 @@ def _update_item_with_asset(
     item_json_path = item_json_path or collection_dir / item_id / f"{item_id}.json"
     item_dir = item_json_path.parent
 
-    if not item_json_path.exists():
-        logger.warning("Item JSON not found: %s", item_json_path)
-        return
+    from portolan_core.stac_links import ItemFile
 
-    # Load existing item
-    with Path(item_json_path).open(encoding="utf-8") as f:
-        item_data = json.load(f)
+    item = (
+        ItemFile.read_stac(item_json_path)
+        if collection_dir.resolve() in state.item_collections(item_json_path)
+        else None
+    )
+    if item is None:
+        logger.warning("Owned item JSON not found: %s", item_json_path)
+        return
+    item_data = item.item
 
     # Find the primary data file from existing assets first; prefer the "data" asset so a
     # just-copied tabular parquet is not reselected.

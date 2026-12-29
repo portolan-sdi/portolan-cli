@@ -108,15 +108,13 @@ from portolan_core.errors import (
     RewriteFidelityError,
 )
 from portolan_core.format_families import (
-    GEOJSON_TYPES,
     RASTER,
     RASTER_EXTENSIONS,
     VECTOR,
-    is_geojson,
 )
 from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, iter_links
+from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile, local_item_path
 from portolan_core.trace import count, span
 from portolan_core.versions import versions_asset_key
 
@@ -200,12 +198,6 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
-def _collection_of(item: ItemFile) -> Path | None:
-    """The collection document that an item links to."""
-    links = iter_links(item.item, item.path.parent, ("collection",))
-    return next((target for _link, _href, target in links), None)
-
-
 def _scan_item_assets(
     item_dir: Path,
     item_id: str,
@@ -229,6 +221,11 @@ def _scan_item_assets(
     found = _items_in(item_dir, state) if in_collection_dir else []
     others = [item for item in found if collection_level or item.path.stem != item_id]
     stems = _primary_stems(others) | {primary_file.stem}
+    other_items: dict[str, list[ItemFile]] = {}
+    if collection_level:
+        for item in others:
+            for name in item.keys:
+                other_items.setdefault(name, []).append(item)
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
     for file_path in sorted(item_dir.iterdir()):
@@ -243,6 +240,10 @@ def _scan_item_assets(
         ):
             continue
         if file_path.name in IGNORED_FILES or state.owns_item(file_path):
+            continue
+        if file_path != primary_file and any(
+            item.keys_of(file_path) for item in other_items.get(file_path.name, ())
+        ):
             continue
         if _owned_by(file_path, stems) not in (None, primary_file.stem):
             continue
@@ -983,22 +984,18 @@ def _record_again(
                 refresh_raster_bands(asset, file, state)
     if document != item.item:
         write_json_atomic(item.path, document)
-    owner = _collection_of(item)
-    if owner is None or state.catalog_root.resolve() not in owner.resolve().parents:
-        return
-    # The item can belong to a collection above the one of the batch.
-    owner_dir = owner.resolve().parent
-    tracked = state.tracked_assets(owner_dir)
-    changed = {
-        key: replace(tracked[key], sha256=checksum, size_bytes=size, mtime=file.stat().st_mtime)
-        for file, checksum, size in measured.values()
-        if file.resolve().is_relative_to(owner_dir)
-        and (key := versions_asset_key(file.resolve(), owner_dir)) in tracked
-        and tracked[key].sha256 != checksum
-    }
-    if changed:
-        root = state.catalog_root.resolve()
-        state.stage(owner_dir.relative_to(root).as_posix(), assets=changed)
+    for owner_dir in state.item_collections(item.path):
+        tracked = state.tracked_assets(owner_dir)
+        changed = {
+            key: replace(tracked[key], sha256=checksum, size_bytes=size, mtime=file.stat().st_mtime)
+            for file, checksum, size in measured.values()
+            if file.resolve().is_relative_to(owner_dir)
+            and (key := versions_asset_key(file.resolve(), owner_dir)) in tracked
+            and tracked[key].sha256 != checksum
+        }
+        if changed:
+            root = state.catalog_root.resolve()
+            state.stage(owner_dir.relative_to(root).as_posix(), assets=changed)
 
 
 def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state: RunState) -> bool:
@@ -1164,6 +1161,8 @@ def _earlier_lead(
     first, item = group[0]
     for path in sorted(p for p in earlier if not ignored_by(p, ignored)):
         try:
+            handler = handler_for(path, catalog_root, state=state)
+            in_place = handler is not None and handler.output_path(path, path.parent) == path
             lead = prepare_item(
                 path=path,
                 catalog_root=catalog_root,
@@ -1175,6 +1174,7 @@ def _earlier_lead(
                 item_datetime=item.datetime,
                 exclude_sibling_names=first.exclude_names,
                 state=state,
+                describe_only=first.item_json_path if in_place else None,
             )
         except Exception:
             logger.warning("Cannot read %s again; it is no longer the data asset", path)
@@ -1347,6 +1347,7 @@ def _item_document(
     *,
     reuse: bool,
     collection_level: bool,
+    collection_dir: Path,
     state: RunState,
 ) -> tuple[Path, str]:
     """The item file and id for ``data_file``: with ``reuse``, those of the item it already has."""
@@ -1354,10 +1355,22 @@ def _item_document(
     if collection_level:
         return path, item_id
     if reuse:
-        item = _item_for(data_file, item_id, _items_in(item_dir, state))
+        item = _item_for(
+            data_file,
+            item_id,
+            [
+                item
+                for item in _items_in(item_dir, state)
+                if collection_dir.resolve() in state.item_collections(item.path)
+            ],
+        )
     else:
-        item = ItemFile.read(path) if state.owns_item(path) else None
-    _require_free(item.path if item is not None else path, state)
+        item = (
+            ItemFile.read_stac(path)
+            if collection_dir.resolve() in state.item_collections(path)
+            else None
+        )
+    _require_free(item.path if item is not None else path, state, collection_dir=collection_dir)
     if item is None:
         return path, item_id
     found_id = str(item.item.get("id") or item_id) if reuse else item_id
@@ -1367,24 +1380,24 @@ def _item_document(
     return item.path, found_id
 
 
-def _require_free(path: Path, state: RunState | None = None) -> None:
+def _require_free(
+    path: Path, state: RunState | None = None, *, collection_dir: Path | None = None
+) -> None:
     """Refuse an item destination occupied by a file the catalog does not own."""
-    if path.name in IGNORED_FILES or path.is_symlink():
+    if (
+        path.name in IGNORED_FILES
+        or path.is_symlink()
+        or (state is not None and local_item_path(state.catalog_root, path) is None)
+    ):
         raise ItemFileTakenError(path.name)
     if not path.exists():
         return
-    if not path.is_file() or state is None or not state.owns_item(path):
-        raise ItemFileTakenError(path.name)
-    try:
-        document = json.loads(path.read_text(encoding="utf-8-sig"))
-        taken = (
-            isinstance(document, dict)
-            and "stac_version" not in document
-            and document.get("type") in GEOJSON_TYPES
-        )
-    except (OSError, ValueError):
-        taken = is_geojson(path)
-    if taken:
+    owners = state.item_collections(path) if state is not None else frozenset()
+    if (
+        not owners
+        or (collection_dir is not None and collection_dir.resolve() not in owners)
+        or ItemFile.read_stac(path) is None
+    ):
         raise ItemFileTakenError(path.name)
 
 
@@ -1481,6 +1494,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
             item_id_resolved,
             reuse=item_id is None and not is_collection_level_asset,
             collection_level=collection_level,
+            collection_dir=collection_dir,
             state=state,
         )
         created_output = not target.exists()
@@ -1605,7 +1619,7 @@ def prepare_item(  # noqa: PLR0914, PLR0915 - the whole per-file pipeline in one
     )
 
     if describe_only is None:
-        state.mark_item_written(item_json_path)
+        state.mark_item_written(item_json_path, collection_dir)
     return PreparedItem(
         item_id=item_id_resolved,
         collection_id=collection_id,

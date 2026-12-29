@@ -15,7 +15,7 @@ import yaml
 from portolan_core import config as _config
 from portolan_core.checksums import compute_checksum, compute_dir_checksum
 from portolan_core.constants import MTIME_TOLERANCE_SECONDS
-from portolan_core.stac_links import catalog_item_paths
+from portolan_core.stac_links import catalog_item_owners, local_item_path
 from portolan_core.versions import (
     SPEC_VERSION,
     Asset,
@@ -152,7 +152,7 @@ class RunState:
         self._resolved_root = catalog_root.resolve()
         self._lock = threading.Lock()
         self._output_claims: dict[Path, Path] = {}
-        self._item_paths: set[Path] | None = None
+        self._item_owners: dict[Path, set[Path]] | None = None
         # One event per key that a worker loads now. See _once.
         self._flights: dict[tuple[str, Any, _StatKey, int], tuple[threading.Event, int]] = {}
         self._invalidations: dict[Path, int] = {}
@@ -173,26 +173,35 @@ class RunState:
 
     # ── collections ─────────────────────────────────────────────────────────
 
-    def _owned_items(self) -> set[Path]:
+    def _owned_items(self) -> dict[Path, set[Path]]:
         """Initialize the incoming-link index once; callers hold the run lock."""
-        if self._item_paths is None:
-            self._item_paths = catalog_item_paths(self.catalog_root)
-        return self._item_paths
+        if self._item_owners is None:
+            self._item_owners = catalog_item_owners(self.catalog_root)
+        return self._item_owners
 
     def owns_item(self, path: Path) -> bool:
         """Whether the catalog links to this item or this run wrote it."""
+        return bool(self.item_collections(path))
+
+    def item_collections(self, path: Path) -> frozenset[Path]:
+        """Every collection directory that owns the given local item."""
+        local = local_item_path(self.catalog_root, path)
         with self._lock:
-            return not path.is_symlink() and path.resolve() in self._owned_items()
+            return (
+                frozenset(self._owned_items().get(local, ())) if local is not None else frozenset()
+            )
 
     def owned_item_paths(self) -> frozenset[Path]:
         """The item paths of this run, including items it has written."""
         with self._lock:
             return frozenset(self._owned_items())
 
-    def mark_item_written(self, path: Path) -> None:
+    def mark_item_written(self, path: Path, collection_dir: Path) -> None:
         """Include an item that this run wrote before its collection links to it."""
-        with self._lock:
-            self._owned_items().add(path.resolve())
+        local = local_item_path(self.catalog_root, path)
+        if local is not None:
+            with self._lock:
+                self._owned_items().setdefault(local, set()).add(collection_dir.resolve())
 
     def reserve_output(self, source: Path, output: Path) -> bool:
         """Reserve an output for one source until this run ends; a repeat claim by that source passes.

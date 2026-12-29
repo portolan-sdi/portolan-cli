@@ -36,6 +36,7 @@ from portolan_cli.stac import (
     apply_human_providers,
     apply_human_titles,
     apply_provenance,
+    build_stac_extensions,
     create_collection,
     declare_file_extension,
     derive_collection_fields,
@@ -52,13 +53,17 @@ from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
 from portolan_core.stac_links import (
-    contained_link_target,
+    ItemFile,
     file_href,
     in_link_order,
     is_glob_href,
+    is_stac_item,
     iter_links,
     local_file,
+    local_item_path,
     owned_item_hrefs,
+    owned_item_links,
+    published_base,
 )
 from portolan_core.versions import (
     Asset,
@@ -170,29 +175,28 @@ def _fix_item_links(
     collection_json_path: Path,
     catalog_root: Path,
     collection_dir: Path,
-    collection_data: dict[str, Any] | None = None,
 ) -> None:
     """Repoint the structural links of every item this collection owns."""
-    if collection_data is None:
-        if not collection_json_path.exists():
-            return
-        collection_data = json.loads(collection_json_path.read_text(encoding="utf-8"))
-    for _link, href, _path in iter_links(collection_data, collection_dir, ("item",)):
-        # The repair writes only inside the catalog, after symlinks resolve.
-        item_path = contained_link_target(catalog_root, collection_dir, href)
-        if item_path is None or not item_path.exists():
+    collection_path = local_item_path(catalog_root, collection_dir / collection_json_path.name)
+    if collection_path is None:
+        return
+    root = catalog_root.resolve()
+    # Read the same incoming links as ownership discovery, including organizing catalogs.
+    seen: set[Path] = set()
+    for _href, item_path, parent in owned_item_links(collection_path, within=root):
+        if item_path in seen:
             continue
-
-        item_data = json.loads(item_path.read_text(encoding="utf-8"))
+        seen.add(item_path)
+        item = ItemFile.read_stac(item_path)
+        if item is None:
+            continue
+        item_data = item.item
         item_dir = item_path.parent
         item_links: list[dict[str, Any]] = item_data.setdefault("links", [])
-        collection_href = relative_href(item_dir, collection_dir / "collection.json")
 
-        _set_structural_link(
-            item_links, "root", relative_href(item_dir, catalog_root / "catalog.json")
-        )
-        _set_structural_link(item_links, "parent", collection_href)
-        _set_structural_link(item_links, "collection", collection_href)
+        _set_structural_link(item_links, "root", relative_href(item_dir, root / "catalog.json"))
+        _set_structural_link(item_links, "parent", relative_href(item_dir, parent))
+        _set_structural_link(item_links, "collection", relative_href(item_dir, collection_path))
         item_data["links"] = in_link_order(item_links)
         write_json_atomic(item_path, item_data)
 
@@ -224,18 +228,25 @@ def _load_collection(path: Path) -> pystac.Collection:
 class _HoldCollectionIO(DefaultStacIO):
     """Write each item that PySTAC saves, and hold the collection dict."""
 
-    def __init__(self, collection_json_path: Path) -> None:
+    def __init__(self, collection_json_path: Path, state: RunState) -> None:
         super().__init__()
         self._target = collection_json_path.resolve()
+        self._state = state
         self.held: dict[str, Any] | None = None
 
     def save_json(self, dest: Any, json_dict: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         href = dest.get_absolute_href() if isinstance(dest, pystac.Link) else str(dest)
-        if href is not None and Path(href).resolve() == self._target:
+        path = local_item_path(self._state.catalog_root, Path(href)) if href is not None else None
+        if path == self._target and json_dict.get("type") == "Collection":
             self.held = json_dict
             return
-        if href is not None:
-            _encode_tree_links(json_dict, Path(href).parent)
+        if (
+            path is None
+            or self._target.parent not in self._state.item_collections(path)
+            or not is_stac_item(json_dict)
+        ):
+            return
+        _encode_tree_links(json_dict, path.parent)
         super().save_json(dest, json_dict, *args, **kwargs)
 
 
@@ -262,6 +273,25 @@ def _declare_conformance_links(
         _ensure_readme_link(collection_dir, collection_data)
 
 
+def _deduplicate_owned_links(data: dict[str, Any], collection_path: Path, root: Path) -> None:
+    """Keep incoming links via organizing catalogs, and one direct link per local target."""
+    root = root.resolve()
+    collection_path = collection_path.resolve()
+    prior = owned_item_links(collection_path, within=root)
+    direct = {path for _href, path, parent in prior if parent == collection_path}
+    through_catalog = {path for _href, path, parent in prior if parent != collection_path}
+    seen = through_catalog - direct
+    duplicate: set[int] = set()
+    for link, _href, target in iter_links(
+        data, collection_path.parent, ("item",), within=root, published_base=published_base(root)
+    ):
+        if target in seen:
+            duplicate.add(id(link))
+        seen.add(target)
+    if duplicate:
+        data["links"] = [link for link in data["links"] if id(link) not in duplicate]
+
+
 def _save_collection_with_links(
     collection: pystac.Collection,
     collection_dir: Path,
@@ -276,20 +306,25 @@ def _save_collection_with_links(
     collection_json_path = collection_dir / "collection.json"
     _deduplicate_collection_item_links(collection)
     collection.set_self_href(str(collection_json_path))
-    collection.normalize_hrefs(href_root(collection_dir), strategy=AsIsLayoutStrategy())
-    stac_io = _HoldCollectionIO(collection_json_path)
+    collection.normalize_hrefs(
+        href_root(collection_dir), strategy=AsIsLayoutStrategy(), skip_unresolved=True
+    )
+    from portolan_core.run_state import RunState
+
+    stac_io = _HoldCollectionIO(collection_json_path, state or RunState.open(catalog_root))
     collection.save(catalog_type=pystac.CatalogType.SELF_CONTAINED, stac_io=stac_io)
     data = stac_io.held
     if data is None:
         raise RuntimeError(f"PySTAC did not save {collection_json_path}")
 
     _set_collection_links(data, catalog_root, collection_dir)
+    _deduplicate_owned_links(data, collection_json_path, catalog_root)
     if finish is not None:
         finish(data)
     _declare_conformance_links(data, collection_dir, readme_link=readme_link)
     write_json_atomic(collection_json_path, data)
 
-    _fix_item_links(collection_json_path, catalog_root, collection_dir, data)
+    _fix_item_links(collection_json_path, catalog_root, collection_dir)
     _update_catalog_links(catalog_root, collection_id)
 
     from portolan_core.agents_md import ensure_agents_md
@@ -317,6 +352,26 @@ def _item_member(item: pystac.Item) -> CollectionMember:
         start=start,
         end=end,
         properties=props,
+        extensions=tuple(
+            dict.fromkeys(
+                [
+                    *item.stac_extensions,
+                    *build_stac_extensions(
+                        dict.fromkeys(
+                            [
+                                *props,
+                                *item.extra_fields,
+                                *(
+                                    key
+                                    for asset in item.assets.values()
+                                    for key in asset.extra_fields
+                                ),
+                            ]
+                        )
+                    ),
+                ]
+            )
+        ),
     )
 
 
@@ -355,22 +410,28 @@ def _read_wgs84_bbox(
         return None
 
 
-def _linked_items(collection: pystac.Collection) -> list[pystac.Item]:
-    """Every item the collection links, skipping a link whose file is gone."""
-    try:
-        return list(collection.get_items(recursive=True))
-    except Exception:  # fall back to resolving each link alone
-        logger.debug("Collection '%s' links an unreadable item", collection.id, exc_info=True)
-    items: list[pystac.Item] = []
-    for link in collection.get_links(pystac.RelType.ITEM):
-        try:
-            target = link.resolve_stac_object(root=collection.get_root()).target
-        except Exception:  # a dead link contributes no member
-            logger.debug("Skipping the dead item link %s", link.href)
-            continue
-        if isinstance(target, pystac.Item):
-            items.append(target)
-    return items
+def _linked_items(collection: pystac.Collection, catalog_root: Path) -> list[pystac.Item]:
+    """The collection's local members, including items newly prepared in memory."""
+    members: dict[Path, pystac.Item] = {}
+    href = collection.get_self_href()
+    if href is not None:
+        for _href, path in owned_item_hrefs(Path(href), within=catalog_root):
+            item = ItemFile.read_stac(path)
+            if item is None:
+                continue
+            try:
+                members[path] = pystac.Item.from_dict(item.item, href=str(path))
+            except (*_UNREADABLE, ValueError, OSError):
+                continue
+    for link in collection.get_item_links():
+        if isinstance(link.target, pystac.Item):
+            item_href = link.target.get_self_href()
+            local = (
+                local_item_path(catalog_root, Path(item_href)) if item_href is not None else None
+            )
+            if local is not None:
+                members[local] = link.target
+    return list(members.values())
 
 
 def collection_members(
@@ -385,7 +446,12 @@ def collection_members(
     """Every item and collection-level data asset of a collection, from disk."""
     known = known_bboxes or {}
     members = [
-        _item_member(item) for item in (_linked_items(collection) if items is None else items)
+        _item_member(item)
+        for item in (
+            _linked_items(collection, catalog_root or collection_dir.parent)
+            if items is None
+            else items
+        )
     ]
     for asset in collection.assets.values():
         path = _asset_member_path(collection_dir, asset)
@@ -407,12 +473,15 @@ def derive_and_apply_fields(
     state: RunState | None = None,
 ) -> None:
     """Replace the derived fields of an in-memory collection from its members."""
+    items = _linked_items(collection, catalog_root or collection_dir.parent)
+    declare_file_extension(collection, items=items)
     members = collection_members(
         collection,
         collection_dir,
         catalog_root=catalog_root,
         known_bboxes=known_bboxes,
         state=state,
+        items=items,
     )
     own = (
         state.metadata(collection_dir, inherit=False)
@@ -440,12 +509,7 @@ def refresh_collection_fields(
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
         return False
-    items = []
-    for _href, item_path in owned_item_hrefs(path.absolute(), within=catalog_root):
-        try:
-            items.append(pystac.Item.from_file(str(item_path)))
-        except (*_UNREADABLE, ValueError, OSError):
-            continue
+    items = _linked_items(collection, catalog_root)
     members = collection_members(collection, collection_dir, catalog_root=catalog_root, items=items)
     own = (
         state.metadata(collection_dir, inherit=False)
@@ -1284,8 +1348,6 @@ def _finalize_collection(
     # Add partition extension if any items have partition metadata
     _emit_partition_warnings(collection, collection_dir, items)
 
-    declare_file_extension(collection)
-
     # Extent, summaries, and the extensions the summaries use come from the
     # members, never from the stored values.
     derive_and_apply_fields(
@@ -1370,7 +1432,7 @@ def _finalize_batch(
     for p in prepared:
         by_collection[p.collection_id].append(p)
         if p.item_json_path is not None:
-            state.mark_item_written(p.item_json_path)
+            state.mark_item_written(p.item_json_path, state.collection_dir(p.collection_id))
 
     _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
 

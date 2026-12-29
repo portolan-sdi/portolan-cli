@@ -1126,8 +1126,8 @@ def test_an_item_linked_from_an_outer_collection_is_no_asset(
     tmp_path: Path, late_version: bool
 ) -> None:
     root = _catalog(tmp_path / "c")
-    item = _scene(root, 100)
-    _add(root, item / "s1_nir.tif", item_id="first")
+    item = _scene(root, 100, 200)
+    assert not run_add([item / "s1_nir.tif"], catalog_root=root, item_id="first").failures
     path = item / "first.json"
     document = json.loads(path.read_text("utf-8"))
     if late_version:
@@ -1153,6 +1153,22 @@ def test_an_item_linked_from_an_outer_collection_is_no_asset(
     remove_files(paths=[other], catalog_root=root)
 
     assert {p: json.loads(p.read_text("utf-8"))["links"] for p in links_before} == links_before
+
+    inner_before = (item / "versions.json").read_bytes()
+    inner_document = json.loads(inner.read_text("utf-8"))
+    inner_document["extent"]["spatial"]["bbox"] = [[-10, -10, 10, 10]]
+    inner.write_text(json.dumps(inner_document), "utf-8")
+    inner_collection_before = inner.read_bytes()
+
+    remove_files(paths=[item / "s1_red.tif"], catalog_root=root)
+
+    assert "s1_red" not in json.loads(path.read_text("utf-8"))["assets"]
+    [row] = pq.read_table(outer.parent / "items.parquet").to_pylist()
+    assert row["assets"].get("s1_red") is None
+    latest = json.loads((outer.parent / "versions.json").read_text("utf-8"))["versions"][-1]
+    assert all(not asset["href"].endswith("s1_red.tif") for asset in latest["assets"].values())
+    assert (item / "versions.json").read_bytes() == inner_before
+    assert inner.read_bytes() == inner_collection_before
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -1290,6 +1306,9 @@ _RANDOM_OPERATION = st.tuples(
 @example(
     "flat-vector", [("add", "a", None, True), ("rm", "b", None, True), ("add", "c", None, True)]
 )
+@example(
+    "scene", [("add", "a", "first", False), ("rm", "a", None, False), ("add", "a", None, False)]
+)
 def test_random_add_and_rm_preserve_unowned_files(
     layout: str, operations: list[tuple[str, str, str | None, bool]]
 ) -> None:
@@ -1372,9 +1391,19 @@ def test_an_item_of_a_catalog_below_the_collection_is_used_again(tmp_path: Path)
     links = [{"rel": "item", "href": "./county=001/001.json"}]
     (county.parent / "catalog.json").write_text(json.dumps({**below, "links": links}), "utf-8")
 
-    _add(root, path, force=True)
+    result = run_add([path], catalog_root=root, force=True)
+    assert not result.failures
 
     assert [p.name for p in county.glob("*.json")] == ["001.json"]
+    assert not any(
+        link["rel"] == "item" for link in json.loads(collection.read_text("utf-8"))["links"]
+    )
+    document = json.loads((county / "001.json").read_text("utf-8"))
+    assert (
+        next(link["href"] for link in document["links"] if link["rel"] == "parent")
+        == "../catalog.json"
+    )
+    assert pq.read_table(collection.parent / "items.parquet").num_rows == 1
 
 
 def test_a_provider_item_with_the_name_of_the_directory_stays(tmp_path: Path) -> None:
@@ -1423,8 +1452,8 @@ def test_an_add_finds_a_changed_file_after_a_removal(tmp_path: Path) -> None:
     _assert_records_match_the_disk(root)
 
 
-@pytest.mark.parametrize("kind", ["Feature", "FeatureCollection"])
-def test_a_stale_item_link_does_not_authorize_overwriting_geojson(
+@pytest.mark.parametrize("kind", ["Feature", "FeatureCollection", "provider", "unreadable"])
+def test_a_stale_item_link_does_not_authorize_overwriting_provider_json(
     tmp_path: Path, kind: str
 ) -> None:
     root = _catalog(tmp_path / "c")
@@ -1439,7 +1468,9 @@ def test_a_stale_item_link_does_not_authorize_overwriting_geojson(
     document: dict[str, Any] = (
         feature if kind == "Feature" else {"type": kind, "features": [feature]}
     )
-    path.write_text(json.dumps(document), "utf-8")
+    if kind == "provider":
+        document = {"provider": "keep"}
+    path.write_text(json.dumps(document) if kind != "unreadable" else "{", "utf-8")
     before = path.read_bytes()
 
     result = run_add([raster], catalog_root=root, force=True)
@@ -1449,24 +1480,34 @@ def test_a_stale_item_link_does_not_authorize_overwriting_geojson(
     assert path.read_bytes() == before
 
 
-def test_a_symlink_item_link_does_not_transfer_ownership(tmp_path: Path) -> None:
+@pytest.mark.parametrize("foreign", [False, True])
+def test_a_symlink_item_link_does_not_transfer_ownership(tmp_path: Path, foreign: bool) -> None:
     root = _catalog(tmp_path / "c")
     item = _scene(root, 100)
     raster = item / "s1_nir.tif"
     _add(root, raster)
-    provider = item / "provider.json"
+    provider = (tmp_path if foreign else item) / "provider.json"
     provider.write_text(json.dumps(_provider("provider", raster.name)), "utf-8")
     before = provider.read_bytes()
     alias = item / "alias.json"
     try:
-        alias.symlink_to(provider.name)
+        alias.symlink_to(provider)
     except OSError:
         pytest.skip("Symlinks are unavailable")
     collection = root / "scenes" / "collection.json"
     document = json.loads(collection.read_text("utf-8"))
-    link = {"rel": "item", "href": "./s1/alias.json"}
+    link = {"rel": "item", "href": "./s1/alias.json", "type": "application/geo+json"}
     document["links"].append(link)
     collection.write_text(json.dumps(document), "utf-8")
+
+    other = item.parent / "s2" / "s2.tif"
+    other.parent.mkdir()
+    other.write_bytes(raster.read_bytes())
+    _add(root, other)
+    assert provider.read_bytes() == before
+    assert alias.is_symlink()
+    assert link in json.loads(collection.read_text("utf-8"))["links"]
+    _add(root, other, force=True)
 
     remove_files(paths=[raster], catalog_root=root)
 
@@ -1512,6 +1553,16 @@ def test_rm_respects_item_links_under_the_published_base(tmp_path: Path) -> None
     document["links"].append(foreign)
     collection.write_text(json.dumps(document), "utf-8")
 
+    from portolan_cli.stac_parquet import count_items, generate_items_parquet
+
+    assert count_items(collection.parent) == 1
+    assert pq.read_table(generate_items_parquet(collection.parent)).num_rows == 1
+    result = CliRunner().invoke(
+        cli, ["stac-geoparquet", "--catalog", str(root), "--json", "--collection", "scenes"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["data"]["results"][0]["item_count"] == 1
+
     remove_files(paths=[item / "s1_red.tif"], catalog_root=root)
 
     links = json.loads(collection.read_text("utf-8"))["links"]
@@ -1526,6 +1577,10 @@ def test_rm_respects_item_links_under_the_published_base(tmp_path: Path) -> None
     assert owned not in links
     assert foreign in links
     assert provider.read_bytes() == before
+    assert not (collection.parent / "items.parquet").exists()
+    assert "geoparquet-items" not in json.loads(collection.read_text("utf-8"))["assets"]
+    latest = json.loads((collection.parent / "versions.json").read_text("utf-8"))["versions"][-1]
+    assert "items.parquet" not in latest["assets"]
 
 
 @pytest.mark.parametrize("inside_item", [False, True])
@@ -1603,3 +1658,133 @@ def test_a_vector_successor_declares_raster_only_if_used(
     after = json.loads(path.read_text("utf-8"))
     assert Path(after["assets"]["data"]["href"]).name == "zones.parquet"
     assert (raster_extension in after["stac_extensions"]) is surviving_field
+    collection = json.loads((item.parent / "collection.json").read_text("utf-8"))
+    assert (raster_extension in collection["stac_extensions"]) is surviving_field
+
+
+def test_rm_last_item_retires_its_mirror(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    assert not run_add([item], catalog_root=root).failures
+    collection = item.parent
+    output = collection / "items.parquet"
+    assert pq.read_table(output).num_rows == 1
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    assert not output.exists()
+    document = json.loads((collection / "collection.json").read_text("utf-8"))
+    assert "geoparquet-items" not in document["assets"]
+    versions = json.loads((collection / "versions.json").read_text("utf-8"))
+    assert "items.parquet" not in versions["versions"][-1]["assets"]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_unreadable_organizing_catalog_preserves_mirror(tmp_path: Path, missing: bool) -> None:
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 200)
+    assert not run_add([item], catalog_root=root).failures
+    other = item.parent / "s2" / "s2.tif"
+    other.parent.mkdir()
+    other.write_bytes((item / "s1_nir.tif").read_bytes())
+    assert not run_add([other], catalog_root=root).failures
+    collection = item.parent / "collection.json"
+    document = json.loads(collection.read_text("utf-8"))
+    organizing = item.parent / "organizing"
+    organizing.mkdir()
+    child = organizing / "catalog.json"
+    second = next(link for link in document["links"] if link.get("href", "").endswith("s2.json"))
+    document["links"].remove(second)
+    document["links"].append({"rel": "child", "href": "./organizing/catalog.json"})
+    collection.write_text(json.dumps(document), "utf-8")
+    child.write_text(
+        json.dumps(
+            {
+                "type": "Catalog",
+                "id": "organizing",
+                "stac_version": "1.1.0",
+                "description": "d",
+                "links": [{"rel": "item", "href": "../s2/s2.json"}],
+            }
+        ),
+        "utf-8",
+    )
+    output = generate_items_parquet(collection.parent)
+    assert pq.read_table(output).num_rows == 2
+    before = output.read_bytes()
+    if missing:
+        child.unlink()
+    else:
+        child.write_text("{", "utf-8")
+
+    with pytest.raises((ValueError, OSError)):
+        generate_items_parquet(collection.parent, state=RunState.open(root))
+
+    result = CliRunner().invoke(cli, ["stac-geoparquet", "--catalog", str(root), "--json"])
+    assert result.exit_code == 1
+    assert "organizing" in result.output
+    assert output.read_bytes() == before
+
+
+def test_regular_organizing_catalog_keeps_its_item_and_owner_on_add(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100, 200)
+    _add(root, item)
+    collection = item.parent
+    path = collection / "collection.json"
+    document = json.loads(path.read_text("utf-8"))
+    year = collection / "2024"
+    year.mkdir()
+    moved = item.rename(year / item.name)
+    item_path = moved / "s1.json"
+    document["links"] = [link for link in document["links"] if link["rel"] != "item"]
+    document["links"].append({"rel": "child", "href": "./2024/catalog.json"})
+    path.write_text(json.dumps(document), "utf-8")
+    (year / "catalog.json").write_text(
+        json.dumps(
+            {
+                "type": "Catalog",
+                "id": "2024",
+                "stac_version": "1.1.0",
+                "description": "d",
+                "links": [{"rel": "item", "href": "./s1/s1.json"}],
+            }
+        ),
+        "utf-8",
+    )
+    versions_path = collection / "versions.json"
+    versions = json.loads(versions_path.read_text("utf-8"))
+    for version in versions["versions"]:
+        version["assets"] = {
+            "2024/" + key: {**asset, "href": asset["href"].replace("scenes/s1/", "scenes/2024/s1/")}
+            for key, asset in version["assets"].items()
+        }
+    versions_path.write_text(json.dumps(versions), "utf-8")
+
+    assert not run_add([moved / "s1_nir.tif"], catalog_root=root, force=True).failures
+
+    assert not (year / "collection.json").exists()
+    assert not any(link["rel"] == "item" for link in json.loads(path.read_text("utf-8"))["links"])
+    item_after = json.loads(item_path.read_text("utf-8"))
+    assert (
+        next(link["href"] for link in item_after["links"] if link["rel"] == "parent")
+        == "../catalog.json"
+    )
+    assert pq.read_table(collection / "items.parquet").num_rows == 1
+    remove_files(paths=[moved / "s1_red.tif"], catalog_root=root)
+    [row] = pq.read_table(collection / "items.parquet").to_pylist()
+    assert row["assets"].get("s1_red") is None
+
+
+def test_rm_keeps_an_unregistered_file_named_items_parquet(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    _add(root, item)
+    output = item.parent / "items.parquet"
+    output.write_bytes(b"publisher bytes")
+
+    remove_files(paths=[item / "s1_nir.tif"], catalog_root=root)
+
+    assert output.read_bytes() == b"publisher bytes"

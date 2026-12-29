@@ -13,6 +13,7 @@ from portolan_cli.discovery import get_sidecars
 from portolan_cli.partitioning import item_file_count, lower_file_count
 from portolan_cli.report import emit
 from portolan_cli.viz.thumbnail import thumbnail_path_for
+from portolan_core.collection_facts import read_object
 from portolan_core.constants import (
     GEOSPATIAL_EXTENSIONS,
     PORTOLAN_DIR,
@@ -105,6 +106,8 @@ class _Removal:
     """Files that stay on disk, but that no document names after the removal."""
     documents: list[Path]
     """The STAC documents that stay and can name a removed file."""
+    collections: set[Path]
+    """Collection directories that may need version and metadata updates."""
     successors: dict[Path, list[Path]]
     """Each item that stays without its primary file, with the data files that can replace it."""
 
@@ -122,19 +125,17 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
         if directory == state.catalog_root.resolve():
             break
         above.append(directory)
-        if directory == collection_dir:
-            break
     # An item that a data provider shipped is a data file. It stays as it is.
     indexes = [ItemIndex(directory, owns=state.owns_item) for directory in above]
     items = [item for index in indexes for item in index.items.values()]
     primary_files = {file for index in indexes for file, _path in index.primary_files()}
     gone = set(named)
     lost = [item for item in items if _loses_its_data(item, gone, primary_files)]
-    kept = [item.path for item in items if item not in lost]
+    kept = [item.path for item in items if item not in lost and item.path not in gone]
     successors = {
         item.path: _own_data(item, gone, primary_files)
         for item in items
-        if item not in lost
+        if item.path in kept
         and item.primary is not None
         and item.primary not in _without(item.path.parent, item.assets, gone)
     }
@@ -145,11 +146,37 @@ def _plan_removal(target: Path, collection_dir: Path, state: RunState) -> _Remov
     }
     generated = [item.path for item in lost]
     generated += [f for f in _derived_files(target) if f not in used and f not in gone]
-    collection_path = collection_dir / "collection.json"
-    documents = [*kept, collection_path]
+    collections: set[Path] = set()
+    for path in gone:
+        collections.update(state.item_collections(path))
+    for item in items:
+        if _without(item.path.parent, item.assets, gone) != item.assets:
+            collections.update(state.item_collections(item.path))
+    for directory in above:
+        if directory in collections:
+            continue
+        if _collection_names(directory, gone | set(generated), state):
+            collections.add(directory)
+    if not collections:
+        collections.add(collection_dir)
+    collection_paths = [directory / "collection.json" for directory in sorted(collections)]
+    documents = [*kept, *collection_paths]
     companions = {file for item in lost for file in _asset_files(item.path)}
-    companions -= used | gone | set(generated) | _asset_files(collection_path)
-    return _Removal(named, generated, sorted(companions), documents, successors)
+    collection_assets = {file for path in collection_paths for file in _asset_files(path)}
+    companions -= used | gone | set(generated) | collection_assets
+    return _Removal(named, generated, sorted(companions), documents, collections, successors)
+
+
+def _collection_names(directory: Path, files: set[Path], state: RunState) -> bool:
+    """Whether a collection or its latest version names a file being removed."""
+    if files & _asset_files(directory / "collection.json"):
+        return True
+    if not (directory / VERSIONS_FILENAME).is_file():
+        return False
+    return any(
+        _matching_asset_keys(files, version, state.catalog_root)
+        for version in state.versions(directory).versions[-1:]
+    )
 
 
 def _derived_files(target: Path) -> list[Path]:
@@ -185,7 +212,7 @@ def _trees_of(target: Path, root: Path) -> list[Path]:
 
 
 def _remove_target(
-    target: Path, *, state: RunState, keep: bool, dry_run: bool
+    target: Path, *, state: RunState, keep: bool, dry_run: bool, counts: dict[Path, int]
 ) -> tuple[list[Path], list[Path]]:
     """Remove one file or directory. Returns the files that went, and the files it skipped."""
     root = state.catalog_root.resolve()
@@ -193,7 +220,7 @@ def _remove_target(
     parts = target.relative_to(root).parts if target.is_relative_to(root) else ()
     if not parts and target == root:
         results = [
-            _remove_target(child, state=state, keep=keep, dry_run=dry_run)
+            _remove_target(child, state=state, keep=keep, dry_run=dry_run, counts=counts)
             for child in _trees_of(target, root)
         ]
         return [f for done, _ in results for f in done], [f for _, no in results for f in no]
@@ -202,37 +229,44 @@ def _remove_target(
 
     collection_dir = _resolve_collection_dir(target, root) or root / parts[0]
     plan = _plan_removal(target, collection_dir, state)
+    before = {
+        directory: item_file_count(directory)
+        for directory in plan.collections
+        if not dry_run and directory not in counts
+    }
     if not target.exists() and not target.is_symlink():
-        return _forget_missing_file(
-            target, collection_dir, plan, state=state, keep=keep, dry_run=dry_run
-        )
+        result = _forget_missing_file(target, plan, state=state, keep=keep, dry_run=dry_run)
+        if result[0]:
+            counts.update(before)
+        return result
 
+    counts.update(before)
     files = [path for path in plan.named if not _is_tree(path)]
     # Without the primary file its sidecars mean nothing, so they leave the version with it.
     sidecars = [] if _is_tree(target) else get_sidecars(target)
     if keep:
         gone = [*plan.named, *(f for f in sidecars if f in plan.generated)]
         if not dry_run:
-            _untrack(target, collection_dir, gone)
+            _untrack(target, plan.collections, gone, root)
         return [path for path in gone if not _is_tree(path)], []
     if not dry_run:
-        _untrack(target, collection_dir, [*plan.gone, *plan.untracked])
+        _untrack(target, plan.collections, [*plan.gone, *plan.untracked], root)
         for path in plan.documents:
             _drop_assets(path, plan.gone)
         for path in [*files, *plan.generated]:
             # missing_ok handles another process that deletes the file first.
             path.unlink(missing_ok=True)
-        _describe_successors(plan, collection_dir, state)
+        _describe_successors(plan, state)
         _prune_empty_directories(target, root)
         _tell_untracked(plan, root)
     return [*files, *plan.generated], []
 
 
-def _untrack(target: Path, collection_dir: Path, gone: list[Path]) -> None:
+def _untrack(target: Path, collection_dirs: set[Path], gone: list[Path], root: Path) -> None:
     """Record one version without ``gone`` in the collection, and in each one below ``target``."""
     below = [path for path in gone if path.name == VERSIONS_FILENAME]
-    for path in dict.fromkeys([collection_dir / VERSIONS_FILENAME, *below]):
-        _remove_from_versions(target, path, gone)
+    for path in dict.fromkeys([*(d / VERSIONS_FILENAME for d in sorted(collection_dirs)), *below]):
+        _remove_from_versions(target, path, gone, catalog_root=root)
 
 
 def _prune_empty_directories(target: Path, root: Path) -> None:
@@ -248,11 +282,12 @@ def _prune_empty_directories(target: Path, root: Path) -> None:
             directory.rmdir()
 
 
-def _describe_successors(plan: _Removal, collection_dir: Path, state: RunState) -> None:
+def _describe_successors(plan: _Removal, state: RunState) -> None:
     """Describe each item that lost its primary file from the next data file that it has."""
     from portolan_cli.preparation import describe_again
 
     for item_path, files in plan.successors.items():
+        collection_dir = min(state.item_collections(item_path))
         local = [file for file in files if file.exists()]
         if not any(describe_again(item_path, file, collection_dir, state) for file in local):
             name = item_path.relative_to(state.catalog_root.resolve()).as_posix()
@@ -270,7 +305,6 @@ def _tell_untracked(plan: _Removal, root: Path) -> None:
 
 def _forget_missing_file(
     target: Path,
-    collection_dir: Path,
     plan: _Removal,
     *,
     state: RunState,
@@ -278,38 +312,42 @@ def _forget_missing_file(
     dry_run: bool,
 ) -> tuple[list[Path], list[Path]]:
     """Drop a file that is gone from the metadata. With ``keep``, its item stays as it is."""
-    collection_path = collection_dir / "collection.json"
-    documents = [collection_path] if keep else plan.documents
+    root = state.catalog_root.resolve()
+    collection_paths = [directory / "collection.json" for directory in plan.collections]
+    documents = collection_paths if keep else plan.documents
     # A sidecar can hold data of its own, so one that outlives its file stays on disk.
     sidecars = [f for f in get_sidecars(target) if f in plan.generated]
     generated = [] if keep else [f for f in plan.generated if f not in sidecars]
-    named = [path for path in plan.documents if path != collection_path] + [
+    named = [path for path in plan.documents if path not in collection_paths] + [
         path for path in plan.generated if path.suffix == ".json"
     ]
     items = [path for path in named if _drop_assets(path, [target], dry_run=True)]
     known = (
-        _file_is_tracked(target, collection_dir / VERSIONS_FILENAME)
+        any(
+            _file_is_tracked(target, d / VERSIONS_FILENAME, catalog_root=root)
+            for d in plan.collections
+        )
         or (bool(items) and not keep)
-        or _drop_assets(collection_path, [target], dry_run=True)
+        or any(_drop_assets(path, [target], dry_run=True) for path in collection_paths)
     )
     if not known:
         return [], [target]
     if not dry_run:
         gone = [target, *sidecars, *generated]
-        _untrack(target, collection_dir, gone if keep else [*gone, *plan.untracked])
+        _untrack(target, plan.collections, gone if keep else [*gone, *plan.untracked], root)
         for path in documents:
             _drop_assets(path, gone)
         for path in generated:
             path.unlink(missing_ok=True)
         if not keep:
-            _describe_successors(plan, collection_dir, state)
+            _describe_successors(plan, state)
         if generated:
-            _prune_empty_directories(target, catalog_root_of(collection_dir))
+            _prune_empty_directories(target, root)
         if keep:
             for path in items:
                 emit("info", f"Kept item {path.name}. It still names {target.name}")
         else:
-            _tell_untracked(plan, catalog_root_of(collection_dir))
+            _tell_untracked(plan, root)
     return [target, *generated], []
 
 
@@ -351,7 +389,7 @@ def _is_thumbnail(asset: object) -> bool:
 
 def _assets_of(path: Path) -> dict[str, Any]:
     """The assets of the STAC document at ``path``, or nothing without a document."""
-    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    document = read_object(path)
     assets = document.get("assets") if isinstance(document, dict) else None
     return assets if isinstance(assets, dict) else {}
 
@@ -415,13 +453,12 @@ def remove_files(
     """Remove files from Portolan catalog tracking."""
     removed: list[Path] = []
     skipped: list[Path] = []
-    owners = {_resolve_collection_dir(path, catalog_root) for path in paths}
-    counts = {owner: item_file_count(owner) for owner in owners if owner and not dry_run}
+    counts: dict[Path, int] = {}
 
     facts = {} if dry_run else _parquet_facts_before(paths)
     state = RunState.open(catalog_root)
     for path in paths:
-        gone, left = _remove_target(path, state=state, keep=keep, dry_run=dry_run)
+        gone, left = _remove_target(path, state=state, keep=keep, dry_run=dry_run, counts=counts)
         removed += gone
         skipped += left
 
@@ -437,7 +474,12 @@ def remove_files(
                 logger.warning("Cannot count the features of %s again: %s", directory, exc)
 
         for result in repair_written_items(
-            catalog_root, removed, dry_run=False, state=state, owned_items=state.owned_item_paths()
+            catalog_root,
+            removed,
+            dry_run=False,
+            state=state,
+            owned_items=state.owned_item_paths(),
+            collections=set(counts),
         ):
             if not result.success:
                 logger.warning("%s: %s", result.file_path, result.message)
@@ -546,17 +588,21 @@ def _matching_asset_keys(files: Iterable[Path], version: Version, catalog_root: 
     return found
 
 
-def _file_is_tracked(file_path: Path, versions_path: Path) -> bool:
+def _file_is_tracked(
+    file_path: Path, versions_path: Path, *, catalog_root: Path | None = None
+) -> bool:
     """Report whether ``file_path`` matches a tracked asset in ``versions_path``."""
     latest = read_versions(versions_path).versions[-1:] if versions_path.exists() else []
-    root = catalog_root_of(versions_path.parent)
+    root = catalog_root or catalog_root_of(versions_path.parent)
     return any(_matching_asset_keys([file_path], version, root) for version in latest)
 
 
-def _remove_from_versions(target: Path, versions_path: Path, gone: Iterable[Path]) -> bool:
+def _remove_from_versions(
+    target: Path, versions_path: Path, gone: Iterable[Path], *, catalog_root: Path | None = None
+) -> bool:
     """Publish one version without the files in ``gone`` via the active backend."""
     latest = read_versions(versions_path).versions[-1:] if versions_path.exists() else []
-    catalog_root = catalog_root_of(versions_path.parent)
+    catalog_root = catalog_root or catalog_root_of(versions_path.parent)
     removed_keys = _matching_asset_keys(gone, latest[0], catalog_root) if latest else set()
     if not removed_keys:
         # File wasn't tracked, nothing to do
