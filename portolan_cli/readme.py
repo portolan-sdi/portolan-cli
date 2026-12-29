@@ -222,7 +222,7 @@ def _find_bands(stac: dict[str, Any], site: Site) -> tuple[list[dict[str, Any]],
         bands = [{**band, "statistics": None} for band in bands]
     if not bands:
         return declared, None
-    # `add` records bands for the first raster of an item only, so a file without them counts too.
+    # A file without bands counts too.
     rasters = {f.href for f in data_files(stac, site) if f.family == first.family}
     others = rasters - {file.href for file in peers}
     shown = peers[0].path if len(peers) == 1 else _href_pattern(peers)

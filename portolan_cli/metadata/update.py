@@ -85,7 +85,7 @@ def _refresh_raster_bands(
     if file_path.suffix.lower() not in RASTER_EXTENSIONS:
         return
 
-    fresh = _extract_raster_bands(file_path, state)
+    fresh = extract_raster_bands(file_path, state)
     if not fresh:
         logger.warning(
             "Could not re-extract bands from '%s'; keeping the recorded array",
@@ -103,7 +103,7 @@ def _refresh_raster_bands(
     data_asset["bands"] = fresh
 
 
-def _extract_raster_bands(file_path: Path, state: ConfigSource | None) -> list[dict[str, Any]]:
+def extract_raster_bands(file_path: Path, state: ConfigSource | None) -> list[dict[str, Any]]:
     """The ``bands`` array ``portolan add`` would write for this raster."""
     # Imported here: `preparation` imports this package (cycle), and `portolan check` must not load rasterio early.
     import rasterio

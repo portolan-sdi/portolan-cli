@@ -8,13 +8,17 @@ from pathlib import Path
 from typing import Any
 
 import geopandas
+import numpy as np
 import pyarrow.parquet as pq
 import pytest
+import rasterio
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point
 
 from portolan_cli.add import add_files
+from portolan_cli.readme import generate_readmes
 from portolan_core.collection_facts import spatial_lines
 
 pytestmark = pytest.mark.integration
@@ -95,3 +99,42 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
 
     assert stac["geoparquet:feature_count"] == stac["table:row_count"] == 3
     assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
+
+
+@pytest.mark.parametrize("default", [None, -1])
+def test_every_raster_of_an_item_records_its_bands(tmp_path: Path, default: int | None) -> None:
+    root = _catalog(tmp_path / "c")
+    item = root / "scenes" / "s1"
+    item.mkdir(parents=True)
+    if default is not None:
+        (root / ".portolan" / "metadata.yaml").write_text(
+            f"license: CC-BY-4.0\ndefaults:\n  raster:\n    nodata: {default}\n", encoding="utf-8"
+        )
+    for name, highest in (("nir", 100), ("red", 9000)):
+        with rasterio.open(
+            item / f"s1_{name}.tif",
+            "w",
+            driver="GTiff",
+            width=64,
+            height=64,
+            count=1,
+            dtype="int16",
+            crs="EPSG:4326",
+            transform=from_origin(5, 52, 0.001, 0.001),
+        ) as raster:
+            raster.write(np.linspace(0, highest, 4096).reshape(1, 64, 64).astype("int16"))
+
+    _add(root, item)
+    generate_readmes(root)
+
+    assets = json.loads((item / "s1.json").read_text("utf-8"))["assets"]
+    bands = {key: asset["bands"][0] for key, asset in assets.items() if "bands" in asset}
+    assert {key: band["statistics"]["maximum"] for key, band in bands.items()} == {
+        "data": 100,
+        "s1_red": 9000,
+    }
+    assert [band.get("nodata") for band in bands.values()] == [default, default]
+    readme = (root / "scenes" / "README.md").read_text("utf-8")
+    assert "This table describes `s1/s1_nir.tif`. The collection has other data files too." in (
+        readme
+    )

@@ -99,7 +99,7 @@ from portolan_core.errors import (
     NoGeometryError,
     RewriteFidelityError,
 )
-from portolan_core.format_families import RASTER, VECTOR
+from portolan_core.format_families import RASTER, RASTER_EXTENSIONS, VECTOR
 from portolan_core.run_state import RunState
 from portolan_core.stac_links import GDAL_PAM_SUFFIX
 from portolan_core.trace import count, span
@@ -796,6 +796,29 @@ def describe_raster_item(
     if context.defaults and isinstance(metadata, COGMetadata) and context.source is not None:
         _apply_nodata_defaults_to_bands(item.properties, metadata, context.defaults, context.source)
     add_raster_extension(item, metadata)
+    _add_sibling_bands(item, output, context)
+
+
+def _add_sibling_bands(item: pystac.Item, primary: Path, context: FormatContext) -> None:
+    """Record the bands of each other raster of the item, as for its primary raster."""
+    from portolan_cli.metadata.update import extract_raster_bands
+
+    for asset in item.assets.values():
+        path = primary.parent / PurePosixPath(asset.href).name
+        is_raster = path.suffix.lower() in RASTER_EXTENSIONS and "data" in (asset.roles or [])
+        if path == primary or not is_raster or "bands" in asset.extra_fields:
+            continue
+        bands = extract_raster_bands(path, context.state)
+        if not bands:
+            continue
+        # The defaults name the bands of the primary, so a different band count leaves them out.
+        with contextlib.suppress(NodataMismatchError):
+            stated = tuple(band.get("nodata") for band in bands)
+            values = apply_raster_nodata_defaults(context.defaults or {}, stated, len(bands))
+            for band, value in zip(bands, values, strict=True):
+                if value is not None:
+                    band.setdefault("nodata", value)
+        asset.extra_fields["bands"] = bands
 
 
 def describe_vector_item(
