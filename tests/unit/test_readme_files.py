@@ -130,9 +130,15 @@ def _scenes(count: int, *names: str) -> dict[str, Any]:
 
 
 def test_grouped_files_without_a_mirror_link_to_the_collection() -> None:
-    note = "[collection.json](collection.json) links each item, and the item lists its files."
+    note = (
+        "The links in [collection.json](collection.json) lead to each item, which lists its files."
+    )
+    elsewhere = _scenes(22, "{}_nir")
+    for item in elsewhere["items"]:
+        item["assets"]["data"]["href"] = "https://up.org/a.tif"
 
     assert note in generate_readme(stac=_scenes(22, "{}_nir"), metadata={})
+    assert note in generate_readme(stac=elsewhere, metadata={})
     assert note not in generate_readme(stac=_scenes(20, "{}_nir"), metadata={})
 
 

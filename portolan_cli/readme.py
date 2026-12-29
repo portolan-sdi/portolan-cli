@@ -365,14 +365,14 @@ def _add_files_section(sections: list[str], stac: dict[str, Any], site: Site) ->
         lines += table(_FILE_HEADERS, _file_rows(published, site, index, grouped=grouped))
         if grouped and mirror is not None:
             lines += ["", f"{index} lists each item file."]
-        elif grouped:
-            collection = markdown_link("collection.json", site.data_href("collection.json"))
-            lines += ["", f"{collection} links each item, and the item lists its files."]
     if upstream:
         lines += [""] if lines else []
         note = "STAC gives these files a URL that is not below this catalog's published URL."
         lines += ["### Files at other URLs", "", note, ""]
         lines += table(_FILE_HEADERS, _file_rows(upstream, site, index, grouped=grouped))
+    if lines and grouped and mirror is None:
+        collection = markdown_link("collection.json", site.data_href("collection.json"))
+        lines += ["", f"The links in {collection} lead to each item, which lists its files."]
     _add_section(sections, "Files", lines)
 
 
