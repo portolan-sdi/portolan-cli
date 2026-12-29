@@ -119,3 +119,39 @@ def test_a_companion_that_meets_an_asset_key_collision_is_a_skip(tmp_path: Path)
     }
     assert sorted(p.name for p in item_dir.iterdir()) == ["data", "scene.json", "scene.tif"]
     assert (item_dir / "scene.json").read_text() == item_json
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("name", ["book.xlsx", "BOOK.XLS"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_named_excel_file_gives_the_reason_and_the_way_on(
+    tmp_path: Path, name: str, enabled: bool, as_json: bool
+) -> None:
+    root = tmp_path / "catalog"
+    (root / ".portolan").mkdir(parents=True)
+    (root / ".portolan" / "config.yaml").write_text(f"tabular:\n  enabled: {enabled}\n".lower())
+    book = root / "tables" / name
+    book.parent.mkdir()
+    book.write_bytes(b"PK")
+
+    args = ["add", str(book), "--portolan-dir", str(root), *(["--json"] if as_json else [])]
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0
+    if as_json:
+        (skip,) = json.loads(result.stdout)["data"]["skipped"]
+        assert "CSV" in skip["reason"]
+    for part in (f"Skipping {name}", "Excel", "CSV", "tabular.enabled"):
+        assert part in result.output
+
+
+def test_directory_with_an_excel_file_stays_quiet(tmp_path: Path) -> None:
+    """A workbook beside a data file is a companion, so a directory add does not warn."""
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text("version: 1\n")
+    (tmp_path / "tables").mkdir()
+    (tmp_path / "tables" / "book.xlsx").write_bytes(b"PK")
+    result = CliRunner().invoke(
+        cli, ["add", str(tmp_path / "tables"), "--portolan-dir", str(tmp_path)]
+    )
+    assert "Skipping" not in result.output

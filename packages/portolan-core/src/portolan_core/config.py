@@ -208,7 +208,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "*~",  # Editor backup files
     ],
     "tabular.enabled": False,  # Disabled by default; opt-in per ADR scope
-    "tabular.convert": True,  # Convert CSV/TSV/Excel to Parquet by default
+    "tabular.convert": True,  # Convert CSV/TSV to Parquet by default
 }
 
 # Default glob patterns for files to exclude from asset tracking; config.yaml can replace them.

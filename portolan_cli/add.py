@@ -511,6 +511,11 @@ SKIP_LONE_PMTILES = (
     "PMTiles is a visualization derivative. "
     "Add the GeoParquet it renders, and keep the tiles beside it."
 )
+SKIP_EXCEL = (
+    "add cannot convert Excel files. Save each sheet as a CSV file and add that. A table with no "
+    "geometry also needs 'tabular.enabled: true' in .portolan/config.yaml. To publish the workbook "
+    "as it is, keep it beside a data file and add that file."
+)
 SKIPS_THAT_TRACK = frozenset({SKIP_UNCHANGED, SKIP_COMPANION, SKIP_ITEM_MIRROR})
 
 
@@ -585,6 +590,8 @@ def _collect_files_for_add(
 
             # Skip non-geospatial files; a plugin format handler adds its extensions.
             if file_path.suffix.lower() not in geo_extensions:
+                if file_path.suffix.lower() in TABULAR_EXTENSIONS:
+                    skip(file_path, SKIP_EXCEL)
                 continue
 
             # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
@@ -1396,7 +1403,7 @@ def _plan_tabular(
         _get_metadata_yaml_bbox(collection_dir)
     convert = state.setting("tabular.convert", collection_dir=collection_dir)
     if convert and file_path.suffix.lower() != ".parquet":
-        # Convert CSV/TSV/XLSX to Parquet via gpio and track both files. The plan takes the
+        # Convert CSV/TSV to Parquet via gpio and track both files. The plan takes the
         # collection only after the conversion, so a failed one writes nothing.
         asset_path = convert_tabular(file_path, collection_dir, state=state)
         new = [CompanionAsset(asset_path), CompanionAsset(file_path, ROLE_SOURCE)]

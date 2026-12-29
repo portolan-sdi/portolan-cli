@@ -116,6 +116,7 @@ Smart behavior:
 - Changed files are re-extracted with new metadata
 - Sidecar files (.dbf, .shx, .prj for shapefiles) are auto-detected
 - All files in the item directory are tracked, not just geo files
+- Excel files are not converted. Save each sheet as CSV and add that
 
 ```text
 Large file partitioning:
