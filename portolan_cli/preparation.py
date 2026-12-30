@@ -1591,10 +1591,9 @@ def _refresh_linked_grids(
     if len(data_assets) <= 1:
         return
     files = _data_files(document, old.path.parent, state)
-    if not files.headers:
-        return
     primary = data_asset_key(document["assets"]) or ""
-    _refresh_other_rasters(document, primary, files)
+    if files.headers:
+        _refresh_other_rasters(document, primary, files)
     if document.get("geometry") is None or primary in files.unread:
         return
     boxes = list(files.boxes.values())

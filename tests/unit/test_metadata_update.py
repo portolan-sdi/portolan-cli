@@ -533,8 +533,83 @@ class TestUpdateItemMetadata:
         assert band["statistics"] == STALE_BAND_1_STATISTICS
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("role", "extension"), [("visual", ".tif"), ("reflectance", ".tif"), ("data", ".jp2")]
+    )
+    def test_update_item_metadata_refreshes_raster_missing_from_data_headers(
+        self, tmp_path: Path, role: str, extension: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from rasterio.shutil import copy
+
+        from portolan_cli.metadata import cog
+        from portolan_core.run_state import RunState
+
+        item_path, data_file = _raster_item(tmp_path, ONE_BAND_RASTER)
+        if extension == ".jp2":
+            with rasterio.Env() as env:
+                if "JP2OpenJPEG" not in env.drivers():
+                    pytest.skip("JPEG 2000 driver unavailable")
+            jp2 = data_file.with_suffix(extension)
+            copy(data_file, jp2, driver="JP2OpenJPEG")
+            data_file = jp2
+        document = json.loads(item_path.read_text())
+        document["assets"]["data"].update(
+            href=data_file.name,
+            roles=[role],
+            title="Authored raster",
+            bands=[{"name": "red", "description": "Authored band", "data_type": "int16"}],
+        )
+        document["properties"].update({"proj:shape": [1, 1], "raster:spatial_resolution": 3.0})
+        item_path.write_text(json.dumps(document))
+        reads: list[Path] = []
+        extract = cog.extract_cog_metadata
+
+        def counted(path: Path) -> COGMetadata:
+            reads.append(path)
+            return extract(path)
+
+        monkeypatch.setattr(cog, "extract_cog_metadata", counted)
+        update_item_metadata(item_path, data_file, state=RunState.open(tmp_path))
+
+        after = json.loads(item_path.read_text())
+        asset = after["assets"]["data"]
+        assert asset["roles"] == [role]
+        assert asset["title"] == "Authored raster"
+        assert asset["bands"][0]["data_type"] == "uint8"
+        assert asset["bands"][0]["name"] == "red"
+        assert asset["bands"][0]["description"] == "Authored band"
+        assert after["properties"]["proj:shape"] == [64, 64]
+        assert after["properties"]["raster:spatial_resolution"] == pytest.approx(0.15 / 64)
+        if extension == ".tif":
+            assert reads == [data_file]
+
+    @pytest.mark.unit
+    def test_update_item_metadata_refreshes_unreferenced_jp2(self, tmp_path: Path) -> None:
+        from rasterio.shutil import copy
+
+        with rasterio.Env() as env:
+            if "JP2OpenJPEG" not in env.drivers():
+                pytest.skip("JPEG 2000 driver unavailable")
+        item_path, source = _raster_item(tmp_path, ONE_BAND_RASTER)
+        with rasterio.open(
+            source, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8"
+        ):
+            pass
+        jp2 = source.with_suffix(".jp2")
+        copy(source, jp2, driver="JP2OpenJPEG")
+        document = json.loads(item_path.read_text())
+        document["assets"]["data"].update(href=jp2.name, bands=[{"data_type": "int16"}])
+        item_path.write_text(json.dumps(document))
+
+        update_item_metadata(item_path, jp2)
+
+        after = json.loads(item_path.read_text())
+        assert after["bbox"] == [-180.0, -90.0, 180.0, 90.0]
+        assert after["assets"]["data"]["bands"][0]["data_type"] == "uint8"
+
+    @pytest.mark.unit
     def test_update_item_metadata_preserves_bands_for_unreadable_raster(
-        self, tmp_path: Path
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         item_path, data_file = _raster_item(tmp_path, ONE_BAND_RASTER)
         unreadable = data_file.with_suffix(".jp2")
@@ -547,6 +622,7 @@ class TestUpdateItemMetadata:
         update_item_metadata(item_path, unreadable)
 
         assert _read_bands(item_path) == bands
+        assert "keeping the recorded array" in caplog.text
 
     @pytest.mark.unit
     @pytest.mark.realdata

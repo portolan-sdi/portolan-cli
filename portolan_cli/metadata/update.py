@@ -46,7 +46,7 @@ def update_item_metadata(
     """Re-extract metadata from file and update existing STAC item."""
     # ``item`` imports the ``metadata`` package, which imports this module.
     from portolan_cli.item import _get_media_type
-    from portolan_cli.raster_assets import is_data_asset, states_a_place
+    from portolan_cli.raster_assets import RASTER_SUFFIXES, is_data_asset, states_a_place
 
     # Validate both files exist
     if not file_path.exists():
@@ -91,10 +91,17 @@ def update_item_metadata(
     # A preview or another file that is not data says nothing about the item.
     is_data = key == data_key or is_data_asset(data_asset)
     files = _data_files(item_data, item_path.parent, state) if is_data else None
+    raster = None
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
-        raster = files.headers.get(key) if files is not None else _raster_metadata(file_path, state)
+        raster = files.headers.get(key) if files is not None else None
+        if raster is None:
+            raster = _raster_metadata(file_path, state)
         if raster is not None:
             refresh_raster_bands(data_asset, file_path, state, raster=raster)
+        else:
+            logger.warning(
+                "Could not re-extract bands from '%s'; keeping the recorded array", file_path.name
+            )
         # The item properties describe the first raster, which the others inherit from.
         if raster is not None and key == data_key:
             _refresh_grid(item_data, raster)
@@ -102,7 +109,10 @@ def update_item_metadata(
             _refresh_other_rasters(item_data, data_key, files)
     # A table has no extent, so it changes a bbox only when the item has none.
     if files is not None and (states_a_place(file_path) or not item_data.get("bbox")):
-        _refresh_extent(item_data, file_path, key, files, is_first=key == data_key)
+        extent_raster = raster if file_path.suffix.lower() in RASTER_SUFFIXES else None
+        _refresh_extent(
+            item_data, file_path, key, files, is_first=key == data_key, raster=extent_raster
+        )
 
     # Atomic write, so a kill mid-write cannot leave a truncated item.json.
     if json.dumps(item_data, sort_keys=True) != before:
@@ -169,7 +179,13 @@ def _data_files(item_data: dict[str, Any], item_dir: Path, state: ConfigSource |
 
 
 def _refresh_extent(
-    item_data: dict[str, Any], file_path: Path, key: str, files: DataFiles, *, is_first: bool
+    item_data: dict[str, Any],
+    file_path: Path,
+    key: str,
+    files: DataFiles,
+    *,
+    is_first: bool,
+    raster: COGMetadata | None,
 ) -> None:
     """Make the item bbox hold the changed file and the footprints of the other files."""
     from portolan_cli.item import _extract_geometry_from_file
@@ -177,16 +193,15 @@ def _refresh_extent(
     from portolan_core.bbox import bbox_geometry
 
     # This raises for a file with a wrong CRS, before anything is written.
-    if key in files.headers:
+    if raster is not None:
         from portolan_cli.crs import transform_bbox_to_wgs84
 
-        header = files.headers[key]
-        bbox = list(transform_bbox_to_wgs84(header.bbox, header.crs, cell_size=header.resolution))
+        bbox = list(transform_bbox_to_wgs84(raster.bbox, raster.crs, cell_size=raster.resolution))
         geometry = bbox_geometry(bbox)
     else:
         bbox, geometry = _extract_geometry_from_file(file_path)
     boxes: list[list[float] | None] = [box for other, box in files.boxes.items() if other != key]
-    if key not in files.headers or files.headers[key].crs is not None:
+    if raster is None or raster.crs is not None:
         boxes.append(bbox)
     if files.unread - {key}:
         # The stored bbox is the only record of a file that was not read.
