@@ -1045,34 +1045,36 @@ def stage_companions(state: RunState, collection_id: str, paths: list[Path]) -> 
 def stage_rewritten(
     state: RunState, paths: Iterable[Path], *, collection_dir: Path | None = None
 ) -> list[Path]:
-    """Stage rewritten tracked files in their recorded owner, and return the staged paths."""
+    """Stage rewritten tracked files in their recorded owners, and return the staged paths."""
     root = state.catalog_root.resolve()
     staged: list[Path] = []
     for path in paths:
-        directory = collection_dir or next(
-            (p for p in path.resolve().parents if (p / "collection.json").is_file()), None
-        )
-        if directory is None or not directory.resolve().is_relative_to(root):
+        if collection_dir is None:
+            owners = state.tracked_local_owners(path)
+        else:
+            tracked = state.tracked_local_asset(path, collection_dir)
+            owners = [(collection_dir.resolve(), *tracked)] if tracked is not None else []
+        if not owners:
             continue
-        tracked = state.tracked_local_asset(path, directory)
-        if tracked is None:
-            continue
-        key, previous = tracked
         state.invalidate(path)
         stat = path.stat()
-        _, feature_count, fingerprint = _asset_freshness_fields(
-            path, is_collection_level=path.parent.resolve() == directory.resolve(), state=state
-        )
-        record = replace(
-            previous,
-            sha256=state.checksum(path),
-            size_bytes=stat.st_size,
-            mtime=stat.st_mtime,
-            source_mtime=None if previous.source_mtime is None else stat.st_mtime,
-        )
-        if fingerprint is not None:
-            record = replace(record, feature_count=feature_count, schema_fingerprint=fingerprint)
-        state.stage(directory.resolve().relative_to(root).as_posix(), assets={key: record})
+        checksum = state.checksum(path)
+        for directory, key, previous in owners:
+            _, feature_count, fingerprint = _asset_freshness_fields(
+                path, is_collection_level=path.parent.resolve() == directory, state=state
+            )
+            record = replace(
+                previous,
+                sha256=checksum,
+                size_bytes=stat.st_size,
+                mtime=stat.st_mtime,
+                source_mtime=None if previous.source_mtime is None else stat.st_mtime,
+            )
+            if fingerprint is not None:
+                record = replace(
+                    record, feature_count=feature_count, schema_fingerprint=fingerprint
+                )
+            state.stage(directory.relative_to(root).as_posix(), assets={key: record})
         staged.append(path)
     return staged
 

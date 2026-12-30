@@ -1997,6 +1997,94 @@ def test_check_records_a_replaced_workbook_owned_by_the_outer_collection(tmp_pat
     assert "codebook.xlsx" not in json.loads(inner_versions.read_text())["versions"][-1]["assets"]
 
 
+@pytest.mark.parametrize("owner", ["outer", "shared", "organizer"])
+def test_force_rewrite_records_every_actual_raster_owner(tmp_path: Path, owner: str) -> None:
+    from portolan_cli.convert import ConversionStatus
+
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    raster = item / "s1_nir.tif"
+    _add(root, item)
+    outer_versions = item.parent / "versions.json"
+    outer_key = "s1/s1_nir.tif"
+    outer_data = json.loads(outer_versions.read_text())
+    old_record = outer_data["versions"][-1]["assets"][outer_key]
+    before = sha256(raster.read_bytes()).hexdigest()
+    assert old_record["sha256"] == before
+
+    inner_versions = item / "versions.json"
+    if owner == "organizer":
+        (item / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "type": "Catalog",
+                    "id": "s1",
+                    "stac_version": "1.1.0",
+                    "description": "Scenes",
+                    "links": [{"rel": "item", "href": "s1.json"}],
+                }
+            )
+        )
+        # A versioned organizing Catalog can own the asset even if no Collection manifest does.
+        outer_data["versions"][-1]["assets"].pop(outer_key)
+        outer_versions.write_text(json.dumps(outer_data))
+        outer_data["versions"][-1]["assets"] = {raster.name: old_record}
+        inner_versions.write_text(json.dumps(outer_data))
+    else:
+        vector = item / "dutch.parquet"
+        _write_vector(vector)
+        _add(root, vector, collection_id="scenes/s1")
+        assert (item / "collection.json").is_file()
+        inner_data = json.loads(inner_versions.read_text())
+        assert raster.name not in inner_data["versions"][-1]["assets"]
+        if owner == "shared":
+            inner_data["versions"][-1]["assets"][raster.name] = old_record
+            inner_versions.write_text(json.dumps(inner_data))
+
+    outer_before = outer_versions.read_bytes()
+    inner_before = inner_versions.read_bytes()
+    untracked = raster.with_name("untracked.tif")
+    untracked.write_bytes(raster.read_bytes())
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nconversion:\n  cog:\n    compression: LZW\n"
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "check",
+            str(root),
+            "--fix",
+            "--geo-assets",
+            "--force",
+            "--workers",
+            "1",
+            "--json",
+        ],
+    )
+    conversion = json.loads(result.stdout)["data"]["fix"]["conversion"]["conversion"]["results"]
+    assert {(Path(record["output"]), record["status"]) for record in conversion} == {
+        (raster, ConversionStatus.SUCCESS.value),
+        (untracked, ConversionStatus.SUCCESS.value),
+    }, result.output
+    digest = sha256(raster.read_bytes()).hexdigest()
+    assert digest != before
+    assert sha256(untracked.read_bytes()).hexdigest() != before
+    for manifest, key, owns, previous in (
+        (outer_versions, outer_key, owner != "organizer", outer_before),
+        (inner_versions, raster.name, owner != "outer", inner_before),
+    ):
+        records = json.loads(manifest.read_text())["versions"][-1]["assets"]
+        if owns:
+            assert records[key]["sha256"] == digest
+            assert records[key]["size_bytes"] == raster.stat().st_size
+            assert {k: v for k, v in records.items() if k != key} == {
+                k: v for k, v in json.loads(previous)["versions"][-1]["assets"].items() if k != key
+            }
+        else:
+            assert key not in records
+            assert manifest.read_bytes() == previous
+
+
 @pytest.mark.parametrize("remote_key", ["remote", "new"])
 def test_changed_companion_keeps_its_owner_with_a_nested_collection(  # noqa: PLR0915 - compare ownership through both refreshes
     tmp_path: Path, remote_key: str

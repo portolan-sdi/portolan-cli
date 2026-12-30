@@ -331,6 +331,25 @@ class RunState:
         record = records.get(key)
         return (key, record) if record is not None else None
 
+    def tracked_local_owners(self, path: Path) -> list[tuple[Path, str, Asset]]:
+        """Every ancestor version owner that records the exact local asset."""
+        local = local_item_path(self.catalog_root, path)
+        if local is None:
+            return []
+        owners: list[tuple[Path, str, Asset]] = []
+        for directory in local.parents:
+            if directory == self._resolved_root:
+                break
+            if not any(
+                (directory / name).is_file() for name in ("versions.json", "collection.json")
+            ):
+                continue
+            tracked = self.tracked_local_asset(local, directory)
+            if tracked is not None:
+                key, asset = tracked
+                owners.append((directory, key, asset))
+        return owners
+
     # ── checksums and change checks ─────────────────────────────────────────
 
     def checksum(self, path: Path) -> str:

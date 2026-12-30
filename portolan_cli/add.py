@@ -1480,40 +1480,20 @@ class AddOutcome:
         }
 
 
-def _tracked_asset_owners(path: Path, state: RunState) -> list[tuple[str, Asset]]:
-    """Every ancestor collection that records this exact local asset."""
-    from portolan_core.stac_links import local_item_path
-
-    root = state.catalog_root.resolve()
-    local = local_item_path(state.catalog_root, path)
-    if local is None:
-        return []
-    owners: list[tuple[str, Asset]] = []
-    for directory in local.parents:
-        if directory == root:
-            break
-        if not any((directory / name).is_file() for name in ("versions.json", "collection.json")):
-            continue
-        tracked = state.tracked_local_asset(local, directory)
-        if tracked is not None:
-            _, asset = tracked
-            owners.append((directory.relative_to(root).as_posix(), asset))
-    return owners
-
-
 def _classify_tracked_workbooks(
     skipped: list[Path], skip_reasons: dict[Path, str], state: RunState
 ) -> dict[Path, set[str]]:
     """Recognize tracked Excel companions and identify the collections that actually own them."""
     tracked_owners: dict[Path, set[str]] = {}
+    root = state.catalog_root.resolve()
     for path in skipped:
         if skip_reasons.get(path) != SKIP_EXCEL:
             continue
-        owners = _tracked_asset_owners(path, state)
+        owners = state.tracked_local_owners(path)
         if owners:
-            same = all(state.unchanged(path, asset) for _, asset in owners)
+            same = all(state.unchanged(path, asset) for _, _, asset in owners)
             skip_reasons[path] = SKIP_COMPANION if same else SKIP_CHANGED_COMPANION
-            tracked_owners[path] = {owner for owner, _ in owners}
+            tracked_owners[path] = {owner.relative_to(root).as_posix() for owner, _, _ in owners}
     return tracked_owners
 
 
