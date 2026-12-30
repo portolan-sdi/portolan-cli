@@ -6,6 +6,7 @@ The rules are strict on purpose: do not relax a validator to accept an edge case
 from __future__ import annotations
 
 import re
+import stat
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
@@ -40,6 +41,82 @@ def validate_safe_path(path: Path, base_dir: Path | None = None) -> Path:
         ) from e
 
     return resolved
+
+
+def validate_write_path(
+    root: Path, relative: Path, *, directory: bool, private: bool = False
+) -> None:
+    """Reject linked components and incompatible filesystem entries below the output root."""
+    if relative.is_absolute() or ".." in relative.parts:
+        raise InputValidationError(f"Extraction destination '{relative}' is outside {root}")
+    if relative == Path() and not directory:
+        raise InputValidationError(f"Extraction destination '{root}' must be a regular file")
+    if not private and ".portolan" in relative.parts:
+        raise InputValidationError(
+            f"Extraction destination '{relative}' uses the reserved .portolan directory"
+        )
+    for component in (*reversed(relative.parents), relative):
+        if component == Path():
+            continue
+        path = root / component
+        target = validate_safe_path(component, root)
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            entry = None
+        if target != path or (
+            entry is not None
+            and (
+                stat.S_ISLNK(entry.st_mode)
+                or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+        ):
+            if not private and ".portolan" in target.relative_to(root).parts:
+                raise InputValidationError(
+                    f"Extraction destination '{relative}' uses the reserved .portolan directory"
+                )
+            raise InputValidationError(
+                f"Extraction destination '{relative}' aliases '{target}' via '{component}'"
+            )
+        if entry is None:
+            continue
+        if component != relative or directory:
+            if not stat.S_ISDIR(entry.st_mode):
+                raise InputValidationError(
+                    f"Extraction destination '{component}' must be a directory"
+                )
+        elif not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise InputValidationError(
+                f"Extraction destination '{relative}' must be a regular file without hard links"
+            )
+
+
+def validate_stac_path(path: Path) -> None:
+    """Require the literal local path to survive PySTAC's URL parsing."""
+    from pystac.utils import make_posix_style, safe_urlparse
+
+    if Path(safe_urlparse(make_posix_style(path)).path) != path:
+        raise InputValidationError(f"STAC destination '{path}' changes during URL parsing")
+
+
+def relative_write_path(output_dir: Path, path: Path) -> Path:
+    """Relativize an actual local path while checking any components canceled by '..'."""
+    root = output_dir.resolve()
+    absolute = path.absolute()
+    for base in (output_dir.absolute(), root):
+        if absolute.is_relative_to(base):
+            relative = Path()
+            for part in absolute.relative_to(base).parts:
+                if part == "..":
+                    if relative == Path():
+                        break
+                    validate_write_path(root, relative, directory=True)
+                    relative = relative.parent
+                else:
+                    relative /= part
+            else:
+                return relative
+    raise InputValidationError(f"Extraction destination '{path}' is outside {root}")
 
 
 def validate_collection_id(collection_id: str) -> str:

@@ -96,6 +96,7 @@ from portolan_cli.stac import (
     projjson_of,
     stem_rank,
 )
+from portolan_cli.stac_io import current_extraction_io, validate_extraction_stac_destination
 from portolan_cli.stac_parquet import (
     PARQUET_FILENAME,
     declare_extensions_in_use,
@@ -1228,7 +1229,7 @@ def _create_and_save_item(  # noqa: PLR0913 - item construction and refresh inpu
     item.set_self_href(str(item_json_path))
     earlier_data = previous.primary_file() if save and previous is not None else None
     if save:
-        item.save_object()
+        item.save_object(stac_io=current_extraction_io())
     return item, earlier_data, measured_bands
 
 
@@ -1669,6 +1670,7 @@ def _record_again(
                 member.stac_item = refreshed
                 member.bbox = list(refreshed.bbox or [])
         else:
+            validate_extraction_stac_destination(item.path)
             write_json_atomic(item.path, document)
     # A prepared item can already be newer than another owner's mirror.
     if prepared or document_changed:
@@ -1844,6 +1846,7 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
     }
     _refresh_linked_grids(document, listed, state, preserve_unread=False)
     _reconcile_item_extensions(document, before, _item_extension_fields(after))
+    validate_extraction_stac_destination(item_path)
     write_json_atomic(item_path, document)
     return True
 

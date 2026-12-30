@@ -1500,3 +1500,78 @@ def test_adopts_conventional_alias_using_the_actual_media_type(tmp_path: Path) -
     thumbnail = _thumbnail_assets(collection)["thumbnail"]
     assert thumbnail["href"] == "./image.jpg"
     assert thumbnail["type"] == "image/jpeg"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("literal_only", [False, True])
+def test_encoded_item_thumbnail_uses_the_owned_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, literal_only: bool
+) -> None:
+    from portolan_cli.collection_thumbnail import ensure_collection_thumbnail
+
+    collection = tmp_path / "imagery"
+    document = _write_collection(collection)
+    scene = collection / "scene"
+    scene.mkdir()
+    literal = scene / "old%20item.json"
+    item = literal if literal_only else scene / "old item.json"
+    if not literal_only:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("Named pipes require POSIX")
+        os.mkfifo(literal)
+    thumbnail = scene / "preview.jpg"
+    thumbnail.write_bytes(JPEG_BYTES)
+    item.write_text(
+        json.dumps(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [0, 0]},
+                "assets": {"thumbnail": {"href": "preview.jpg", "roles": ["thumbnail"]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = json.loads(document.read_text(encoding="utf-8"))
+    data["links"] = [{"rel": "item", "href": "scene/old%20item.json"}]
+    document.write_text(json.dumps(data), encoding="utf-8")
+    original_open = Path.open
+
+    def guarded_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if not literal_only:
+            assert path != literal, "Attempted to open a FIFO"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    assert ensure_collection_thumbnail(collection, tmp_path, generate=True) == thumbnail
+    assert _read_assets(collection)["thumbnail"]["href"] == "./scene/preview.jpg"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("adopt", [False, True])
+def test_extraction_validates_selected_thumbnail_before_writing(
+    tmp_path: Path, adopt: bool
+) -> None:
+    from portolan_cli.collection_thumbnail import ensure_collection_thumbnail
+    from portolan_cli.input_hardening import InputValidationError
+
+    collection = _vector_collection(tmp_path)
+    thumbnail = collection / ("preview.jpg" if adopt else "roads.thumb.jpg")
+    if adopt:
+        thumbnail.write_bytes(JPEG_BYTES)
+    before = (collection / "collection.json").read_bytes()
+
+    def reject(path: Path) -> None:
+        assert path == thumbnail
+        raise InputValidationError("Unsafe extraction thumbnail")
+
+    with (
+        patch("portolan_cli.collection_thumbnail.generate_vector_thumbnail") as render,
+        pytest.raises(InputValidationError, match="Unsafe extraction thumbnail"),
+    ):
+        ensure_collection_thumbnail(
+            collection, tmp_path, generate=True, validate_destination=reject
+        )
+    render.assert_not_called()
+    assert (collection / "collection.json").read_bytes() == before
+    assert not (collection / "versions.json").exists()
+    assert thumbnail.exists() == adopt

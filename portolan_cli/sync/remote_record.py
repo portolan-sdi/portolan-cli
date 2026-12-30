@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
+from portolan_cli.catalog import intermediate_catalog_ids
 from portolan_cli.extract.redacted_logging import redact_for_url, redacted_logs
 from portolan_cli.sync.upload import _redact_endpoint
 from portolan_cli.utils import CREDENTIAL_QUERY_PARAMS
 from portolan_core.errors import PortolanError
 from portolan_core.json_io import write_json_atomic, write_text_atomic
+from portolan_core.stac_links import _published_path, is_relative_asset_href
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable, Mapping
@@ -248,17 +250,24 @@ def document_digest(rel: str, content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _child_href(link: dict[str, Any]) -> str | None:
+    """Compare local child paths as published, preserving other href spellings."""
+    if link.get("rel") != "child":
+        return None
+    href = str(link.get("href"))
+    local = _published_path("", href) if is_relative_asset_href(href) else None
+    return local if local is not None else posixpath.normpath(href)
+
+
 def add_child_links(document: bytes, other: bytes) -> bytes:
     """Add each child link of the catalog.json ``other`` that ``document`` lacks."""
     data = json.loads(document)
     links: list[dict[str, Any]] = data.setdefault("links", [])
-    hrefs = {
-        posixpath.normpath(str(link.get("href"))) for link in links if link.get("rel") == "child"
-    }
+    hrefs = {href for link in links if (href := _child_href(link)) is not None}
     added = 0
     for link in json.loads(other).get("links", []):
-        href = posixpath.normpath(str(link.get("href")))
-        if link.get("rel") == "child" and href not in hrefs:
+        href = _child_href(link)
+        if href is not None and href not in hrefs:
             hrefs.add(href)
             links.append(link)
             added += 1
@@ -282,17 +291,15 @@ def merge_root_catalog(local: bytes, remote: bytes, seen: str | None) -> bytes:
 
 def without_dead_links(local: bytes, remote: bytes, collection: str) -> bytes:
     """Drop the child links that a push of one ``collection`` must not add to the remote."""
-
-    def child(link: dict[str, Any]) -> str | None:
-        return posixpath.normpath(str(link.get("href"))) if link.get("rel") == "child" else None
-
     data = json.loads(local)
     links = data.get("links", [])
-    held = {None, *(child(link) for link in json.loads(remote).get("links", []))}
-    top = collection.split("/", maxsplit=1)[0]
-    data["links"] = [
-        link for link in links if (href := child(link)) in held or str(href).split("/")[0] == top
-    ]
+    allowed = {
+        None,
+        *(_child_href(link) for link in json.loads(remote).get("links", [])),
+        f"{collection}/collection.json",
+        *(f"{ancestor}/catalog.json" for ancestor in intermediate_catalog_ids(collection)),
+    }
+    data["links"] = [link for link in links if _child_href(link) in allowed]
     return local if data["links"] == links else json.dumps(data, indent=2).encode("utf-8")
 
 

@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 import warnings
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -48,7 +49,7 @@ from portolan_core.errors import (
 from portolan_core.trace import count, current_span, span
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from portolan_cli.plugins.formats import FormatHandler
     from portolan_core.run_state import RunState
@@ -586,13 +587,23 @@ def distinct_output_path(source: Path, output: Path) -> Path:
     return output.with_name(f"{output.stem}-{extension}{output.suffix}")
 
 
-def claim_output(source: Path, output: Path, *, state: RunState | None = None) -> Path:
+def claim_output(
+    source: Path,
+    output: Path,
+    *,
+    state: RunState | None = None,
+    validate_candidate: Callable[[Path], None] | None = None,
+) -> Path:
     """Pick the path a conversion of ``source`` writes, so it replaces no other file."""
     # A multilayer conversion prepares each new layer as its own input after
     # the container reserved it. An in-place input keeps its own name.
+    if validate_candidate is not None:
+        validate_candidate(output)
     if output.resolve() == source.resolve():
         return output
     for candidate in (output, distinct_output_path(source, output)):
+        if validate_candidate is not None and candidate != output:
+            validate_candidate(candidate)
         available = (
             not candidate.exists()
             or candidate.resolve() == source.resolve()
@@ -1086,6 +1097,53 @@ def _cog_scratch(output: Path) -> Path:
         return Path(scratch.name)
 
 
+_COG_ORIGINALS: ContextVar[dict[Path, Path] | None] = ContextVar("cog_originals", default=None)
+
+
+@contextlib.contextmanager
+def preserve_cog_replacements() -> Iterator[None]:
+    """Keep existing COGs available until uncertain collection preparation passes its guard."""
+    originals: dict[Path, Path] = {}
+    token = _COG_ORIGINALS.set(originals)
+    try:
+        yield
+    except BaseException:
+        for path, backup in originals.items():
+            backup.replace(path)
+            backup.unlink(missing_ok=True)
+            invalidate(path)
+        raise
+    else:
+        for backup in originals.values():
+            backup.unlink(missing_ok=True)
+    finally:
+        _COG_ORIGINALS.reset(token)
+
+
+def _preserve_cog_original(output: Path, scratch: Path) -> None:
+    """Retain the original inode beside the atomic replacement while preservation is active."""
+    originals = _COG_ORIGINALS.get()
+    if originals is None or output in originals or not (output.exists() or output.is_symlink()):
+        return
+    backup = scratch.with_suffix(".backup")
+    if output.is_symlink():
+        backup.symlink_to(output.readlink())
+    else:
+        try:
+            backup.hardlink_to(output)
+        except FileExistsError:
+            raise
+        except OSError:
+            from shutil import copy2
+
+            try:
+                copy2(output, backup)
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+    originals[output] = backup
+
+
 def place_cog(scratch: Path, output: Path) -> Path:
     """Check a scratch COG, move it over ``output``, and give the run what it read."""
     import rasterio
@@ -1098,6 +1156,7 @@ def place_cog(scratch: Path, output: Path) -> Path:
             if embedded_statistics(cog) != "present":
                 raise InvalidOutputError(str(output), "a band has no statistics in the file")
             read = read_cog(cog)
+        _preserve_cog_original(output, scratch)
         scratch.replace(output)
         invalidate(output)
     finally:

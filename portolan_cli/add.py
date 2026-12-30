@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -24,7 +25,12 @@ from portolan_cli.conversion_config import (
     resolve_partition_settings,
     settings_override,
 )
-from portolan_cli.convert import claim_output, convert_multilayer_file, distinct_output_path
+from portolan_cli.convert import (
+    claim_output,
+    convert_multilayer_file,
+    distinct_output_path,
+    preserve_cog_replacements,
+)
 from portolan_cli.discovery import get_sidecars, iter_files_with_sidecars, iter_geospatial_files
 from portolan_cli.finalization import (
     CompanionAsset,
@@ -71,7 +77,7 @@ from portolan_cli.formats import (
 )
 from portolan_cli.hookspecs import EnrichContext
 from portolan_cli.humanize import humanize_slug
-from portolan_cli.plugins.formats import handler_for, plugin_extensions
+from portolan_cli.plugins.formats import handler_for, is_builtin, plugin_extensions, select_handler
 from portolan_cli.preparation import (
     _MEDIA_TYPE_MAP as _MEDIA_TYPE_MAP,
 )
@@ -90,6 +96,7 @@ from portolan_cli.preparation import (
 from portolan_cli.preparation import (
     _cleanup_orphaned_output,
     _item_document,
+    _validate_collection_id,
     ignored_by,
     is_rewrite_temp,
 )
@@ -137,6 +144,7 @@ from portolan_cli.stac import (
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
+from portolan_cli.stac_io import validate_extraction_stac_destination
 from portolan_cli.stac_parquet import PARQUET_FILENAME
 from portolan_cli.viz.pmtiles_links import PMTILES_SUFFIX
 from portolan_core.config import get_ignored_files, load_merged_metadata
@@ -147,12 +155,14 @@ from portolan_core.constants import (
 )
 from portolan_core.errors import (
     AssetKeyCollisionError,
+    ConversionError,
     CRSMismatchError,
     CRSTransformError,
     InvalidBboxError,
     ItemFileTakenError,
     MissingLicenseError,
     NoGeometryError,
+    OutputExistsError,
     PartitionCollisionError,
 )
 from portolan_core.format_families import RASTER_EXTENSIONS
@@ -164,11 +174,14 @@ from portolan_core.query import (  # noqa: F401 - reexport
     is_current,
     list_items,
 )
+from portolan_core.run_state import RunState
+from portolan_core.stac_links import is_collection_directory, require_flat_collections
 from portolan_core.trace import span, submit
 from portolan_core.versions import Asset, versions_asset_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+    from collections.abc import Set as AbstractSet
     from contextlib import AbstractContextManager
     from datetime import datetime
 
@@ -177,7 +190,6 @@ if TYPE_CHECKING:
     from portolan_cli.extract.common.progress import MessageCallback
     from portolan_cli.stac_parquet import MirrorReport
     from portolan_cli.viz.pmtiles import PMTilesOutcome, PMTilesReport
-    from portolan_core.run_state import RunState
 
 
 logger = logging.getLogger(__name__)
@@ -328,6 +340,8 @@ def add(
     """Add files to a Portolan catalog."""
     from portolan_cli.version_ops import owned_run
 
+    _validate_collection_id(collection_id)
+    require_flat_collections(catalog_root, [collection_id])
     with owned_run(catalog_root) as state:
         records = _recorded_source_items(path, state, item_id=item_id)
         recorded = next(
@@ -445,12 +459,19 @@ def add_directory(
         for file in iter_geospatial_files(path, recursive=recursive)
         if file.name != PARQUET_FILENAME and not is_rewrite_temp(file)
     ]
+    if files:
+        _require_flat_targets(catalog_root, {collection_id})
 
     # Skip cross-item siblings in collection-level asset scans so per-file work stays O(n).
     from portolan_cli.version_ops import owned_run
 
     with owned_run(catalog_root) as state:
         records = {file: _recorded_source_items(file, state) for file in files}
+        if files:
+            _require_flat_targets(
+                catalog_root,
+                {collection_id} | {owner for owners in records.values() for _, owner, _ in owners},
+            )
         for file, owners in records.items():
             _validate_add_destinations(file, collection_id, owners, state)
         opts = _plan_batch(
@@ -475,19 +496,6 @@ def add_directory(
 # Note: SIDECAR_PATTERNS imported from portolan_core.constants
 
 
-def _ensure_nested_catalogs(
-    collection_id: str, catalog_root: Path, setup_collections: set[str]
-) -> None:
-    """Ensure intermediate catalogs exist for nested collection IDs."""
-    if collection_id in setup_collections:
-        return
-
-    from portolan_cli.catalog import create_intermediate_catalogs
-
-    create_intermediate_catalogs(collection_id, catalog_root)
-    setup_collections.add(collection_id)
-
-
 #: Skip reasons for a file that is in the catalog after the add. Every other
 #: reason means the file stayed out of the catalog.
 SKIP_UNCHANGED = "unchanged since the last add"
@@ -510,21 +518,49 @@ SKIP_CHANGED_COMPANION = (
 SKIPS_THAT_TRACK = frozenset({SKIP_UNCHANGED, SKIP_COMPANION, SKIP_ITEM_MIRROR})
 
 
-def _ignore_reason(
+def _plan_add_input(
     file_path: Path, catalog_root: Path, patterns: list[str], state: RunState | None = None
-) -> str | None:
-    """Return why ``ignored_files`` excludes ``file_path`` from the add, or None."""
+) -> tuple[str | None, Path | None]:
+    """Return the ignore reason and the handler's planned output, if any."""
     pattern = ignored_by(file_path, patterns)
     if pattern is not None:
-        return f"it matches ignored_files pattern {pattern!r}"
+        return f"it matches ignored_files pattern {pattern!r}", None
     handler = handler_for(file_path, catalog_root, state=state)
     if handler is None:
-        return None
-    output = handler.output_path(file_path, file_path.parent)
+        return None, None
+    output: object = handler.output_path(file_path, file_path.parent)
+    if not isinstance(output, Path):
+        raise ConversionError(
+            f"Cannot plan output for {file_path}: expected a Path, got {type(output).__name__}"
+        )
     pattern = ignored_by(output, patterns)
     if pattern is None:
-        return None
-    return f"its output {output.name} matches ignored_files pattern {pattern!r}"
+        return None, output
+    return f"its output {output.name} matches ignored_files pattern {pattern!r}", output
+
+
+def _checked_add_plan(
+    file_path: Path,
+    catalog_root: Path,
+    patterns: list[str],
+    state: RunState | None = None,
+    *,
+    plans: dict[Path, tuple[str | None, Path | None]] | None = None,
+) -> tuple[str | None, Path | None]:
+    """Cache successful plans and translate handler failures for scan diagnostics."""
+    if plans is not None:
+        file_path = file_path.resolve()
+        if file_path in plans:
+            return plans[file_path]
+    try:
+        plan = _plan_add_input(file_path, catalog_root, patterns, state)
+    except ConversionError:
+        raise
+    except Exception as error:
+        raise ConversionError(f"Cannot plan output for {file_path}: {error}") from error
+    if plans is not None:
+        plans[file_path] = plan
+    return plan
 
 
 def _registered_collection_asset(path: Path, state: RunState) -> bool:
@@ -548,7 +584,11 @@ def _registered_collection_data(path: Path, state: RunState) -> bool:
     if not _registered_collection_asset(path, state):
         return False
     handler = handler_for(path, state.catalog_root, state=state)
-    return handler is not None and handler.asset_level == "collection" and _hosts_companions(path)
+    return (
+        handler is not None
+        and handler.asset_level == "collection"
+        and _hosts_companions(path, state.catalog_root, state)
+    )
 
 
 _RecordedItem = tuple[Path, str, str]
@@ -611,18 +651,26 @@ def _recorded_items(
 
 
 def _recorded_source_items(
-    source: Path, state: RunState, *, item_id: str | None = None
+    source: Path,
+    state: RunState,
+    *,
+    item_id: str | None = None,
+    planned_output: Path | None = None,
 ) -> list[_RecordedItem]:
     """Use a conversion's recorded output when the input itself is not listed."""
     recorded = _recorded_items(source, state, item_id=item_id)
     if recorded or _registered_collection_data(source, state):
         return recorded
     try:
-        handler = handler_for(source, state.catalog_root, state=state)
-        if handler is None or is_multilayer(source):
+        if is_multilayer(source):
             return []
         with in_run(state):
-            output = claim_output(source, handler.output_path(source, source.parent))
+            if planned_output is None:
+                handler = handler_for(source, state.catalog_root, state=state)
+                if handler is None:
+                    return []
+                planned_output = handler.output_path(source, source.parent)
+            output = claim_output(source, planned_output)
     except Exception:
         logger.debug("Cannot resolve an existing output for %s", source, exc_info=True)
         return []
@@ -657,14 +705,51 @@ def _batch_companion_collections(
     for path, coll_id, recorded in files:
         if recorded:
             owners.setdefault(path.parent, set()).add(coll_id)
-        elif _hosts_companions(path):
+        elif _hosts_companions(path, catalog_root, state):
             handler = handler_for(path, catalog_root, state=state)
             if handler is not None:
                 owners.setdefault(path.parent, set()).add(coll_id)
     return {directory: next(iter(ids)) for directory, ids in owners.items() if len(ids) == 1}
 
 
-def _collect_files_for_add(
+def _identify_add_candidate(
+    file_path: Path,
+    catalog_root: Path,
+    collection_id: str | None,
+    *,
+    item_id: str | None,
+    planned_output: Path | None,
+    state: RunState | None,
+    skip: Callable[[Path, str], None],
+    failures: list[AddFailure] | None,
+) -> tuple[Path, str, list[_RecordedItem]] | None:
+    """Find the recorded item owners and the collection to use for preparation."""
+    try:
+        recorded = (
+            _recorded_source_items(file_path, state, item_id=item_id, planned_output=planned_output)
+            if state is not None
+            else []
+        )
+    except ItemFileTakenError as err:
+        if failures is None:
+            skip(file_path, str(err))
+        else:
+            failures.append(AddFailure(file_path, str(err)))
+        return None
+    if collection_id is None:
+        try:
+            collection_id = (
+                recorded[0][1]
+                if recorded
+                else infer_nested_collection_id(file_path, catalog_root, state=state)
+            )
+        except ValueError as err:
+            skip(file_path, str(err))
+            return None
+    return file_path, collection_id, recorded
+
+
+def _collect_files_for_add(  # noqa: PLR0913 - add and scan supply different optional outputs
     paths: list[Path],
     catalog_root: Path,
     collection_id: str | None,
@@ -674,12 +759,18 @@ def _collect_files_for_add(
     item_id: str | None = None,
     skip_reasons: dict[Path, str] | None = None,
     state: RunState | None = None,
+    on_handler_error: Callable[[Path, ConversionError], None] | None = None,
+    excluded_paths: AbstractSet[Path] = frozenset(),
+    plans: dict[Path, tuple[str | None, Path | None]] | None = None,
+    deferred_outputs: dict[Path, Path | None] | None = None,
     recorded_items: dict[Path, list[_RecordedItem]] | None = None,
     failures: list[AddFailure] | None = None,
+    standalone_ids: dict[Path, str] | None = None,
 ) -> list[tuple[Path, str]]:
-    """Collect and filter files for add operation (Phase 1)."""
+    """Collect and filter files for add (Phase 1), with optional per-file handler diagnostics."""
     processed_paths: set[Path] = set()
     candidates: list[tuple[Path, str, list[_RecordedItem]]] = []
+    outputs: dict[Path, Path | None] = {}
     reasons = skip_reasons if skip_reasons is not None else {}
 
     def skip(file_path: Path, reason: str) -> None:
@@ -688,6 +779,9 @@ def _collect_files_for_add(
 
     geo_extensions = GEOSPATIAL_EXTENSIONS | plugin_extensions()
     ignored_patterns = get_ignored_files(catalog_root, state=state)
+    plan_input = (
+        _plan_add_input if on_handler_error is None else partial(_checked_add_plan, plans=plans)
+    )
 
     for path in paths:
         files = iter_files_with_sidecars(path) if path.is_dir() else [path, *get_sidecars(path)]
@@ -696,7 +790,7 @@ def _collect_files_for_add(
             # Resolve symlinks to track the real file
             file_path = listed_path.resolve() if listed_path.is_symlink() else listed_path
 
-            if file_path in processed_paths:
+            if file_path in processed_paths or file_path in excluded_paths:
                 continue
             processed_paths.add(file_path)
 
@@ -706,50 +800,42 @@ def _collect_files_for_add(
                     skip(file_path, SKIP_EXCEL)
                 continue
 
-            # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
-            ignore_reason = _ignore_reason(file_path, catalog_root, ignored_patterns, state)
-            if ignore_reason is not None:
-                skip(file_path, ignore_reason)
-                continue
-
-            # Never re-ingest the item mirror: the spec reserves items.parquet in the collection root
-            # (PORTO-FMT-040).
-            if file_path.name == PARQUET_FILENAME:
-                skip(file_path, SKIP_ITEM_MIRROR)
-                continue
-
-            # Never ingest the hidden scratch file of the in-place GeoParquet rewrite; a killed run
-            # leaves one behind.
-            if is_rewrite_temp(file_path):
-                skip(file_path, SKIP_REWRITE_TEMP)
-                continue
-
-            # Determine collection ID (use full nested path)
-            coll_id = collection_id
             try:
-                recorded = (
-                    _recorded_source_items(file_path, state, item_id=item_id)
-                    if state is not None
-                    else []
-                )
-            except ItemFileTakenError as err:
-                if failures is None:
-                    skip(file_path, str(err))
-                else:
-                    failures.append(AddFailure(file_path, str(err)))
-                continue
-            if coll_id is None:
-                try:
-                    coll_id = (
-                        recorded[0][1]
-                        if recorded
-                        else infer_nested_collection_id(file_path, catalog_root, state=state)
-                    )
-                except ValueError as err:
-                    skip(file_path, str(err))
+                # `ignored_files` in config.yaml excludes a file, with the basename rule of `portolan list`.
+                ignore_reason, output = plan_input(file_path, catalog_root, ignored_patterns, state)
+                if ignore_reason is not None:
+                    skip(file_path, ignore_reason)
                     continue
 
-            candidates.append((file_path, coll_id, recorded))
+                # Never re-ingest the item mirror: the spec reserves items.parquet in the collection root
+                # (PORTO-FMT-040).
+                if file_path.name == PARQUET_FILENAME:
+                    skip(file_path, SKIP_ITEM_MIRROR)
+                    continue
+
+                # Never ingest the hidden scratch file of the in-place GeoParquet rewrite; a killed run
+                # leaves one behind.
+                if is_rewrite_temp(file_path):
+                    skip(file_path, SKIP_REWRITE_TEMP)
+                    continue
+
+                candidate = _identify_add_candidate(
+                    file_path,
+                    catalog_root,
+                    collection_id,
+                    item_id=item_id,
+                    planned_output=output,
+                    state=state,
+                    skip=skip,
+                    failures=failures,
+                )
+                if candidate is not None:
+                    candidates.append(candidate)
+                    outputs[file_path] = output
+            except ConversionError as error:
+                if on_handler_error is None:
+                    raise
+                on_handler_error(file_path, error)
 
     files_to_process = _select_add_candidates(
         candidates,
@@ -762,7 +848,30 @@ def _collect_files_for_add(
         recorded_items=recorded_items,
         failures=failures,
     )
-    return _without_lone_pmtiles(files_to_process, catalog_root, skip, state)
+    if standalone_ids is not None:
+        inferred = {path: collection_id for path, collection_id, _ in candidates}
+        standalone_ids.update(
+            {path: inferred[path] for path, owner in files_to_process if inferred[path] != owner}
+        )
+    eligible_outputs = {path: outputs[path] for path, _ in files_to_process}
+    if deferred_outputs is not None:
+        deferred_outputs.update(eligible_outputs)
+        return files_to_process
+    return _without_lone_pmtiles(files_to_process, _pmtiles_rendered(eligible_outputs), skip)
+
+
+def _pmtiles_rendered(outputs: dict[Path, Path | None]) -> set[tuple[Path, str]]:
+    """Find eligible planned GeoParquet outputs when PMTiles are present."""
+    if not any(path.suffix.lower() == PMTILES_SUFFIX for path in outputs):
+        return set()
+    return {
+        (output.parent, output.stem)
+        for path, output in outputs.items()
+        if path.suffix.lower() != PMTILES_SUFFIX
+        and output is not None
+        and output.suffix.lower() == ".parquet"
+        and (path.suffix.lower() != ".parquet" or is_geoparquet(path))
+    }
 
 
 def _select_add_candidates(
@@ -786,7 +895,11 @@ def _select_add_candidates(
     )
     for file_path, inferred_id, recorded in candidates:
         coll_id = inferred_id
-        if not recorded and collection_id is None and _is_tabular_candidate(file_path):
+        if (
+            not recorded
+            and collection_id is None
+            and _is_tabular_candidate(file_path, catalog_root, state)
+        ):
             companion_id = (
                 batch_owners.get(file_path.parent)
                 or (
@@ -819,9 +932,11 @@ def _select_add_candidates(
     return files
 
 
-def _is_tabular_candidate(path: Path) -> bool:
+def _is_tabular_candidate(path: Path, catalog_root: Path, state: RunState | None) -> bool:
     """Whether a file may defer as non-geospatial tabular data."""
-    return path.suffix.lower() in TABULAR_EXTENSIONS and not _hosts_companions(path)
+    return path.suffix.lower() in TABULAR_EXTENSIONS and not _hosts_companions(
+        path, catalog_root, state
+    )
 
 
 def _has_no_tabular_geometry(path: Path) -> bool:
@@ -889,28 +1004,19 @@ def _candidate_unchanged(
 
 def _without_lone_pmtiles(
     files: list[tuple[Path, str]],
-    catalog_root: Path,
+    rendered: set[tuple[Path, str]],
     skip: Callable[[Path, str], None],
-    state: RunState | None = None,
 ) -> list[tuple[Path, str]]:
     """Skip each PMTiles that renders no GeoParquet."""
+    if not any(path.suffix.lower() == PMTILES_SUFFIX for path, _ in files):
+        return files
 
-    def gives_geoparquet(path: Path) -> bool:
-        if path.suffix.lower() == ".parquet":
-            return is_geoparquet(path)
-        handler = handler_for(path, catalog_root, state=state)
-        return (
-            handler is not None
-            and handler.output_path(path, path.parent).suffix.lower() == ".parquet"
-        )
-
-    def is_tiles(path: Path) -> bool:
-        return path.suffix.lower() == PMTILES_SUFFIX
-
-    rendered = {(p.parent, p.stem) for p, _ in files if not is_tiles(p) and gives_geoparquet(p)}
     kept: list[tuple[Path, str]] = []
     for file_path, coll_id in files:
-        if is_tiles(file_path) and (file_path.parent, file_path.stem) not in rendered:
+        if (
+            file_path.suffix.lower() == PMTILES_SUFFIX
+            and (file_path.parent, file_path.stem) not in rendered
+        ):
             parquet = file_path.with_suffix(".parquet")
             if not (parquet.is_file() and is_geoparquet(parquet)):
                 skip(file_path, SKIP_LONE_PMTILES)
@@ -934,6 +1040,7 @@ class _PrepareOptions:
     #: The ``conversion.vector`` settings of the catalog, resolved once per batch.
     vector_settings: VectorSettings | None = None
     recorded_items: dict[Path, list[_RecordedItem]] = field(default_factory=dict)
+    standalone_ids: dict[Path, str] = field(default_factory=dict)
     batch_item_files: dict[Path, set[Path]] = field(default_factory=dict)
     conflicting_outputs: frozenset[Path] = frozenset()
 
@@ -1130,10 +1237,15 @@ def _prepare_file(
     try:
         if (
             opts.recorded_items.get(file_path)
-            and _is_tabular_candidate(file_path)
+            and _is_tabular_candidate(file_path, opts.catalog_root, opts.state)
             and _has_no_tabular_geometry(file_path)
         ):
-            return ([], [], (file_path, file_path.parent, coll_id), {})
+            return (
+                [],
+                [],
+                (file_path, file_path.parent, opts.standalone_ids.get(file_path, coll_id)),
+                {},
+            )
         prepared = _prepare_batch_item(file_path, coll_id, opts)
         # Partitioning returns several PreparedItems; otherwise [prepared].
         partitioned = _maybe_partition_large_file(
@@ -1152,7 +1264,12 @@ def _prepare_file(
         if file_path.suffix.lower() in TABULAR_EXTENSIONS and (
             isinstance(err, NoGeometryError) or _is_parquet_no_geometry_error(err)
         ):
-            return ([], [], (file_path, file_path.parent, coll_id), {})
+            return (
+                [],
+                [],
+                (file_path, file_path.parent, opts.standalone_ids.get(file_path, coll_id)),
+                {},
+            )
         return ([], [AddFailure(path=file_path, error=str(err))], None, {})
 
     except Exception as err:
@@ -1232,11 +1349,13 @@ def _phase_process(
     *,
     workers: int,
     on_progress: Callable[[Path], None] | None,
+    result: _ProcessResult | None = None,
 ) -> _ProcessResult:
     """Phase 2: prepare every collected file, sequentially or across workers."""
     from portolan_cli.convert import _batch_has_output_inputs
 
-    result = _ProcessResult()
+    if result is None:
+        result = _ProcessResult()
     if workers > 1 and _batch_has_output_inputs(
         [path for path, _ in files_to_process], opts.catalog_root, opts.state
     ):
@@ -1276,6 +1395,55 @@ def _phase_process(
                 _fold_prepared(result, outcome, file_path, opts.catalog_root)
 
     return result
+
+
+def _prepare_batch(
+    files: list[tuple[Path, str]],
+    opts: _PrepareOptions,
+    targets: set[str],
+    *,
+    workers: int,
+    on_progress: Callable[[Path], None] | None,
+) -> _ProcessResult:
+    """Resolve possible late conflicts before preparing independent catalog branches."""
+    root = opts.catalog_root.resolve()
+    candidates = {opts.standalone_ids.get(path, key) for path, key in files} | targets
+    uncertain = candidates - targets
+    result = _ProcessResult()
+    if uncertain:
+        try:
+            require_flat_collections(root, candidates)
+        except (ValueError, OSError):
+            # Prepare uncertain sources with their hosts, before independent targets.
+            sources = {
+                path.parent
+                for path, key in files
+                if opts.standalone_ids.get(path, key) in uncertain
+                and not is_collection_directory(
+                    root / opts.standalone_ids.get(path, key), boundary=root
+                )
+            }
+            first = [(path, key) for path, key in files if path.parent in sources]
+            files = [(path, key) for path, key in files if path.parent not in sources]
+            state = opts.state or RunState.open(root)
+            independent = _collection_targets(
+                files,
+                opts.catalog_root,
+                state,
+                reuse=opts.force and not opts.reconvert,
+                recorded_items=opts.recorded_items,
+                standalone_ids=opts.standalone_ids,
+            )
+            with preserve_cog_replacements():
+                result = _phase_process(first, opts, workers=workers, on_progress=on_progress)
+                _require_prepared_flat(
+                    result,
+                    opts.catalog_root,
+                    state,
+                    independent=independent,
+                    recorded_items=opts.recorded_items,
+                )
+    return _phase_process(files, opts, workers=workers, on_progress=on_progress, result=result)
 
 
 def _collection_license_on_disk(collection_json_path: Path) -> tuple[str | None, bool]:
@@ -1339,19 +1507,18 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
     state: RunState | None = None,
 ) -> tuple[list[ItemInfo], list[Path], list[AddFailure]]:
     """Add files to a Portolan catalog."""
+    from portolan_cli.catalog import create_intermediate_catalogs
     from portolan_cli.version_ops import owned_run
 
     # Every footer read of the run goes through the run memo (formats.in_run).
     with owned_run(catalog_root, state) as run_state, in_run(run_state):
         skipped: list[Path] = []
 
-        # Track which nested collections have had their catalogs set up
-        setup_collections: set[str] = set()
-
         # Phase 1: Collect + filter the files to process (fast, no GDAL).
         with span("add.collect") as stage:
             reasons = skip_reasons if skip_reasons is not None else {}
             recorded_items: dict[Path, list[_RecordedItem]] = {}
+            standalone_ids: dict[Path, str] = {}
             collection_failures: list[AddFailure] = []
             files_to_process = _collect_files_for_add(
                 paths,
@@ -1364,11 +1531,21 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
                 state=run_state,
                 recorded_items=recorded_items,
                 failures=collection_failures,
+                standalone_ids=standalone_ids,
             )
             stage.set(files=len(files_to_process), skipped=len(skipped))
         if not files_to_process:
             return [], skipped, collection_failures
 
+        targets = _collection_targets(
+            files_to_process,
+            catalog_root,
+            run_state,
+            reuse=force and not reconvert,
+            recorded_items=recorded_items,
+            standalone_ids=standalone_ids,
+        )
+        _require_flat_targets(catalog_root, targets)
         # Phase 1.5: refuse the add before any GDAL work if a target collection would lack a license.
         with span("add.licenses"):
             _require_licenses(
@@ -1390,14 +1567,16 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
                 state=run_state,
                 vector_settings=get_vector_settings(catalog_root, state=run_state),
                 recorded_items=recorded_items,
+                standalone_ids=standalone_ids,
             ),
         )
 
         # Phase 2: prepare each file (GDAL work), accumulating prepared items.
         with span("add.process", files=len(files_to_process), workers=workers) as stage:
-            proc = _phase_process(
+            proc = _prepare_batch(
                 files_to_process,
                 opts,
+                targets,
                 workers=workers,
                 on_progress=on_progress,
             )
@@ -1406,16 +1585,13 @@ def add_files(  # noqa: PLR0913 - each add option is a keyword argument
         for path, reason in proc.skips.items():
             skipped.append(path)
             reasons[path] = reason
-        # A tabular file with geometry is a collection of its own. Phase 1 left
-        # its catalogs to this point.
-        for coll_id in sorted({p.collection_id for p in proc.prepared_items}):
-            _ensure_nested_catalogs(coll_id, catalog_root, setup_collections)
-
         # Phase 2.5: plan the deferred non-geo files, so that a collection that
         # finalize writes takes its companions in the same write.
         plan = _plan_deferred(
             proc, catalog_root, failures, run_state, recorded_items=recorded_items
         )
+        for coll_id in sorted({p.collection_id for p in proc.prepared_items}):
+            create_intermediate_catalogs(coll_id, catalog_root)
 
         # Phase 2.6: finalize writes each collection once.
         with span("add.finalize", items=len(proc.prepared_items)):
@@ -1667,12 +1843,17 @@ def _collection_aoi_bbox(collection_dir: Path) -> list[float]:
 _COMPANION_HOST_EXTENSIONS = GEOSPATIAL_EXTENSIONS - TABULAR_EXTENSIONS - {PMTILES_SUFFIX}
 
 
-def _hosts_companions(path: Path) -> bool:
+def _hosts_companions(path: Path, catalog_root: Path, state: RunState | None) -> bool:
     """Report whether a tracked file is geospatial data that companions attach to."""
     suffix = path.suffix.lower()
-    if suffix in _COMPANION_HOST_EXTENSIONS or suffix in plugin_extensions():
-        return path.exists()
-    return suffix == ".parquet" and path.is_file() and is_geoparquet(path)
+    if not path.exists():
+        return False
+    selected = select_handler(path, catalog_root, state=state)
+    if selected is None:
+        return False
+    if suffix == ".parquet":
+        return path.is_file() and is_geoparquet(path)
+    return suffix in _COMPANION_HOST_EXTENSIONS or not is_builtin(selected[0])
 
 
 def _recorded_geo_target(
@@ -1691,13 +1872,17 @@ def _recorded_geo_target(
         if not (collection_dir / "versions.json").is_file():
             continue
         coll_id = collection_dir.relative_to(root).as_posix()
-        for asset in state.tracked_assets(collection_dir).values():
+        try:
+            assets = state.tracked_assets(collection_dir)
+        except (ValueError, TypeError, AttributeError) as error:
+            raise ValueError(f"{collection_dir / 'versions.json'}: {error}") from error
+        for asset in assets.values():
             host = root / asset.href
             if (
                 host.name == PARQUET_FILENAME
                 or host.parent.resolve() != source_dir
                 or not host.resolve().is_relative_to(collection_dir)
-                or not _hosts_companions(host)
+                or not _hosts_companions(host, state.catalog_root, state)
             ):
                 continue
             items = [item for item in _recorded_items(host, state) if item[1] == coll_id]
@@ -1738,6 +1923,83 @@ def _map_recorded_geo_dirs(
                 source_to_item_dir[source_dir] = (path, coll_id, item_id)
 
 
+def _require_flat_targets(catalog_root: Path, targets: set[str]) -> None:
+    """Validate actual collection IDs before checking the prospective layout."""
+    for collection_id in sorted(targets):
+        _validate_collection_id(collection_id)
+    require_flat_collections(catalog_root, targets)
+
+
+def _collection_targets(
+    files: list[tuple[Path, str]],
+    catalog_root: Path,
+    state: RunState,
+    *,
+    reuse: bool = False,
+    recorded_items: dict[Path, list[_RecordedItem]] | None = None,
+    standalone_ids: dict[Path, str] | None = None,
+) -> set[str]:
+    """Find the collection targets, excluding tables with a geospatial host."""
+    geo = [(path, key) for path, key in files if _hosts_companions(path, catalog_root, state)]
+    hosts = {path.parent for path, _ in geo}
+    recorded_items = recorded_items or {}
+    standalone_ids = standalone_ids or {}
+    targets = (
+        {key for _, key in geo}
+        | {key for path, key in files if path.suffix.lower() not in TABULAR_EXTENSIONS}
+        | {owner for path, _ in files for _, owner, _ in recorded_items.get(path, ())}
+    )
+    tables = [
+        (path, path.parent, standalone_ids.get(path, key))
+        for path, key in files
+        if standalone_ids.get(path, key) not in targets
+        and not recorded_items.get(path)
+        and not is_collection_directory(
+            catalog_root / standalone_ids.get(path, key), boundary=catalog_root
+        )
+    ]
+    items: dict[Path, tuple[Path, str, str]] = {}
+    collections: dict[Path, tuple[Path, str]] = {}
+    missing_hosts = [entry for entry in tables if entry[1] not in hosts]
+    _map_recorded_geo_dirs(missing_hosts, items, collections, state)
+    targets.update(owner for _, owner, _ in items.values())
+    targets.update(owner for _, owner in collections.values())
+    hosts.update(items, collections)
+    assigned_ids = dict(files)
+    for path, directory, standalone_id in tables:
+        assigned_id = assigned_ids[path]
+        standalone_enabled = directory not in hosts and state.setting(
+            "tabular.enabled", collection_dir=catalog_root / standalone_id
+        )
+        if assigned_id == standalone_id and standalone_enabled:
+            targets.add(standalone_id)
+        elif _csv_has_geometry(path, reuse=reuse):
+            targets.add(assigned_id)
+        elif standalone_enabled:
+            targets.add(standalone_id)
+    return targets
+
+
+def _csv_has_geometry(path: Path, *, reuse: bool = False) -> bool:
+    """Use the converter's read-only geometry probe for ambiguous companion tables."""
+    if path.suffix.lower() not in {".csv", ".tsv"}:
+        return False
+    from duckdb import Error
+    from geoparquet_io.core.convert import _detect_csv_geometry_column
+    from geoparquet_io.core.duckdb_utils import get_duckdb_connection
+
+    if reuse:
+        with contextlib.suppress(OutputExistsError):
+            target = claim_output(path, path.with_suffix(".parquet"))
+            if target.is_file():
+                return is_geoparquet(target)
+    with contextlib.suppress(Error), get_duckdb_connection() as connection:
+        return bool(
+            _detect_csv_geometry_column(connection, str(path), None, None, None, None, False)
+        )
+    return False
+
+
 @dataclass
 class _DeferredPlan:
     """Where each deferred file without geometry goes (phase 3)."""
@@ -1747,6 +2009,48 @@ class _DeferredPlan:
     tabular: set[str] = field(default_factory=set)
     tabular_added: dict[str, list[tuple[Path, list[str]]]] = field(default_factory=dict)
     companion_files: list[Path] = field(default_factory=list)
+
+
+def _require_prepared_flat(
+    proc: _ProcessResult,
+    catalog_root: Path,
+    state: RunState,
+    *,
+    independent: set[str] | None = None,
+    recorded_items: dict[Path, list[_RecordedItem]] | None = None,
+) -> None:
+    """Resolve recorded hosts and check the actual and still-planned targets."""
+    recorded_items = recorded_items or {}
+    deferred = [entry for entry in proc.deferred_non_geo if not recorded_items.get(entry[0])]
+    _map_recorded_geo_dirs(
+        deferred,
+        proc.source_to_item_dir,
+        proc.source_to_collection_dir,
+        state,
+    )
+    targets = {p.collection_id for p in proc.prepared_items} | {
+        owner
+        for path, _, _ in proc.deferred_non_geo
+        for _, owner, _ in recorded_items.get(path, ())
+    }
+    targets.update(
+        proc.source_to_item_dir[directory][1]
+        for _, directory, _ in deferred
+        if directory in proc.source_to_item_dir
+    )
+    targets.update(
+        proc.source_to_collection_dir[directory][1]
+        for _, directory, _ in deferred
+        if directory in proc.source_to_collection_dir
+    )
+    targets.update(
+        key
+        for _, directory, key in deferred
+        if directory not in proc.source_to_item_dir
+        and directory not in proc.source_to_collection_dir
+        and state.setting("tabular.enabled", collection_dir=catalog_root / key)
+    )
+    _require_flat_targets(catalog_root, targets | (independent or set()))
 
 
 def _plan_deferred(
@@ -1759,8 +2063,9 @@ def _plan_deferred(
 ) -> _DeferredPlan:
     """Decide where each deferred file goes, before any collection is written."""
     plan = _DeferredPlan()
-    source_to_item_dir = dict(proc.source_to_item_dir)
-    source_to_collection_dir = dict(proc.source_to_collection_dir)
+    _require_prepared_flat(proc, catalog_root, state, recorded_items=recorded_items)
+    source_to_item_dir = proc.source_to_item_dir
+    source_to_collection_dir = proc.source_to_collection_dir
     deferred = []
     for file_path, source_dir, coll_id in proc.deferred_non_geo:
         recorded = recorded_items.get(file_path, [])
@@ -1768,7 +2073,6 @@ def _plan_deferred(
             plan.item_companions.extend((file_path, item) for item in recorded)
         else:
             deferred.append((file_path, source_dir, coll_id))
-    _map_recorded_geo_dirs(deferred, source_to_item_dir, source_to_collection_dir, state)
     for file_path, source_dir, coll_id in deferred:
         try:
             if source_dir in source_to_item_dir:
@@ -1918,6 +2222,7 @@ def _write_companion_collection(
         # providers into STAC.
         apply_human_metadata_to_dict(data, collection_dir, catalog_root, state)
         add_companion_assets(data, collection_dir, companions, merge_strategy, state)
+        validate_extraction_stac_destination(collection_json_path)
         write_json_atomic(collection_json_path, data)
         return False
     if not create:
@@ -1925,7 +2230,6 @@ def _write_companion_collection(
         return False
     collection = _new_tabular_collection(catalog_root, coll_id, collection_dir, state)
     collection_dir.mkdir(parents=True, exist_ok=True)
-    # Phase 1 sets up no catalogs for a tabular file (see _collect_files_for_add).
     from portolan_cli.catalog import create_intermediate_catalogs
 
     create_intermediate_catalogs(coll_id, catalog_root)
@@ -2021,6 +2325,7 @@ def _update_item_with_asset(
     for key in keys:
         item.assets[key].update(file_fields_from(digest, size))
     declare_extensions_in_use(item.item)
+    validate_extraction_stac_destination(item_json_path)
     write_json_atomic(item_json_path, item.item)
     _stage_item_companion_files(state, collection_id, [(companion_path, digest, size)])
 

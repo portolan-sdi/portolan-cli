@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     # Type alias for progress callback
     from collections.abc import Callable, Iterator
+    from collections.abc import Set as AbstractSet
 
     from portolan_cli.scan.fix import ProposedFix
     from portolan_cli.scan.infer import CollectionSuggestion
@@ -35,7 +36,7 @@ from portolan_cli.formats import (
     is_geoparquet,
     is_valid_parquet,
 )
-from portolan_cli.plugins.formats import plugin_extensions
+from portolan_cli.plugins.formats import extension_of, plugin_extensions
 from portolan_cli.scan.classify import (
     STAC_FILENAMES,
     FileCategory,
@@ -50,10 +51,17 @@ from portolan_cli.scan.detect import (
     is_filegdb,
     is_hive_partition_dir,
 )
-from portolan_core.constants import PARQUET_EXTENSION, WINDOWS_RESERVED_NAMES
+from portolan_core.constants import (
+    GEOSPATIAL_EXTENSIONS,
+    PARQUET_EXTENSION,
+    TABULAR_EXTENSIONS,
+    WINDOWS_RESERVED_NAMES,
+)
+from portolan_core.errors import ConfigError, ConversionError, NestedCollectionError
 
 # Import format detection from formats.py (delegate to upstream)
 from portolan_core.format_families import RASTER, VECTOR, is_geojson
+from portolan_core.stac_links import require_flat_collections
 
 _PARENT_STEM_PARTS = 2
 _MIN_PARQUET_FILES = 2
@@ -121,6 +129,7 @@ class IssueType(Enum):
     LONG_PATH = "long_path"
     DUPLICATE_BASENAME = "duplicate_basename"
     MIXED_FORMATS = "mixed_formats"
+    FORMAT_HANDLER = "format_handler"
 
     # NEW: Special format detection
     FILEGDB_DETECTED = "filegdb_detected"
@@ -134,6 +143,7 @@ class IssueType(Enum):
 
     # NEW: Structure issues
     MIXED_FLAT_MULTIITEM = "mixed_flat_multiitem"
+    NESTED_COLLECTION = "nested_collection"
     ORPHAN_SIDECAR = "orphan_sidecar"
     MULTIPLE_GEO_PRIMARIES = "multiple_geo_primaries"
 
@@ -365,12 +375,16 @@ class _ScanContext:
     formats_by_dir: dict[Path, set[str]] = field(default_factory=lambda: defaultdict(set))
     # Track shapefile sidecars
     shapefile_sidecars: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    shapefile_primaries: set[str] = field(default_factory=set)
+    failed_handlers: set[Path] = field(default_factory=set)
+    handler_plans: dict[Path, tuple[str | None, Path | None]] = field(default_factory=dict)
     # Track special formats (FileGDB, etc.)
     special_formats: list[SpecialFormat] = field(default_factory=list)
     # Progress callback (called for each directory scanned)
     progress_callback: Callable[[], None] | None = None
     # Catalog that holds the scanned directory, for a conversion.handlers pin
     catalog_root: Path | None = None
+    nesting_metadata_or_uncertainty: bool = False
 
 
 # Helper Functions
@@ -604,16 +618,9 @@ def _check_broken_symlink(
 
 def _check_orphan_sidecars(ctx: _ScanContext) -> None:
     """Check for sidecar files without a corresponding primary (.shp) file."""
-    # Get all stems that have a .shp file
-    shp_stems: set[str] = set()
-    for scanned in ctx.ready:
-        if scanned.extension == ".shp":
-            key = f"{scanned.path.parent}/{scanned.path.stem}"
-            shp_stems.add(key)
-
     # Check each sidecar group for orphans
     for key, sidecars in ctx.shapefile_sidecars.items():
-        if key not in shp_stems and sidecars:
+        if key not in ctx.shapefile_primaries and sidecars:
             # This is an orphan - sidecars exist but no .shp
             # Extract parent dir and stem from key
             parts = key.rsplit("/", 1)
@@ -666,6 +673,172 @@ def _check_mixed_structure(ctx: _ScanContext) -> None:
                     )
                 )
             parent = parent.parent
+
+
+def _plain_tables_need_no_targets(
+    ctx: _ScanContext, root: Path, tables: list[SkippedFile], extensions: AbstractSet[str]
+) -> bool:
+    """Use a complete, unowned scan of disabled plain Parquet without add planning."""
+    from portolan_core.config import get_setting
+
+    if (
+        ctx.ready
+        or ctx.failed_handlers
+        or ctx.nesting_metadata_or_uncertainty
+        or ctx.catalog_root is not None
+        or PARQUET_EXTENSION in extensions
+    ):
+        return False
+    if (
+        not ctx.options.recursive
+        or ctx.options.max_depth is not None
+        or ctx.options.follow_symlinks
+        or ctx.options.include_hidden
+        or not tables
+    ):
+        return False
+    if any(
+        file.path.suffix.lower() != PARQUET_EXTENSION
+        or file.category != FileCategory.TABULAR_DATA
+        or file.reason_type != SkipReasonType.NOT_GEOSPATIAL
+        for file in tables
+    ):
+        return False
+    return not bool(get_setting("tabular.enabled", catalog_path=root))
+
+
+def _check_nested_collections(ctx: _ScanContext, pins: dict[str, str]) -> None:
+    """Use cheap directory candidates before resolving add's collection targets."""
+    root = (ctx.catalog_root or ctx.root).resolve()
+    table_records = [
+        f
+        for f in ctx.skipped
+        if isinstance(f, SkippedFile) and f.path.suffix.lower() in TABULAR_EXTENSIONS
+    ]
+    extensions = plugin_extensions() | pins.keys()
+    if _plain_tables_need_no_targets(ctx, root, table_records, extensions):
+        return
+    tables = [file.path for file in table_records]
+    ambiguous = extensions and any(f.extension in extensions for f in ctx.ready)
+    possible = {path.parent for path in tables}
+    if extensions:
+        possible.update(path.parent.parent for path in tables if extension_of(path) in extensions)
+    for directory, formats in ctx.formats_by_dir.items():
+        if formats != {RASTER} or ambiguous:
+            possible.add(directory)
+        if RASTER in formats or ambiguous:
+            possible.add(directory.parent)
+    if ctx.options.follow_symlinks:
+        links = {p.resolve().parent for p in tables + [f.path for f in ctx.ready] if p.is_symlink()}
+        possible |= links | {d.parent for d in links}
+    keys = {
+        _infer_collection_id_from_relative_path(f"{path.relative_to(root)}/asset")
+        for path in map(Path.resolve, possible)
+        if path.is_relative_to(root)
+    } - {"", "."}
+    try:
+        require_flat_collections(root, keys)
+        return
+    except (NestedCollectionError, OSError, ValueError):
+        pass
+    targets = _scan_collection_targets(ctx, root, tables)
+    _report_nested_targets(ctx, root, targets)
+
+
+def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) -> set[str]:
+    """Resolve each source directory independently so one bad host cannot hide another."""
+    from portolan_cli.add import (
+        _collect_files_for_add,
+        _collection_targets,
+        _pmtiles_rendered,
+        _RecordedItem,
+        _without_lone_pmtiles,
+    )
+    from portolan_core.run_state import RunState
+
+    @contextlib.contextmanager
+    def report_errors(directory: Path) -> Iterator[None]:
+        try:
+            yield
+        except (
+            ConfigError,
+            ConversionError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ) as error:
+            ctx.issues.append(
+                ScanIssue(
+                    directory,
+                    _get_relative_path(directory, ctx.root),
+                    IssueType.NESTED_COLLECTION,
+                    Severity.ERROR,
+                    f"Cannot check collection nesting: {error}",
+                )
+            )
+
+    state = RunState.open(root)
+    groups: dict[Path, list[Path]] = defaultdict(list)
+    for path in tables + [file.path for file in ctx.ready]:
+        resolved = path.resolve()
+        groups[resolved.parent].append(resolved)
+    collected: dict[Path, list[tuple[Path, str]]] = {}
+    outputs: dict[Path, Path | None] = {}
+    recorded: dict[Path, list[_RecordedItem]] = {}
+    standalone_ids: dict[Path, str] = {}
+    for directory, paths in groups.items():
+        with report_errors(directory):
+            collected[directory] = _collect_files_for_add(
+                paths,
+                root,
+                None,
+                [],
+                force=True,
+                state=state,
+                on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
+                excluded_paths=ctx.failed_handlers,
+                plans=ctx.handler_plans,
+                deferred_outputs=outputs,
+                recorded_items=recorded,
+                standalone_ids=standalone_ids,
+            )
+    rendered = _pmtiles_rendered(outputs)
+    targets: set[str] = set()
+    for directory, files in collected.items():
+        with report_errors(directory):
+            eligible = _without_lone_pmtiles(files, rendered, lambda _path, _reason: None)
+            targets.update(
+                _collection_targets(
+                    eligible, root, state, recorded_items=recorded, standalone_ids=standalone_ids
+                )
+            )
+    return targets
+
+
+def _report_nested_targets(ctx: _ScanContext, root: Path, targets: set[str]) -> None:
+    """Check independent catalog branches even when one cannot be read."""
+    branches: dict[Path, set[str]] = defaultdict(set)
+    directories = {key: (root / key).resolve() for key in sorted(targets)}
+    paths = set(directories.values())
+    for key, directory in directories.items():
+        branch = next(
+            (parent for parent in reversed(directory.parents) if parent in paths), directory
+        )
+        branches[branch].add(key)
+    for keys in branches.values():
+        try:
+            require_flat_collections(root, keys)
+        except NestedCollectionError as error:
+            message = error.message
+        except (OSError, ValueError) as error:
+            message = f"Cannot check collection nesting: {error}"
+        else:
+            continue
+        ctx.issues.append(
+            ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, message)
+        )
 
 
 def _check_multiple_geo_primaries(ctx: _ScanContext) -> None:
@@ -881,6 +1054,8 @@ def _walk_entry(
 ) -> Iterator[tuple[Path, int]]:
     """Handle one directory entry found by the walk."""
     options = ctx.options
+    if entry.name.lower() in {".portolan", "catalog.json", "collection.json", "versions.json"}:
+        ctx.nesting_metadata_or_uncertainty = True
     if not options.include_hidden and _is_hidden(entry.name):
         return
 
@@ -890,9 +1065,11 @@ def _walk_entry(
         is_dir = entry.is_dir(follow_symlinks=options.follow_symlinks)
         is_file = entry.is_file(follow_symlinks=options.follow_symlinks)
     except OSError:
+        ctx.nesting_metadata_or_uncertainty = True
         return
 
     if is_symlink:
+        ctx.nesting_metadata_or_uncertainty = True
         if not options.follow_symlinks:
             return
         if _check_symlink_loop(ctx, path, is_directory=is_dir):
@@ -956,6 +1133,7 @@ def _discover_files(
         try:
             entries = list(os.scandir(start))
         except PermissionError:
+            ctx.nesting_metadata_or_uncertainty = True
             ctx.issues.append(
                 ScanIssue(
                     path=start,
@@ -1088,6 +1266,8 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
     ext = path.suffix.lower()
     name = path.name
     parent = path.parent
+    if ext == ".shp":
+        ctx.shapefile_primaries.add(f"{parent}/{path.stem}")
 
     # Check for zero-byte file first
     if _check_zero_byte_file(ctx, path, size):
@@ -1165,13 +1345,50 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
     ctx.primaries_by_dir[parent].append(path)
     ctx.formats_by_dir[parent].add(format_type)
 
-    # Track shapefile primary for completeness check
-    if ext == ".shp":
-        stem = path.stem
-        key = f"{parent}/{stem}"
-        # Ensure key exists for later checking
-        if key not in ctx.shapefile_sidecars:
-            ctx.shapefile_sidecars[key] = set()
+
+def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError) -> None:
+    """Report a handler-selection failure on the affected file."""
+    candidate = path.resolve()
+    if candidate in ctx.failed_handlers:
+        return
+    ctx.failed_handlers.add(candidate)
+    ctx.issues.append(
+        ScanIssue(
+            path,
+            _get_relative_path(path, ctx.root),
+            IssueType.FORMAT_HANDLER,
+            Severity.ERROR,
+            str(error),
+        )
+    )
+
+
+def _handler_check(
+    root: Path, pins: dict[str, str], plans: dict[Path, tuple[str | None, Path | None]]
+) -> Callable[[Path], None] | None:
+    """Use add's selection and output planning for extensions with custom handlers or pins."""
+    plugins = plugin_extensions()
+    extensions = (plugins | pins.keys()) & (GEOSPATIAL_EXTENSIONS | plugins)
+    if not extensions:
+        return None
+
+    from portolan_cli.add import _checked_add_plan
+    from portolan_core.config import get_ignored_files
+    from portolan_core.run_state import RunState
+
+    state = RunState.open(root)
+    patterns = get_ignored_files(root, state=state)
+
+    def check(path: Path) -> None:
+        candidate = path.resolve() if path.is_symlink() else path
+        extension = extension_of(candidate)
+        if extension not in extensions:
+            return
+        if extension == ".json" and _json_skip(candidate, candidate.name, root) is not None:
+            return
+        _checked_add_plan(candidate, root, patterns, state, plans=plans)
+
+    return check
 
 
 def scan_directory(
@@ -1191,6 +1408,7 @@ def scan_directory(
         options = ScanOptions()
 
     from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.conversion_config import get_handler_pins
 
     # Create scan context. A scan outside a catalog reads no handler pin.
     ctx = _ScanContext(
@@ -1200,9 +1418,22 @@ def scan_directory(
         catalog_root=find_catalog_root(path, require_operational=False),
     )
 
+    root = ctx.catalog_root or ctx.root
+    pins = get_handler_pins(root)
+    check_handler = _handler_check(root, pins, ctx.handler_plans)
+
     # Discover and process files
     for file_path, file_size in _discover_files(ctx):
-        _process_file(ctx, file_path, file_size)
+        try:
+            if check_handler is not None:
+                check_handler(file_path)
+            _process_file(ctx, file_path, file_size)
+        except ConversionError as error:
+            if file_path.suffix.lower() == ".shp":
+                ctx.shapefile_primaries.add(f"{file_path.parent}/{file_path.stem}")
+            elif _is_sidecar_extension(file_path.suffix):
+                _process_file(ctx, file_path, file_size)
+            _report_handler_error(ctx, file_path, error)
 
     # Check incomplete shapefiles
     for scanned in ctx.ready:
@@ -1217,6 +1448,7 @@ def scan_directory(
 
     # Check for mixed flat/multi-item structure
     _check_mixed_structure(ctx)
+    _check_nested_collections(ctx, pins)
 
     # Check for multiple GeoParquet files in same directory
     _check_multiple_geo_primaries(ctx)

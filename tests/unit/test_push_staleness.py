@@ -245,6 +245,29 @@ def test_root_catalog_with_merged_child_links_is_not_stale(
         assert other in merged["links"]
 
 
+def test_scoped_push_deduplicates_an_encoded_existing_root_child(catalog: Path) -> None:
+    local_child = {"rel": "child", "href": "./other/collection.json", "title": "Local"}
+    remote_child = {"rel": "child", "href": "./other/collection%2ejson", "title": "Remote"}
+    with memory_remote() as store:
+        push_one(catalog)
+        remote = stored_json(store, "catalog/catalog.json")
+        remote["links"].append(remote_child)
+        obs.put(store, "catalog/catalog.json", json.dumps(remote).encode())
+        obs.put(store, "catalog/other/collection.json", b'{"type":"Collection","links":[]}')
+        local = json.loads((catalog / "catalog.json").read_text())
+        edit_json(catalog / "catalog.json", description="new", links=[*local["links"], local_child])
+        before = stored_keys(store)
+
+        assert push_one(catalog).success
+
+        merged = stored_json(store, "catalog/catalog.json")
+        assert merged["description"] == "new"
+        assert [link for link in merged["links"] if "other/" in link.get("href", "")] == [
+            local_child
+        ]
+        assert stored_keys(store) == before
+
+
 def test_metadata_only_push_sends_documents_before_what_names_them(
     catalog: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

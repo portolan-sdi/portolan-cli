@@ -41,6 +41,9 @@ def relative_href(from_dir: PurePath, to_file: PurePath) -> str:
     )
 
 
+LOCAL_STAC_LINK_RELS = ("item", "child", "root", "parent", "collection")
+
+
 def get_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
     """Safely get a dict value, returning empty dict if not a dict."""
     value = data.get(key, {})

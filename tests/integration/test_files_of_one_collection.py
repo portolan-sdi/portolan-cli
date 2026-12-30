@@ -72,6 +72,18 @@ def _add(root: Path, *paths: Path, **options: Any) -> None:
     assert not failures
 
 
+def _legacy_collection(root: Path, directory: Path) -> None:
+    """Set up an existing collection from a catalog that predates flat-layout validation."""
+    from portolan_cli.stac import create_collection
+
+    collection = create_collection(
+        collection_id=directory.relative_to(root).as_posix(),
+        description=directory.name,
+        license="CC-BY-4.0",
+    )
+    (directory / "collection.json").write_text(json.dumps(collection.to_dict()), "utf-8")
+
+
 def _collection(root: Path) -> dict[str, Any]:
     found: dict[str, Any] = json.loads((root / "v" / "collection.json").read_text("utf-8"))
     return found
@@ -449,6 +461,8 @@ def test_a_raster_and_a_vector_in_one_directory_record_the_files_on_disk(
     # The vector file sorts before or after the raster, and add rewrites it with a bbox column.
     frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
     frame.to_parquet(item / f"{vector}.parquet")
+    _legacy_collection(root, item.parent)
+    _legacy_collection(root, item)
 
     for force in (False, True):
         _add(root, item, workers=workers, force=force)
@@ -1159,6 +1173,7 @@ def test_an_item_linked_from_an_outer_collection_is_no_asset(
     vector = item / "areas.parquet"
     geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(vector)
 
+    _legacy_collection(root, item)
     _add(root, vector, force=True)
 
     assert _pushed(root, "scenes/s1", store=store) == {"areas.parquet"}
@@ -1977,6 +1992,7 @@ def test_check_records_a_replaced_workbook_owned_by_the_outer_collection(tmp_pat
     book.unlink()
     inner = item / "dutch.parquet"
     _write_vector(inner)
+    _legacy_collection(root, item)
     _add(root, inner, collection_id="scenes/s1")
     inner_versions = item / "versions.json"
     inner_before = inner_versions.read_bytes()
@@ -2038,6 +2054,7 @@ def test_force_rewrite_records_every_actual_raster_owner(tmp_path: Path, owner: 
     else:
         vector = item / "dutch.parquet"
         _write_vector(vector)
+        _legacy_collection(root, item)
         _add(root, vector, collection_id="scenes/s1")
         assert (item / "collection.json").is_file()
         inner_data = json.loads(inner_versions.read_text())
@@ -2102,6 +2119,7 @@ def test_changed_companion_keeps_its_owner_with_a_nested_collection(  # noqa: PL
     inner = item / "dutch.parquet"
     _write_vector(inner)
     csv.unlink()
+    _legacy_collection(root, item)
     _add(root, inner, collection_id="scenes/s1")
     item_path = item / "s1.json"
     old_assets = json.loads(item_path.read_text("utf-8"))["assets"]
@@ -2161,6 +2179,7 @@ def test_inner_refresh_does_not_update_unrelated_outer_version_key(
     _add(root, directory)
     inner = directory / "dutch.parquet"
     _write_vector(inner)
+    _legacy_collection(root, directory)
     _add(root, inner, collection_id="scenes/s1")
     outer_item = directory / "s1.json"
     if related:
@@ -2392,6 +2411,7 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: P
     _add(root, directory)
     inner = directory / "dutch.parquet"
     _write_vector(inner)
+    _legacy_collection(root, directory)
     _add(root, inner, collection_id="scenes/s1")
     first = directory / "s1.json"
     second = directory / "child" / "custom.json"
@@ -2705,16 +2725,68 @@ def test_ordinary_companion_uses_recorded_raster_owner_license(tmp_path: Path, f
 
 
 def test_spatial_csv_keeps_its_inferred_collection_in_raster_batch(tmp_path: Path) -> None:
+    from portolan_core.errors import NestedCollectionError
+
     root = _catalog(tmp_path / "c")
     directory = _scene(root, 100)
     points = directory / "points.csv"
     points.write_text("label,latitude,longitude\na,52,5\nb,53,6\n", "utf-8")
 
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with pytest.raises(NestedCollectionError, match="scenes/s1"):
+        run_add([directory], catalog_root=root)
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    _legacy_collection(root, directory.parent)
+    _legacy_collection(root, directory)
     assert not run_add([directory], catalog_root=root).failures
 
     document = json.loads((directory / "collection.json").read_text("utf-8"))
     assert document["id"] == "scenes/s1"
     assert document["assets"]["points"]["href"] == "./points.parquet"
+
+
+@pytest.mark.parametrize(("suffix", "separator"), [("csv", ","), ("tsv", "\t")])
+def test_explicit_spatial_table_item_uses_raster_collection(
+    tmp_path: Path, suffix: str, separator: str
+) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    _add(root, directory)
+    points = directory / f"points.{suffix}"
+    points.write_text(
+        "\n".join(
+            separator.join(row)
+            for row in (("label", "latitude", "longitude"), ("a", "52", "5"), ("b", "53", "6"))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "add",
+            str(points),
+            "--portolan-dir",
+            str(root),
+            "--item-id",
+            "points",
+            "--no-thumbnails",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    item = json.loads((directory / "points.json").read_text())
+    assert item["id"] == "points"
+    assert item["collection"] == "scenes"
+    assert (directory / "points.parquet").is_file()
+    collection = json.loads((directory.parent / "collection.json").read_text())
+    assert {
+        link["href"].removeprefix("./") for link in collection["links"] if link["rel"] == "item"
+    } == {"s1/points.json", "s1/s1.json"}
+    latest = json.loads((directory.parent / "versions.json").read_text())["versions"][-1]
+    assert latest["assets"]["s1/points.parquet"]["href"] == "scenes/s1/points.parquet"
+    assert not (directory / "collection.json").exists()
 
 
 @pytest.mark.parametrize("explicit", [True, False])
@@ -2728,6 +2800,7 @@ def test_explicit_companion_cannot_capture_nested_collection_asset(
     _write_vector(vector)
     csv = directory / "attributes.csv"
     csv.write_text("label\ninner\n", "utf-8")
+    _legacy_collection(root, directory)
     _add(root, vector, collection_id="scenes/s1")
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
@@ -2818,6 +2891,7 @@ def test_malformed_asset_href_does_not_hide_valid_owned_assets(tmp_path: Path, h
     _write_vector(inner)
 
     assert not run_add([csv], catalog_root=root).failures
+    _legacy_collection(root, directory)
     assert not run_add([inner], catalog_root=root).failures
     assets = json.loads(item.read_text("utf-8"))["assets"]
     assert assets["metadata"]["file:checksum"] == "1220" + sha256(csv.read_bytes()).hexdigest()

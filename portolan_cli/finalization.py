@@ -7,10 +7,10 @@ import logging
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import pystac
 from pystac.layout import AsIsLayoutStrategy
-from pystac.stac_io import DefaultStacIO
 
 from portolan_cli.hookspecs import EnrichContext
 from portolan_cli.humanize import humanize_slug
@@ -47,6 +47,12 @@ from portolan_cli.stac import (
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
+from portolan_cli.stac_io import (
+    LocalStacIO,
+    current_extraction_io,
+    iter_object_links,
+    validate_extraction_stac_destination,
+)
 from portolan_cli.utils import href_root, relative_href
 from portolan_core.collection_facts import read_object
 from portolan_core.config import load_merged_metadata, load_own_metadata
@@ -125,11 +131,20 @@ def _set_structural_link(
     links.append({"rel": rel, "href": href, "type": media_type})
 
 
-def _encode_tree_links(document: dict[str, Any], base: Path) -> None:
-    """Percent-encode each item and child link that PySTAC wrote as a file path."""
-    for link, href, _path in iter_links(document, base, ("item", "child")):
-        if "://" not in href and (base / href).is_file():
-            link["href"] = file_href(href)
+def _encode_tree_links(document: dict[str, Any], base: Path, *, uri_owner: bool = False) -> None:
+    """Encode local object links from PySTAC's URI or filesystem representation."""
+    for link, href in iter_object_links(document):
+        if urlparse(href).scheme == "file":
+            target = LocalStacIO().local_path(href)
+            if target is not None:
+                link["href"] = file_href(relative_href(base, target))
+        elif (
+            "://" not in href
+            and (not uri_owner or Path(href).is_absolute())
+            and (base / href).is_file()
+        ):
+            path = Path(href)
+            link["href"] = file_href(relative_href(base, path) if path.is_absolute() else href)
 
 
 def _set_collection_links(
@@ -144,8 +159,6 @@ def _set_collection_links(
     _set_structural_link(
         links, "parent", relative_href(collection_dir, collection_dir.parent / "catalog.json")
     )
-
-    _encode_tree_links(collection_data, collection_dir)
 
     # Deduplicate item links (can occur when add is called multiple times)
     seen_item_hrefs: set[str] = set()
@@ -170,7 +183,9 @@ def _fix_collection_links(
         return
 
     collection_data = json.loads(collection_json_path.read_text(encoding="utf-8"))
+    _encode_tree_links(collection_data, collection_dir)
     _set_collection_links(collection_data, catalog_root, collection_dir)
+    validate_extraction_stac_destination(collection_json_path)
     write_json_atomic(collection_json_path, collection_data)
 
 
@@ -197,10 +212,15 @@ def _fix_item_links(
         item_dir = item_path.parent
         item_links: list[dict[str, Any]] = item_data.setdefault("links", [])
 
-        _set_structural_link(item_links, "root", relative_href(item_dir, root / "catalog.json"))
-        _set_structural_link(item_links, "parent", relative_href(item_dir, parent))
-        _set_structural_link(item_links, "collection", relative_href(item_dir, collection_path))
+        _set_structural_link(
+            item_links, "root", file_href(relative_href(item_dir, root / "catalog.json"))
+        )
+        _set_structural_link(item_links, "parent", file_href(relative_href(item_dir, parent)))
+        _set_structural_link(
+            item_links, "collection", file_href(relative_href(item_dir, collection_path))
+        )
         item_data["links"] = in_link_order(item_links)
+        validate_extraction_stac_destination(item_path)
         write_json_atomic(item_path, item_data)
 
 
@@ -211,24 +231,12 @@ def _update_catalog_links(catalog_root: Path, collection_id: str) -> None:
     update_catalog_links_for_nested(catalog_root, collection_id)
 
 
-class _LocalStacIO(DefaultStacIO):
-    """Read local STAC files with each encoded item or child href as the path that it names."""
-
-    def read_json(self, source: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        document = super().read_json(source, *args, **kwargs)
-        base = Path(str(source)).parent
-        for link, href, path in iter_links(document, base, ("item", "child")):
-            if "%" in href and "://" not in href and path.exists():
-                link["href"] = relative_href(base, path)
-        return document
-
-
 def _load_collection(path: Path) -> pystac.Collection:
     """Read a ``collection.json`` whose links PySTAC can follow."""
-    return pystac.Collection.from_file(str(path), stac_io=_LocalStacIO())
+    return pystac.Collection.from_file(str(path), stac_io=LocalStacIO())
 
 
-class _HoldCollectionIO(DefaultStacIO):
+class _HoldCollectionIO(LocalStacIO):
     """Write each item that PySTAC saves, and hold the collection dict."""
 
     def __init__(self, collection_json_path: Path, state: RunState) -> None:
@@ -239,8 +247,12 @@ class _HoldCollectionIO(DefaultStacIO):
 
     def save_json(self, dest: Any, json_dict: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         href = dest.get_absolute_href() if isinstance(dest, pystac.Link) else str(dest)
-        path = local_item_path(self._state.catalog_root, Path(href)) if href is not None else None
+        if href is None:
+            return
+        local = self.local_path(href)
+        path = local_item_path(self._state.catalog_root, local) if local is not None else None
         if path == self._target and json_dict.get("type") == "Collection":
+            _encode_tree_links(json_dict, path.parent, uri_owner=urlparse(href).scheme == "file")
             self.held = json_dict
             return
         if (
@@ -249,7 +261,7 @@ class _HoldCollectionIO(DefaultStacIO):
             or not is_stac_item(json_dict)
         ):
             return
-        _encode_tree_links(json_dict, path.parent)
+        _encode_tree_links(json_dict, path.parent, uri_owner=urlparse(href).scheme == "file")
         super().save_json(dest, json_dict, *args, **kwargs)
 
 
@@ -307,6 +319,8 @@ def _save_collection_with_links(
 ) -> None:
     """Write ``collection.json`` once, with its links and conformance links."""
     collection_json_path = collection_dir / "collection.json"
+    if collection._stac_io is None and (io := current_extraction_io()) is not None:
+        collection._stac_io = io
     _deduplicate_collection_item_links(collection)
     collection.set_self_href(str(collection_json_path))
     collection.normalize_hrefs(
@@ -325,6 +339,7 @@ def _save_collection_with_links(
     if finish is not None:
         finish(data)
     _declare_conformance_links(data, collection_dir, readme_link=readme_link)
+    validate_extraction_stac_destination(collection_json_path)
     write_json_atomic(collection_json_path, data)
 
     _fix_item_links(collection_json_path, catalog_root, collection_dir)
@@ -441,9 +456,8 @@ def _linked_items(collection: pystac.Collection, catalog_root: Path) -> list[pys
     for link in collection.get_item_links():
         if isinstance(link.target, pystac.Item):
             item_href = link.target.get_self_href()
-            local = (
-                local_item_path(catalog_root, Path(item_href)) if item_href is not None else None
-            )
+            target_path = LocalStacIO().local_path(item_href) if item_href is not None else None
+            local = local_item_path(catalog_root, target_path) if target_path is not None else None
             if local is not None:
                 members[local] = link.target
     return list(members.values())
@@ -543,6 +557,7 @@ def refresh_collection_fields(
     apply_collection_fields_to_dict(data, fields)
     if json.dumps(data, sort_keys=True) == before:
         return False
+    validate_extraction_stac_destination(path)
     write_json_atomic(path, data)
     return True
 
@@ -573,12 +588,14 @@ def _get_or_create_collection(
 
     # New collection: derive a human-readable title from the id.
     title = humanize_slug(collection_id)
-    return create_collection(
+    collection = create_collection(
         collection_id=collection_id,
         description=title,
         title=title,
         bbox=initial_bbox,
     )
+    collection._stac_io = current_extraction_io()
+    return collection
 
 
 def apply_human_metadata(
@@ -1283,6 +1300,7 @@ def refresh_table_facts(collection_dir: Path, before: ParquetFacts) -> bool:
         updated.pop("table:columns", None)
     if updated == data:
         return False
+    validate_extraction_stac_destination(path)
     write_json_atomic(path, updated)
     return True
 

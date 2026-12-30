@@ -15,7 +15,11 @@ from portolan_core.models.collection import (
     SpatialExtent,
     TemporalExtent,
 )
-from portolan_core.stac_links import catalog_collections
+from portolan_core.stac_links import (
+    catalog_collections,
+    is_collection_directory,
+    require_flat_collections,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -91,6 +95,21 @@ def _extract_extent_from_file(
 
 def write_collection_json(collection: CollectionModel, path: Path) -> Path:
     """Write collection metadata to JSON file."""
+    from portolan_cli.catalog import find_catalog_root
+
+    target = path.resolve()
+    start = next((parent for parent in (target, *target.parents) if parent.is_dir()), target)
+    root = find_catalog_root(start)
+    if root is None:
+        root = next(
+            (
+                parent
+                for parent in target.parents
+                if is_collection_directory(parent, boundary=parent)
+            ),
+            target,
+        )
+    require_flat_collections(root, [target.relative_to(root).as_posix()])
     path.mkdir(parents=True, exist_ok=True)
     output_path = path / "collection.json"
 

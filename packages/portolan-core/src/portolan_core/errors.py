@@ -98,6 +98,12 @@ class CollectionError(PortolanError):
     code = "PRTLN-COL000"
 
 
+class NestedCollectionError(CollectionError, ValueError):
+    """A new collection would contain or be inside another collection."""
+
+    code = "PRTLN-COL004"
+
+
 class CollectionAlreadyExistsError(CollectionError):
     """Raised when attempting to create a collection that already exists.
 

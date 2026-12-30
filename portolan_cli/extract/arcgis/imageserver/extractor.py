@@ -54,22 +54,31 @@ from portolan_cli.extract.arcgis.imageserver.tilecache import (
     select_probe_lod,
 )
 from portolan_cli.extract.arcgis.imageserver.tiling import TileSpec, compute_tile_grid
+from portolan_cli.extract.common.orchestrator_base import (
+    validate_extraction_catalog,
+    validate_extraction_destinations,
+    validate_extraction_json_candidates,
+    validate_extraction_state,
+)
 from portolan_cli.extract.common.progress import emit_message
 from portolan_cli.extract.common.retry import PERMANENT_NOTE, permanent_status
 from portolan_cli.extract.common.urls import redact_credentials
 from portolan_cli.extract.redacted_logging import redacted_logs
+from portolan_cli.input_hardening import relative_write_path, validate_collection_id
 from portolan_cli.metadata_seeding import seed_metadata_yaml
 from portolan_core.licensing import (
     ResolvedLicense,
     license_url_from_text,
     resolve_harvest_license,
 )
+from portolan_core.stac_links import require_flat_collections
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Coroutine, Iterable
 
     from portolan_cli.extract.arcgis.imageserver.discovery import ImageServerMetadata
     from portolan_cli.extract.common.progress import MessageCallback
+    from portolan_core.run_state import RunState
 from http import HTTPStatus
 
 from portolan_core.bbox import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
@@ -730,6 +739,177 @@ async def _wait_for_slot(
         last_request_time[slot_id] = time.monotonic()
 
 
+def _validate_tile_destinations(
+    output_dir: Path, collection_name: str, tiles: list[TileSpec]
+) -> None:
+    """Check both tile files and their containing directory before downloading data."""
+    paths: list[Path] = []
+    for tile in tiles:
+        tile_id = tile.get_id()
+        directory = Path(collection_name) / tile_id
+        paths.extend((directory / f"{tile_id}_raw.tif", directory / f"{tile_id}.tif"))
+    validate_extraction_destinations(output_dir, paths)
+
+
+def _validate_tile_preparation(
+    root: Path,
+    data: Path,
+    collection_id: str,
+    state: RunState,
+    *,
+    item_id: str | None = None,
+    recorded_item: tuple[Path, str] | None = None,
+) -> Path | None:
+    """Check the input, conversion candidates, and item document that preparation selects."""
+    from portolan_cli.convert import claim_output
+    from portolan_cli.discovery import get_sidecars
+    from portolan_cli.plugins.formats import handler_for
+    from portolan_cli.preparation import _derive_item_id_and_asset_level, _item_document
+    from portolan_cli.viz.thumbnail import thumbnail_path_for
+
+    def validate(path: Path) -> None:
+        validate_extraction_destinations(root, [relative_write_path(root, path)])
+
+    validate(data)
+    for sidecar in get_sidecars(data):
+        validate(sidecar)
+    handler = handler_for(data, root, state=state)
+    if handler is None:
+        return None
+    collection_dir = root / collection_id
+    derived, flat = (
+        (recorded_item[1], False)
+        if recorded_item is not None and item_id is None
+        else _derive_item_id_and_asset_level(data, collection_dir, item_id)
+    )
+    collection_level = flat and handler.asset_level == "collection"
+    validate_extraction_json_candidates(root, data.parent.relative_to(root))
+    target = claim_output(
+        data, handler.output_path(data, data.parent), state=state, validate_candidate=validate
+    )
+    state.require_local_asset_key(data, collection_dir)
+    state.require_local_asset_key(target, collection_dir)
+    item, _ = _item_document(
+        target,
+        data.parent,
+        derived,
+        reuse=item_id is None and not flat,
+        collection_level=collection_level,
+        collection_dir=collection_dir,
+        state=state,
+        recorded_item=recorded_item,
+    )
+    validate(thumbnail_path_for(target))
+    if collection_level:
+        return None
+    validate_extraction_destinations(root, [item.relative_to(root)], stac=True)
+    return item
+
+
+def _validate_earlier_tile_data(root: Path, item_path: Path) -> Path | None:
+    """Check the recorded primary's actual path before the earlier-data preparation."""
+    from portolan_core.stac_links import ItemFile, resolve_href
+
+    item = ItemFile.read_stac(item_path)
+    if item is None or item.primary is None:
+        return None
+    href = item.assets[item.primary].get("href")
+    if not isinstance(href, str) or not href or "://" in href:
+        return None
+    literal = item_path.parent / href
+    candidate = (
+        literal
+        if literal.exists() or literal.is_symlink()
+        else resolve_href(item_path.parent, href)
+    )
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    validate_extraction_destinations(root, [relative_write_path(root, candidate)])
+    return item.primary_file()
+
+
+def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> None:
+    """Use add's input expansion, output ownership and item selection before extracting tiles."""
+    from portolan_cli.add import AddFailure, _collect_files_for_add, _RecordedItem
+    from portolan_cli.discovery import get_sidecars
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.preparation import ignored_by
+    from portolan_core.config import get_ignored_files
+    from portolan_core.errors import ItemFileTakenError, OutputExistsError
+    from portolan_core.run_state import RunState
+
+    root = output_dir.resolve()
+    files = list(dict.fromkeys(paths))
+    validate_extraction_destinations(root, files)
+    data_paths = [root / path for path in files]
+    sidecars = {path.relative_to(root) for data in data_paths for path in get_sidecars(data)}
+    validate_extraction_destinations(root, sorted(sidecars))
+    # Ownership discovery also reads existing collection documents.
+    validate_extraction_catalog(root, ())
+    state = RunState.open(root)
+    recorded: dict[Path, list[_RecordedItem]] = {}
+    failures: list[AddFailure] = []
+    candidates = _collect_files_for_add(
+        data_paths,
+        root,
+        None,
+        [],
+        force=True,
+        state=state,
+        recorded_items=recorded,
+        failures=failures,
+    )
+    if failures:
+        raise InputValidationError(failures[0].error)
+    collections = {collection_id for _, collection_id in candidates} | {
+        owner for entries in recorded.values() for _, owner, _ in entries
+    }
+    for collection_id in collections:
+        validate_collection_id(collection_id)
+    validate_extraction_catalog(root, (Path(key) for key in collections))
+    require_flat_collections(root, collections)
+
+    ignored = get_ignored_files(root, state=state)
+    for data, collection_id in candidates:
+        recorded_item = next(
+            (
+                (path, item_id)
+                for path, owner, item_id in recorded.get(data, ())
+                if owner == collection_id
+            ),
+            None,
+        )
+        item = _validate_tile_preparation(
+            root, data, collection_id, state, recorded_item=recorded_item
+        )
+        if item is None:
+            continue
+        earlier = _validate_earlier_tile_data(root, item)
+        if (
+            earlier is not None
+            and earlier.is_file()
+            and earlier != data
+            and not ignored_by(earlier, ignored)
+        ):
+            with contextlib.suppress(ItemFileTakenError, OutputExistsError):
+                _validate_tile_preparation(root, earlier, collection_id, state, item_id=item.stem)
+
+
+def _validate_extraction_tiles(
+    output_dir: Path, collection_name: str, tiles: list[TileSpec], *, raw: bool
+) -> None:
+    """Check tile destinations and catalog item documents before the fetch phase."""
+    _validate_tile_destinations(output_dir, collection_name, tiles)
+    if raw:
+        return
+    existing = (output_dir / collection_name).glob("*/*.tif")
+    _validate_catalog_tile_items(
+        output_dir,
+        [Path(collection_name) / tile.get_id() / f"{tile.get_id()}.tif" for tile in tiles]
+        + [path.relative_to(output_dir) for path in existing],
+    )
+
+
 async def _process_tile(  # noqa: PLR0915, PLR0917 - one ordered sequence over every ImageServer option
     tile: TileSpec,
     url: str,
@@ -755,6 +935,7 @@ async def _process_tile(  # noqa: PLR0915, PLR0917 - one ordered sequence over e
         slot_id = str(id(asyncio.current_task()))
         # STAC layout: collection/tile_X_Y/tile_X_Y.tif
         tile_id = tile.get_id()
+        _validate_tile_destinations(output_dir, collection_name, [tile])
         item_dir = output_dir / collection_name / tile_id
         item_dir.mkdir(parents=True, exist_ok=True)
         raw_path = item_dir / f"{tile_id}_raw.tif"
@@ -971,23 +1152,32 @@ def _auto_init_catalog(
     on_message: MessageCallback | None = None,
 ) -> bool:
     """Initialize a Portolan catalog and add extracted COG files."""
+    from portolan_cli.add import SKIPS_THAT_TRACK
     from portolan_cli.catalog import CatalogState, detect_state, init_catalog
     from portolan_cli.extract.common.orchestrator_base import add_extracted_files
+    from portolan_cli.stac_io import extraction_stac_io
 
     # Get list of extracted COG files (nested in item directories)
+    output_dir = output_dir.resolve()
+    validate_collection_id(collection_name)
     collection_dir = output_dir / collection_name
+    validate_extraction_destinations(output_dir, [Path(collection_name)], directory=True)
     cog_files = list(collection_dir.glob("*/*.tif"))
 
     if not cog_files:
         return False  # Nothing to add
 
+    validate_extraction_catalog(output_dir, [Path(collection_name)])
+    _validate_catalog_tile_items(output_dir, (path.relative_to(output_dir) for path in cog_files))
+
     # An existing catalog gets the rasters added. It already has a license for the add gate.
     if detect_state(output_dir) is not CatalogState.MANAGED:
         # license_id=None, because metadata.yaml is already seeded from --license or licenseInfo.
         # Print what init_catalog had to guess, the way `init` does.
-        _, init_warnings = init_catalog(
-            output_dir, catalog_id=catalog_id, title=service_name, license_id=None
-        )
+        with extraction_stac_io(output_dir):
+            _, init_warnings = init_catalog(
+                output_dir, catalog_id=catalog_id, title=service_name, license_id=None
+            )
         for message in init_warnings:
             emit_message(on_message, "warn", message)
     elif catalog_id is not None:
@@ -1001,9 +1191,10 @@ def _auto_init_catalog(
         )
 
     # Add all COG files - this creates items per raster
-    add_extracted_files(cog_files, output_dir)
-
-    return True
+    reasons: dict[Path, str] = {}
+    added = add_extracted_files(cog_files, output_dir, skip_reasons=reasons)
+    tracked = {Path(path) for item in added for path in item.asset_paths}
+    return any(path in tracked or reasons.get(path) in SKIPS_THAT_TRACK for path in cog_files)
 
 
 async def _extract_all_tiles(  # noqa: PLR0917 - one ordered sequence over every ImageServer option
@@ -1375,6 +1566,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     on_message: MessageCallback | None = None,
 ) -> ExtractionResult:
     """Extract raster tiles from ImageServer to COG files."""
+    output_dir = output_dir.resolve()
     if config is None:
         config = ExtractionConfig()
 
@@ -1384,6 +1576,14 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     else:
         collection_name = _validate_collection_name(collection_name)
 
+    validate_extraction_destinations(output_dir, [Path(collection_name)], directory=True)
+    validate_extraction_state(
+        output_dir, "imageserver-resume.json", "extraction-report.json", "metadata.yaml"
+    )
+    if not config.raw:
+        validate_collection_id(collection_name)
+        validate_extraction_catalog(output_dir, [Path(collection_name)])
+        require_flat_collections(output_dir, [collection_name])
     start_time = time.monotonic()
 
     # Setup
@@ -1422,6 +1622,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
     plan = _plan_tiles(metadata, extent, config, on_message=on_message)
     tiles = plan.tiles
     emit_message(on_message, "info", f"Computed {len(tiles)} tiles to extract")
+    _validate_extraction_tiles(output_dir, collection_name, tiles, raw=config.raw)
 
     if not tiles:
         emit_message(
@@ -1536,7 +1737,7 @@ async def extract_imageserver(  # noqa: PLR0914, PLR0915, PLR0917 - one ordered 
         if catalog_initialized:
             emit_message(on_message, "success", "Catalog initialized with STAC metadata")
         else:
-            emit_message(on_message, "warn", "No COG files found to add to catalog")
+            emit_message(on_message, "warn", "No COG files were tracked in the catalog")
 
     return ExtractionResult(
         output_dir=output_dir,
