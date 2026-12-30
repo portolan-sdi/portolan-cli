@@ -752,7 +752,12 @@ def test_a_hung_test_fails_after_five_minutes() -> None:
 
     assert options["timeout"] == 300
     assert options["timeout_method"] == "thread"
-    assert _jobs("ci.yml")["test"]["timeout-minutes"] == 30
+
+
+def test_macos_test_job_has_time_to_finish() -> None:
+    assert _jobs("ci.yml")["test"]["timeout-minutes"] == (
+        "${{ matrix.os == 'macos-latest' && 45 || 30 }}"
+    )
 
 
 # The nightly jobs bound to the commit, and the freshness output that gates each one.
