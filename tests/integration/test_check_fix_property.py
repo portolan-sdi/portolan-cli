@@ -207,9 +207,20 @@ def test_each_value_is_kept_or_is_what_add_writes(
         if has_vector:
             frame = geopandas.GeoDataFrame(geometry=[box(-72, 41, -71, 42)], crs="EPSG:4326")
             frame.to_parquet(scene / "v.parquet")
-        _run("add", str(scene), "--portolan-dir", str(root))
+        paths = (
+            [str(scene / f"d{index}.tif") for index in range(len(data))]
+            if has_vector
+            else [str(scene)]
+        )
+        _run("add", *paths, "--portolan-dir", str(root))
         path = scene / "scene.json"
         item, fresh = _json(path), _facts(_json(path))
+        if has_vector:
+            assert any(
+                asset["href"] == "./v.parquet" and "data" in asset.get("roles", [])
+                for asset in item["assets"].values()
+            )
+            assert not (scene / "collection.json").exists()
         added = set(fresh)
 
         if is_old:

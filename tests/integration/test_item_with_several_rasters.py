@@ -22,6 +22,7 @@ from portolan_cli.collection_thumbnail import ensure_collection_thumbnail, would
 from portolan_cli.metadata.cog import extract_cog_metadata
 from portolan_cli.metadata.update import update_item_metadata
 from portolan_cli.raster_assets import raster_footprint
+from portolan_cli.stac import create_collection
 from portolan_cli.validation import fixers
 from portolan_cli.validation.fixers import (
     FIXERS,
@@ -30,6 +31,7 @@ from portolan_cli.validation.fixers import (
 )
 from portolan_core.bbox import bbox_geometry
 from portolan_core.errors import CRSMismatchError
+from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -261,12 +263,23 @@ def test_a_second_add_keeps_the_grid_of_each_raster(scene: Path) -> None:
     )
 
 
-def test_a_vector_file_of_the_item_stays_in_the_bbox(scene: Path) -> None:
+def _add_raster_with_vector(scene: Path) -> None:
+    """Add the raster Item and include its adjacent GeoParquet data asset."""
     frame = geopandas.GeoDataFrame(geometry=[box(10, 50, 11, 51)], crs="EPSG:4326")
     frame.to_parquet(scene / "v.parquet")
     _raster(scene / "a.tif", DEGREES)
+    _portolan("add", str(scene / "a.tif"), "--portolan-dir", str(scene.parents[1]))
+    item = _json(scene / "scene.json")
+    assert any(
+        asset["href"] == "./v.parquet" and "data" in asset.get("roles", [])
+        for asset in item["assets"].values()
+    )
+    assert not (scene / "collection.json").exists()
+
+
+def test_a_vector_file_of_the_item_stays_in_the_bbox(scene: Path) -> None:
+    _add_raster_with_vector(scene)
     root = str(scene.parents[1])
-    _portolan("add", str(scene), "--portolan-dir", root)
     _raster(scene / "a.tif", MOVED)
 
     _portolan("add", str(scene / "a.tif"), "--portolan-dir", root)
@@ -352,10 +365,7 @@ def test_a_second_raster_with_a_wrong_crs_is_reported(scene: Path) -> None:
 
 
 def test_a_vector_file_that_does_not_open_stays_in_the_bbox(scene: Path) -> None:
-    frame = geopandas.GeoDataFrame(geometry=[box(10, 50, 11, 51)], crs="EPSG:4326")
-    frame.to_parquet(scene / "v.parquet")
-    _raster(scene / "a.tif", DEGREES)
-    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+    _add_raster_with_vector(scene)
     (scene / "v.parquet").write_bytes(b"PAR1")
     _raster(scene / "a.tif", MOVED)
 
@@ -366,9 +376,7 @@ def test_a_vector_file_that_does_not_open_stays_in_the_bbox(scene: Path) -> None
 
 def test_a_geoparquet_file_without_a_footer_bbox_gets_the_world(scene: Path) -> None:
     path = scene / "v.parquet"
-    geopandas.GeoDataFrame(geometry=[box(10, 50, 11, 51)], crs="EPSG:4326").to_parquet(path)
-    _raster(scene / "a.tif", DEGREES)
-    _portolan("add", str(scene), "--portolan-dir", str(scene.parents[1]))
+    _add_raster_with_vector(scene)
     table = pq.read_table(path)
     geo = json.loads(table.schema.metadata[b"geo"])
     del geo["columns"]["geometry"]["bbox"]
@@ -458,11 +466,18 @@ def test_a_raster_with_a_wrong_crs_stays_in_the_bbox(scene: Path) -> None:
 
 
 def test_one_check_fix_settles_an_item_that_its_collection_lists(scene: Path) -> None:
-    """A vector file makes the item directory a collection, which holds a checksum of the item."""
+    """A legacy inner Collection registers an outer Collection's Item as metadata."""
     _raster(scene / "a.tif", UTM)
     frame = geopandas.GeoDataFrame(geometry=[box(-72, 41, -71, 42)], crs="EPSG:4326")
     frame.to_parquet(scene / "v.parquet")
     root = scene.parents[1]
+    for directory in (scene.parent, scene):
+        existing = create_collection(
+            collection_id=directory.relative_to(root).as_posix(),
+            description=directory.name,
+            license="CC-BY-4.0",
+        )
+        write_json_atomic(directory / "collection.json", existing.to_dict())
     _portolan("add", str(scene), "--portolan-dir", str(root))
     item = _json(scene / "scene.json")
     del next(iter(item["assets"].values()))["file:checksum"]
