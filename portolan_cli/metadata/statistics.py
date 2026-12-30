@@ -176,8 +176,14 @@ def _is_stats_compatible_type(field: Any) -> bool:
     import pyarrow as pa
 
     data_type = field.type
-    while isinstance(data_type, pa.ExtensionType):
-        data_type = data_type.storage_type
+    while isinstance(data_type, (pa.BaseExtensionType, pa.DictionaryType)):
+        data_type = (
+            data_type.storage_type
+            if isinstance(data_type, pa.BaseExtensionType)
+            else data_type.value_type
+        )
+    if hasattr(pa.types, "is_binary_view") and pa.types.is_binary_view(data_type):
+        return False
     # Types that don't support meaningful min/max statistics
     incompatible_types = (
         pa.types.is_binary,
