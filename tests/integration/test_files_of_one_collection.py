@@ -3510,6 +3510,32 @@ def test_collection_batch_preserves_conversion_source_role(
         assert assets["roads.gpkg"]["roles"] == ["source"]
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_distinct_conversion_keeps_source_role(tmp_path: Path, batch: bool) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = root / "v"
+    directory.mkdir()
+    occupied = directory / "roads.parquet"
+    source = directory / "roads.geojson"
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+    frame.to_parquet(occupied)
+    occupied_before = occupied.read_bytes()
+    frame.to_file(source)
+    frame.to_file(directory / "roads.gpkg")
+    inputs = [source]
+    if batch:
+        other = directory / "z.parquet"
+        frame.to_parquet(other)
+        inputs.append(other)
+
+    _add(root, *inputs, collection_id="v", workers=1)
+
+    assets = _collection(root)["assets"]
+    assert occupied.read_bytes() == occupied_before
+    assert assets["roads.geojson"]["roles"] == ["source"]
+    assert Path(assets["roads-geojson"]["href"]).name == "roads-geojson.parquet"
+
+
 def test_directory_refresh_keeps_recorded_flat_item(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     nested = _scene(root, 100, 200)

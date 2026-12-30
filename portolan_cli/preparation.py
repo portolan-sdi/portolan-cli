@@ -399,6 +399,12 @@ def _stem_rank(scanned_file: _ScannedFile, *, read_footer: bool) -> int:
     )
 
 
+def _asset_group_stem(path: Path, stems: set[str]) -> str:
+    """Keep a conversion source with its distinct output when present."""
+    distinct = _distinct_stem(path)
+    return distinct if distinct in stems else path.stem
+
+
 def _resolve_assets(
     scanned: list[_ScannedFile], primary_file: Path, *, collection_id: str, collection_level: bool
 ) -> dict[str, tuple[_ScannedFile, str]]:
@@ -411,8 +417,7 @@ def _resolve_assets(
             role_files.append(scanned_file)
             continue
         # A source whose output took the distinct name joins that output.
-        distinct = _distinct_stem(scanned_file.path)
-        stem = distinct if distinct in stems else scanned_file.path.stem
+        stem = _asset_group_stem(scanned_file.path, stems)
         groups.setdefault(stem, []).append(scanned_file)
 
     resolved: dict[str, tuple[_ScannedFile, str]] = {}
@@ -1289,7 +1294,7 @@ def describe_raster_item(
 
 def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
     """Resolve competing stem keys and source roles across the collection's separate scans."""
-    claims: dict[str, list[tuple[int, str, _ScannedFile]]] = {}
+    entries: list[tuple[int, str, _ScannedFile]] = []
     for index, prepared in enumerate(items):
         for key, asset in (prepared.stac_assets or {}).items():
             name = PurePosixPath(asset.href).name
@@ -1305,7 +1310,13 @@ def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
             scanned = _ScannedFile(
                 file.resolve(), checksum, size, _get_media_type(file), _get_asset_role(file)
             )
-            claims.setdefault(stem, []).append((index, key, scanned))
+            entries.append((index, key, scanned))
+
+    stems = {scanned.path.stem for _, _, scanned in entries}
+    claims: dict[str, list[tuple[int, str, _ScannedFile]]] = {}
+    for index, key, scanned in entries:
+        stem = _asset_group_stem(scanned.path, stems)
+        claims.setdefault(stem, []).append((index, key, scanned))
 
     reassigned: dict[int, dict[str, tuple[str, str]]] = {}
     for stem, members in claims.items():
