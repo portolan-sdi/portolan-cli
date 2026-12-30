@@ -982,7 +982,7 @@ def _local_required_document(
         return document
     except (OSError, ValueError, RecursionError) as error:
         raise PushConflictError(
-            f"Invalid required document {path.relative_to(root)}: {error}"
+            f"Invalid required document {path.relative_to(root).as_posix()}: {error}"
         ) from None
 
 

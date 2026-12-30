@@ -292,7 +292,11 @@ def _relative_document_hrefs(
         )
         file_uri = parts.scheme == "file" and parts.netloc in ("", "localhost")
         if local_file or file_uri:
-            target = Path(unquote(href) if local_file else url2pathname(parts.path))
+            try:
+                path = unquote(href) if local_file else url2pathname(parts.path)
+            except OSError:
+                return href
+            target = Path(path)
             if not target.is_absolute():
                 return href
             target = target.resolve()

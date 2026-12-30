@@ -1260,7 +1260,38 @@ def test_recovery_href_normalization_resolves_contained_file_uri(tmp_path: Path)
     assert [link["href"] for link in normalized["links"]] == ["my%20style.json", external]
 
 
+def test_recovery_href_normalization_preserves_undecodable_file_uri(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.request import url2pathname
+
+    from portolan_cli.sync import transport
+
+    root = tmp_path / "catalog"
+    contained = (root / "roads/my style.json").as_uri()
+    malformed = "file:///C:/invalid:drive.json"
+
+    def decode(path: str) -> str:
+        if path == "/C:/invalid:drive.json":
+            raise OSError("Bad path")
+        return url2pathname(path)
+
+    monkeypatch.setattr(transport, "url2pathname", decode)
+    document = {
+        "links": [{"rel": "style", "href": href} for href in (malformed, contained)],
+        "assets": {"external": {"href": malformed}, "style": {"href": contained}},
+    }
+    normalized = transport._relative_document_hrefs(document, "roads/collection.json", root=root)
+
+    assert [link["href"] for link in normalized["links"]] == [malformed, "my%20style.json"]
+    assert normalized["assets"] == {
+        "external": {"href": malformed},
+        "style": {"href": "my%20style.json"},
+    }
+
+
 def test_structural_source_diagnostic_uses_portable_href(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from pathlib import PureWindowsPath
@@ -1273,3 +1304,12 @@ def test_structural_source_diagnostic_uses_portable_href(
     monkeypatch.setattr(push, "_source_path", lambda *_args, **_kwargs: path)
     with pytest.raises(PushConflictError, match=r"roads/sub/versions\.json"):
         push._required_source(root, path, "Feature")
+
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("invalid JSON")
+    monkeypatch.setattr(push, "_required_source", lambda *_args, **_kwargs: invalid)
+    monkeypatch.setattr(push, "_refuse_manifest_source", lambda *_args, **_kwargs: None)
+    with pytest.raises(
+        PushConflictError, match=r"Invalid required document roads/north/north\.json"
+    ):
+        push._local_required_document(root, root / "roads/north/north.json", "Feature", set(), [])
