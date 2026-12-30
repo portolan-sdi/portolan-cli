@@ -86,15 +86,32 @@ def test_a_companion_that_meets_an_asset_key_collision_is_a_skip(tmp_path: Path)
     item_dir = tmp_path / "land" / "scene"
     item_dir.mkdir(parents=True)
     (item_dir / "scene.tif").write_bytes(b"cog")
-    (item_dir / "data").write_bytes(b"notes")
-    item_json = json.dumps({"assets": {"data": {"href": "scene.tif", "roles": ["data"]}}})
+    (item_dir / "notes.txt").write_text("notes")
+    (item_dir / "other.csv").write_text("a\n2\n")
+    item_json = json.dumps(
+        {
+            "type": "Feature",
+            "stac_version": "1.1.0",
+            "id": "scene",
+            "assets": {
+                "data": {"href": "scene.tif", "roles": ["data"]},
+                "prices": {"href": "notes.txt"},
+                "prices.csv": {"href": "other.csv"},
+            },
+        }
+    )
     (item_dir / "scene.json").write_text(item_json)
-    source_dir = tmp_path / "incoming"
-    source_dir.mkdir()
-    companion = source_dir / "prices.csv"
+    (item_dir.parent / "collection.json").write_text(
+        json.dumps(
+            {
+                "type": "Collection",
+                "links": [{"rel": "item", "href": "scene/scene.json"}],
+            }
+        )
+    )
+    companion = item_dir / "prices.csv"
     companion.write_text("a\n1\n")
     skipped: list[Path] = []
-    failures: list[object] = []
     reasons: dict[Path, str] = {}
 
     plan = _DeferredPlan(item_companions=[(companion, (item_dir / "scene.json", "land", "scene"))])
@@ -111,16 +128,23 @@ def test_a_companion_that_meets_an_asset_key_collision_is_a_skip(tmp_path: Path)
         state=RunState.open(tmp_path),
     )
 
-    assert failures == []
     assert skipped == [companion]
     assert reasons == {
         companion: (
-            "Collection 'land': asset key 'data' already holds 'scene.tif'. Adding 'data' "
+            "Collection 'land': asset key 'prices.csv' already holds 'other.csv'. Adding 'prices.csv' "
             "under the same key would remove that asset. Remove one of the two files from "
             "the collection, or rename it."
         )
     }
-    assert sorted(p.name for p in item_dir.iterdir()) == ["data", "scene.json", "scene.tif"]
+    assert sorted(p.name for p in item_dir.iterdir()) == [
+        "notes.txt",
+        "other.csv",
+        "prices.csv",
+        "scene.json",
+        "scene.tif",
+    ]
+    assert companion.read_text() == "a\n1\n"
+    assert not (item_dir.parent / "versions.json").exists()
     assert (item_dir / "scene.json").read_text() == item_json
 
 

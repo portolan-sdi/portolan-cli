@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field, replace
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import unquote
 
@@ -15,12 +16,18 @@ from rashid_core.api import is_absolute_href
 from portolan_core.checksums import file_fields, file_fields_from
 from portolan_core.constants import ROLE_COLLECTION_MIRROR
 from portolan_core.json_io import write_json_atomic
-from portolan_core.stac_links import owned_item_hrefs, resolve_href
+from portolan_core.stac_links import (
+    is_stac_item,
+    iter_links,
+    local_file,
+    owned_item_hrefs,
+    published_base,
+    resolve_href,
+)
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
-    from pathlib import Path
 
     import pyarrow as pa
 
@@ -33,38 +40,104 @@ PARQUET_FILENAME = "items.parquet"
 PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 
 
-def count_items(collection_path: Path) -> int:
-    """Count items in a collection from collection.json links."""
+def _mirror_root(collection_path: Path) -> Path:
+    """Discover the managed catalog or follow the root link of a standalone collection."""
+    from portolan_cli.catalog import find_catalog_root
+    from portolan_core.collection_facts import read_object
+
+    root = find_catalog_root(collection_path)
+    if root is not None:
+        return root
+    data = read_object(collection_path / "collection.json") or {}
+    for _link, href, target in iter_links(data, collection_path, ("root",)):
+        if not is_absolute_href(href):
+            local = target.resolve()
+            if (
+                local.name == "catalog.json"
+                and local.is_file()
+                and collection_path.resolve().is_relative_to(local.parent)
+            ):
+                return local.parent
+        else:
+            for ancestor in collection_path.resolve().parents:
+                base = published_base(ancestor)
+                if base and href == base + "catalog.json":
+                    return ancestor
+    return collection_path.parent
+
+
+def _mirror_items(collection_path: Path, root: Path) -> list[tuple[str, Path]]:
+    """Every local item link, once per target, with traversal errors surfaced."""
+    by_path: dict[Path, str] = {}
+    for href, path in owned_item_hrefs(
+        collection_path / "collection.json", within=root, strict=True
+    ):
+        by_path.setdefault(path, href)
+    return [(href, path) for path, href in by_path.items()]
+
+
+def count_items(collection_path: Path, *, catalog_root: Path | None = None) -> int:
+    """Count the local item targets that the mirror would load."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
         raise FileNotFoundError(f"collection.json not found in {collection_path}")
 
-    return len(owned_item_hrefs(collection_json_path))
+    return len(_mirror_items(collection_path, catalog_root or _mirror_root(collection_path)))
+
+
+def _names_local_mirror(collection_path: Path, entry: Any) -> bool:
+    """Whether an asset or link names this collection's local mirror file."""
+    href = entry.get("href") if isinstance(entry, dict) else None
+    if not _is_relative_href(href):
+        return False
+    try:
+        return local_file(collection_path, href) == collection_path.resolve() / PARQUET_FILENAME
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _is_local_mirror_link(collection_path: Path, link: Any) -> bool:
+    """Whether a legacy items link registers the local mirror."""
+    return (
+        _names_local_mirror(collection_path, link)
+        and link.get("type") == PARQUET_MEDIA_TYPE
+        and link.get("rel") == "items"
+    )
 
 
 def has_mirror_asset(collection_path: Path) -> bool:
-    """Check if collection.json registers the item mirror."""
+    """Check if collection.json registers the local item mirror."""
     collection_json_path = collection_path / "collection.json"
     if not collection_json_path.exists():
         return False
-
     data = json.loads(collection_json_path.read_text(encoding="utf-8"))
-
-    # Check asset (both old key "items_parquet" and new key "geoparquet-items")
-    assets = data.get("assets", {})
-    has_asset = (
-        "geoparquet-items" in assets
-        or "items_parquet" in assets
-        or any(asset.get("href") == f"./{PARQUET_FILENAME}" for asset in assets.values())
-    )
-    if has_asset:
-        return True
-
-    # Legacy link-only registration
-    links = data.get("links", [])
     return any(
-        link.get("type") == PARQUET_MEDIA_TYPE and link.get("rel") == "items" for link in links
-    )
+        _names_local_mirror(collection_path, asset) for asset in data.get("assets", {}).values()
+    ) or any(_is_local_mirror_link(collection_path, link) for link in data.get("links", []))
+
+
+def mirror_version_keys(collection_path: Path, state: RunState) -> set[str]:
+    """The latest version records that name the local item mirror."""
+    target = collection_path.resolve() / PARQUET_FILENAME
+    href = target.relative_to(state.catalog_root.resolve()).as_posix()
+    return {
+        key for key, asset in state.tracked_assets(collection_path).items() if asset.href == href
+    }
+
+
+def owns_mirror(collection_path: Path, state: RunState) -> bool:
+    """Whether the collection registers or tracks its local mirror."""
+    return has_mirror_asset(collection_path) or bool(mirror_version_keys(collection_path, state))
+
+
+def require_mirror_destination(collection_path: Path, state: RunState) -> None:
+    """Refuse to replace an occupied mirror destination without local ownership."""
+    target = collection_path / PARQUET_FILENAME
+    if target.is_symlink():
+        raise ValueError(f"{target} is a symbolic link, not a local mirror destination")
+    state.require_local_asset_key(target, collection_path)
+    if target.exists() and not owns_mirror(collection_path, state):
+        raise ValueError(f"{target} exists without a local mirror registration or version record")
 
 
 def _load_item_dicts(collection_path: Path, owned: list[tuple[str, Path]]) -> list[dict[str, Any]]:
@@ -78,6 +151,8 @@ def _load_item_dicts(collection_path: Path, owned: list[tuple[str, Path]]) -> li
     for href, item_path in owned:
         if item_path.exists():
             item_data = json.loads(item_path.read_text(encoding="utf-8"))
+            if not is_stac_item(item_data):
+                raise ValueError(f"{item_path} does not contain a STAC Item")
             items.append(item_data)
         else:
             missing_hrefs.append(href)
@@ -127,7 +202,12 @@ def _mirror_is_current(run: RunState, collection_path: Path, fingerprint: str) -
     record = run.tracked_assets(collection_path).get(
         versions_asset_key(output_path, collection_path)
     )
-    if record is None or record.source_fingerprint != fingerprint:
+    href = (
+        (collection_path.resolve() / PARQUET_FILENAME)
+        .relative_to(run.catalog_root.resolve())
+        .as_posix()
+    )
+    if record is None or record.source_fingerprint != fingerprint or record.href != href:
         return False
     return run.unchanged(output_path, record)
 
@@ -151,15 +231,21 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
         ) from e
     from portolan_core.run_state import RunState
 
-    run = state if state is not None else RunState.open(collection_path.parent)
+    run = state if state is not None else RunState.open(_mirror_root(collection_path))
     output_path = collection_path / PARQUET_FILENAME
-    owned = owned_item_hrefs(collection_path / "collection.json")
+    require_mirror_destination(collection_path, run)
+    owned = _mirror_items(collection_path, run.catalog_root)
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
         items = _load_item_dicts(collection_path, owned)
         # parse_stac_items_to_arrow returns a RecordBatchReader
         table = stac_geoparquet.arrow.parse_stac_items_to_arrow(items).read_all()
-        stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), output_path)
+        with tempfile.TemporaryDirectory(
+            prefix=".portolan-mirror-", dir=collection_path
+        ) as scratch:
+            temporary = Path(scratch) / PARQUET_FILENAME
+            stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), temporary)
+            temporary.replace(output_path)
         count("items_parquet.writes")
         run.invalidate(output_path)
     run.memo(_SOURCE_FINGERPRINT, output_path, lambda _path: fingerprint)
@@ -225,12 +311,14 @@ def _declares_file_fields(assets: Any) -> bool:
 
 def _items_declare_file_fields(collection_json_path: Path) -> bool:
     """Whether any item the collection owns carries a ``file:`` field on an asset."""
-    for _href, item_path in owned_item_hrefs(collection_json_path):
+    for _href, item_path in owned_item_hrefs(
+        collection_json_path, within=_mirror_root(collection_json_path.parent)
+    ):
         try:
             item = json.loads(item_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if isinstance(item, dict) and _declares_file_fields(item.get("assets")):
+        if is_stac_item(item) and _declares_file_fields(item.get("assets")):
             return True
     return False
 
@@ -308,7 +396,15 @@ def restamp_collection_assets(
     collection_json = collection_dir / "collection.json"
     if not collection_json.is_file():
         return False
-    documents = [collection_json, *(path for _href, path in owned_item_hrefs(collection_json))]
+    documents = [
+        collection_json,
+        *(
+            path
+            for _href, path in owned_item_hrefs(
+                collection_json, within=_mirror_root(collection_dir)
+            )
+        ),
+    ]
     if only is not None:
         only = {path.resolve() for path in only}
     changed_any = False
@@ -318,7 +414,7 @@ def restamp_collection_assets(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         assets = data.get("assets") if isinstance(data, dict) else None
-        if not isinstance(assets, dict):
+        if not isinstance(assets, dict) or (path != collection_json and not is_stac_item(data)):
             continue
         selected = [
             asset
@@ -351,11 +447,7 @@ def register_mirror_asset(collection_path: Path, *, state: RunState | None = Non
 
     # --- Remove the legacy rel="items" link ---
     links = data.get("links", [])
-    kept_links = [
-        link
-        for link in links
-        if not (link.get("type") == PARQUET_MEDIA_TYPE and link.get("rel") == "items")
-    ]
+    kept_links = [link for link in links if not _is_local_mirror_link(collection_path, link)]
     if len(kept_links) != len(links):
         data["links"] = kept_links
         modified = True
@@ -363,14 +455,7 @@ def register_mirror_asset(collection_path: Path, *, state: RunState | None = Non
     # --- Register the collection-level asset ---
     # Key follows the community convention; the roles are spec-normative.
     assets = data.get("assets", {})
-    asset_key = "geoparquet-items"
-
-    # Match by key or href and set every match to the spec role (PTL-MIR-002).
-    matching = [
-        asset
-        for key, asset in assets.items()
-        if key == asset_key or asset.get("href") == f"./{PARQUET_FILENAME}"
-    ]
+    matching = [asset for asset in assets.values() if _names_local_mirror(collection_path, asset)]
     if matching:
         for asset in matching:
             if asset.get("roles") != [ROLE_COLLECTION_MIRROR]:
@@ -387,6 +472,11 @@ def register_mirror_asset(collection_path: Path, *, state: RunState | None = Non
             "roles": [ROLE_COLLECTION_MIRROR],
         }
         stamp_file_fields(asset, collection_path, state=state)
+        asset_key = "geoparquet-items"
+        suffix = 2
+        while asset_key in assets:
+            asset_key = f"geoparquet-items-{suffix}"
+            suffix += 1
         assets[asset_key] = asset
         data["assets"] = assets
         modified = True
@@ -411,34 +501,18 @@ def remove_mirror_from_collection(collection_path: Path) -> bool:
     # Remove link
     links = data.get("links", [])
     original_link_count = len(links)
-    links = [
-        link
-        for link in links
-        if not (link.get("type") == PARQUET_MEDIA_TYPE and link.get("rel") == "items")
-    ]
+    links = [link for link in links if not _is_local_mirror_link(collection_path, link)]
     if len(links) != original_link_count:
         data["links"] = links
         modified = True
 
-    # Remove asset (by key or by href)
-    # Check both old key (items_parquet) and new key (geoparquet-items)
     assets = data.get("assets", {})
-    for key_to_remove in ("geoparquet-items", "items_parquet"):
-        if key_to_remove in assets:
-            del assets[key_to_remove]
-            data["assets"] = assets
+    for key, asset in list(assets.items()):
+        if _names_local_mirror(collection_path, asset):
+            del assets[key]
             modified = True
-            break
-    else:
-        # Check by href in case it was added with a different key
-        for key, asset in list(assets.items()):
-            if asset.get("href") == f"./{PARQUET_FILENAME}":
-                del assets[key]
-                data["assets"] = assets
-                modified = True
-                break
-
     if modified:
+        sync_file_extension(data, assets, collection_json_path)
         write_json_atomic(collection_json_path, data)
 
     return modified
@@ -458,12 +532,13 @@ def track_parquet_in_versions(
     from portolan_cli.version_ops import owned_run
     from portolan_core.versions import generated_asset_record, track_generated_assets
 
-    root = catalog_root if catalog_root is not None else collection_path.parent
+    root = catalog_root if catalog_root is not None else _mirror_root(collection_path)
     parquet_path = collection_path / PARQUET_FILENAME
     if not parquet_path.exists():
         raise FileNotFoundError(f"items.parquet not found at {parquet_path}")
 
     with owned_run(root, state) as run:
+        run.require_local_asset_key(parquet_path, collection_path)
         digest = run.checksum(parquet_path)
         key, record = generated_asset_record(parquet_path, root, collection_path, digest)
         fingerprint: str | None = run.memo(_SOURCE_FINGERPRINT, parquet_path, lambda _path: None)
@@ -528,10 +603,10 @@ def generate_parquet_mirrors(
             enabled = run.setting("parquet.enabled", collection_dir=coll_path)
             if not (generate_parquet or coerce_bool(enabled, default=True)):
                 continue
-            if count_items(coll_path) == 0:
-                continue
-
             try:
+                if count_items(coll_path, catalog_root=run.catalog_root) == 0:
+                    continue
+                require_mirror_destination(coll_path, run)
                 generate_items_parquet(coll_path, state=run)
                 register_mirror_asset(coll_path, state=run)
                 track_parquet_in_versions(
@@ -558,9 +633,9 @@ def collections_with_items(catalog_root: Path) -> list[str]:
     collections: list[str] = []
     for collection_id in catalog_collections(catalog_root):
         try:
-            if count_items(catalog_root / collection_id) > 0:
+            if count_items(catalog_root / collection_id, catalog_root=catalog_root) > 0:
                 collections.append(collection_id)
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             continue
 
     return collections
@@ -618,7 +693,8 @@ def _mirror_collection(
     coll_id: str, catalog_root: Path, dry_run: bool, bulk: bool
 ) -> CollectionMirrorResult | None:
     """Generate the mirror of one collection. Return None to skip an empty one in a bulk run."""
-    from portolan_cli.version_ops import owned_run
+    from portolan_cli.version_ops import commit_run
+    from portolan_core.run_state import RunState
 
     collection_path = catalog_root / coll_id
 
@@ -634,7 +710,7 @@ def _mirror_collection(
 
     # Each collection failure is data, so a bulk run continues with the next one.
     try:
-        item_count = count_items(collection_path)
+        item_count = count_items(collection_path, catalog_root=catalog_root)
     except Exception as e:
         return failed(
             type(e).__name__, f"{coll_id}: {e}", f"Failed to count items in '{coll_id}': {e}"
@@ -646,16 +722,17 @@ def _mirror_collection(
         message = f"No items found in collection '{coll_id}'"
         return failed("EmptyCollectionError", message, message)
 
-    if dry_run:
-        return CollectionMirrorResult(
-            coll_id, item_count, str(collection_path / PARQUET_FILENAME), dry_run=True
-        )
-
     try:
-        with owned_run(catalog_root) as run:
-            parquet_path = generate_items_parquet(collection_path, state=run)
-            register_mirror_asset(collection_path, state=run)
-            track_parquet_in_versions(collection_path, catalog_root, state=run)
+        run = RunState.open(catalog_root)
+        require_mirror_destination(collection_path, run)
+        if dry_run:
+            return CollectionMirrorResult(
+                coll_id, item_count, str(collection_path / PARQUET_FILENAME), dry_run=True
+            )
+        parquet_path = generate_items_parquet(collection_path, state=run)
+        register_mirror_asset(collection_path, state=run)
+        track_parquet_in_versions(collection_path, catalog_root, state=run)
+        commit_run(run)
     except Exception as e:
         return failed(
             type(e).__name__, f"{coll_id}: {e}", f"Failed to generate parquet for '{coll_id}': {e}"
@@ -667,13 +744,16 @@ def generate_stac_geoparquet(
     catalog_root: Path, collection: str | None = None, *, dry_run: bool = False
 ) -> StacGeoparquetResult:
     """Generate ``items.parquet`` for one collection, or for each item-bearing one."""
-    if collection is not None:
-        targets = [collection]
-    else:
-        targets = collections_with_items(catalog_root)
-        if not targets:
-            return StacGeoparquetResult(
-                error=("NoCollectionsError", "No collections with items found in catalog")
-            )
-    outcomes = [_mirror_collection(c, catalog_root, dry_run, collection is None) for c in targets]
-    return StacGeoparquetResult([o for o in outcomes if o is not None])
+    from portolan_core.stac_links import catalog_collections
+
+    targets = [collection] if collection is not None else catalog_collections(catalog_root)
+    outcomes = [
+        outcome
+        for c in targets
+        if (outcome := _mirror_collection(c, catalog_root, dry_run, collection is None)) is not None
+    ]
+    if not outcomes:
+        return StacGeoparquetResult(
+            error=("NoCollectionsError", "No collections with items found in catalog")
+        )
+    return StacGeoparquetResult(outcomes)

@@ -32,7 +32,6 @@ class TestAddSkipsItemMirror:
             tmp_path,
             None,
             skipped,
-            set(),
             force=True,
         )
 
@@ -81,7 +80,6 @@ class TestAddSkipsItemMirror:
             tmp_path,
             None,
             skipped,
-            set(),
             force=True,
         )
 
@@ -99,7 +97,7 @@ class TestAddSkipsItemMirror:
         skipped: list[Path] = []
         reasons: dict[Path, str] = {}
         _collect_files_for_add(
-            [mirror, scratch], tmp_path, None, skipped, set(), force=True, skip_reasons=reasons
+            [mirror, scratch], tmp_path, None, skipped, force=True, skip_reasons=reasons
         )
 
         assert skipped == [mirror, scratch]

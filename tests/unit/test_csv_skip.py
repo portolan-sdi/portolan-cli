@@ -15,7 +15,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from portolan_cli.add import (
-    _copy_non_geo_to_item_dir,
     _update_item_with_asset,
     add_files,
 )
@@ -236,7 +235,7 @@ class TestMixedDirectoryProcessing:
         self, initialized_catalog: Path, tmp_path: Path
     ) -> None:
         """Directory with mixed files should process geo files and skip non-geo."""
-        collection_dir = tmp_path / "catalog" / "collection"
+        collection_dir = initialized_catalog / "collection"
         collection_dir.mkdir(parents=True, exist_ok=True)
 
         # Create a non-geo CSV (metadata)
@@ -814,81 +813,13 @@ class TestAdr0028AssetTracking:
 # Helper Function Unit Tests (Coverage for lines 1104-1109, 1281-1333)
 
 
-class TestCopyNonGeoToItemDir:
-    """Unit tests for _copy_non_geo_to_item_dir helper function."""
-
-    @pytest.mark.unit
-    def test_copies_file_to_item_dir(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should copy source file to item directory."""
-        # Create source file
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        source_file = source_dir / "metadata.csv"
-        source_file.write_text("name,value\ntest,100\n")
-
-        # Create item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-
-        # Copy
-        result = _copy_non_geo_to_item_dir(source_file, item_dir)
-
-        # Should return path to copied file
-        assert result == item_dir / "metadata.csv"
-        assert result.exists()
-        assert result.read_text() == "name,value\ntest,100\n"
-
-    @pytest.mark.unit
-    def test_returns_existing_file_if_already_in_place(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should return existing file if source == dest."""
-        # File already in item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-        existing_file = item_dir / "metadata.csv"
-        existing_file.write_text("name,value\ntest,100\n")
-
-        # "Copy" file that's already in place
-        result = _copy_non_geo_to_item_dir(existing_file, item_dir)
-
-        # Should return the same file without error
-        assert result == existing_file
-        assert result.exists()
-
-    @pytest.mark.unit
-    def test_preserves_file_metadata(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should preserve file metadata (uses copy2)."""
-        import time
-
-        # Create source file with specific content
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        source_file = source_dir / "metadata.csv"
-        source_file.write_text("name,value\ntest,100\n")
-
-        # Get original mtime
-        original_mtime = Path(source_file).stat().st_mtime
-
-        # Wait a bit to ensure time difference
-        time.sleep(0.1)
-
-        # Create item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-
-        # Copy
-        result = _copy_non_geo_to_item_dir(source_file, item_dir)
-
-        # mtime should be preserved (within tolerance)
-        copied_mtime = Path(result).stat().st_mtime
-        assert abs(copied_mtime - original_mtime) < 1.0, "File metadata not preserved"
-
-
 class TestUpdateItemWithAsset:
     """Unit tests for _update_item_with_asset helper function."""
 
     @pytest.mark.unit
-    def test_updates_item_json_with_new_asset(self, tmp_path: Path) -> None:
-        """_update_item_with_asset should add new asset to existing item.json."""
+    @pytest.mark.parametrize("owner", ["collection", "other", None])
+    def test_updates_item_json_with_new_asset(self, tmp_path: Path, owner: str | None) -> None:
+        """Only an owned item may be updated with a new asset."""
         # Create catalog structure
         catalog_root = tmp_path
         collection_id = "collection"
@@ -915,6 +846,24 @@ class TestUpdateItemWithAsset:
             },
         )
         item_json_path.write_text(json.dumps(initial_item, indent=2))
+        before = item_json_path.read_bytes()
+        if owner is not None:
+            owner_dir = catalog_root / owner
+            owner_dir.mkdir(exist_ok=True)
+            href = (
+                f"./{item_id}/{item_id}.json"
+                if owner == collection_id
+                else f"../{collection_id}/{item_id}/{item_id}.json"
+            )
+            (owner_dir / "collection.json").write_text(
+                json.dumps(
+                    {
+                        "type": "Collection",
+                        "id": owner,
+                        "links": [{"rel": "item", "href": href}],
+                    }
+                )
+            )
 
         # Create versions.json with correct schema (dict-based assets, not list)
         versions_path = collection_dir / "versions.json"
@@ -949,8 +898,12 @@ class TestUpdateItemWithAsset:
             collection_id=collection_id,
             item_id=item_id,
             state=RunState.open(catalog_root),
+            companion_path=new_asset,
         )
 
+        if owner != collection_id:
+            assert item_json_path.read_bytes() == before
+            return
         # Verify item.json was updated
         updated_item = json.loads(item_json_path.read_text())
         assert "metadata" in updated_item["assets"] or "metadata.csv" in str(
@@ -999,6 +952,15 @@ class TestUpdateItemWithAsset:
         # Create item.json but no data files
         item_json_path = item_dir / f"{item_id}.json"
         item_json_path.write_text(json.dumps(_minimal_item(item_id, {})))
+        (item_dir.parent / "collection.json").write_text(
+            json.dumps(
+                {
+                    "type": "Collection",
+                    "id": collection_id,
+                    "links": [{"rel": "item", "href": f"./{item_id}/{item_id}.json"}],
+                }
+            )
+        )
 
         with caplog.at_level(logging.WARNING):
             _update_item_with_asset(
@@ -1164,100 +1126,38 @@ class TestAddFilesCodePaths:
             mock_infer.assert_called_once()
             assert mock_add.call_args.kwargs["collection_id"] == "my-collection"
 
-    @pytest.mark.unit
+    @pytest.mark.integration
     def test_deferred_non_geo_processing_with_geo_file(
-        self, initialized_catalog: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, initialized_catalog: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Non-geo CSV in same dir as geo file should be processed in deferred pass."""
-        # Use a separate source directory to avoid item_dir files being scanned
-        source_dir = tmp_path / "source" / "collection"
+        """Non-geo CSV beside a geo file is tracked during the deferred pass."""
+        source_dir = initialized_catalog / "collection" / "source"
         source_dir.mkdir(parents=True)
-
-        # Create both geo and non-geo files in same directory
         geojson = source_dir / "data.geojson"
         _write_test_point_geojson(geojson)
-
         csv_file = source_dir / "metadata.csv"
         csv_file.write_text("name,value\ntest,100\n")
 
-        # Create the item directory that add would create
-        item_dir = initialized_catalog / "collection" / "data"
-        item_dir.mkdir(parents=True)
-
-        # Create item.json
-        item_json = item_dir / "data.json"
-        item_json.write_text(json.dumps(_minimal_item("data", {})))
-
-        # Create primary data file
-        primary_file = item_dir / "data.parquet"
-        primary_file.write_bytes(b"fake parquet")
-
-        # Create versions.json
-        versions_path = initialized_catalog / "collection" / "versions.json"
-        versions_path.write_text(
-            json.dumps(
-                {
-                    "spec_version": "1.0.0",
-                    "current_version": "1.0.0",
-                    "versions": [
-                        {
-                            "version": "1.0.0",
-                            "created": "2024-01-01T00:00:00Z",
-                            "breaking": False,
-                            "changes": ["data.parquet"],
-                            "assets": {
-                                "data.parquet": {
-                                    "sha256": "abc123",
-                                    "size_bytes": 12,
-                                    "href": "collection/data/data.parquet",
-                                }
-                            },
-                        }
-                    ],
-                }
+        with caplog.at_level(logging.INFO):
+            added, skipped, failures = add_files(
+                paths=[source_dir],
+                catalog_root=initialized_catalog,
+                collection_id="collection",
             )
+
+        assert failures == []
+        assert [item.item_id for item in added] == ["source"]
+        assert skipped == [csv_file]
+        item = json.loads((source_dir / "source.json").read_text())
+        asset = item["assets"]["metadata"]
+        assert (source_dir / asset["href"]).resolve() == csv_file
+        versions = json.loads((source_dir.parent / "versions.json").read_text())
+        record = versions["versions"][-1]["assets"]["source/metadata.csv"]
+        assert record["href"] == "collection/source/metadata.csv"
+        assert any(
+            "Tracking" in record.message and csv_file.name in record.message
+            for record in caplog.records
         )
-
-        def mock_add_side_effect(  # noqa: PLR0917 - mirrors the add signature
-            path,
-            catalog_root,
-            collection_id,
-            item_id=None,
-            item_datetime=None,
-            force=False,
-            reconvert=False,
-            exclude_sibling_names=frozenset(),
-            state=None,
-        ):
-            """Simulate add: success for geojson, geometry error for csv."""
-            if path.suffix.lower() == ".geojson":
-                return MagicMock(item_id="data", collection_id="collection")
-            if path.suffix.lower() == ".csv":
-                raise errors.NoGeometryError(str(path), "No geometry columns.")
-            # Skip other files (like parquet) - they shouldn't be in source_dir
-            raise ValueError(f"Unexpected file type: {path}")
-
-        # add_files now calls prepare_item + finalize_items
-        with (
-            patch("portolan_cli.add.prepare_item") as mock_add,
-            patch("portolan_cli.add.finalize_items") as mock_finalize,
-        ):
-            mock_add.side_effect = mock_add_side_effect
-            mock_finalize.return_value = []
-
-            with caplog.at_level(logging.INFO):
-                _added, skipped, _failures = add_files(
-                    paths=[source_dir],
-                    catalog_root=initialized_catalog,
-                    collection_id="collection",
-                )
-
-            # CSV should be in skipped (tracked as asset, not converted)
-            assert csv_file in skipped
-
-            # Should log about tracking the non-geo file
-            info_msgs = " ".join(r.message for r in caplog.records if r.levelno == logging.INFO)
-            assert "non-geospatial" in info_msgs.lower() or "tracking" in info_msgs.lower()
 
     @pytest.mark.unit
     def test_non_tabular_format_geometry_error_propagates(

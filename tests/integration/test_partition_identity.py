@@ -420,7 +420,8 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
     scenes.mkdir()
     (tmp_path / ".portolan").mkdir()
     (tmp_path / ".portolan" / "config.yaml").write_text("{}", encoding="utf-8")
-    _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": []})
+    links = [{"rel": "item", "href": f"./{name}.json"} for name in ("a", "b")]
+    _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": links})
     for name, neighbour in (("a", "b"), ("b", "a")):
         assets = {
             "data": {"href": f"./{name}.parquet", "roles": ["data"]},
@@ -428,7 +429,10 @@ def test_rm_respects_a_companion_of_two_items(tmp_path: Path, target: str, on_di
             "notes": {"href": "./notes.xml", "roles": ["metadata"]},
             "broken": {"title": "an asset that an author wrote without an href"},
         }
-        _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
+        _dump(
+            scenes / f"{name}.json",
+            {"type": "Feature", "stac_version": "1.1.0", "id": name, "assets": assets},
+        )
     tracked = {}
     for name in ("a.parquet", "b.parquet", "notes.xml"):
         (scenes / name).write_bytes(b"data")
@@ -458,14 +462,18 @@ def test_rm_of_a_companion_keeps_two_items_of_one_file(tmp_path: Path) -> None:
 
     scenes = tmp_path / "scenes"
     scenes.mkdir()
-    _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": []})
+    links = [{"rel": "item", "href": f"./{name}.json"} for name in ("bar", "foo")]
+    _dump(scenes / "collection.json", {"type": "Collection", "id": "scenes", "links": links})
     (scenes / "x.parquet").write_bytes(b"data")
     assets = {
         "data": {"href": "./x.parquet", "roles": ["data"]},
         "notes": {"href": "./notes.xml", "roles": ["metadata"]},
     }
     for name in ("bar", "foo"):
-        _dump(scenes / f"{name}.json", {"type": "Feature", "id": name, "assets": assets})
+        _dump(
+            scenes / f"{name}.json",
+            {"type": "Feature", "stac_version": "1.1.0", "id": name, "assets": assets},
+        )
 
     remove_files(paths=[scenes / "notes.xml"], catalog_root=tmp_path)
 
@@ -705,7 +713,7 @@ def test_add_never_replaces_a_geojson_file(tmp_path: Path, run_cli: RunCli, name
     )
 
     assert (scene / name).read_text(encoding="utf-8") == feature
-    assert ("holds GeoJSON data" in result.output) is taken
+    assert ("holds a file that the catalog does not own" in result.output) is taken
     assert (scene / "scene.json").is_file()
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,9 +15,6 @@ from portolan_cli.add import (
 )
 from portolan_cli.cli import cli
 from portolan_core.query import ItemInfo
-
-if TYPE_CHECKING:
-    from datetime import datetime
 
 
 @pytest.fixture
@@ -96,18 +92,7 @@ class TestAddFilesContinuesOnErrors:
         # Mock add to fail on the bad file but succeed on good file
         call_count = 0
 
-        def mock_add(
-            *,
-            path: Path,
-            catalog_root: Path,
-            collection_id: str,
-            item_id: str | None = None,
-            item_datetime: datetime | None = None,
-            force: bool = False,
-            reconvert: bool = False,
-            exclude_sibling_names: frozenset[str] = frozenset(),
-            state: object = None,
-        ) -> MagicMock:
+        def mock_add(*, path: Path, **_: object) -> MagicMock:
             nonlocal call_count
             call_count += 1
             if "bad" in path.name:
@@ -158,18 +143,7 @@ class TestAddFilesContinuesOnErrors:
         file2 = collection_dir2 / "file2.geojson"
         file2.write_text('{"type": "FeatureCollection", "features": []}')
 
-        def mock_add(
-            *,
-            path: Path,
-            catalog_root: Path,
-            collection_id: str,
-            item_id: str | None = None,
-            item_datetime: datetime | None = None,
-            force: bool = False,
-            reconvert: bool = False,
-            exclude_sibling_names: frozenset[str] = frozenset(),
-            state: object = None,
-        ) -> MagicMock:
+        def mock_add(*, path: Path, **_: object) -> MagicMock:
             if "file1" in path.name:
                 raise FileNotFoundError("Source file disappeared")
             # Return MagicMock simulating PreparedItem
@@ -211,18 +185,7 @@ class TestAddFilesContinuesOnErrors:
             f = item_dir / f"bad{i}.geojson"
             f.write_text('{"type": "FeatureCollection", "features": []}')
 
-        def mock_add(
-            *,
-            path: Path,
-            catalog_root: Path,
-            collection_id: str,
-            item_id: str | None = None,
-            item_datetime: datetime | None = None,
-            force: bool = False,
-            reconvert: bool = False,
-            exclude_sibling_names: frozenset[str] = frozenset(),
-            state: object = None,
-        ) -> ItemInfo:
+        def mock_add(*, path: Path, **_: object) -> ItemInfo:
             raise ValueError(f"Error processing {path.name}")
 
         with (
