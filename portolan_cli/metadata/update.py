@@ -334,11 +334,20 @@ def prepare_missing_item(
     catalog_root = find_catalog_root(collection_path) or collection_path.parent
     collection_path_id = collection_path.resolve().relative_to(catalog_root.resolve()).as_posix()
     in_collection_dir = file_path.parent.resolve() == collection_path.resolve()
+    owner = collection_ancestor(
+        file_path.resolve().parent, boundary=catalog_root, include_versions=True
+    )
+    version_owner_id = (
+        owner.relative_to(catalog_root.resolve()).as_posix()
+        if owner is not None and owner != collection_path.resolve()
+        else None
+    )
     prepared = prepare_item(
         path=file_path,
         catalog_root=catalog_root,
         collection_id=collection_path_id,
         item_id=file_path.stem if in_collection_dir else None,
+        version_owner_id=version_owner_id,
         state=state,
     )
     if prepared.item_json_path is None:

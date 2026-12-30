@@ -444,6 +444,8 @@ class PreparedItem:
     source_paths: dict[Path, str] = field(default_factory=dict)
     #: The file of the ``data`` asset in the item that this preparation replaced.
     earlier_data: Path | None = None
+    #: The versions owner when it differs from the STAC Collection.
+    version_owner_id: str | None = None
 
 
 def _pre_validate_geometry(path: Path) -> None:
@@ -953,8 +955,13 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
                 bands = bands or _read_bands(file, catalog_root, collection_dir, state)
                 if bands:
                     asset.extra_fields["bands"] = bands
+        version_dir = (
+            state.collection_dir(first.version_owner_id)
+            if first.version_owner_id
+            else collection_dir
+        )
         sources = _merged_sources(
-            [prepared for prepared, _item in group], lead and lead[0], collection_dir, state
+            [prepared for prepared, _item in group], lead and lead[0], version_dir, state
         )
         for prepared, _item in group:
             prepared.stac_item = item
@@ -971,33 +978,32 @@ def _comes_from(output: Path, source: Path, state: RunState) -> bool:
 
 
 def _merged_sources(
-    members: list[PreparedItem], lead: PreparedItem | None, collection_dir: Path, state: RunState
+    members: list[PreparedItem], lead: PreparedItem | None, version_dir: Path, state: RunState
 ) -> dict[Path, str]:
     """The source of each file of an item, from the copies of the item and the last version.
 
     A file that is its own source was added as is. The batch and the last version can say more.
     """
-    tracked = state.tracked_assets(collection_dir)
+    tracked = state.tracked_assets(version_dir)
     sources: dict[Path, str] = {}
     for member in members:
         for file, source in member.source_paths.items():
-            if file not in sources or source != versions_asset_key(file, collection_dir):
+            if file not in sources or source != versions_asset_key(file, version_dir):
                 sources[file] = source
     for file, checksum, _size in members[0].asset_files.values():
-        key = versions_asset_key(file, collection_dir)
+        key = versions_asset_key(file, version_dir)
         recorded = tracked[key].source_path if key in tracked else None
         if not recorded or recorded == sources.get(file):
             continue
         if file not in sources or (
             sources[file] == key
             and (
-                checksum == tracked[key].sha256
-                or _comes_from(file, collection_dir / recorded, state)
+                checksum == tracked[key].sha256 or _comes_from(file, version_dir / recorded, state)
             )
         ):
             sources[file] = recorded
     for file, source in (lead.source_paths if lead else {}).items():
-        if source != versions_asset_key(file, collection_dir):
+        if source != versions_asset_key(file, version_dir):
             sources[file] = source
         sources.setdefault(file, source)
     return sources
@@ -1026,6 +1032,7 @@ def _earlier_lead(
                 # The file name of an item can differ from its id.
                 item_id=stem,
                 item_datetime=item.datetime,
+                version_owner_id=first.version_owner_id,
                 state=state,
             )
         except Exception:
@@ -1305,6 +1312,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
     force: bool = False,
     reconvert: bool = False,
     exclude_sibling_names: frozenset[str] = frozenset(),
+    version_owner_id: str | None = None,
     state: RunState | None = None,
 ) -> PreparedItem:
     """Prepare files for addition (convert, extract metadata, create STAC item)."""
@@ -1314,7 +1322,6 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
     handler = handler_for(path, catalog_root, state=state)
     if handler is None:
         raise ValueError(f"Unsupported format: {path.suffix}")
-    format_type = handler.family
 
     # Every footer read of this item goes through the run memo, so the source is hashed once.
     if state is None:
@@ -1324,6 +1331,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
 
     # Step 2: Set up paths
     collection_dir = catalog_root / Path(*collection_id.split("/"))
+    version_dir = state.collection_dir(version_owner_id) if version_owner_id else collection_dir
     item_id_resolved, is_collection_level_asset = _derive_item_id_and_asset_level(
         path=path,
         collection_dir=collection_dir,
@@ -1366,7 +1374,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
             state=state,
         )
     created_output = created_output and output_path == target
-    source_paths = {output_path: versions_asset_key(path, collection_dir)}
+    source_paths = {output_path: versions_asset_key(path, version_dir)}
     if isinstance(metadata, GeoParquetMetadata) and output_path.is_file():
         # The handler API takes no state. Give the run the footer the handler
         # read, so finalization does not read it again.
@@ -1435,7 +1443,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         return PreparedItem(
             item_id=item_id_resolved,
             collection_id=collection_id,
-            format_type=format_type,
+            format_type=handler.family,
             bbox=bbox,
             asset_files=asset_files,
             item_json_path=None,  # No item.json for collection-level vector
@@ -1446,6 +1454,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
             format_name=handler.name,
             created_output=created_output,
             source_paths=source_paths,
+            version_owner_id=version_owner_id,
         )
 
     # Item-level: create STAC item and save item.json
@@ -1469,13 +1478,13 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         ),
         metadata=metadata,
         item_json_path=item_json_path,
-        data_changed=_data_changed(output_path, collection_dir, asset_files, state),
+        data_changed=_data_changed(output_path, version_dir, asset_files, state),
     )
 
     return PreparedItem(
         item_id=item_id_resolved,
         collection_id=collection_id,
-        format_type=format_type,
+        format_type=handler.family,
         bbox=bbox,
         asset_files=asset_files,
         item_json_path=item_json_path,
@@ -1486,6 +1495,7 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         created_output=created_output,
         source_paths=source_paths,
         earlier_data=earlier_data,
+        version_owner_id=version_owner_id,
     )
 
 

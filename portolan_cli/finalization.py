@@ -742,11 +742,14 @@ def _stage_items(
     collection_dir: Path,
     items: list[PreparedItem],
 ) -> None:
-    """Stage one version of the collection with the assets of every item."""
-    assets: dict[str, Asset] = {}
+    """Stage the assets of prepared items at their respective versions owners."""
+    by_owner: dict[str, dict[str, Asset]] = {}
     for p in items:
+        owner_id = p.version_owner_id or collection_id
+        version_dir = state.collection_dir(owner_id) if p.version_owner_id else collection_dir
+        assets = by_owner.setdefault(owner_id, {})
         for file_path, file_checksum, file_size in p.asset_files.values():
-            asset_key = versions_asset_key(file_path, collection_dir)
+            asset_key = versions_asset_key(file_path, version_dir)
             source_mtime, feature_count, schema_fingerprint = _asset_freshness_fields(
                 file_path, is_collection_level=p.is_collection_level_asset, state=state
             )
@@ -754,14 +757,15 @@ def _stage_items(
             assets[asset_key] = Asset(
                 sha256=file_checksum,
                 size_bytes=file_size,
-                href=f"{collection_id}/{asset_key}",
+                href=f"{owner_id}/{asset_key}",
                 mtime=file_path.stat().st_mtime,
                 source_mtime=source_mtime,
                 source_path=p.source_paths.get(file_path),
                 feature_count=feature_count,
                 schema_fingerprint=schema_fingerprint,
             )
-    state.stage(collection_id, assets=assets)
+    for owner_id, assets in by_owner.items():
+        state.stage(owner_id, assets=assets)
 
 
 def _finalize_with_backend(

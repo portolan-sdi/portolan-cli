@@ -885,6 +885,64 @@ class TestNestedCatalogPatterns:
         report = scan_catalog_metadata(catalog_dir)
         assert [r.file_path for r in report.filter_by_status(MetadataStatus.FRESH)] == [item_data]
 
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_missing_item_is_created_in_its_collection_and_versioned_at_its_owner(
+        self, versioned_year_item: tuple[Path, Path, Path], tracked: bool
+    ) -> None:
+        from portolan_cli.metadata.fix import FixAction, fix_metadata
+        from portolan_core.versions import read_versions
+
+        catalog_dir, owner, item_data = versioned_year_item
+        collection = catalog_dir / "rasters"
+        organizer_document = next(
+            p for p in item_data.parent.parent.glob("*.json") if p.name != "versions.json"
+        )
+        item_path = item_data.with_suffix(".json")
+        item_path.unlink()
+        key = item_data.relative_to(owner).as_posix()
+        versions_path = owner / "versions.json"
+        versions = json.loads(versions_path.read_text())
+        if not tracked:
+            versions["versions"][-1]["assets"] = {}
+            versions["versions"][-1]["changes"] = []
+        versions_path.write_text(json.dumps(versions))
+
+        other_data = collection / "other" / "other.tif"
+        if not tracked:
+            other_data.parent.mkdir()
+            shutil.copy(item_data, other_data)
+        expected = {item_data} if tracked else {item_data, other_data}
+        report = scan_catalog_metadata(catalog_dir)
+        assert {r.file_path for r in report.filter_by_status(MetadataStatus.MISSING)} == expected
+        fixed = fix_metadata(catalog_dir, report)
+        assert [r.action for r in fixed.results] == [FixAction.CREATED] * len(expected)
+        assert fixed.success_count == len(expected), fixed.to_dict()
+
+        item = json.loads(item_path.read_text())
+        assert item["collection"] == "rasters"
+        assert any(
+            link["rel"] == "collection"
+            and (item_path.parent / link["href"]).resolve() == collection / "collection.json"
+            for link in item["links"]
+        )
+        assert any(
+            link["rel"] == "item" and (collection / link["href"]).resolve() == item_path
+            for link in json.loads((collection / "collection.json").read_text())["links"]
+        )
+        assert json.loads(organizer_document.read_text())["type"] == "Catalog"
+        owner_assets = read_versions(versions_path).versions[-1].assets
+        assert owner_assets[key].href == item_data.relative_to(catalog_dir).as_posix()
+        assert owner_assets[key].source_path == key
+        collection_assets = read_versions(collection / "versions.json").versions[-1].assets
+        if not tracked:
+            assert other_data.relative_to(collection).as_posix() in collection_assets
+        if owner != collection:
+            assert item_data.relative_to(collection).as_posix() not in collection_assets
+        else:
+            assert not (organizer_document.parent / "versions.json").exists()
+        report = scan_catalog_metadata(catalog_dir)
+        assert expected <= {r.file_path for r in report.filter_by_status(MetadataStatus.FRESH)}
+
     def test_rewritten_asset_stages_at_versions_owner(
         self, versioned_year_item: tuple[Path, Path, Path]
     ) -> None:

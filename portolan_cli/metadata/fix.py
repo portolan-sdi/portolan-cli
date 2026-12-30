@@ -184,7 +184,7 @@ def _finalize_created_items(
             catalog_root,
             collections,
             generate_parquet=False,
-            versioned_collections=collections,
+            versioned_collections=set(run.staged()),
             state=run,
         )
     return [
@@ -586,7 +586,9 @@ def _prepare_missing(
 ) -> tuple[FixResult, tuple[Path, PreparedItem] | None]:
     """Prepare the item of a MISSING file, for one ``finalize_items`` call later."""
     file_path = check_result.file_path
-    collection_dir = _resolve_collection_dir(file_path, directory)
+    collection_dir = (
+        collection_ancestor(file_path.resolve().parent, boundary=directory) or directory
+    )
     try:
         prepared = prepare_missing_item(file_path, collection_dir, state=state)
     except Exception as e:
