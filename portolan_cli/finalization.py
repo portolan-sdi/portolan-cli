@@ -785,21 +785,32 @@ def _finalize_with_backend(
     if companions:
         stage_companions(state, collection_id, list(companions))
 
-    _stage_backend_hook(
-        catalog_root,
-        state,
-        collection_id,
-        collection,
-        [
+    by_owner: dict[str, list[PostAddItemContext]] = {}
+    for p in items:
+        owner_id = p.version_owner_id or collection_id
+        by_owner.setdefault(owner_id, []).append(
             PostAddItemContext(
                 item_id=p.item_id,
                 item_dir=p.item_json_path.parent if p.item_json_path else collection_dir,
                 asset_files=p.asset_files,
             )
-            for p in items
-        ],
-        active_backend,
-    )
+        )
+    for owner_id, contexts in by_owner.items():
+        backend = (
+            active_backend
+            if owner_id == collection_id
+            else state.backend(state.collection_dir(owner_id))
+        )
+        if backend != "file":
+            _stage_backend_hook(
+                catalog_root,
+                state,
+                collection_id,
+                collection,
+                contexts,
+                backend,
+                version_owner_id=owner_id,
+            )
 
 
 def _stage_backend_hook(
@@ -809,8 +820,10 @@ def _stage_backend_hook(
     collection: object,
     items: list[PostAddItemContext],
     active_backend: str,
+    *,
+    version_owner_id: str | None = None,
 ) -> None:
-    """Attach the post-add hook to the collection's one pending publish."""
+    """Attach the Collection's post-add context to its versions owner's pending publish."""
     from portolan_cli.backends import get_backend
     from portolan_cli.backends.protocol import PostAddContext
 
@@ -842,7 +855,7 @@ def _stage_backend_hook(
                 exc_info=True,
             )
 
-    state.stage(collection_id, on_publish=post_add)
+    state.stage(version_owner_id or collection_id, on_publish=post_add)
 
 
 def stage_deferred_post_add(
@@ -890,7 +903,7 @@ def _publish_collection_version(
 ) -> None:
     """Route the collection's version snapshot to the active backend."""
     active_backend = state.backend(collection_dir)
-    if active_backend != "file":
+    if active_backend != "file" or any(p.version_owner_id for p in items):
         _finalize_with_backend(
             catalog_root=catalog_root,
             collection_id=collection_id,
