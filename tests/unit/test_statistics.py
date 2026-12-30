@@ -264,3 +264,35 @@ class TestExtractParquetStatistics:
         assert "geometry" in results
         assert results["geometry"].min_value is None
         assert results["geometry"].max_value is None
+
+
+def test_parquet_statistics_skip_registered_binary_extension(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.metadata.statistics import extract_parquet_statistics
+
+    class BinaryGeometry(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.binary(), "portolan.test.geometry")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, _storage_type: pa.DataType, _serialized: bytes
+        ) -> BinaryGeometry:
+            return cls()
+
+    geometry = BinaryGeometry()
+    pa.register_extension_type(geometry)  # type: ignore[arg-type]
+    try:
+        values = pa.ExtensionArray.from_storage(geometry, pa.array([b"wkb1", b"wkb2"]))
+        path = tmp_path / "data.parquet"
+        pq.write_table(pa.table({"shape": values, "id": [1, 2]}), path)
+        stats = extract_parquet_statistics(path)
+        assert "shape" not in stats
+        assert stats["id"].to_stac_dict() == {"minimum": 1, "maximum": 2}
+    finally:
+        pa.unregister_extension_type("portolan.test.geometry")

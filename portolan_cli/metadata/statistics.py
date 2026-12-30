@@ -175,10 +175,14 @@ def _is_stats_compatible_type(field: Any) -> bool:
     """Check if a PyArrow field type supports meaningful statistics."""
     import pyarrow as pa
 
+    data_type = field.type
+    while isinstance(data_type, pa.ExtensionType):
+        data_type = data_type.storage_type
     # Types that don't support meaningful min/max statistics
     incompatible_types = (
         pa.types.is_binary,
         pa.types.is_large_binary,
+        pa.types.is_fixed_size_binary,
         pa.types.is_struct,
         pa.types.is_list,
         pa.types.is_large_list,
@@ -186,7 +190,7 @@ def _is_stats_compatible_type(field: Any) -> bool:
         pa.types.is_nested,
     )
 
-    return not any(check(field.type) for check in incompatible_types)
+    return not any(check(data_type) for check in incompatible_types)
 
 
 def extract_parquet_statistics(path: Path) -> dict[str, ColumnStatistics]:
