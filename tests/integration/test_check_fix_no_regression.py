@@ -409,11 +409,11 @@ class TestOneFixIsOneRun:
             shutil.copy(rasters / "singleband.tif", root / name / "scene" / "scene.tif")
 
         written: list[Path] = []
-        write_text_atomic = json_io.write_text_atomic
+        write_bytes_atomic = json_io.write_bytes_atomic
 
-        def recorded(path: Path, content: str) -> None:
+        def recorded(path: Path, content: bytes) -> None:
             written.append(path)
-            write_text_atomic(path, content)
+            write_bytes_atomic(path, content)
 
         parsed: list[str] = []
         safe_load = config.safe_load
@@ -422,7 +422,7 @@ class TestOneFixIsOneRun:
             parsed.append(content)
             return safe_load(content)
 
-        monkeypatch.setattr(json_io, "write_text_atomic", recorded)
+        monkeypatch.setattr(json_io, "write_bytes_atomic", recorded)
         monkeypatch.setattr(config, "safe_load", counted)
 
         runner.invoke(cli, ["check", str(root), "--fix", "--metadata"])

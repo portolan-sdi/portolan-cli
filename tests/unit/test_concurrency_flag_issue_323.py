@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,26 +12,14 @@ from click.testing import CliRunner
 from portolan_cli.cli import cli
 from portolan_cli.sync.pull import PullAllResult, PullResult, pull_all_collections
 from portolan_cli.sync.push import PushAllResult, PushResult, push_all_collections
+from tests.unit.conftest import create_empty_collection as _create_collection
+from tests.unit.conftest import setup_valid_catalog as _setup_valid_catalog
 
 # Mark all tests in this module as unit tests
 pytestmark = pytest.mark.unit
 
 # Remote URL for tests - set via env var
 TEST_REMOTE = "s3://test/catalog"
-
-
-def _setup_valid_catalog(catalog_root: Path) -> None:
-    """Helper to create a valid catalog with .portolan/config.yaml."""
-    portolan_dir = catalog_root / ".portolan"
-    portolan_dir.mkdir(parents=True, exist_ok=True)
-    (portolan_dir / "config.yaml").write_text("version: '1.0'\n")
-
-
-def _create_collection(catalog_root: Path, name: str) -> None:
-    """Helper to create a collection with versions.json."""
-    collection_dir = catalog_root / name
-    collection_dir.mkdir()
-    (collection_dir / "versions.json").write_text(json.dumps({"versions": []}))
 
 
 # Tests for push_all_collections file_concurrency parameter
