@@ -43,7 +43,7 @@ from portolan_cli.stac import (
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
-from portolan_cli.stac_io import LocalStacIO, current_extraction_io
+from portolan_cli.stac_io import LocalStacIO, current_extraction_io, iter_object_links
 from portolan_cli.utils import href_root, relative_href
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
@@ -112,10 +112,18 @@ def _set_structural_link(
     links.append({"rel": rel, "href": href, "type": media_type})
 
 
-def _encode_tree_links(document: dict[str, Any], base: Path) -> None:
-    """Percent-encode each item and child link that PySTAC wrote as a file path."""
-    for link, href, _path in iter_links(document, base, ("item", "child")):
-        if "://" not in href and (base / href).is_file():
+def _encode_tree_links(document: dict[str, Any], base: Path, *, uri_owner: bool = False) -> None:
+    """Encode local object links from PySTAC's URI or filesystem representation."""
+    for link, href in iter_object_links(document):
+        if urlparse(href).scheme == "file":
+            target = LocalStacIO().local_path(href)
+            if target is not None:
+                link["href"] = file_href(relative_href(base, target))
+        elif (
+            "://" not in href
+            and (not uri_owner or Path(href).is_absolute())
+            and (base / href).is_file()
+        ):
             link["href"] = file_href(href)
 
 
@@ -131,8 +139,6 @@ def _set_collection_links(
     _set_structural_link(
         links, "parent", relative_href(collection_dir, collection_dir.parent / "catalog.json")
     )
-
-    _encode_tree_links(collection_data, collection_dir)
 
     # Deduplicate item links (can occur when add is called multiple times)
     seen_item_hrefs: set[str] = set()
@@ -157,6 +163,7 @@ def _fix_collection_links(
         return
 
     collection_data = json.loads(collection_json_path.read_text(encoding="utf-8"))
+    _encode_tree_links(collection_data, collection_dir)
     _set_collection_links(collection_data, catalog_root, collection_dir)
     write_json_atomic(collection_json_path, collection_data)
 
@@ -215,12 +222,11 @@ class _HoldCollectionIO(LocalStacIO):
     def save_json(self, dest: Any, json_dict: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         href = dest.get_absolute_href() if isinstance(dest, pystac.Link) else str(dest)
         path = self.local_path(href) if href is not None else None
+        if href is not None and path is not None:
+            _encode_tree_links(json_dict, path.parent, uri_owner=urlparse(href).scheme == "file")
         if path is not None and path.resolve() == self._target:
             self.held = json_dict
             return
-        # URI-backed objects already have URI-encoded tree links.
-        if href is not None and path is not None and urlparse(href).scheme != "file":
-            _encode_tree_links(json_dict, path.parent)
         super().save_json(dest, json_dict, *args, **kwargs)
 
 

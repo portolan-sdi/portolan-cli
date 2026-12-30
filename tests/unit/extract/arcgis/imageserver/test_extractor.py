@@ -2701,7 +2701,17 @@ async def test_extraction_checks_remote_children_of_scaffolded_backlink_before_f
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kind", ["remote", "self", "two-node", "file-authority", "malformed", "encoded-nul"]
+    "kind",
+    [
+        "remote",
+        "self",
+        "two-node",
+        "file-authority",
+        "malformed",
+        "encoded-nul",
+        "relative-nul",
+        "parent-nul",
+    ],
 )
 async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
     tmp_path: Path,
@@ -2721,6 +2731,8 @@ async def test_extraction_rejects_unverifiable_child_branch_before_fetch(
         "remote": "https://example.com/child.json",
         "malformed": "file://[invalid/child.json",
         "encoded-nul": (tiles / "child.json").as_uri().replace("child.json", "%00child.json"),
+        "relative-nul": "%00child.json",
+        "parent-nul": "../%00child.json",
         "self": "collection.json",
         "two-node": "child.json",
         "file-authority": (tiles / "child.json")
@@ -2899,3 +2911,89 @@ def test_extraction_preparation_uses_guarded_stac_writer(
     assert not _auto_init_catalog(out)
     assert operator.read_bytes() == original
     assert not (out / "tiles/collection.json").exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bounded", [True, False])
+def test_version_link_roundtrips_literal_percent_filename(
+    tmp_path: Path, valid_rgb_cog: Path, bounded: bool
+) -> None:
+    import json
+
+    from portolan_cli.add import add_files
+    from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
+    from portolan_cli.stac import create_collection
+    from portolan_cli.stac_io import LocalStacIO
+
+    out, raster = _catalog_with_tile(tmp_path, valid_rgb_cog)
+    history = out / "history"
+    history.mkdir()
+    for name, identifier in (("v%201.json", "literal"), ("v 1.json", "space")):
+        version = create_collection(collection_id=identifier, description=identifier).to_dict()
+        (history / name).write_text(json.dumps(version))
+    other = history / "v 1.json"
+    original = other.read_bytes()
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["stac_extensions"] = ["https://stac-extensions.github.io/version/v1.2.0/schema.json"]
+    collection["links"].append({"rel": "latest-version", "href": "../history/v%25201.json"})
+    path = out / "tiles/collection.json"
+    path.write_text(json.dumps(collection))
+
+    if bounded:
+        assert _auto_init_catalog(out)
+    else:
+        added, _, failures = add_files(paths=[raster], catalog_root=out)
+        assert failures == []
+        assert [info.collection_id for info in added] == ["tiles"]
+    saved = json.loads(path.read_text())
+    assert [link["href"] for link in saved["links"] if link["rel"] == "latest-version"] == [
+        "../history/v%25201.json"
+    ]
+    io = LocalStacIO(out if bounded else None)
+    obj = io.read_stac_object(str(path))
+    link = obj.get_single_link("latest-version")
+    assert link is not None
+    target = link.resolve_stac_object().target
+    assert not isinstance(target, str)
+    assert target.id == "literal"
+    assert other.read_bytes() == original
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["remote-child", "null-extension", "extension-cycle"])
+async def test_extraction_validates_version_documents_before_fetch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    small_extent_metadata: ImageServerMetadata,
+    kind: str,
+) -> None:
+    import json
+
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection
+
+    tiles = tmp_path / "tiles"
+    tiles.mkdir()
+    history = tmp_path / "history"
+    history.mkdir()
+    extension = "https://stac-extensions.github.io/version/v1.2.0/schema.json"
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["stac_extensions"] = [extension]
+    collection["links"].append({"rel": "latest-version", "href": "../history/v2.json"})
+    (tiles / "collection.json").write_text(json.dumps(collection))
+    version = create_collection(collection_id="version", description="Version").to_dict()
+    version["stac_extensions"] = [None] if kind == "null-extension" else [extension]
+    version["links"].append({"rel": "predecessor-version", "href": "../tiles/collection.json"})
+    if kind == "remote-child":
+        version["links"].append({"rel": "child", "href": "https://example.com/child.json"})
+    (history / "v2.json").write_text(json.dumps(version))
+    if kind == "extension-cycle":
+        from portolan_cli.extract.common.orchestrator_base import validate_extraction_catalog
+
+        validate_extraction_catalog(tmp_path, [Path("tiles")])
+        return
+    fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
+    with pytest.raises(InputValidationError, match=r"remote|stac_extensions"):
+        await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
+    fetch.assert_not_awaited()

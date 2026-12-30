@@ -126,9 +126,7 @@ def _validate_linked_documents(
     known: dict[Path, bool] | None,
 ) -> None:
     """Check local documents that finalization saves or scaffolding reads."""
-    from portolan_cli.stac_io import LocalStacIO
-    from portolan_cli.utils import LOCAL_STAC_LINK_RELS
-    from portolan_core.stac_links import iter_links
+    from portolan_cli.stac_io import LocalStacIO, iter_object_links
 
     root = output_dir.resolve()
     io = LocalStacIO(root)
@@ -167,8 +165,8 @@ def _validate_linked_documents(
             continue
         if not isinstance(data, dict):
             continue
-        # The reader returns validated absolute paths for local structural links.
-        for link, href, _ in iter_links(data, node.parent, LOCAL_STAC_LINK_RELS):
+        # The reader returns validated absolute paths for local object links.
+        for link, href in iter_object_links(data):
             path = io.local_path(href)
             if path is None:
                 continue
