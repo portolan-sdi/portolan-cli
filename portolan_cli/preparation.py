@@ -1288,26 +1288,29 @@ def describe_raster_item(
 
 
 def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
-    """Resolve competing stem keys across the collection's separate scans."""
-    claims: dict[str, list[tuple[PreparedItem, _ScannedFile]]] = {}
-    for prepared in items:
+    """Resolve competing stem keys and source roles across the collection's separate scans."""
+    claims: dict[str, list[tuple[int, str, _ScannedFile]]] = {}
+    for index, prepared in enumerate(items):
         for key, asset in (prepared.stac_assets or {}).items():
             name = PurePosixPath(asset.href).name
+            stem = PurePosixPath(name).stem
             facts = prepared.asset_files.get(name)
             if (
-                key != PurePosixPath(name).stem
+                key not in (stem, name)
                 or facts is None
-                or "data" not in (asset.roles or [])
+                or asset.roles not in (["data"], [ROLE_SOURCE])
             ):
                 continue
             file, checksum, size = facts
             scanned = _ScannedFile(
                 file.resolve(), checksum, size, _get_media_type(file), _get_asset_role(file)
             )
-            claims.setdefault(key, []).append((prepared, scanned))
+            claims.setdefault(stem, []).append((index, key, scanned))
+
+    reassigned: dict[int, dict[str, tuple[str, str]]] = {}
     for stem, members in claims.items():
-        files = {scanned.path: scanned for _, scanned in members}
-        if len(files) <= 1:
+        files = {scanned.path: scanned for _, _, scanned in members}
+        if len(files) <= 1 or not any(key == stem for _, key, _ in members):
             continue
         ranked = _resolve_assets(
             list(files.values()),
@@ -1316,18 +1319,24 @@ def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
             collection_level=True,
         )
         keys_and_roles = {scanned.path: (key, role) for key, (scanned, role) in ranked.items()}
-        for prepared, scanned in members:
-            assets = prepared.stac_assets or {}
-            asset = assets[stem]
-            key, role = keys_and_roles[scanned.path]
-            asset.roles = [role]
-            if key == stem:
-                continue
-            if key in assets:
+        for index, key, scanned in members:
+            reassigned.setdefault(index, {})[key] = keys_and_roles[scanned.path]
+
+    for index, assignments in reassigned.items():
+        prepared = items[index]
+        updated: dict[str, pystac.Asset] = {}
+        for old_key, asset in (prepared.stac_assets or {}).items():
+            if old_key in assignments:
+                key, role = assignments[old_key]
+                asset.roles = [role]
+            else:
+                key = old_key
+            if key in updated:
                 raise AssetKeyCollisionError(
-                    prepared.collection_id, key, assets[key].href, asset.href
+                    prepared.collection_id, key, updated[key].href, asset.href
                 )
-            assets[key] = assets.pop(stem)
+            updated[key] = asset
+        prepared.stac_assets = updated
 
 
 def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:

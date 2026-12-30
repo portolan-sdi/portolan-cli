@@ -3483,8 +3483,9 @@ def test_same_stem_collection_batch_uses_ranked_keys(
 
 
 @pytest.mark.parametrize("roads_first", [True, False])
+@pytest.mark.parametrize("multiple_sources", [False, True])
 def test_collection_batch_preserves_conversion_source_role(
-    tmp_path: Path, roads_first: bool
+    tmp_path: Path, roads_first: bool, multiple_sources: bool
 ) -> None:
     root = _catalog(tmp_path / "c")
     directory = root / "v"
@@ -3496,6 +3497,8 @@ def test_collection_batch_preserves_conversion_source_role(
     frame.to_parquet(roads)
     frame.to_parquet(other)
     frame.to_file(source)
+    if multiple_sources:
+        frame.to_file(directory / "roads.gpkg")
 
     paths = [roads, other] if roads_first else [other, roads]
     _add(root, *paths, collection_id="v", workers=1, force=True)
@@ -3503,6 +3506,8 @@ def test_collection_batch_preserves_conversion_source_role(
     assets = _collection(root)["assets"]
     assert Path(assets["roads"]["href"]).name == roads.name
     assert assets["roads.geojson"]["roles"] == ["source"]
+    if multiple_sources:
+        assert assets["roads.gpkg"]["roles"] == ["source"]
 
 
 def test_directory_refresh_keeps_recorded_flat_item(tmp_path: Path) -> None:
