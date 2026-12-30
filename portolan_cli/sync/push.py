@@ -1492,7 +1492,8 @@ class _CoordinatedPush:
             )
             if not complete:
                 raise PushConflictError("remote manifest ownership discovery is incomplete")
-            protected: dict[str, set[str | None]] = {}
+            tracked: dict[str, set[str | None]] = {}
+            changed_targets: set[str] = set()
             surviving: dict[str, bool] = {}
             absent: set[str] = set()
             for collection in sorted(discovered | original.keys()):
@@ -1511,11 +1512,15 @@ class _CoordinatedPush:
                     if _security_excluded(path):
                         continue
                     key = f"{prefix}/{path.as_posix()}".lstrip("/")
-                    protected.setdefault(key, set()).add(normalized_sha256(digest))
+                    tracked.setdefault(key, set()).add(normalized_sha256(digest))
+                    if changed:
+                        changed_targets.add(key)
             documents, named = await self._current_documents(
                 store, prefix, surviving, destination, absent=absent
             )
-            for key in named:
+            # A changed manifest can constrain restoring the exact pre-write asset state.
+            protected = {key: tracked[key] for key in changed_targets}
+            for key in named - tracked.keys():
                 protected.setdefault(key, {None})
             for key in documents:
                 protected.setdefault(key, set()).add(None)

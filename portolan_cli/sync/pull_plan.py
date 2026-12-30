@@ -239,7 +239,8 @@ class PullPlan:
         self, report: Report, *, initial: bool = False
     ) -> dict[Path, set[str | None]]:
         """Collect current manifest digests and dependencies of surviving document edits."""
-        protected: dict[Path, set[str | None]] = defaultdict(set)
+        tracked: dict[Path, set[str | None]] = defaultdict(set)
+        changed_targets: set[Path] = set()
         surviving: dict[str, bool] = {}
         try:
             for collection in sorted(set(versioned_collections(self.root)) | self.local.keys()):
@@ -260,7 +261,9 @@ class PullPlan:
                     digest = normalized_sha256(asset.sha256)
                     if digest is None:
                         raise ValueError(f"Invalid manifest asset entry: {asset.href}")
-                    protected[target].add(digest)
+                    tracked[target].add(digest)
+                    if changed:
+                        changed_targets.add(target)
             documents, named = self._current_documents(surviving, initial=initial)
         except (OSError, ValueError, RuntimeError) as error:
             if initial:
@@ -269,7 +272,9 @@ class PullPlan:
                 "error", f"Could not recheck current manifest ownership during rollback: {error}"
             )
             return {target: {None} for target in self.written}
-        for target in named:
+        # A changed manifest can constrain restoring the exact pre-write asset state.
+        protected = defaultdict(set, {target: tracked[target] for target in changed_targets})
+        for target in named - tracked.keys():
             protected.setdefault(target, {None})
         for target in documents:
             protected[target].add(None)
@@ -284,42 +289,41 @@ class PullPlan:
         documents: set[Path] = set()
         named: set[Path] = set()
         pending = [
-            (f"{c}/collection.json", "Collection", True, changed)
+            (f"{c}/collection.json", "Collection", True, changed, False)
             for c, changed in collections.items()
         ]
         root = self.root.resolve()
         if (root / "catalog.json").is_file() or root / "catalog.json" in self.document_baseline:
-            pending.append(("catalog.json", "Catalog", False, False))
+            pending.append(("catalog.json", "Catalog", False, False, False))
         for collection, changed in collections.items():
             for parent in Path(collection).parents:
                 rel = (parent / "catalog.json").as_posix()
                 if (root / rel).is_file() or root / rel in self.document_baseline:
-                    pending.append((rel, "Catalog", False, changed))
+                    pending.append((rel, "Catalog", False, changed, False))
         pending.extend(
-            (rel, kind, kind != "Catalog", True)
+            (rel, kind, kind != "Catalog", True, False)
             for target in self.retained
             for rel, kind in self.structural.get(target, ())
         )
-        visited: set[tuple[Path, bool, bool]] = set()
+        visited: set[tuple[Path, bool, bool, bool]] = set()
         while pending:
-            rel, kind, inside, protect = pending.pop()
+            rel, kind, inside, protect, from_own_write = pending.pop()
             try:
                 target = destination_path(self.root, rel, kind)
             except UnpublishedPathError:
                 continue
-            visit = (target, inside, protect)
+            visit = (target, inside, protect, from_own_write)
             if visit in visited:
                 continue
             visited.add(visit)
             try:
                 content = target.read_bytes()
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 if initial:
                     self.document_baseline[target] = None
-                elif (
-                    protect
-                    or target not in self.document_baseline
-                    or self.document_baseline[target] is not None
+                # An unedited parent will roll back its link to an unwritten child.
+                elif self.document_baseline.get(target) is not None or (
+                    not from_own_write and (protect or target not in self.document_baseline)
                 ):
                     raise
                 continue
@@ -339,8 +343,14 @@ class PullPlan:
                 in_collection=inside,
                 catalog_children=(edited or target in self.retained) and not inside,
             )
+            from_own_write = (
+                not protect
+                and not initial
+                and target not in self.retained
+                and digest == self.written.get(target)
+            )
             pending.extend(
-                (name, role, inside or role == "Collection", protect)
+                (name, role, inside or role == "Collection", protect, from_own_write)
                 for name, role in below.items()
             )
             if protect:

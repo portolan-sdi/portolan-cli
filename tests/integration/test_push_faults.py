@@ -723,13 +723,16 @@ def test_clone_skips_an_object_that_no_document_names(
     assert differ == []
 
 
-@pytest.mark.parametrize("competing", [False, True])
+@pytest.mark.parametrize(
+    ("competing", "missing_existing"), [(False, False), (True, False), (False, True)]
+)
 def test_shared_first_push_rolls_back_with_conditional_s3_delete(
     tmp_path: Path,
     bucket: Bucket,
     fault_store: PutFaults,
     monkeypatch: pytest.MonkeyPatch,
     competing: bool,
+    missing_existing: bool,
 ) -> None:
     import asyncio
 
@@ -741,6 +744,15 @@ def test_shared_first_push_rolls_back_with_conditional_s3_delete(
     World.nest(root)
     _record_shared_snapshot(root, b"first")
     manifest_key = bucket.key("roads/versions.json")
+    manifests: dict[str, bytes] = {}
+    if missing_existing:
+        assert asyncio.run(push_all_collections_async(root, bucket.url)).success
+        manifests = {
+            key: bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
+            for key in (manifest_key, bucket.key("roads/sub/versions.json"))
+        }
+        bucket.client.delete_object(Bucket=bucket.name, Key=bucket.key("shared.txt"))
+        _record_shared_snapshot(root, b"second")
     failed = False
     won = False
 
@@ -777,5 +789,13 @@ def test_shared_first_push_rolls_back_with_conditional_s3_delete(
             bucket.key("roads/collection.json"),
             bucket.key("shared.txt"),
         } <= bucket.keys()
+    elif missing_existing:
+        assert failed
+        present = bucket.keys()
+        assert bucket.key("shared.txt") not in present
+        assert {
+            key: bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
+            for key in manifests
+        } == manifests
     else:
         assert not bucket.keys()

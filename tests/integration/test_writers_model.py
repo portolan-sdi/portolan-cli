@@ -1974,6 +1974,105 @@ def test_failed_shared_owner_pull_preserves_old_snapshot(
         assert (other / "roads/versions.json").read_bytes() == manifests["roads"]
 
 
+@pytest.mark.parametrize("prior", [b"mine", None])
+def test_forced_shared_pull_restores_exact_edited_or_deleted_asset(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior: bytes | None
+) -> None:
+    world = _start_shared_world(requests, tmp_path)
+    root, other = world.roots["a"], world.roots["b"]
+    manifests = {c: (other / c / "versions.json").read_bytes() for c in ("roads", "roads/sub")}
+    target = other / "shared.txt"
+    if prior is None:
+        target.unlink()
+    else:
+        target.write_bytes(prior)
+    _record_shared_snapshot(root, b"second")
+    assert asyncio.run(push_all_collections_async(root, URL)).success
+    real_get = obstore.get_async
+    failed = False
+
+    async def fail(store: Any, key: str, **kwargs: Any) -> Any:
+        nonlocal failed
+        if (
+            key == "catalog/roads/sub/versions.json"
+            and target.is_file()
+            and target.read_bytes() == b"second"
+        ):
+            failed = True
+            raise OSError("injected manifest download failure")
+        return await real_get(store, key, **kwargs)
+
+    monkeypatch.setattr(obstore, "get_async", fail)
+    result = asyncio.run(pull_all_collections_async(URL, other, concurrency=1, force=True))
+    assert failed
+    assert not result.success
+    assert (target.read_bytes() if target.exists() else None) == prior
+    assert {c: (other / c / "versions.json").read_bytes() for c in manifests} == manifests
+
+
+def test_forced_shared_push_restores_exact_drifted_remote_asset(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _start_shared_world(requests, tmp_path, pull=False)
+    root = world.roots["a"]
+    manifests = {c: world.manifest(c) for c in ("roads", "roads/sub")}
+    REAL["put"](world.server, "catalog/shared.txt", b"drifted")
+    _record_shared_snapshot(root, b"second")
+    failed = False
+
+    async def fail(key: str) -> None:
+        nonlocal failed
+        if key == "catalog/roads/sub/versions.json":
+            failed = True
+            assert world.remote("shared.txt") == "second"
+            raise OSError("injected manifest upload failure")
+
+    record_puts(monkeypatch, before=fail)
+    result = asyncio.run(push_all_collections_async(root, URL, concurrency=1, force=True))
+    assert failed
+    assert not result.success
+    assert world.remote("shared.txt") == "drifted"
+    assert {c: world.manifest(c) for c in manifests} == manifests
+
+
+def test_shared_pull_restores_own_partial_document_tree(
+    requests: list[World], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.sync import pull as pull_module
+    from portolan_core.json_io import write_bytes_atomic
+
+    world = _start_shared_world(requests, tmp_path)
+    root, other = world.roots["a"], world.roots["b"]
+    manifests = {c: (other / c / "versions.json").read_bytes() for c in ("roads", "roads/sub")}
+    original_document = (other / COLLECTION).read_bytes()
+    document = json.loads(original_document)
+    document["links"].append({"rel": "item", "href": "new-item.json"})
+    write_json(root / COLLECTION, document)
+    item = "roads/new-item.json"
+    write_json(root / item, {"type": "Feature", "id": "new"})
+    _record_shared_snapshot(root, b"second")
+    assert asyncio.run(push_all_collections_async(root, URL)).success
+    failed = False
+
+    def fail(path: Path, content: bytes) -> None:
+        nonlocal failed
+        if path == other / item:
+            failed = True
+            assert (other / "shared.txt").read_bytes() == b"second"
+            assert json.loads((other / COLLECTION).read_bytes()) == document
+            raise OSError("injected item write failure")
+        write_bytes_atomic(path, content)
+
+    monkeypatch.setattr(pull_module, "write_bytes_atomic", fail)
+    result = asyncio.run(pull_all_collections_async(URL, other, concurrency=1))
+    assert failed
+    assert not result.success
+    assert (other / "shared.txt").read_bytes() == b"first"
+    assert (other / COLLECTION).read_bytes() == original_document
+    assert not (other / item).exists()
+    assert {c: (other / c / "versions.json").read_bytes() for c in manifests} == manifests
+
+
 @pytest.mark.parametrize("permission", [False, True])
 def test_sync_manifest_failure_is_not_first_sync(
     requests: list[World],
