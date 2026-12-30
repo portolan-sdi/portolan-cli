@@ -20,9 +20,9 @@ from portolan_core.errors import InvalidBboxError
 
 pytestmark = pytest.mark.unit
 
-# The asset transform and shape of the CARTO valencia-2024 flood collection. A north-up GeoTransform
+# The asset transform and shape of the CARTO valencia-2024 flood collection. A north-up transform
 # holds two zeros.
-VALENCIA_TRANSFORM = [697917.4537159235, 20.0, 0.0, 4390253.961476656, 0.0, -20.0]
+VALENCIA_TRANSFORM = [20.0, 0.0, 697917.4537159235, 0.0, -20.0, 4390253.961476656]
 
 
 def _utc(year: int, month: int, day: int) -> datetime:

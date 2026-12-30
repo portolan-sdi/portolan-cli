@@ -179,6 +179,22 @@ def test_stac_document_is_a_second_record_of_the_bytes(
     assert is_drifted(catalog) is drifted
 
 
+def test_versioned_organizer_checks_the_item_claim(catalog: Path) -> None:
+    organizer = catalog / "roads" / "north"
+    (organizer / "catalog.json").write_text(
+        json.dumps(
+            {
+                "type": "Catalog",
+                "id": "north",
+                "links": [{"rel": "item", "href": "north.json"}],
+            }
+        )
+    )
+    item_asset(catalog, **{"file:checksum": multihash(EDITED)})
+    entries = {HREF: {"sha256": hashlib.sha256(DATA).hexdigest(), "size_bytes": len(DATA)}}
+    assert drifted_assets(catalog, "roads/north", entries, RunState.open(catalog)) == [HREF]
+
+
 def test_remote_href_is_not_checked(catalog: Path) -> None:
     item_asset(catalog, href="https://example.com/north.parquet", **{"file:size": 1})
     assert not is_drifted(catalog)

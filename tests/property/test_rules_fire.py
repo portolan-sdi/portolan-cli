@@ -53,6 +53,12 @@ def _unrecorded(root: Path) -> list[str]:
     return wrong
 
 
+def _changed(before: dict[str, bytes], root: Path) -> set[str]:
+    """The files that differ from the earlier tree, with each new and each deleted one."""
+    after = _tree(root)
+    return {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
+
+
 def _check(run: CliHarness, root: Path) -> set[str]:
     # Local scope: the bucket of the partitioned base does not exist.
     args = ("check", str(root), "--json", "--data-scope", "local")
@@ -107,6 +113,20 @@ def test_the_rule_fires(rule_id: str, base: Base, data: st.DataObject) -> None:
 
 
 @pytest.mark.parametrize("rule_id", sorted(BREAKERS))
+@settings(max_examples=max(1, EXAMPLES // 2))
+@given(data=st.data())
+def test_a_dry_run_writes_nothing(rule_id: str, base: Base, data: st.DataObject) -> None:
+    with _broken(rule_id, base, data) as (run, root):
+        index = json.loads((root / "versions.json").read_text())
+        for entry in index["collections"].values():
+            entry["total_size_bytes"] = 1
+        (root / "versions.json").write_text(json.dumps(index))
+        before = _tree(root)
+        run("check", str(root), "--fix", "--dry-run", "--data-scope", "local", expect=None)
+        assert _changed(before, root) == set()
+
+
+@pytest.mark.parametrize("rule_id", sorted(BREAKERS))
 @settings(max_examples=EXAMPLES)
 @given(data=st.data())
 def test_fix_repairs_the_rule_and_a_second_fix_is_a_no_op(
@@ -120,5 +140,84 @@ def test_fix_repairs_the_rule_and_a_second_fix_is_a_no_op(
 
         before = _tree(root)
         run("check", str(root), "--fix", "--data-scope", "local", expect=None)
-        after = _tree(root)
-        assert {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)} == set()
+        assert _changed(before, root) == set()
+
+
+@settings(max_examples=EXAMPLES)
+@given(
+    hosts=st.lists(
+        st.sampled_from(["https://other.example", "s3://foreign"]), min_size=1, max_size=4
+    )
+)
+def test_fix_preserves_external_links_with_local_suffixes(base: Base, hosts: list[str]) -> None:
+    source, _ = base("core")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "catalog"
+        shutil.copytree(source, root)
+        path = root / "imagery" / "collection.json"
+        collection = json.loads(path.read_text())
+        local = [link for link in collection["links"] if link["rel"] == "item"]
+        external = [
+            {
+                "rel": "item",
+                "href": f"{host}/elsewhere/imagery/scene-b/scene-b.json?rev={i}#part",
+                "title": f"Foreign scene {i}",
+                "type": "application/json",
+                "x:label": i,
+            }
+            for i, host in enumerate(hosts)
+        ]
+        collection["links"] = [
+            link for link in collection["links"] if link["rel"] not in {"item", "parent"}
+        ] + [*external, local[0]]
+        path.write_text(json.dumps(collection))
+
+        result = CliHarness(Path(tmp))(
+            "check", str(root), "--fix", "--metadata", "--no-data", "--json", expect=None
+        )
+
+        assert "PTL-LNK-003" not in _defects(json.loads(result.stdout))
+        items = [link for link in json.loads(path.read_text())["links"] if link["rel"] == "item"]
+        assert items[: len(external) + 1] == [
+            *(link | {"type": "application/geo+json"} for link in external),
+            local[0],
+        ]
+        assert items[-1]["href"] == "./scene-b/scene-b.json"
+
+
+@settings(max_examples=EXAMPLES)
+@given(width=st.integers(min_value=24, max_value=96), dry_run=st.booleans())
+def test_fix_changes_no_file_in_a_collection_outside_the_root(
+    base: Base, width: int, dry_run: bool
+) -> None:
+    source, _ = base("core")
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        root = home / "catalog"
+        shutil.copytree(source, root)
+        outside = home / "outside"
+        (root / "imagery").rename(outside)
+        (root / "imagery").symlink_to(outside, target_is_directory=True)
+        breakers._rewrite_raster(outside / "scene-a" / "rgb.tif", width=width)
+        before = _tree(outside)
+        mtimes = {path: path.stat().st_mtime_ns for path in outside.rglob("*") if path.is_file()}
+        catalog = root / "catalog.json"
+        child = next(
+            link
+            for link in json.loads(catalog.read_text())["links"]
+            if link["href"] == "./imagery/collection.json"
+        )
+        args = ["--dry-run"] if dry_run else []
+
+        result = CliHarness(home)(
+            "check", str(root), "--fix", "--metadata", "--no-data", *args, expect=None
+        )
+
+        assert _changed(before, outside) == set()
+        assert {
+            path: path.stat().st_mtime_ns for path in outside.rglob("*") if path.is_file()
+        } == mtimes
+        assert (child in json.loads(catalog.read_text())["links"]) is dry_run
+        assert (
+            " ".join(result.output.split()).count("Skipped paths outside the catalog: imagery") == 1
+        )

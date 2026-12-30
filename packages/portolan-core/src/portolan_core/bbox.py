@@ -34,23 +34,26 @@ WGS84_EDGE_TOLERANCE = 1e-6
 MAX_SANE_COORD = 1e9
 
 
-def _snap(value: float, low: float, high: float) -> float:
+def _snap(value: float, low: float, high: float, tolerance: float) -> float:
     """Return the nearer bound when ``value`` sits just outside [low, high]."""
-    if low - WGS84_EDGE_TOLERANCE <= value < low:
+    if low - tolerance <= value < low:
         return low
-    if high < value <= high + WGS84_EDGE_TOLERANCE:
+    if high < value <= high + tolerance:
         return high
     return value
 
 
-def snap_to_wgs84_range(bbox: list[float]) -> list[float]:
-    """Pull each coordinate that rounds past a WGS84 bound back onto it.
+def snap_to_wgs84_range(
+    bbox: list[float],
+    tolerance: tuple[float, float] = (WGS84_EDGE_TOLERANCE, WGS84_EDGE_TOLERANCE),
+) -> list[float]:
+    """Pull each coordinate that passes a WGS84 bound by at most ``tolerance`` back onto it.
 
-    Values further out than :data:`WGS84_EDGE_TOLERANCE`, and elevations, pass through unchanged.
+    ``tolerance`` is (longitude, latitude) degrees. Values further out, and elevations, pass unchanged.
     """
     snapped = list(bbox)
     for i, (low, high) in enumerate(_wgs84_bounds(len(bbox))):
-        snapped[i] = _snap(snapped[i], low, high)
+        snapped[i] = _snap(snapped[i], low, high, tolerance[high == LAT_MAX])
     return snapped
 
 
@@ -232,6 +235,20 @@ def normalize_antimeridian_bbox(bbox: list[float]) -> list[list[float]]:
     eastern_part = [LON_MIN, south, east, north]  # -180° to east
 
     return [western_part, eastern_part]
+
+
+def bbox_geometry(bbox: Sequence[float]) -> dict[str, object]:
+    """The GeoJSON geometry of a bbox, counterclockwise and cut at the antimeridian (RFC 7946)."""
+    parts = normalize_antimeridian_bbox(list(bbox))
+    # A bbox that ends on the antimeridian has one part of no width.
+    kept = [part for part in parts if part[0] < part[2]] or parts
+    rings = [
+        [[west, south], [east, south], [east, north], [west, north], [west, south]]
+        for west, south, east, north in kept
+    ]
+    if len(rings) == 1:
+        return {"type": "Polygon", "coordinates": rings}
+    return {"type": "MultiPolygon", "coordinates": [[ring] for ring in rings]}
 
 
 def filter_valid_bboxes(

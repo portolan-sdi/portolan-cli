@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import yaml
 
 from portolan_core.errors import ConfigError, ConfigInvalidStructureError, ConfigParseError
+from portolan_core.stac_links import contained_path
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -38,11 +39,13 @@ class ConfigSource(Protocol):
 
     catalog_root: Path
 
-    def config(self, directory: Path) -> dict[str, Any]:
+    def config(self, directory: Path, *, boundary: Path | None = None) -> dict[str, Any]:
         """The merged config.yaml hierarchy that applies to ``directory``."""
         ...
 
-    def metadata(self, directory: Path, *, inherit: bool = True) -> dict[str, Any]:
+    def metadata(
+        self, directory: Path, *, inherit: bool = True, boundary: Path | None = None
+    ) -> dict[str, Any]:
         """The merged metadata.yaml hierarchy that applies to ``directory``."""
         ...
 
@@ -337,6 +340,17 @@ def parse_yaml(file_path: Path) -> Any:
     return data
 
 
+def contained_yaml_reader(read: YamlReader, boundary: Path | None) -> YamlReader:
+    """Wrap an ordinary or cached YAML reader with the catalog containment check."""
+    if boundary is None:
+        return read
+
+    def contained(file_path: Path) -> Any:
+        return read(file_path) if contained_path(boundary, file_path) is not None else None
+
+    return contained
+
+
 def _schema_entry(key: str) -> tuple[tuple[str, ...], str] | None:
     """Look a dotted key up in ``KNOWN_SETTINGS``."""
     if key.endswith(".*"):
@@ -478,18 +492,28 @@ class CatalogConfig:
         return node if isinstance(node, dict) else {}
 
 
-def load_catalog_config(catalog_path: Path, *, state: ConfigSource | None = None) -> CatalogConfig:
+def load_catalog_config(
+    catalog_path: Path, *, state: ConfigSource | None = None, boundary: Path | None = None
+) -> CatalogConfig:
     """Load the catalog-level config that every reader in one run shares."""
     if state is not None:
-        return CatalogConfig(state.config(catalog_path))
-    return CatalogConfig(with_env(catalog_file_config(catalog_path).data))
+        if boundary is None:
+            return CatalogConfig(state.config(catalog_path))
+        if state.catalog_root.resolve() == catalog_path.resolve():
+            return CatalogConfig(state.config(catalog_path, boundary=boundary))
+    read = contained_yaml_reader(parse_yaml, boundary)
+    return CatalogConfig(with_env(catalog_file_config(catalog_path, read).data))
 
 
 def load_publish_url(
-    catalog_path: Path, name: str, *, state: ConfigSource | None = None
+    catalog_path: Path,
+    name: str,
+    *,
+    state: ConfigSource | None = None,
+    boundary: Path | None = None,
 ) -> str | None:
     """Return the ``publish.<name>`` URL of the catalog, or None when it is unset or blank."""
-    publish = load_catalog_config(catalog_path, state=state).data.get("publish")
+    publish = load_catalog_config(catalog_path, state=state, boundary=boundary).data.get("publish")
     url = publish.get(name) if isinstance(publish, dict) else None
     return url if isinstance(url, str) and url.strip() else None
 
@@ -998,14 +1022,16 @@ def find_portolan_files(
     start_path: Path,
     filename: str,
     catalog_root: Path,
+    *,
+    logical: bool = False,
 ) -> list[Path]:
     """Find all .portolan/{filename} from start_path up to catalog_root.
 
     The list runs from catalog root to start_path, so a merge puts the child last.
     """
-    # Resolve paths to handle symlinks and relative paths
-    start_path = start_path.resolve()
-    catalog_root = catalog_root.resolve()
+    # A contained reader keeps inheritance relative to the document's logical directory.
+    start_path = start_path.absolute() if logical else start_path.resolve()
+    catalog_root = catalog_root.absolute() if logical else catalog_root.resolve()
 
     # Validate start_path is inside catalog_root (security: prevent path traversal)
     try:
@@ -1168,20 +1194,40 @@ NON_INHERITED_METADATA_KEYS: tuple[str, ...] = ("title", "description")
 def load_merged_metadata(
     path: Path,
     catalog_root: Path,
+    *,
+    state: ConfigSource | None = None,
+    boundary: Path | None = None,
 ) -> dict[str, Any]:
-    """Load merged metadata.yaml from hierarchy."""
-    return copy.deepcopy(merge_metadata_files(path, catalog_root))
+    """Load merged metadata.yaml from hierarchy.
+
+    With a boundary, inherit along logical paths and omit off-tree YAML files.
+    """
+    if state is not None and catalog_root.resolve() == state.catalog_root.resolve():
+        if boundary is None:
+            return state.metadata(path)
+        if catalog_root.absolute() == state.catalog_root.absolute():
+            return state.metadata(path, boundary=boundary)
+    return copy.deepcopy(
+        merge_metadata_files(
+            path,
+            catalog_root,
+            contained_yaml_reader(parse_yaml, boundary),
+            logical=boundary is not None,
+        )
+    )
 
 
 def merge_metadata_files(
-    path: Path, catalog_root: Path, read: YamlReader = parse_yaml
+    path: Path, catalog_root: Path, read: YamlReader = parse_yaml, *, logical: bool = False
 ) -> dict[str, Any]:
     """Merge the metadata.yaml files from ``catalog_root`` down to ``path``.
 
     Inherited :data:`NON_INHERITED_METADATA_KEYS` drop out; do not mutate the result.
     """
     count("config.merges")
-    merged = _merge_files(find_portolan_files(path, METADATA_FILENAME, catalog_root), read)
+    merged = _merge_files(
+        find_portolan_files(path, METADATA_FILENAME, catalog_root, logical=logical), read
+    )
     if not merged:
         return merged
     own = own_metadata(path, read)

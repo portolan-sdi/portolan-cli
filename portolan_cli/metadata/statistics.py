@@ -156,9 +156,14 @@ def embedded_statistics(source: Path | Any) -> Literal["present", "missing", "lo
 def _embedded_statistics_of(src: Any) -> Literal["present", "missing", "lossy"]:
     if all(_has_statistics(src.tags(bidx=band)) for band in src.indexes):
         return "present"
+    return "lossy" if is_lossy(src) else "missing"
+
+
+def is_lossy(src: Any) -> bool:
+    """Whether an open raster uses lossy compression, which a rewrite would apply again."""
     structure = src.tags(ns="IMAGE_STRUCTURE")
     lossy = structure.get("COMPRESSION_REVERSIBILITY", "").upper() == "LOSSY"
-    return "lossy" if lossy or "JPEG" in structure.get("COMPRESSION", "").upper() else "missing"
+    return lossy or "JPEG" in structure.get("COMPRESSION", "").upper()
 
 
 def _as_gdal_stores(value: float) -> float:

@@ -7,7 +7,8 @@ from urllib.parse import quote
 
 import pytest
 
-from portolan_cli.stac_parquet import _is_relative_href, stamp_file_fields
+from portolan_cli.stac_parquet import stamp_file_fields
+from portolan_core.stac_links import is_relative_asset_href
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,7 +37,7 @@ def test_an_encoded_absolute_href_is_left_untouched(tmp_path: Path, exists: bool
 )
 def test_an_encoded_colon_in_a_relative_file_name_is_relative(href: str) -> None:
     """A decoded colon is a file name character, not a URI scheme."""
-    assert _is_relative_href(href)
+    assert is_relative_asset_href(href)
 
 
 @pytest.mark.parametrize(
@@ -44,4 +45,4 @@ def test_an_encoded_colon_in_a_relative_file_name_is_relative(href: str) -> None
 )
 def test_an_absolute_href_is_not_relative(href: str) -> None:
     """An encoded absolute path, an encoded drive, and a URL are all absolute."""
-    assert not _is_relative_href(href)
+    assert not is_relative_asset_href(href)

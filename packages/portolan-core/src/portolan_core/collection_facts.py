@@ -17,7 +17,14 @@ from rashid_core.api import is_pmtiles_asset
 from portolan_core.bbox import BBOX_2D_LEN, LAT_MAX, LAT_MIN, LON_MAX, LON_MIN, to_2d_bbox
 from portolan_core.config import load_publish_url
 from portolan_core.markdown import code_cell, encode_href, is_url, join_url, table, table_cell
-from portolan_core.stac_links import owned_item_hrefs
+from portolan_core.stac_links import (
+    contained_asset_path,
+    contained_path,
+    file_href,
+    guide_item_hrefs,
+    guide_walk_root,
+)
+from portolan_core.stac_links import read_object as read_object
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -108,53 +115,73 @@ def with_item_id(text: str, item: dict[str, Any]) -> str:
     return re.sub(rf"(?<![^\W_]){re.escape(item_id)}(?![^\W_])", "{item}", text)
 
 
-def read_object(path: Path) -> dict[str, Any] | None:
-    """Parse a JSON object, or return None when it is missing or unreadable."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def rebase_href(href: str, directory: str) -> str:
+def rebase_href(href: str, directory: str, *, base: Path | None = None) -> str:
     """Rebase an href that is relative to ``directory`` onto the parent of ``directory``."""
     encoded = encode_href(href)
     if not href or is_url(href) or href.startswith("/"):
         return encoded
-    return posixpath.normpath(f"{quote(directory)}/{encoded}")
+    path = posixpath.normpath(f"{quote(directory)}/{encoded}")
+    if base is not None:
+        origin = quote(base.absolute().as_posix())
+        return posixpath.relpath(posixpath.join(origin, path), origin)
+    return path
 
 
-def load_collection_stac(collection_path: Path) -> dict[str, Any]:
-    """Load ``collection.json`` with its items attached.
+def load_collection_stac(
+    collection_path: Path, *, catalog_root: Path | None = None, boundary: Path | None = None
+) -> dict[str, Any]:
+    """Load ``collection.json`` with its items attached, skipping unreadable organizers.
 
     Each item gains its own ``href``. That one and the asset hrefs are collection-relative.
     """
     collection_json = collection_path / "collection.json"
-    if not collection_json.exists():
+    stac = read_object(collection_json, boundary=boundary, strict=True)
+    if stac is None:
         return {}
-    stac: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
+    walk_root = guide_walk_root(collection_json, catalog_root, boundary=boundary)
+    stac = _rebase_assets(stac, ".", collection_path, walk_root)
     items = []
-    for _href, item_path in owned_item_hrefs(collection_json):
-        item = read_object(item_path)
+    for _href, item_path in guide_item_hrefs(collection_json, walk_root):
+        item = read_object(item_path, boundary=walk_root)
         if item is not None:
-            directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
+            try:
+                directory = Path(os.path.relpath(item_path.parent, collection_path)).as_posix()
+            except ValueError:
+                # A native absolute alias on another Windows drive has no relative guide path.
+                continue
             document = rebase_href(quote(item_path.name), directory)
-            items.append({**_rebase_item(item, directory), "href": document})
+            items.append(
+                {**_rebase_assets(item, directory, collection_path, walk_root), "href": document}
+            )
     if items:
         stac["items"] = items
     return stac
 
 
-def _rebase_item(item: dict[str, Any], directory: str) -> dict[str, Any]:
-    """Copy an item with its asset hrefs relative to the collection."""
-    assets = item.get("assets")
+def _guide_asset_href(href: str, directory: str, base: Path, root: Path) -> str:
+    """Keep local asset names, canonicalizing references to generated README files."""
+    target = contained_asset_path(root, base / directory, href, logical=True)
+    if target is not None:
+        physical = contained_path(root, target)
+        readme = contained_path(root, base / "README.md")
+        if physical is not None and physical == readme:
+            return "README.md"
+        if physical is not None and physical.name == "README.md" and target.name != "README.md":
+            return file_href(Path(os.path.relpath(physical, base.resolve())).as_posix())
+        if target.name == "README.md" or target.exists():
+            return encode_href(file_href(Path(os.path.relpath(target, base)).as_posix()))
+    return rebase_href(href, directory, base=base)
+
+
+def _rebase_assets(owner: dict[str, Any], directory: str, base: Path, root: Path) -> dict[str, Any]:
+    """Copy the STAC object with its asset hrefs relative to the collection."""
+    assets = owner.get("assets")
     if not isinstance(assets, dict):
-        return item
+        return owner
     return {
-        **item,
+        **owner,
         "assets": {
-            key: {**asset, "href": rebase_href(asset["href"], directory)}
+            key: {**asset, "href": _guide_asset_href(asset["href"], directory, base, root)}
             if isinstance(asset, dict) and isinstance(asset.get("href"), str)
             else asset
             for key, asset in assets.items()
@@ -171,11 +198,22 @@ class Site:
     docs_url: str | None = None  # this directory, for the links that a person clicks
 
     @classmethod
-    def of(cls, catalog_root: Path, directory: Path, state: ConfigSource | None = None) -> Site:
+    def of(
+        cls,
+        catalog_root: Path,
+        directory: Path,
+        state: ConfigSource | None = None,
+        *,
+        boundary: Path | None = None,
+    ) -> Site:
         """Read ``publish.public_url``, or the root self link, and ``publish.docs_url``."""
-        root_url = _http_url(load_publish_url(catalog_root, "public_url", state=state))
-        root_url = root_url or _self_url(catalog_root)
-        docs_url = _http_url(load_publish_url(catalog_root, "docs_url", state=state))
+        root_url = _http_url(
+            load_publish_url(catalog_root, "public_url", state=state, boundary=boundary)
+        )
+        root_url = root_url or _self_url(catalog_root, boundary=boundary)
+        docs_url = _http_url(
+            load_publish_url(catalog_root, "docs_url", state=state, boundary=boundary)
+        )
         try:
             # The published path follows a symlink's name, not its target.
             relative = directory.relative_to(catalog_root).as_posix()
@@ -206,9 +244,9 @@ def _http_url(value: str | None) -> str | None:
     return value.rstrip("/") if value and value.startswith(("https://", "http://")) else None
 
 
-def _self_url(catalog_root: Path) -> str | None:
+def _self_url(catalog_root: Path, *, boundary: Path | None = None) -> str | None:
     """The directory URL that the ``self`` link of the root catalog names."""
-    links = (read_object(catalog_root / "catalog.json") or {}).get("links")
+    links = (read_object(catalog_root / "catalog.json", boundary=boundary) or {}).get("links")
     for link in links if isinstance(links, list) else []:
         if isinstance(link, dict) and link.get("rel") == "self":
             href = _http_url(str(link.get("href") or ""))
@@ -313,7 +351,8 @@ def _geometry_text(stac: dict[str, Any]) -> str | None:
     if not name:
         return None
     text = f"column `{name}`"
-    types = stac.get("geoparquet:geometry_type")
+    # A collection from an older release can hold a list under the singular key.
+    types = stac.get("geoparquet:geometry_types") or stac.get("geoparquet:geometry_type")
     if types:
         text += f", {', '.join(map(str, types)) if isinstance(types, list) else types}"
     stored = next((c.get("type") for c in table_columns(stac) if c.get("name") == name), None)

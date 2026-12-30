@@ -184,11 +184,23 @@ pystac fights this in two ways.
   `constants.py` (models read it through `models/_stac_version.py`)
   everywhere. **Never hardcode `"1.0.0"`**
   in serialization.
+- `COGMetadata.transform` and `proj:transform` hold the first two rows of the
+  affine matrix (`[a, b, c, d, e, f]`), not the GDAL GeoTransform order.
+- STAC writes a non-finite nodata as `"nan"`, `"inf"`, or `"-inf"`. Use
+  `nodata_to_json` and `nodata_from_json` (`portolan_core/models/schema.py`).
+  `items.parquet` holds each nodata as a float, because an Arrow column has one type.
+- One declared geometry type goes in `geoparquet:geometry_type` as a string.
+  Several go in `geoparquet:geometry_types` as a sorted list, without the
+  singular key. Published catalogs can hold a list under the singular key.
 - Raster band metadata (`bands`, not `raster:bands`) goes on the **data
   asset**, never on `item.properties`. Declare the raster extension (v2.0.0)
   only when a `raster:`-prefixed field was actually written — v2.0.0 requires
   a declared item to carry at least one `raster:` field, and the unified
   `bands` array holds only core fields.
+- The `proj:` fields and `raster:spatial_resolution` of an item describe its
+  first raster. Each other raster asset states the fields that differ, and the
+  item bbox holds each data file that has a CRS. `raster_assets.py` writes both,
+  for `add` and for `check --fix`.
 - Collection CRS is `proj:code` (e.g. `"EPSG:4269"`) on the **data asset**,
   matching the portolan-spec reference catalog. Never write `proj:epsg`
   (removed in projection v2.0.0) or a top-level collection projection field.

@@ -436,7 +436,7 @@ def test_item_files_below_an_organizing_catalog_resolve_from_the_collection(
         json.dumps({"links": [{"rel": "child", "href": "./2024/catalog.json"}]})
     )
     (tmp_path / "2024" / "catalog.json").write_text(
-        json.dumps({"links": [{"rel": "item", "href": "./s%C3%A9%201/i.json"}]})
+        json.dumps({"type": "Catalog", "links": [{"rel": "item", "href": "./s%C3%A9%201/i.json"}]})
     )
     (item_dir / "i.json").write_text(
         json.dumps({"id": "i", "assets": {"data": _asset("./a b.tif", COG, "data")}})
@@ -447,6 +447,23 @@ def test_item_files_below_an_organizing_catalog_resolve_from_the_collection(
     assert file.href == "2024/s%C3%A9%201/a%20b.tif"
     assert file.path == "2024/sé 1/a b.tif"
     assert file.document == "2024/s%C3%A9%201/i.json"
+
+
+def test_existing_literal_readme_suffix_is_part_of_filename(tmp_path: Path) -> None:
+    collection = tmp_path / "a"
+    target = tmp_path / "b"
+    collection.mkdir()
+    target.mkdir()
+    (target / "README.md").write_text("guide")
+    (target / "README.md#section").write_text("literal")
+    (collection / "collection.json").write_text(
+        json.dumps({"assets": {"doc": {"href": "../b/README.md#section"}}, "links": []})
+    )
+
+    [file] = asset_files(load_collection_stac(collection, catalog_root=tmp_path))
+
+    assert file.href == "../b/README.md%23section"
+    assert file.path == "../b/README.md#section"
 
 
 _SEGMENT = st.text(st.characters(categories=["L", "N"], include_characters=" -_é"), min_size=1)
@@ -492,6 +509,14 @@ def test_spatial_facts_keep_the_three_coordinate_frames_apart() -> None:
         "- **Native CRS**: EPSG:28992",
         "- **Map tiles**: Web Mercator (EPSG:3857), for display and not for analysis",
     ]
+
+
+def test_the_geometry_line_lists_each_type_of_the_plural_key() -> None:
+    types = {"geoparquet:geometry_types": ["LineString", "Point"]}
+
+    lines = spatial_lines({"table:primary_geometry": "geometry", **types})
+
+    assert "- **Geometry**: column `geometry`, LineString, Point" in lines
 
 
 def test_every_crs_of_a_mixed_collection_is_listed() -> None:

@@ -520,16 +520,15 @@ class TestGenerateReadmeForCollection:
 
 
 class TestGenerateReadmesWalkOrder:
-    """generate_readmes settles the start directory before it lists the subtree."""
+    """generate_readmes preflights the subtree before writing any README."""
 
     @pytest.mark.unit
-    def test_root_readme_is_written_before_the_subtree_listing_fails(
+    def test_root_readme_is_preserved_if_the_subtree_listing_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An OSError from the listing leaves the root README regenerated and reported."""
         from pathlib import Path as RealPath
 
-        from portolan_cli.readme import generate_catalog_readme, generate_readmes
+        from portolan_cli.readme import generate_readmes
 
         (tmp_path / "catalog.json").write_text(
             json.dumps({"type": "Catalog", "id": "root", "description": "Root", "links": []})
@@ -544,5 +543,22 @@ class TestGenerateReadmesWalkOrder:
         with pytest.raises(OSError, match="listing failed"):
             generate_readmes(tmp_path, on_progress=messages.append)
 
-        assert (tmp_path / "README.md").read_text() == generate_catalog_readme(tmp_path)
-        assert messages == ["Processing catalog root", "Reading catalog.json from catalog root"]
+        assert (tmp_path / "README.md").read_text() == "stale\n"
+        assert messages == []
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("recursive", [False, True])
+    def test_explicit_catalog_keeps_its_metadata_fallback(
+        self, tmp_path: Path, *, recursive: bool
+    ) -> None:
+        from portolan_cli.readme import generate_readmes
+
+        (tmp_path / "catalog.json").write_text("{")
+        metadata = tmp_path / ".portolan/metadata.yaml"
+        metadata.parent.mkdir()
+        metadata.write_text("title: Explicit catalog\n")
+
+        result = generate_readmes(tmp_path, recursive=recursive)
+
+        assert result.fresh == ["README.md"]
+        assert (tmp_path / "README.md").read_bytes().startswith(b"# Explicit catalog\n")

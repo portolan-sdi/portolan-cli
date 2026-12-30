@@ -27,7 +27,14 @@ FILES: dict[str, tuple[list[Any], str, str]] = {
     "b": ([LineString([(5, 52), (6, 53)])], "LineString", "only_b"),
 }
 HAND_COLUMN = {"name": "by_hand", "type": "string", "description": "Not in a Parquet file."}
-FACTS = {"feature_count", "geometry_type", "row_count", "primary_geometry", "columns"}
+FACTS = {
+    "feature_count",
+    "geometry_type",
+    "geometry_types",
+    "row_count",
+    "primary_geometry",
+    "columns",
+}
 
 
 def _catalog(root: Path) -> Path:
@@ -83,7 +90,15 @@ def _assert_facts(stac: dict[str, Any], names: str) -> None:
     assert stac.get("table:row_count") == (count or None)
     assert stac.get("table:primary_geometry") == ("geometry" if names else None)
     types = {FILES[name][1] for name in names}
-    assert set(stac.get("geoparquet:geometry_type", [])) == types
+    if len(types) == 1:
+        assert stac.get("geoparquet:geometry_type") == next(iter(types))
+        assert "geoparquet:geometry_types" not in stac
+    elif types:
+        assert stac.get("geoparquet:geometry_types") == sorted(types)
+        assert "geoparquet:geometry_type" not in stac
+    else:
+        assert "geoparquet:geometry_type" not in stac
+        assert "geoparquet:geometry_types" not in stac
     # A described column can belong to the FlatGeobuf file. A repair can add a bbox column.
     described = {c["name"] for c in stac.get("table:columns", []) if "description" in c}
     columns = {column["name"] for column in stac.get("table:columns", [])}

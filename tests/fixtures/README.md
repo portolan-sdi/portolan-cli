@@ -12,6 +12,7 @@ uv run python tests/fixtures/generate.py
 
 ```
 fixtures/
+├── catalog_written_by_0_10_0.zip  # Catalog that release 0.10.0 wrote, not generate.py
 ├── vector/
 │   ├── valid/           # Valid vector formats
 │   │   ├── points.geojson       # 10 point features (San Francisco area)

@@ -17,10 +17,16 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, cast
 from urllib.parse import urlencode
 
 import httpx
+import rasterio
 from rio_cogeo.cogeo import cog_translate
 from rio_cogeo.profiles import cog_profiles
 
-from portolan_cli.conversion_config import CogSettings, get_cog_settings, resolve_cog_settings
+from portolan_cli.conversion_config import (
+    CogSettings,
+    get_cog_settings,
+    overview_levels,
+    resolve_cog_settings,
+)
 from portolan_cli.extract.arcgis.imageserver.discovery import discover_imageserver
 from portolan_cli.extract.arcgis.imageserver.report import (
     ImageServerExtractionReport,
@@ -67,6 +73,7 @@ if TYPE_CHECKING:
 from http import HTTPStatus
 
 from portolan_core.bbox import LAT_MAX, LAT_MIN, LON_MAX, LON_MIN
+from portolan_core.trace import count
 
 _TIFF_MAGIC_LEN = 4
 
@@ -383,7 +390,10 @@ async def _convert_to_cog(
 
     def _do_convert() -> None:
         # Fill in any "auto" field from the downloaded tile
-        settings = resolve_cog_settings(cog_settings, input_path)
+        count("raster.opens")
+        with rasterio.open(input_path) as src:
+            settings = resolve_cog_settings(cog_settings, src)
+            levels = overview_levels(src.width, src.height, settings.tile_size)
 
         # Get base profile and customize with our settings
         profile = cog_profiles.get(settings.compression.lower())  # type: ignore[no-untyped-call]
@@ -405,6 +415,7 @@ async def _convert_to_cog(
             str(input_path),
             str(output_path),
             profile,
+            overview_level=levels,
             # CogSettings.resampling is validated at config load time
             overview_resampling=settings.resampling,  # type: ignore[arg-type]
             add_mask=add_mask,

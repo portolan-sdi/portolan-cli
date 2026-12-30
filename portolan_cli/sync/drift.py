@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shlex
 from typing import TYPE_CHECKING, Any
 
@@ -10,7 +9,12 @@ from rashid_core.api import SHA2_256, decode_multihash
 
 from portolan_cli.derived_assets import source_for_add
 from portolan_core.run_state import stat_matches
-from portolan_core.stac_links import owned_item_hrefs, resolve_href
+from portolan_core.stac_links import (
+    contained_asset_spellings,
+    guide_stac_path,
+    owned_item_hrefs,
+    read_object,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -19,18 +23,22 @@ if TYPE_CHECKING:
     from portolan_core.run_state import RunState
 
 
-def _stac_assets(collection_dir: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
-    """Yield the local path and the entry of each asset of a collection and its items."""
-    document = collection_dir / "collection.json"
-    for path in (document, *(item for _, item in owned_item_hrefs(document))):
-        try:
-            assets = json.loads(path.read_text(encoding="utf-8")).get("assets")
-        except (OSError, ValueError):
-            continue
+def _stac_assets(catalog_root: Path, collection_dir: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield contained local asset claims without treating drift detection as structural validation."""
+    document = guide_stac_path(collection_dir)
+    if document is None:
+        return
+    items = owned_item_hrefs(document, within=catalog_root, strict=False)
+    for path in (document, *(item for _, item in items)):
+        assets = (read_object(path, boundary=catalog_root) or {}).get("assets")
         for asset in assets.values() if isinstance(assets, dict) else ():
             href = asset.get("href") if isinstance(asset, dict) else None
-            if isinstance(href, str) and "://" not in href:
-                yield resolve_href(path.parent, href).resolve(), asset
+            if isinstance(href, str):
+                _, target = contained_asset_spellings(
+                    catalog_root, path.parent, href, allow_native_absolute=True
+                )
+                if target is not None:
+                    yield target.resolve(), asset
 
 
 def _recorded_sha256(asset: dict[str, Any]) -> str | None:
@@ -51,7 +59,7 @@ def drifted_assets(
     claims: dict[Path, tuple[set[int], set[str]]] = {
         path: (set(), set()) for path in paths.values()
     }
-    for path, asset in _stac_assets(catalog_root / collection):
+    for path, asset in _stac_assets(catalog_root, catalog_root / collection):
         if path in claims:
             sizes, digests = claims[path]
             if isinstance(size := asset.get("file:size"), int):

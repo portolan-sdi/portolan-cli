@@ -284,6 +284,47 @@ class TestReplacedFiles:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.parametrize("document_name", ["catalog.json", "collection.json"])
+    def test_replaced_companion_of_a_versioned_organizing_catalog(
+        self, catalog: Path, dry_run: bool, document_name: str
+    ) -> None:
+        from hashlib import sha256
+
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        outer = catalog / "roads"
+        organizer = outer / "year"
+        organizer.mkdir()
+        (organizer / document_name).write_text(json.dumps({"type": "Catalog", "id": "year"}))
+        path = organizer / "book.xlsx"
+        path.write_bytes(b"new book")
+        outer_versions = outer / "versions.json"
+        outer_before = outer_versions.read_bytes()
+        manifest = json.loads(outer_before)
+        manifest["versions"][-1]["assets"] = {
+            path.name: {
+                "href": "roads/year/book.xlsx",
+                "sha256": sha256(b"old").hexdigest(),
+                "size_bytes": 3,
+            }
+        }
+        versions_path = organizer / "versions.json"
+        versions_path.write_text(json.dumps(manifest))
+        before = versions_path.read_bytes()
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=dry_run, scope=path)
+        assert [(result.file_path, result.success) for result in results] == [(path, True)]
+        if dry_run:
+            assert versions_path.read_bytes() == before
+        else:
+            record = json.loads(versions_path.read_text())["versions"][-1]["assets"][path.name]
+            assert record["sha256"] == sha256(path.read_bytes()).hexdigest()
+            assert record["size_bytes"] == path.stat().st_size
+        assert outer_versions.read_bytes() == outer_before
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dry_run", [False, True])
     @pytest.mark.parametrize("kind", ["foreign", "wrong-key", "alias"])
     def test_non_owned_replacement_is_never_reported_as_updated(
         self, catalog: Path, dry_run: bool, kind: str

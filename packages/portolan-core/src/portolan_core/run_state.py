@@ -471,16 +471,23 @@ class RunState:
         """Parse a YAML file once per run while its stat stays the same."""
         return self.memo("config.yaml", path, _config.parse_yaml)
 
-    def _merged_files(self, filename: str, directory: Path) -> dict[str, Any]:
+    def _merged_files(
+        self, filename: str, directory: Path, *, boundary: Path | None = None
+    ) -> dict[str, Any]:
         """The shared merge of ``filename`` for ``directory``. Do not mutate it."""
         # Deadlock: a YAML loader can read metadata, so do not wait while holding the merge lock.
-        files = tuple(_config.find_portolan_files(directory, filename, self.catalog_root))
+        is_config = filename == _config.CONFIG_FILENAME
+        logical = boundary is not None and not is_config
+        read = _config.contained_yaml_reader(self._yaml, boundary)
+        files = tuple(
+            _config.find_portolan_files(directory, filename, self.catalog_root, logical=logical)
+        )
         root_file = _config.get_config_path(self._resolved_root)
-        if filename == _config.CONFIG_FILENAME and root_file not in files and root_file.is_file():
+        if is_config and root_file not in files and root_file.is_file():
             # The merge reads the catalog file for its legacy collections: section.
             files += (root_file,)
         try:
-            sources: tuple[Any, ...] | None = tuple(self._yaml(path) for path in files)
+            sources: tuple[Any, ...] | None = tuple(read(path) for path in files)
         except yaml.YAMLError:
             sources = None  # The merge below raises the typed error.
         # Workers that miss one directory together merge it once.
@@ -495,32 +502,38 @@ class RunState:
             ):
                 merged: dict[str, Any] = hit[2]
                 return merged
-            merge = (
-                _config.merge_config_files
-                if filename == _config.CONFIG_FILENAME
-                else _config.merge_metadata_files
+            merged = (
+                _config.merge_config_files(directory, self.catalog_root, read)
+                if is_config
+                else _config.merge_metadata_files(
+                    directory, self.catalog_root, read, logical=logical
+                )
             )
-            merged = merge(directory, self.catalog_root, self._yaml)
             with self._lock:
                 self._merged[key] = (files, sources or (), merged)
             return merged
 
-    def config(self, directory: Path) -> dict[str, Any]:
+    def config(self, directory: Path, *, boundary: Path | None = None) -> dict[str, Any]:
         """The merged ``config.yaml`` hierarchy for ``directory``, as ``config.load_merged_config``.
 
         The environment applies on each call. The result is a copy that the caller may edit.
         """
-        merged = self._merged_files(_config.CONFIG_FILENAME, directory)
+        merged = self._merged_files(_config.CONFIG_FILENAME, directory, boundary=boundary)
         return copy.deepcopy(_config.with_env(merged))
 
-    def metadata(self, directory: Path, *, inherit: bool = True) -> dict[str, Any]:
+    def metadata(
+        self, directory: Path, *, inherit: bool = True, boundary: Path | None = None
+    ) -> dict[str, Any]:
         """The merged ``metadata.yaml`` hierarchy for ``directory``, as a copy the caller may edit.
 
         With ``inherit=False``, only the file ``directory`` owns, as ``config.load_own_metadata`` reads it.
         """
         if not inherit:
-            return copy.deepcopy(_config.own_metadata(directory, self._yaml))
-        return copy.deepcopy(self._merged_files(_config.METADATA_FILENAME, directory))
+            read = _config.contained_yaml_reader(self._yaml, boundary)
+            return copy.deepcopy(_config.own_metadata(directory, read))
+        return copy.deepcopy(
+            self._merged_files(_config.METADATA_FILENAME, directory, boundary=boundary)
+        )
 
     def setting(
         self,

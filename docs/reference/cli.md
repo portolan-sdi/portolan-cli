@@ -235,7 +235,10 @@ assets over HTTP range requests. It lists the bucket of a partition:glob only
 when the catalog tree holds none of the partition files, or with --live. Use
 --data-scope local to read only the assets inside the catalog tree. Use
 --no-data to skip the pass. With --fix, applies the mechanical repairs and
-re-checks.
+re-checks. It also corrects file facts that an older Portolan recorded
+wrongly: the transform order, the cell size and proj:bbox of a raster, a null
+nodata, and a list of geometry types. The raster repairs read the raster, so
+it must be inside the catalog tree.
 
 The --live pass probes the published host for HTTP Range support and CORS
 headers. It also requests every link target under the base URL, and reports
@@ -885,7 +888,7 @@ portolan info [OPTIONS] [TARGET]
 
 | Name | Type | Description | Default |
 | ---- | ---- | ----------- | ------- |
-| `--catalog` | path | Path to catalog root (default: current directory). | `.` |
+| `--catalog` | path | Path to catalog root (default: managed catalog root for collection targets, otherwise the current directory, or the collection directory for unmanaged collections outside it). | None |
 | `--json` | boolean | Output as JSON. | `False` |
 | `--help` | boolean | Show this message and exit. | `False` |
 

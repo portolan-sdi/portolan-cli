@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path, PurePath, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +18,13 @@ from portolan_core.collection_facts import (
 from portolan_core.config import load_merged_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.markdown import link as markdown_link
-from portolan_core.stac_links import visible_stac_files
+from portolan_core.stac_links import (
+    contained_path,
+    guide_stac_path,
+    read_object,
+    visible_stac_files,
+    writable_document_target,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -193,44 +198,67 @@ def _title_for(data: dict[str, Any]) -> str:
 
 
 def ensure_agents_md(
-    stac_json: Path, *, catalog_root: Path | None = None, state: ConfigSource | None = None
+    stac_json: Path,
+    *,
+    catalog_root: Path | None = None,
+    state: ConfigSource | None = None,
+    contain_links: bool = False,
 ) -> bool:
     """Ensure a STAC object has an ``AGENTS.md`` file and a well-formed link.
 
     A new collection file states the facts of the STAC. ``catalog_root`` gives them a URL.
     """
-    try:
-        data = json.loads(stac_json.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    root = catalog_root or stac_json.parent
+    # An explicitly selected collection may live behind a symlink.
+    if not contain_links and contained_path(root, stac_json.parent) is None:
+        root = stac_json.parent
+    agents_path = stac_json.parent / AGENTS_MD_FILENAME
+    if any(contained_path(root, path) is None for path in (stac_json, agents_path)):
+        return False
+    boundary = root if contain_links else None
+    data = read_object(stac_json, boundary=boundary)
+    if data is None:
         return False
 
     changed = False
 
     # 1. Scaffold AGENTS.md next to the STAC object if it does not exist.
-    agents_path = stac_json.parent / AGENTS_MD_FILENAME
     if not agents_path.exists():
-        is_catalog = data.get("type") == "Catalog"
+        guide_file = guide_stac_path(stac_json.parent) or stac_json
+        if contained_path(root, guide_file) is None:
+            return False
+        guide_data = data if guide_file == stac_json else read_object(guide_file, boundary=boundary)
+        if guide_data is None:
+            return False
+        is_catalog = guide_file.name == "catalog.json" or (
+            guide_file.name != "collection.json" and guide_data.get("type") == "Catalog"
+        )
         facts = {}
-        if stac_json.name == "collection.json":
+        if guide_file.name == "collection.json":
             directory = stac_json.parent
             site, window = Site(), None
             if catalog_root is not None:
-                site = Site.of(catalog_root, directory, state)
+                site = Site.of(catalog_root, directory, state, boundary=boundary)
                 window = quick_start_window(
-                    load_merged_metadata(directory, catalog_root)
-                    if state is None
-                    else state.metadata(directory)
+                    load_merged_metadata(directory, catalog_root, state=state, boundary=boundary)
                 )
-            facts = collection_sections(load_collection_stac(directory), site, window)
+            facts = collection_sections(
+                load_collection_stac(directory, catalog_root=catalog_root, boundary=boundary),
+                site,
+                window,
+            )
         agents_path.write_text(
-            scaffold_content(_title_for(data), is_catalog=is_catalog, facts=facts),
+            scaffold_content(_title_for(guide_data), is_catalog=is_catalog, facts=facts),
             encoding="utf-8",
             newline="\n",
         )
         changed = True
 
+    target = writable_document_target(root, stac_json)
+    if target is None:
+        return changed
     # 2. Ensure a well-formed rel="agents" link is present in the STAC JSON.
-    links = data.setdefault("links", [])
+    links = data.get("links")
     if not isinstance(links, list):
         return changed
     link = find_agents_link(links)
@@ -243,7 +271,7 @@ def ensure_agents_md(
         # The link is right, so a new AGENTS.md file leaves the JSON as it is.
         return changed
 
-    write_json_atomic(stac_json, data)
+    write_json_atomic(target, data)
     return True
 
 
@@ -251,6 +279,6 @@ def ensure_agents_md_tree(catalog_root: Path, *, state: ConfigSource | None = No
     """Scaffold ``AGENTS.md`` and its link across a whole catalog tree."""
     changed_any = False
     for stac_json in visible_stac_files(catalog_root):
-        if ensure_agents_md(stac_json, catalog_root=catalog_root, state=state):
+        if ensure_agents_md(stac_json, catalog_root=catalog_root, state=state, contain_links=True):
             changed_any = True
     return changed_any

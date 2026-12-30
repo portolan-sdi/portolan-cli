@@ -5,11 +5,13 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import math
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
-from functools import partial
+from dataclasses import dataclass, field, replace
+from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Protocol
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -22,11 +24,25 @@ from rashid_core.api import (
     roles_of,
 )
 
-from portolan_cli.metadata.fix import FixAction, FixReport, FixResult
+from portolan_cli.metadata.fix import FixAction, FixReport, FixResult, skipped_outside_paths
+from portolan_cli.report import emit
 from portolan_cli.validation.remediation import remediation_of
-from portolan_core.stac_links import carry_link_fields, is_stac_item, iter_links, iter_stac_objects
+from portolan_core.errors import InvalidStacObjectError
+from portolan_core.stac_links import (
+    carry_link_fields,
+    collection_ancestor,
+    contained_asset_path,
+    contained_path,
+    in_link_order,
+    is_organizing_catalog,
+    is_stac_item,
+    iter_links,
+    iter_stac_objects,
+)
 
 if TYPE_CHECKING:
+    from portolan_cli.metadata.cog import COGMetadata
+    from portolan_cli.raster_assets import DataFiles
     from portolan_core.run_state import RunState
 
 
@@ -57,15 +73,95 @@ _STYLE_MEDIA_TYPE = "application/vnd.mapbox.style+json"
 _PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
 _MIRROR_ROLE = "collection-mirror"
 _MIRROR_FILENAME = "items.parquet"
+#: STAC also allows the nine numbers of a 3x3 matrix. The first six are the same.
+_AFFINE_LEN = 6
+_BBOX_LEN = 4
+_CELL_SIZE = "raster:spatial_resolution"
 
 
 # --- shared plumbing ---
 
 
-def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> CatalogGraph:
+_HELD: tuple[Literal["item"], Literal["collection"]] = ("item", "collection")
+
+
+class _Graph(CatalogGraph):
+    """A catalog tree where items belong to the collection of a directory that also has a catalog.
+
+    rashid gives such items to the catalog, so their collection would lose the links.
+    """
+
+    public_url: str | None = None
+
+    @cached_property
+    def _native_nodes(self) -> dict[Path, Node]:
+        """Index node paths using the filesystem's case comparison."""
+        return {Path(path): node for path, node in self.nodes.items()}
+
+    def resolve_structural_link(self, node: Node, href: str) -> tuple[bool, Node | None]:
+        root = self.root
+        native_href = Path(href.replace("\\", "/"))
+        if native_href.is_absolute() and native_href.is_relative_to(self.root_path):
+            relative = native_href.relative_to(self.root_path).as_posix()
+            path = self.local_path(root, relative) if root else None
+            return True, self._native_nodes.get(Path(path)) if path is not None else None
+        local, target = super().resolve_structural_link(node, href)
+        if target is not None or not is_absolute_href(href) or root is None:
+            return local, target
+        for base in (self.published_base(), self.public_url):
+            if not base:
+                continue
+            prefix = base.removesuffix("/catalog.json").rstrip("/") + "/"
+            if href.startswith(prefix):
+                local = True
+                target = self.resolve_link(root, href[len(prefix) :])
+                if target is not None and self.language_root_of(target) is self.language_root_of(
+                    node
+                ):
+                    return True, target
+        return local, None
+
+    def parent_of(self, node: Node) -> Node | None:
+        parent = super().parent_of(node)
+        if node.kind == "collection" or (node.kind == "catalog" and not self._organizes(node)):
+            return parent
+        above = parent
+        while above is not None and above.kind == "catalog":
+            beside = self.nodes.get(above.path.with_name("collection.json"))
+            if beside is not None:
+                return beside
+            if self._organizes(above):
+                return parent
+            # This catalog also holds a collection, so no link of the collection above leads here.
+            above = super().parent_of(above)
+        return parent
+
+    def _organizes(self, catalog: Node) -> bool:
+        """Whether a catalog holds items and no collection, so that it is part of a collection."""
+        above_items, above_collections = self._holders
+        directory = catalog.path.parent
+        return directory in above_items and directory not in above_collections
+
+    @cached_property
+    def _holders(self) -> tuple[set[PurePosixPath], set[PurePosixPath]]:
+        """The directories that hold an item, and those that hold a collection, at any depth."""
+        items, collections = (
+            {directory for node in self.iter(kind) for directory in node.path.parents}
+            for kind in _HELD
+        )
+        return items, collections
+
+
+def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> _Graph:
     """Load the catalog tree, restricting item repairs when requested."""
     if owned_items is None:
-        return CatalogGraph.load(root)
+        graph = cast("_Graph", _Graph.load(root))
+        graph.nodes = {
+            path: node
+            for path, node in graph.nodes.items()
+            if contained_path(root, node.abs_path) is not None
+        }
+        return graph
     root = root.resolve()
     documents = {
         path.relative_to(root).as_posix(): data
@@ -76,11 +172,12 @@ def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> CatalogGra
         if (
             path.is_file()
             and path.resolve() == path
+            and path.is_relative_to(root)
             and (data := _reload(path)) is not None
             and is_stac_item(data)
         ):
             documents[path.relative_to(root).as_posix()] = data
-    return CatalogGraph.from_documents(root, documents)
+    return cast("_Graph", _Graph.from_documents(root, documents))
 
 
 def _write_node(node: Node, *, dry_run: bool) -> None:
@@ -120,16 +217,20 @@ def _assets_of(node: Node) -> dict[str, dict[str, Any]]:
     return {key: value for key, value in assets.items() if isinstance(value, dict)}
 
 
-def _local_asset_path(node: Node, asset: dict[str, Any]) -> Path | None:
+def _local_asset_path(node: Node, asset: dict[str, Any], root: Path) -> Path | None:
     """The file an asset href points at, or None when it is not a local file."""
     href = asset.get("href")
-    if not isinstance(href, str) or not href or is_absolute_href(href):
+    if not isinstance(href, str) or not href:
         return None
-    candidate = (node.abs_path.parent / href).resolve()
-    return candidate if candidate.is_file() else None
+    candidate = contained_asset_path(root, node.abs_path.parent, href)
+    return candidate if candidate is not None and candidate.is_file() else None
 
 
 # --- links: PTL-LNK-001..006 ---
+
+
+#: The links that a container has to what it holds, with the media type of each.
+_CONTAINED = {"child": "application/json", "item": "application/geo+json"}
 
 
 def _rebuilt_rels() -> frozenset[str]:
@@ -138,8 +239,7 @@ def _rebuilt_rels() -> frozenset[str]:
 
 
 def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
-    """The link block ``node`` should carry: structural first, everything else after."""
-    existing = links_of(node)
+    """The structural links of ``node``, with its existing external links."""
     made: list[dict[str, Any]] = []
     for expected in expected_links(graph, node):
         rel, target = expected.rel, expected.target
@@ -152,9 +252,47 @@ def _rebuild_links(node: Node, graph: CatalogGraph) -> list[dict[str, Any]]:
             if isinstance(title, str) and title:
                 link["title"] = title
         made.append(link)
-    rebuilt = carry_link_fields(node.path, made, existing, resolve=partial(_target, graph, node))
-    rebuilt.extend(link for link in existing if link.get("rel") not in _rebuilt_rels())
-    return rebuilt
+    existing = links_of(node)
+    made = carry_link_fields(
+        node.path, made, existing, resolve=partial(_target, graph, node), preserve_requests=True
+    )
+    return _in_the_old_order(made, existing, node, graph)
+
+
+def _in_the_old_order(
+    made: list[dict[str, Any]], existing: list[dict[str, Any]], node: Node, graph: CatalogGraph
+) -> list[dict[str, Any]]:
+    """Retain surviving links in their old order and insert missing structural links."""
+    pending = {(link["rel"], _target(graph, node, link["href"])): link for link in made}
+    ordered = []
+    for link in existing:
+        rel, href = link.get("rel"), link.get("href")
+        if rel not in _rebuilt_rels():
+            ordered.append(link)
+        elif rel == "self" or not isinstance(href, str):
+            continue
+        elif rel in _CONTAINED and not graph.resolve_structural_link(node, href)[0]:
+            ordered.append({**link, "type": _CONTAINED[rel]})
+        elif (known := pending.pop((rel, _target(graph, node, href)), None)) is not None:
+            ordered.append(known)
+    for rel in ("root", "parent", "collection", "child", "item"):
+        missing = [link for link in pending.values() if link["rel"] == rel]
+        if missing:
+            index = next(
+                (
+                    i
+                    for i, old in enumerate(ordered)
+                    if in_link_order([old, missing[0]])[0] is missing[0]
+                ),
+                len(ordered),
+            )
+            if rel in _CONTAINED:
+                index = max(
+                    (i + 1 for i, old in enumerate(ordered) if old.get("rel") in _CONTAINED),
+                    default=index,
+                )
+            ordered[index:index] = missing
+    return ordered
 
 
 def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
@@ -164,13 +302,14 @@ def _target(graph: CatalogGraph, node: Node, href: str) -> PurePosixPath | None:
 
 
 def _fix_links(
-    root: Path,
-    dry_run: bool,
-    _state: RunState | None = None,
+    root: Path, dry_run: bool, state: RunState | None = None, *, public_url: str | None = None
 ) -> list[FixResult]:
     """Drop self links, backfill and repoint the structural block, relativize hrefs."""
     results: list[FixResult] = []
+    from portolan_cli.validation.config import load_public_url
+
     graph = _graph(root)
+    graph.public_url = public_url or load_public_url(root, state=state)
     # The root self link names the published base, so every match runs before a write drops it.
     plans = [
         (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
@@ -279,9 +418,9 @@ _BBOX_EXTRACTORS: dict[str, tuple[str, str]] = {
 }
 
 
-def _wgs84_bbox_from_asset(node: Node, asset: dict[str, Any]) -> list[float] | None:
+def _wgs84_bbox_from_asset(node: Node, asset: dict[str, Any], root: Path) -> list[float] | None:
     """The asset's own footprint in WGS84, or None when it cannot be read."""
-    path = _local_asset_path(node, asset)
+    path = _local_asset_path(node, asset, root)
     if path is None:
         return None
     entry = _BBOX_EXTRACTORS.get(path.suffix.lower())
@@ -297,11 +436,11 @@ def _wgs84_bbox_from_asset(node: Node, asset: dict[str, Any]) -> list[float] | N
         return None
 
 
-def _asset_bboxes(node: Node) -> list[list[float]]:
+def _asset_bboxes(node: Node, root: Path) -> list[list[float]]:
     """Every readable footprint among ``node``'s own local assets."""
     found = []
     for asset in _assets_of(node).values():
-        box = _wgs84_bbox_from_asset(node, asset)
+        box = _wgs84_bbox_from_asset(node, asset, root)
         if box is not None:
             found.append(box)
     return found
@@ -313,22 +452,29 @@ _BBOX_SKIP_MESSAGE = (
 )
 
 
-def _fix_item_bbox(node: Node, *, dry_run: bool) -> FixResult | None:
+def _fix_item_bbox(
+    node: Node, root: Path, *, dry_run: bool, state: RunState | None
+) -> FixResult | None:
     """Recompute one item's bbox (and, if absent, its geometry) from its assets."""
-    from portolan_cli.item import _bbox_to_polygon
-    from portolan_core.bbox import compute_bbox_union
+    from portolan_cli.raster_assets import covering_bbox
+    from portolan_core.bbox import bbox_geometry
 
     declared = "bbox" in node.data
     if declared and _looks_valid(node.data["bbox"]):
         return None
-    union = compute_bbox_union(_asset_bboxes(node), wgs84_only=True).bbox
+    files = _data_files(node, root, state)
+    union = covering_bbox(files.boxes.values())
+    if union is None and files.headers and not files.unread:
+        # No file states a CRS, so the first one gives the bbox, as for `add`.
+        first = _wgs84_bbox_from_asset(node, _assets_of(node)[next(iter(files.headers))], root)
+        union = covering_bbox([first])
     if union is None:
         # An item with no bbox key at all is another rule's finding; only a
         # declared-but-broken bbox is this fixer's to report.
         return _skipped(node.abs_path, _BBOX_SKIP_MESSAGE) if declared else None
     node.data["bbox"] = union
     if not isinstance(node.data.get("geometry"), dict):
-        node.data["geometry"] = _bbox_to_polygon(union)
+        node.data["geometry"] = bbox_geometry(union)
     _write_node(node, dry_run=dry_run)
     return _updated(node, "Recomputed the bbox from the item's own assets")
 
@@ -343,7 +489,9 @@ def _fix_container_bbox(node: Node, graph: CatalogGraph, *, dry_run: bool) -> Fi
 
     # Items were repaired first and graph nodes are shared, so the bboxes written above are visible here.
     try:
-        extent = build_spatial_extent(_child_bboxes(node, graph) or _asset_bboxes(node))
+        extent = build_spatial_extent(
+            _child_bboxes(node, graph) or _asset_bboxes(node, graph.root_path)
+        )
     except InvalidBboxError:
         return _skipped(node.abs_path, _BBOX_SKIP_MESSAGE)
     node.data["extent"]["spatial"]["bbox"] = extent.bboxes
@@ -351,19 +499,297 @@ def _fix_container_bbox(node: Node, graph: CatalogGraph, *, dry_run: bool) -> Fi
     return _updated(node, "Recomputed the spatial extent from contained bboxes")
 
 
-def _fix_bbox(root: Path, dry_run: bool, _state: RunState | None = None) -> list[FixResult]:
+def _fix_bbox(root: Path, dry_run: bool, state: RunState | None = None) -> list[FixResult]:
     """Recompute broken bboxes: items from their assets, containers from children."""
     graph = _graph(root)
     results = [
         result
         for node in graph.iter("item")
-        if (result := _fix_item_bbox(node, dry_run=dry_run)) is not None
+        if (result := _fix_item_bbox(node, root, dry_run=dry_run, state=state)) is not None
     ]
     results.extend(
         result
         for node in graph.iter("catalog", "collection")
         if (result := _fix_container_bbox(node, graph, dry_run=dry_run)) is not None
     )
+    return results
+
+
+# --- facts of a file header: no rashid rule, so check --fix runs these on every catalog ---
+
+
+def _is_raster(asset: dict[str, Any]) -> bool:
+    href = str(asset.get("href"))
+    # urlsplit raises on a malformed URL, and one bad href must not stop the repair.
+    name = href.partition("?")[0].partition("#")[0] if is_absolute_href(href) else href
+    return name.lower().endswith((".tif", ".tiff"))
+
+
+def _data_files(node: Node, root: Path, state: RunState | None) -> DataFiles:
+    """Read each local data file of an item."""
+    from portolan_cli.raster_assets import DataFiles, is_data_asset
+
+    paths = {
+        key: _local_asset_path(node, asset, root)
+        for key, asset in _assets_of(node).items()
+        if is_data_asset(asset)
+    }
+    return DataFiles.read(paths, root, state)
+
+
+def _same_numbers(stored: object, expected: Sequence[float]) -> bool:
+    return (
+        isinstance(stored, list)
+        and len(stored) == len(expected)
+        and all(
+            isinstance(value, (int, float))
+            and math.isclose(value, other, rel_tol=1e-9, abs_tol=1e-12)
+            for value, other in zip(stored, expected, strict=True)
+        )
+    )
+
+
+def _repair_code(holder: dict[str, Any]) -> str | None:
+    """Replace a WKT string under ``proj:code`` with the code of that CRS, or with its PROJJSON."""
+    from portolan_cli.stac import projection_properties
+
+    stored = holder.get("proj:code")
+    if not isinstance(stored, str) or "[" not in stored:
+        return None
+    fields = projection_properties(SimpleNamespace(crs=stored))
+    if fields.keys() == {"proj:code"} and fields["proj:code"] is None:
+        # The text is no CRS that this machine can read.
+        return None
+    holder.pop("proj:projjson", None)
+    holder.update(fields)
+    if fields["proj:code"] is None:
+        return "proj:projjson holds the CRS, because no code names it"
+    return "proj:code is a code, not WKT"
+
+
+def _repair_transform(properties: dict[str, Any], header: COGMetadata) -> str | None:
+    """Put a transform that is in GDAL order into STAC order."""
+    if header.transform is None:
+        return None
+    a, b, c, d, e, f = header.transform
+    if not _same_numbers(properties.get("proj:transform"), (c, a, b, f, d, e)):
+        return None
+    properties["proj:transform"] = [a, b, c, d, e, f]
+    return "proj:transform is in STAC order"
+
+
+def _repair_cell_size(properties: dict[str, Any], header: COGMetadata) -> str | None:
+    """Replace a cell size that ignores the rotation of the raster."""
+    from portolan_cli.raster_assets import unrotated_cell_size
+
+    stored, true_size = properties.get(_CELL_SIZE), sum(header.resolution) / 2
+    if not _same_numbers([stored], [unrotated_cell_size(header)]) or _same_numbers(
+        [stored], [true_size]
+    ):
+        return None
+    properties[_CELL_SIZE] = true_size
+    return "raster:spatial_resolution is the length of a pixel side"
+
+
+def _repair_native_bbox(properties: dict[str, Any], header: COGMetadata) -> str | None:
+    """Sort the ``proj:bbox`` of a raster whose rows or columns run the other way."""
+    west, south, east, north = header.bbox
+    stored = properties.get("proj:bbox")
+    if _same_numbers(stored, header.bbox) or not any(
+        _same_numbers(stored, box)
+        for box in ((west, north, east, south), (east, south, west, north), (east, north, west, south))
+    ):  # fmt: skip
+        return None
+    properties["proj:bbox"] = list(header.bbox)
+    return "proj:bbox is sorted"
+
+
+def _null_nodata_bands(asset: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    """The bands with a null nodata, which STAC does not allow, and their positions."""
+    bands = asset.get("bands")
+    return [
+        (index, band)
+        for index, band in enumerate(bands if isinstance(bands, list) else [])
+        if isinstance(band, dict) and "nodata" in band and band["nodata"] is None
+    ]
+
+
+def _repair_nodata(asset: dict[str, Any], header: COGMetadata) -> str | None:
+    """Replace each null nodata with the value in the raster header, when it has one."""
+    recorded = header.to_stac_properties()["bands"]
+    if not isinstance(asset.get("bands"), list) or len(asset["bands"]) != len(recorded):
+        return None
+    repaired = [
+        (band, recorded[index]["nodata"])
+        for index, band in _null_nodata_bands(asset)
+        if recorded[index].get("nodata") is not None
+    ]
+    for band, nodata in repaired:
+        band["nodata"] = nodata
+    return "nodata comes from the raster header" if repaired else None
+
+
+def _grid_is_plain(properties: dict[str, Any]) -> bool:
+    """Whether the grid fields are right for any raster: STAC order, no rotation, a sorted bbox."""
+    stored, box = properties.get("proj:transform"), properties.get("proj:bbox")
+    if isinstance(box, list) and len(box) == _BBOX_LEN and _same_numbers(box, box):
+        west, south, east, north = box
+        if west > east or south > north:
+            return False
+    if not isinstance(stored, list) or len(stored) < _AFFINE_LEN:
+        return _CELL_SIZE not in properties
+    a, b, _, d, e, _ = stored[:_AFFINE_LEN]
+    return bool(a and e) and b == 0 and d == 0
+
+
+def _add_asset_grids(node: Node, first: COGMetadata, files: DataFiles) -> str | None:
+    """Give each raster its own grid where it differs from the item. A stated grid stays."""
+    from portolan_cli.raster_assets import GRID_FIELDS, declare_grid_extensions, state_grids
+
+    assets = {
+        key: asset
+        for key, asset in _assets_of(node).items()
+        if not any(name in asset for name in GRID_FIELDS)
+    }
+    added = state_grids(assets, node.data["properties"], files, first)
+    if not added:
+        return None
+    node.data["stac_extensions"] = declare_grid_extensions(node.data.get("stac_extensions"), added)
+    return "each raster states its own grid"
+
+
+def _cover_every_file(node: Node, first: COGMetadata, files: DataFiles) -> str | None:
+    """Widen a bbox that holds only the raster that the item describes, or that lost a whole turn."""
+    from portolan_cli.raster_assets import (
+        covering_bbox,
+        is_about,
+        is_box_of,
+        is_same_fact,
+        lost_a_turn,
+        raster_footprint,
+    )
+    from portolan_core.bbox import bbox_geometry
+
+    stored, footprint = node.data.get("bbox"), raster_footprint(first)
+    if footprint is None or not isinstance(stored, list):
+        return None
+    if not is_about(stored, footprint) and not lost_a_turn(stored, first, footprint):
+        return None
+    # The stored bbox is the only record of a file that was not read.
+    bbox = covering_bbox([*files.boxes.values(), *([stored] if files.unread else [])])
+    if bbox is None or is_same_fact(covering_bbox([stored, bbox]), stored):
+        return None
+    # Two releases can compute one raster a little differently. Another file can add a small part.
+    if is_about(stored, bbox) and is_same_fact(bbox, footprint):
+        return None
+    # A geometry that is not the box of the bbox is from a person.
+    if not is_box_of(node.data.get("geometry"), stored):
+        return None
+    node.data["bbox"], node.data["geometry"] = bbox, bbox_geometry(bbox)
+    return "the bbox holds every data file"
+
+
+def _cut_geometry(node: Node) -> list[str]:
+    """Cut the box of a bbox that crosses the antimeridian, when it runs around the globe."""
+    from portolan_cli.raster_assets import is_box_of
+    from portolan_core.bbox import (
+        BBOX_2D_LEN,
+        bbox_geometry,
+        get_bbox_validation_reason,
+        is_antimeridian_crossing,
+    )
+
+    bbox = node.data.get("bbox")
+    if (
+        not isinstance(bbox, list)
+        or len(bbox) != BBOX_2D_LEN
+        or not all(isinstance(value, (int, float)) for value in bbox)
+        or get_bbox_validation_reason(bbox) is not None
+        or not is_antimeridian_crossing(bbox)
+    ):
+        return []
+    cut = bbox_geometry(bbox)
+    if node.data.get("geometry") == cut or not is_box_of(node.data.get("geometry"), bbox):
+        return []
+    node.data["geometry"] = cut
+    return ["the geometry is cut at the antimeridian"]
+
+
+def _repair_raster_item(node: Node, root: Path, state: RunState | None) -> tuple[list[str], bool]:
+    """Repair the raster facts of an item in place: the changes, and whether each was checked."""
+    from portolan_cli.raster_assets import described_raster, raster_header
+
+    properties = node.data.get("properties")
+    if not isinstance(properties, dict):
+        return [], True
+    assets = _assets_of(node)
+    changes = [_repair_code(holder) for holder in (properties, *assets.values())]
+    checked = True
+    for asset in assets.values():
+        if not _is_raster(asset) or not _null_nodata_bands(asset):
+            continue
+        path = _local_asset_path(node, asset, root)
+        header = None if path is None else raster_header(path, state)
+        checked = checked and header is not None
+        changes.append(None if header is None else _repair_nodata(asset, header))
+
+    if any(name in properties for name in ("proj:transform", "proj:bbox", _CELL_SIZE)):
+        files = _data_files(node, root, state)
+        changes += [_repair_transform(properties, header) for header in files.headers.values()]
+        first = described_raster(files.headers, properties)
+        if first is not None:
+            changes += [
+                _repair_cell_size(properties, first),
+                _repair_native_bbox(properties, first),
+                _add_asset_grids(node, first, files),
+                _cover_every_file(node, first, files),
+            ]
+        is_read = bool(files.headers) and not any(
+            _is_raster(assets[key]) for key in files.unread - files.headers.keys()
+        )
+        checked = checked and (_grid_is_plain(properties) or is_read or first is not None)
+    return list(dict.fromkeys(change for change in changes if change)), checked
+
+
+def _repair_geometry_type(node: Node) -> list[str]:
+    """Give a list of geometry types its own key. A collection holds the fields at its top level."""
+    from portolan_cli.stac import one_geometry_type_key
+
+    holder = node.data if node.kind == "collection" else node.data.get("properties")
+    if not isinstance(holder, dict):
+        return []
+    repaired = one_geometry_type_key(holder)
+    if repaired == holder:
+        return []
+    holder.clear()
+    holder.update(repaired)
+    return ["the geometry types are under the key for their number"]
+
+
+def repair_header_facts(
+    root: Path, dry_run: bool, state: RunState | None = None
+) -> list[FixResult]:
+    """Correct the file facts that Portolan recorded wrongly. A value it did not write stays."""
+    results: list[FixResult] = []
+    unchecked = 0
+    graph = _graph(root)
+    for node in graph.iter("item", "collection"):
+        changes = _repair_geometry_type(node)
+        if node.kind == "item":
+            raster_changes, checked = _repair_raster_item(node, root, state)
+            changes += raster_changes + _cut_geometry(node)
+            unchecked += not checked
+        if changes:
+            _write_node(node, dry_run=dry_run)
+            fixed = _updated(node, "Corrected: " + "; ".join(changes))
+            results.append(replace(fixed, corrections=tuple(changes)))
+    if unchecked:
+        items = "1 item has" if unchecked == 1 else f"{unchecked} items have"
+        emit(
+            "warn",
+            f"{items} raster metadata that was not checked, "
+            "because the raster is not in the catalog tree or does not open.",
+        )
     return results
 
 
@@ -467,7 +893,7 @@ def _fix_media_types(root: Path, dry_run: bool, _state: RunState | None = None) 
         changed = False
         for asset in _assets_of(node).values():
             declared = asset.get("type")
-            path = _local_asset_path(node, asset)
+            path = _local_asset_path(node, asset, root)
             if path is None or not isinstance(declared, str) or _kind(declared) not in known:
                 continue
             try:
@@ -498,10 +924,12 @@ def _fix_checksums(
     from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
-    for node in _graph(root, owned_items).iter("collection", "item"):
+    graph = _graph(root, owned_items)
+    # A collection can list an item as an asset, so each item gets its final bytes first.
+    for node in (*graph.iter("item"), *graph.iter("collection")):
         changed = False
         for asset in _assets_of(node).values():
-            path = _local_asset_path(node, asset)
+            path = _local_asset_path(node, asset, root)
             if path is None:
                 continue
             for name, value in file_fields(path).items():
@@ -649,12 +1077,30 @@ def _write_mirror(collection_dir: Path, root: Path, state: RunState | None) -> N
     )
     from portolan_cli.version_ops import owned_run
 
+    for name in ("collection.json", _MIRROR_FILENAME, "versions.json"):
+        path = collection_dir / name
+        if contained_path(root, path) is None:
+            raise ValueError(f"{path} resolves outside the catalog")
     with owned_run(root, state) as run:
         require_mirror_destination(collection_dir, run)
         generate_items_parquet(collection_dir, state=run)
         register_mirror_asset(collection_dir, state=run)
         if (collection_dir / "versions.json").exists():
             track_parquet_in_versions(collection_dir, root, state=run)
+
+
+def _failed_mirror(path: Path, collection_dir: Path, root: Path, exc: Exception) -> FixResult:
+    """Say which mirror refresh failed, and why."""
+    mirror = collection_dir / _MIRROR_FILENAME
+    if mirror.is_relative_to(root):
+        mirror = mirror.relative_to(root)
+    return FixResult(
+        path,
+        FixAction.SKIPPED,
+        True,
+        f"Cannot write the mirror: {exc}",
+        reason=f"{mirror.as_posix()} could not be refreshed: {exc}",
+    )
 
 
 def _generate_mirror(node: Node, root: Path, *, dry_run: bool, state: RunState | None) -> FixResult:
@@ -673,10 +1119,8 @@ def _generate_mirror(node: Node, root: Path, *, dry_run: bool, state: RunState |
                 "Would generate items.parquet and register the mirror",
             )
         _write_mirror(collection_dir, root, state)
-    except (ImportError, ValueError, OSError) as exc:
-        return FixResult(
-            node.abs_path, FixAction.SKIPPED, True, f"Cannot generate the mirror: {exc}"
-        )
+    except (ImportError, ValueError, OSError, InvalidStacObjectError) as exc:
+        return _failed_mirror(node.abs_path, collection_dir, root, exc)
     return FixResult(node.abs_path, FixAction.CREATED, True, "Generated the items.parquet mirror")
 
 
@@ -841,25 +1285,23 @@ def _fix_markdown_requirement(
     message: str,
 ) -> list[FixResult]:
     """Scaffold a required sibling markdown file and its link, and say so honestly."""
-    gapped = [
-        node
-        for node in _graph(root).iter("catalog", "collection")
-        if gap(root, node.abs_path, node.data)
-    ]
+    gapped = sorted(
+        path
+        for path, data in iter_stac_objects(root.resolve())
+        if data.get("type") in ("Catalog", "Collection") and gap(root, path, data)
+    )
     if not gapped or dry_run:
-        return [_updated(node, message) for node in gapped]
+        return [FixResult(path, FixAction.UPDATED, True, message) for path in gapped]
     repair(root)
     results = []
-    for node in gapped:
-        data = _reload(node.abs_path)
-        if data is None or gap(root, node.abs_path, data):
+    for path in gapped:
+        data = _reload(path) if contained_path(root, path) is not None else None
+        if data is None or gap(root, path, data):
             results.append(
-                _skipped(
-                    node.abs_path, f"{message}, but the link still does not conform; fix it by hand"
-                )
+                _skipped(path, f"{message}, but the link still does not conform; fix it by hand")
             )
         else:
-            results.append(_updated(node, message))
+            results.append(FixResult(path, FixAction.UPDATED, True, message))
     return results
 
 
@@ -961,13 +1403,11 @@ POST_ITEM_WRITE_FIXERS: tuple[str, ...] = ("links", "checksum")
 
 
 def _collection_dir_of(path: Path, root: Path) -> Path | None:
-    """The nearest ancestor of ``path`` that holds a ``collection.json``."""
-    for ancestor in path.resolve().parents:
-        if (ancestor / "collection.json").exists():
-            return ancestor
-        if ancestor == root.resolve():
-            break
-    return None
+    """The nearest collection ancestor, traversing organizing Catalogs."""
+    resolved = contained_path(root, path)
+    if resolved is None:
+        return None
+    return collection_ancestor(resolved.parent, boundary=root)
 
 
 def _retire_mirror(collection: Path, root: Path, state: RunState | None) -> None:
@@ -1015,6 +1455,7 @@ def _refresh_mirrors(
     *,
     dry_run: bool,
     state: RunState | None,
+    report_failure: bool = False,
 ) -> list[FixResult]:
     """Refresh existing mirrors and retire those with no remaining owned items."""
     from portolan_cli.stac_parquet import count_items, owns_mirror, require_mirror_destination
@@ -1043,10 +1484,10 @@ def _refresh_mirrors(
             else:
                 _retire_mirror(collection, root, state)
                 message = "Retired the empty items.parquet mirror"
-        except (ImportError, ValueError, OSError) as exc:
-            results.append(
-                FixResult(target, FixAction.SKIPPED, False, f"Cannot refresh the mirror: {exc}")
-            )
+        except (ImportError, ValueError, OSError, InvalidStacObjectError) as exc:
+            failed = _failed_mirror(target, collection, root, exc)
+            failed.success = not report_failure
+            results.append(failed)
             continue
         results.append(FixResult(target, FixAction.UPDATED, True, message))
     return results
@@ -1058,24 +1499,39 @@ def repair_written_items(
     *,
     dry_run: bool,
     state: RunState | None = None,
+    public_url: str | None = None,
     owned_items: frozenset[Path] | None = None,
     collections: set[Path] | None = None,
     mirror_exclusions: set[Path] | None = None,
 ) -> list[FixResult]:
     """Bring items a freshness pass just wrote up to the same standard as the rest."""
-    changed = list(changed)
+    inside = []
+    outside = []
+    for path in changed:
+        if contained_path(root, path) is None:
+            outside.append(path)
+        else:
+            inside.append(path)
     fixers = (
         FIXERS
         if owned_items is None
         else {
-            "links": partial(_prune_removed_links, owned_items=owned_items, removed=changed),
+            "links": partial(_prune_removed_links, owned_items=owned_items, removed=inside),
             "checksum": partial(_fix_checksums, owned_items=owned_items),
         }
     )
     results: list[FixResult] = []
+    if outside:
+        results.append(skipped_outside_paths(root, outside))
+    if not inside:
+        return results
     for key in POST_ITEM_WRITE_FIXERS:
         try:
-            results.extend(fixers[key](root, dry_run, state))
+            results.extend(
+                _fix_links(root, dry_run, state, public_url=public_url)
+                if key == "links" and public_url and owned_items is None
+                else fixers[key](root, dry_run, state)
+            )
         except Exception as exc:  # one bad fixer must not strand the rest
             results.append(
                 FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")
@@ -1083,13 +1539,22 @@ def repair_written_items(
     if collections is None:
         collections = {
             collection
-            for path in changed
+            for path in inside
             if (collection := _collection_dir_of(path, root)) is not None
         }
+    collections = {
+        collection
+        for collection in collections
+        if not is_organizing_catalog(collection / "collection.json", boundary=root)
+    }
     results.extend(_refresh_collection_fields(root, collections, dry_run=dry_run, state=state))
     results.extend(
         _refresh_mirrors(
-            root, collections - (mirror_exclusions or set()), dry_run=dry_run, state=state
+            root,
+            collections - (mirror_exclusions or set()),
+            dry_run=dry_run,
+            state=state,
+            report_failure=owned_items is not None,
         )
     )
     return results
@@ -1105,12 +1570,12 @@ def record_replaced_files(
     from portolan_cli.derived_assets import source_for_add
     from portolan_cli.finalization import stage_rewritten
     from portolan_core.run_state import stat_matches
-    from portolan_core.stac_links import catalog_collections, local_item_path
+    from portolan_core.stac_links import catalog_collections, local_item_path, versioned_collections
 
     root = state.catalog_root
     within = (scope or root).resolve()
     results: list[FixResult] = []
-    for collection in catalog_collections(root):
+    for collection in sorted(set(catalog_collections(root)) | set(versioned_collections(root))):
         directory = state.collection_dir(collection)
         try:
             if local_item_path(root, directory / "versions.json") is None:
@@ -1152,7 +1617,7 @@ def _refresh_collection_fields(
             continue
         try:
             changed_file = refresh_collection_fields(root, collection, state=state)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, InvalidStacObjectError) as exc:
             results.append(
                 FixResult(target, FixAction.SKIPPED, True, f"Cannot derive the extent: {exc}")
             )
@@ -1184,6 +1649,7 @@ def apply_fixers(
     dry_run: bool,
     skip: Sequence[str] | set[str] = (),
     state: RunState | None = None,
+    public_url: str | None = None,
 ) -> FixerRun:
     """Run every fixer the AUTO findings call for, once each, over ``root``."""
     selected = [key for key in auto_fixer_keys(findings) if key not in skip]
@@ -1192,7 +1658,11 @@ def apply_fixers(
     skip_reasons: dict[str, list[str]] = {}
     for key in selected:
         try:
-            outcome = FIXERS[key](root, dry_run, state)
+            outcome = (
+                _fix_links(root, dry_run, state, public_url=public_url)
+                if key == "links" and public_url
+                else FIXERS[key](root, dry_run, state)
+            )
         except Exception as exc:  # one bad fixer must not strand the rest
             outcome = [FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")]
         results.extend(outcome)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import warnings
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
@@ -857,15 +858,17 @@ def _output_status_human(statuses: list[CollectionStatus]) -> None:
     "--catalog",
     "catalog_path",
     type=click.Path(path_type=Path),
-    default=".",
-    help="Path to catalog root (default: current directory).",
+    default=None,
+    help="Path to catalog root (default: managed catalog root for collection targets, "
+    "otherwise the current directory, or the collection directory for unmanaged collections "
+    "outside it).",
 )
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
 @click.pass_context
 def info_cmd(
     ctx: click.Context,
     target: Path | None,
-    catalog_path: Path,
+    catalog_path: Path | None,
     json_output: bool,
 ) -> None:
     r"""Show information about a file, collection, or catalog.
@@ -890,13 +893,17 @@ def info_cmd(
         portolan info demographics/census.parquet --json  # JSON output
     """
     from portolan_cli.inspect import inspect_target
+    from portolan_core.errors import InvalidStacObjectError
 
     use_json = should_output_json(ctx, json_output)
 
     try:
         result = inspect_target(target, catalog_root=catalog_path)
-    except FileNotFoundError as err:
-        emit_error("info", "FileNotFoundError", str(err), use_json=use_json)
+    except InvalidStacObjectError as err:
+        emit_error("info", type(err).__name__, str(err), use_json=use_json, code=err.code)
+        raise SystemExit(1) from err
+    except OSError as err:
+        emit_error("info", type(err).__name__, str(err), use_json=use_json)
         raise SystemExit(1) from err
     except ValueError as err:
         emit_error("info", "ValueError", str(err), use_json=use_json)
@@ -1144,7 +1151,10 @@ def check(
     when the catalog tree holds none of the partition files, or with --live. Use
     --data-scope local to read only the assets inside the catalog tree. Use
     --no-data to skip the pass. With --fix, applies the mechanical repairs and
-    re-checks.
+    re-checks. It also corrects file facts that an older Portolan recorded
+    wrongly: the transform order, the cell size and proj:bbox of a raster, a null
+    nodata, and a list of geometry types. The raster repairs read the raster, so
+    it must be inside the catalog tree.
 
     The --live pass probes the published host for HTTP Range support and CORS
     headers. It also requests every link target under the base URL, and reports
@@ -1205,12 +1215,15 @@ def check(
     def show_conversion_progress(result: ConversionResult) -> None:
         info_output(f"Converting: {result.source.name}")
 
+    told: set[str] = set()
+
     def show_fix_report(report: FixReport | None, conversion: Any) -> None:
         _output_fix_human(
             metadata_fix_report=report,
             format_fix_report=conversion,
             verbose=verbose,
             dry_run=dry_run,
+            told=told,
         )
 
     from portolan_cli.extract.common.cli_helpers import print_message
@@ -1279,8 +1292,9 @@ def _output_fix_human(
     format_fix_report: Any,
     verbose: bool,
     dry_run: bool,
+    told: set[str],
 ) -> None:
-    """Output combined fix results in human-readable format."""
+    """Output combined fix results. ``told`` holds the reasons that an earlier report gave."""
     from portolan_cli.metadata.fix import FixReport
 
     # Output metadata fix results
@@ -1299,6 +1313,12 @@ def _output_fix_human(
         if metadata_fix_report.failure_count > 0:
             error(f"Failed to fix {metadata_fix_report.failure_count} metadata items")
 
+        _print_corrections(metadata_fix_report, dry_run=dry_run)
+        for result in metadata_fix_report.results:
+            if result.reason and result.reason not in told:
+                told.add(result.reason)
+                warn(result.reason)
+
         # Show details if verbose or failures
         if verbose or metadata_fix_report.failure_count > 0:
             for result in metadata_fix_report.results:
@@ -1315,6 +1335,16 @@ def _output_fix_human(
             _print_check_fix_preview(format_fix_report)
         else:
             _print_check_fix_results(format_fix_report, verbose=verbose)
+
+
+def _print_corrections(report: FixReport, *, dry_run: bool) -> None:
+    """Say which published values the repair changes, because the operator publishes them again."""
+    counts = Counter(kind for result in report.results for kind in result.corrections)
+    if not counts:
+        return
+    info_output(f"{'Would correct' if dry_run else 'Corrected'} published values:")
+    for kind, count in counts.items():
+        detail(f"  {count} file{'s' if count != 1 else ''}: {kind}")
 
 
 def _handle_path_not_found(path: Path, use_json: bool) -> None:
@@ -4481,7 +4511,11 @@ def readme(
         portolan readme --stdout --no-recursive      # Print single README
     """
     from portolan_cli.readme import UnsupportedOptionError, generate_readmes
-    from portolan_core.errors import ConfigInvalidStructureError, PathNotFoundError
+    from portolan_core.errors import (
+        ConfigInvalidStructureError,
+        InvalidStacObjectError,
+        PathNotFoundError,
+    )
 
     use_json = should_output_json(ctx, json_output)
     catalog_path = _metadata_catalog_root("readme", use_json)
@@ -4498,6 +4532,7 @@ def readme(
         _fail_invalid_yaml("readme", err, use_json)
     except (
         UnsupportedOptionError,
+        InvalidStacObjectError,
         InputValidationError,
         PathNotFoundError,
         NotADirectoryError,
