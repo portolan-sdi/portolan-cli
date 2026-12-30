@@ -56,10 +56,14 @@ from portolan_cli.stac_io import (
 from portolan_cli.utils import href_root, relative_href
 from portolan_core.collection_facts import read_object
 from portolan_core.config import load_merged_metadata, load_own_metadata
+from portolan_core.errors import InvalidStacObjectError
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
 from portolan_core.stac_links import (
     ItemFile,
+    collection_ancestor,
+    contained_asset_path,
+    contained_path,
     file_href,
     in_link_order,
     is_glob_href,
@@ -367,6 +371,14 @@ def _item_member(item: pystac.Item) -> CollectionMember:
         start=start,
         end=end,
         properties=props,
+        asset_properties=[
+            {
+                name: asset.extra_fields[name]
+                for name in ("proj:code", "raster:spatial_resolution")
+                if name in asset.extra_fields
+            }
+            for asset in item.assets.values()
+        ],
         extensions=tuple(
             dict.fromkeys(
                 [
@@ -390,16 +402,20 @@ def _item_member(item: pystac.Item) -> CollectionMember:
     )
 
 
-def _asset_member_path(collection_dir: Path, asset: pystac.Asset) -> Path | None:
+def _asset_member_path(
+    collection_dir: Path, asset: pystac.Asset, catalog_root: Path
+) -> Path | None:
     """The local file a collection-level data asset names, or None."""
     roles = set(asset.roles or [])
     if "data" not in roles or roles & _NON_MEMBER_ROLES:
         return None
-    href = asset.get_absolute_href() or asset.href
-    if "://" in href or "*" in href:
-        return None
-    path = Path(href)
-    return path if path.is_absolute() else collection_dir / href.removeprefix("./")
+    href = asset.href
+    path = (
+        contained_path(catalog_root, Path(href))
+        if Path(href).is_absolute()
+        else contained_asset_path(catalog_root, collection_dir, href)
+    )
+    return path if path is not None and (not is_glob_href(href) or path.is_file()) else None
 
 
 def _read_wgs84_bbox(
@@ -468,7 +484,7 @@ def collection_members(
         )
     ]
     for asset in collection.assets.values():
-        path = _asset_member_path(collection_dir, asset)
+        path = _asset_member_path(collection_dir, asset, catalog_root or collection_dir)
         if path is None:
             continue
         bbox = known.get(str(path.resolve()))
@@ -489,7 +505,7 @@ def derive_and_apply_fields(
     """Replace the derived fields of an in-memory collection from its members."""
     try:
         items = _linked_items(collection, catalog_root or collection_dir.parent)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, InvalidStacObjectError) as exc:
         logger.warning("%s keeps its extent and summaries: %s", collection_dir, exc)
         return
     declare_file_extension(collection, items=items)
@@ -518,24 +534,26 @@ def refresh_collection_fields(
 ) -> bool:
     """Derive the fields of a saved collection again, after its members changed."""
     path = collection_dir / "collection.json"
-    if not path.is_file():
+    if contained_path(catalog_root, path) is None or not path.is_file():
         return False
     try:
+        data = json.loads(path.read_text(encoding="utf-8"))
         collection = _load_collection(path)
-    except (*_UNREADABLE, ValueError, OSError):
+    except (*_UNREADABLE, ValueError, OSError, InvalidStacObjectError):
         # Not a collection pystac can read: nothing to derive, and check
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
         return False
     items = _linked_items(collection, catalog_root)
-    members = collection_members(collection, collection_dir, catalog_root=catalog_root, items=items)
+    members = collection_members(
+        collection, collection_dir, catalog_root=catalog_root, state=state, items=items
+    )
     own = (
         state.metadata(collection_dir, inherit=False)
         if state is not None
         else load_own_metadata(collection_dir)
     )
     fields = derive_collection_fields(members, own)
-    data = json.loads(path.read_text(encoding="utf-8"))
     before = json.dumps(data, sort_keys=True)
     apply_collection_fields_to_dict(data, fields)
     if json.dumps(data, sort_keys=True) == before:
@@ -831,11 +849,14 @@ def _stage_items(
     collection_dir: Path,
     items: list[PreparedItem],
 ) -> None:
-    """Stage one version of the collection with the assets of every item."""
-    assets: dict[str, Asset] = {}
+    """Stage the assets of prepared items at their respective versions owners."""
+    by_owner: dict[str, dict[str, Asset]] = {}
     for p in items:
+        owner_id = p.version_owner_id or collection_id
+        version_dir = state.collection_dir(owner_id) if p.version_owner_id else collection_dir
+        assets = by_owner.setdefault(owner_id, {})
         for file_path, file_checksum, file_size in p.asset_files.values():
-            asset_key = versions_asset_key(file_path, collection_dir)
+            asset_key = versions_asset_key(file_path, version_dir)
             source_mtime, feature_count, schema_fingerprint = _asset_freshness_fields(
                 file_path, is_collection_level=p.is_collection_level_asset, state=state
             )
@@ -843,14 +864,15 @@ def _stage_items(
             assets[asset_key] = Asset(
                 sha256=file_checksum,
                 size_bytes=file_size,
-                href=f"{collection_id}/{asset_key}",
+                href=f"{owner_id}/{asset_key}",
                 mtime=file_path.stat().st_mtime,
                 source_mtime=source_mtime,
                 source_path=p.source_paths.get(file_path),
                 feature_count=feature_count,
                 schema_fingerprint=schema_fingerprint,
             )
-    state.stage(collection_id, assets=assets)
+    for owner_id, assets in by_owner.items():
+        state.stage(owner_id, assets=assets)
 
 
 def _finalize_with_backend(
@@ -870,21 +892,32 @@ def _finalize_with_backend(
     if companions:
         stage_companions(state, collection_id, list(companions))
 
-    _stage_backend_hook(
-        catalog_root,
-        state,
-        collection_id,
-        collection,
-        [
+    by_owner: dict[str, list[PostAddItemContext]] = {}
+    for p in items:
+        owner_id = p.version_owner_id or collection_id
+        by_owner.setdefault(owner_id, []).append(
             PostAddItemContext(
                 item_id=p.item_id,
                 item_dir=p.item_json_path.parent if p.item_json_path else collection_dir,
                 asset_files=p.asset_files,
             )
-            for p in items
-        ],
-        active_backend,
-    )
+        )
+    for owner_id, contexts in by_owner.items():
+        backend = (
+            active_backend
+            if owner_id == collection_id
+            else state.backend(state.collection_dir(owner_id))
+        )
+        if backend != "file":
+            _stage_backend_hook(
+                catalog_root,
+                state,
+                collection_id,
+                collection,
+                contexts,
+                backend,
+                version_owner_id=owner_id,
+            )
 
 
 def _stage_backend_hook(
@@ -894,8 +927,10 @@ def _stage_backend_hook(
     collection: object,
     items: list[PostAddItemContext],
     active_backend: str,
+    *,
+    version_owner_id: str | None = None,
 ) -> None:
-    """Attach the post-add hook to the collection's one pending publish."""
+    """Attach the Collection's post-add context to its versions owner's pending publish."""
     from portolan_cli.backends import get_backend
     from portolan_cli.backends.protocol import PostAddContext
 
@@ -927,7 +962,7 @@ def _stage_backend_hook(
                 exc_info=True,
             )
 
-    state.stage(collection_id, on_publish=post_add)
+    state.stage(version_owner_id or collection_id, on_publish=post_add)
 
 
 def stage_deferred_post_add(
@@ -975,7 +1010,7 @@ def _publish_collection_version(
 ) -> None:
     """Route the collection's version snapshot to the active backend."""
     active_backend = state.backend(collection_dir)
-    if active_backend != "file":
+    if active_backend != "file" or any(p.version_owner_id for p in items):
         _finalize_with_backend(
             catalog_root=catalog_root,
             collection_id=collection_id,
@@ -1063,10 +1098,10 @@ def stage_rewritten(state: RunState, paths: Iterable[Path]) -> None:
     """Stage the new bytes of each tracked file that a pass rewrote, as ``add`` records them."""
     root = state.catalog_root.resolve()
     for path in paths:
-        collection_dir = next(
-            (p for p in path.resolve().parents if (p / "collection.json").is_file()), None
+        collection_dir = collection_ancestor(
+            path.resolve().parent, boundary=root, include_versions=True
         )
-        if collection_dir is None or not collection_dir.is_relative_to(root):
+        if collection_dir is None:
             continue
         key = versions_asset_key(path, collection_dir)
         previous = state.tracked_assets(collection_dir).get(key)
@@ -1140,6 +1175,7 @@ _PARQUET_FACTS = (
     "table:primary_geometry",
     "geoparquet:feature_count",
     "geoparquet:geometry_type",
+    "geoparquet:geometry_types",
 )
 
 
@@ -1354,6 +1390,9 @@ def _finalize_collection(
 
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
+    from portolan_cli.preparation import describe_item_rasters
+
+    describe_item_rasters(items, state, catalog_root)
     _drop_item_documents(collection, collection_dir, collection_id, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
@@ -1480,10 +1519,13 @@ def _finalize_batch(
             )
         )
 
+    from portolan_cli.preparation import warn_about_longitudes
+
+    warn_about_longitudes(prepared, state)
     for directory in sorted(affected):
         try:
             refresh_collection_fields(catalog_root, directory, state=state)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, InvalidStacObjectError) as exc:
             logger.warning("Cannot refresh collection fields of %s: %s", directory, exc)
 
     from portolan_cli.catalog import (

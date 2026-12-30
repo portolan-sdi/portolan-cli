@@ -187,7 +187,16 @@ class LocalStacIO(DefaultStacIO):
             raise InputValidationError("Malformed STAC file URI")
         normalized = _absolute_path(path)
         if self._root is not None:
-            if validate_safe_path(path, self._root) != normalized:
+            root = self._root.resolve()
+            for parent in path.parents:
+                if parent.name != "..":
+                    continue
+                canceled = _absolute_path(parent.parent)
+                if canceled.is_relative_to(root):
+                    validate_write_path(root, canceled.relative_to(root), directory=True)
+                elif not root.is_relative_to(canceled):
+                    raise InputValidationError(f"STAC destination '{path}' is outside {root}")
+            if validate_safe_path(path, root) != normalized:
                 raise InputValidationError(f"STAC destination '{path}' aliases another file")
             validated = self.local_path(str(normalized))
             if validated is None:

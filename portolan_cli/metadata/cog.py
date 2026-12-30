@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import rasterio
 
-from portolan_core.models.schema import BandSchema, SchemaModel
+from portolan_core.models.schema import BandSchema, SchemaModel, nodata_to_json
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class COGMetadata:
-    """Metadata extracted from a COG file."""
+    """Metadata extracted from a COG file. ``transform`` is in ``proj:transform`` order."""
 
     bbox: tuple[float, float, float, float]
     crs: str | None
@@ -38,13 +39,12 @@ class COGMetadata:
             "height": self.height,
             "band_count": self.band_count,
             "dtype": self.dtype,
-            "nodata": self.nodata,
+            "nodata": nodata_to_json(self.nodata),
             "resolution": list(self.resolution),
         }
         if self.nodatavals is not None:
             # Convert tuple to list, preserving None values
-            nodatavals_list: list[float | None] = list(self.nodatavals)
-            result["nodatavals"] = nodatavals_list
+            result["nodatavals"] = [nodata_to_json(value) for value in self.nodatavals]
         if self.transform is not None:
             result["transform"] = list(self.transform)
         return result
@@ -61,10 +61,10 @@ class COGMetadata:
             # Per-band nodata (preferred)
             if self.nodatavals is not None and i < len(self.nodatavals):
                 if self.nodatavals[i] is not None:
-                    band["nodata"] = self.nodatavals[i]
+                    band["nodata"] = nodata_to_json(self.nodatavals[i])
             elif self.nodata is not None:
                 # Fall back to uniform nodata
-                band["nodata"] = self.nodata
+                band["nodata"] = nodata_to_json(self.nodata)
             bands.append(band)
 
         props: dict[str, Any] = {"bands": bands}
@@ -112,31 +112,17 @@ def cog_metadata_of(src: Any) -> COGMetadata:
         crs = f"EPSG:{epsg}" if epsg else src.crs.to_wkt()
 
     # Extract bbox from bounds
-    bbox = (
-        src.bounds.left,
-        src.bounds.bottom,
-        src.bounds.right,
-        src.bounds.top,
-    )
+    # A south-up raster has its bottom above its top, so sort each axis.
+    left, bottom, right, top = src.bounds
+    bbox = (min(left, right), min(bottom, top), max(left, right), max(bottom, top))
 
-    # Extract resolution from transform
-    resolution = (abs(src.transform.a), abs(src.transform.e))
+    # The length of each pixel side, which a rotation keeps.
+    a, b, c, d, e, f = tuple(src.transform)[:6]
+    resolution = (math.hypot(a, d), math.hypot(b, e))
 
     # Extract per-band nodata values
     # src.nodatavals returns a tuple with one value per band
     nodatavals = src.nodatavals or None
-
-    # Extract affine transform as GDAL GeoTransform format
-    # GDAL format: (origin_x, pixel_width, rotation_x, origin_y, rotation_y, pixel_height)
-    gdal_transform = src.transform.to_gdal()
-    transform = (
-        gdal_transform[0],
-        gdal_transform[1],
-        gdal_transform[2],
-        gdal_transform[3],
-        gdal_transform[4],
-        gdal_transform[5],
-    )
 
     return COGMetadata(
         bbox=bbox,
@@ -148,7 +134,7 @@ def cog_metadata_of(src: Any) -> COGMetadata:
         nodata=src.nodata,  # Keep for backward compatibility
         resolution=resolution,
         nodatavals=nodatavals,
-        transform=transform,
+        transform=(a, b, c, d, e, f),
     )
 
 

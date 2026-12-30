@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     # Type alias for progress callback
     from collections.abc import Callable, Iterator
+    from collections.abc import Set as AbstractSet
 
     from portolan_cli.scan.fix import ProposedFix
     from portolan_cli.scan.infer import CollectionSuggestion
@@ -383,6 +384,7 @@ class _ScanContext:
     progress_callback: Callable[[], None] | None = None
     # Catalog that holds the scanned directory, for a conversion.handlers pin
     catalog_root: Path | None = None
+    nesting_metadata_or_uncertainty: bool = False
 
 
 # Helper Functions
@@ -673,15 +675,50 @@ def _check_mixed_structure(ctx: _ScanContext) -> None:
             parent = parent.parent
 
 
+def _plain_tables_need_no_targets(
+    ctx: _ScanContext, root: Path, tables: list[SkippedFile], extensions: AbstractSet[str]
+) -> bool:
+    """Use a complete, unowned scan of disabled plain Parquet without add planning."""
+    from portolan_core.config import get_setting
+
+    if (
+        ctx.ready
+        or ctx.failed_handlers
+        or ctx.nesting_metadata_or_uncertainty
+        or ctx.catalog_root is not None
+        or PARQUET_EXTENSION in extensions
+    ):
+        return False
+    if (
+        not ctx.options.recursive
+        or ctx.options.max_depth is not None
+        or ctx.options.follow_symlinks
+        or ctx.options.include_hidden
+        or not tables
+    ):
+        return False
+    if any(
+        file.path.suffix.lower() != PARQUET_EXTENSION
+        or file.category != FileCategory.TABULAR_DATA
+        or file.reason_type != SkipReasonType.NOT_GEOSPATIAL
+        for file in tables
+    ):
+        return False
+    return not bool(get_setting("tabular.enabled", catalog_path=root))
+
+
 def _check_nested_collections(ctx: _ScanContext, pins: dict[str, str]) -> None:
     """Use cheap directory candidates before resolving add's collection targets."""
     root = (ctx.catalog_root or ctx.root).resolve()
-    tables = [
-        f.path
+    table_records = [
+        f
         for f in ctx.skipped
         if isinstance(f, SkippedFile) and f.path.suffix.lower() in TABULAR_EXTENSIONS
     ]
     extensions = plugin_extensions() | pins.keys()
+    if _plain_tables_need_no_targets(ctx, root, table_records, extensions):
+        return
+    tables = [file.path for file in table_records]
     ambiguous = extensions and any(f.extension in extensions for f in ctx.ready)
     possible = {path.parent for path in tables}
     if extensions:
@@ -1017,6 +1054,8 @@ def _walk_entry(
 ) -> Iterator[tuple[Path, int]]:
     """Handle one directory entry found by the walk."""
     options = ctx.options
+    if entry.name.lower() in {".portolan", "catalog.json", "collection.json", "versions.json"}:
+        ctx.nesting_metadata_or_uncertainty = True
     if not options.include_hidden and _is_hidden(entry.name):
         return
 
@@ -1026,9 +1065,11 @@ def _walk_entry(
         is_dir = entry.is_dir(follow_symlinks=options.follow_symlinks)
         is_file = entry.is_file(follow_symlinks=options.follow_symlinks)
     except OSError:
+        ctx.nesting_metadata_or_uncertainty = True
         return
 
     if is_symlink:
+        ctx.nesting_metadata_or_uncertainty = True
         if not options.follow_symlinks:
             return
         if _check_symlink_loop(ctx, path, is_directory=is_dir):
@@ -1092,6 +1133,7 @@ def _discover_files(
         try:
             entries = list(os.scandir(start))
         except PermissionError:
+            ctx.nesting_metadata_or_uncertainty = True
             ctx.issues.append(
                 ScanIssue(
                     path=start,

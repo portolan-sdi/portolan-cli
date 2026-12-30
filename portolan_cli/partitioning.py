@@ -7,6 +7,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -14,10 +15,11 @@ import pyarrow.parquet as pq
 from portolan_core.config import get_setting
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
+    contained_link_target,
+    contained_path,
     is_glob_href,
     iter_links,
     owned_item_hrefs,
-    resolve_href,
 )
 from portolan_core.trace import count
 
@@ -372,11 +374,14 @@ def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
     """The partition files that the items of a collection name."""
     root = collection_dir.resolve()
     item_paths: list[Path] = []
-    for link, _href, path in iter_links(document, collection_dir, ("item", "child")):
+    for link, href, _ in iter_links(document, collection_dir, ("item", "child")):
+        path = contained_link_target(root, collection_dir, href)
+        if path is None:
+            continue
         if link["rel"] == "item":
             item_paths.append(path)
         elif path.name == "catalog.json" and path.is_file():
-            item_paths.extend(item for _href, item in owned_item_hrefs(path))
+            item_paths.extend(item for _href, item in owned_item_hrefs(path, catalog_root=root))
     # One file for each asset: the one on disk, else the decoded name.
     return {
         next((root / name for name in names if (root / name).is_file()), root / names[-1])
@@ -595,7 +600,7 @@ def missing_partitions(catalog_root: Path, collection: str, published: Iterable[
 
     remote = set(published)
     declared: dict[str, bool] = {}
-    for _href, item_path in owned_item_hrefs(path):
+    for _href, item_path in owned_item_hrefs(path, catalog_root=catalog_root):
         for names in _partition_files_of(item_path, catalog_root.resolve()):
             declared[names[0]] = any(
                 name in remote or (catalog_root / name).exists() for name in names
@@ -622,11 +627,14 @@ def _partition_files_of(item_path: Path, root: Path) -> list[list[str]]:
         if not isinstance(href, str) or "://" in href or "data" not in (asset.get("roles") or ()):
             continue
         # A raw href can name a directory whose value holds a percent sign.
-        targets = [(item_path.parent / href).resolve(), resolve_href(item_path.parent, href)]
+        targets = [
+            contained_path(root, item_path.parent / href),
+            contained_link_target(root, item_path.parent, href),
+        ]
+        if "\x00" in unquote(href):
+            targets = [target for target in targets if target is not None and target.is_file()]
         names = [
-            target.relative_to(root)
-            for target in dict.fromkeys(targets)
-            if target.is_relative_to(root)
+            target.relative_to(root) for target in dict.fromkeys(targets) if target is not None
         ]
         if names and any(_HIVE_DIR.match(part) for part in names[0].parts):
             files.append([name.as_posix() for name in names])

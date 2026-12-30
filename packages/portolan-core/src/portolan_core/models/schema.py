@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
 
 # Semantic version pattern
 SEMVER_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+#: The strings STAC 1.1 allows for a nodata value that JSON cannot hold as a number.
+_NON_FINITE_NODATA = frozenset({"nan", "inf", "-inf"})
+
+
+def nodata_to_json(value: float | None) -> float | str | None:
+    """Write a nodata value as STAC 1.1 does: ``"nan"``, ``"inf"``, or ``"-inf"`` when not finite."""
+    return value if value is None or math.isfinite(value) else str(float(value))
+
+
+def nodata_from_json(value: Any) -> Any:
+    """Read a nodata value back to a number. Any other value passes unchanged."""
+    return float(value) if isinstance(value, str) and value in _NON_FINITE_NODATA else value
 
 
 @dataclass
@@ -74,7 +89,7 @@ class BandSchema:
             "data_type": self.data_type,
         }
         if self.nodata is not None:
-            result["nodata"] = self.nodata
+            result["nodata"] = nodata_to_json(self.nodata)
         if self.description is not None:
             result["description"] = self.description
         if self.unit is not None:
@@ -87,7 +102,7 @@ class BandSchema:
         return cls(
             name=data["name"],
             data_type=data["data_type"],
-            nodata=data.get("nodata"),
+            nodata=nodata_from_json(data.get("nodata")),
             description=data.get("description"),
             unit=data.get("unit"),
         )

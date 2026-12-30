@@ -114,3 +114,17 @@ def test_owned_links_resolve_contained_local_paths(tmp_path: Path, kind: str) ->
     assert owned_item_links(collection, within=root) == [
         (href, item.resolve(), collection.resolve())
     ]
+
+
+def test_strict_owned_links_skip_remote_file_uri(tmp_path: Path) -> None:
+    collection = tmp_path / "collection.json"
+    item = tmp_path / "item.json"
+    item.write_text("{}", encoding="utf-8")
+    hrefs = ["file://unavailable.example/share/item.json", item.as_uri()]
+    collection.write_text(
+        json.dumps({"type": "Collection", "links": [{"rel": "item", "href": h} for h in hrefs]}),
+        encoding="utf-8",
+    )
+    assert owned_item_links(collection, within=tmp_path, strict=True) == [
+        (hrefs[1], item.resolve(), collection.resolve())
+    ]

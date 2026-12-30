@@ -76,3 +76,17 @@ def test_unreadable_descendant_blocks_collection_creation(tmp_path: Path) -> Non
             require_flat_collections(tmp_path, ["roads"])
     finally:
         child.chmod(0o755)
+
+
+def test_organizing_catalog_is_not_a_containing_collection(tmp_path: Path) -> None:
+    organizer = tmp_path / "theme"
+    organizer.mkdir()
+    document = organizer / "collection.json"
+    document.write_text('{"type":"Catalog","links":[]}', encoding="utf-8")
+    require_flat_collections(tmp_path, ["theme/roads"])
+
+    collection = organizer / "roads"
+    collection.mkdir()
+    (collection / "collection.json").write_text('{"type":"Collection"}', encoding="utf-8")
+    with pytest.raises(NestedCollectionError, match="becomes a catalog"):
+        require_flat_collections(tmp_path, ["theme"])

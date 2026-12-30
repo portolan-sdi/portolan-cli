@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.crs import transform_bbox_to_wgs84
+from portolan_core.bbox import bbox_geometry
 from portolan_core.licensing import LICENSE_REL, license_url_from_text
 from portolan_core.models._stac_version import get_stac_version
 
@@ -127,7 +128,7 @@ def create_item_metadata(
     )
 
     # Build geometry from bbox
-    geometry = _bbox_to_polygon(wgs84_bbox)
+    geometry = bbox_geometry(wgs84_bbox)
 
     # Current timestamp for created field
     now = datetime.now(UTC).isoformat()
@@ -239,26 +240,3 @@ def _build_bands(metadata: ImageServerMetadata) -> list[dict[str, Any]]:
         }
         for i in range(metadata.band_count)
     ]
-
-
-def _bbox_to_polygon(
-    bbox: tuple[float, float, float, float],
-) -> dict[str, Any]:
-    """Convert bbox to GeoJSON Polygon geometry."""
-    minx, miny, maxx, maxy = bbox
-
-    # Counter-clockwise exterior ring (RFC 7946): SW -> SE -> NE -> NW -> SW.
-    coordinates = [
-        [
-            [minx, miny],  # SW
-            [maxx, miny],  # SE
-            [maxx, maxy],  # NE
-            [minx, maxy],  # NW
-            [minx, miny],  # SW (close ring)
-        ]
-    ]
-
-    return {
-        "type": "Polygon",
-        "coordinates": coordinates,
-    }

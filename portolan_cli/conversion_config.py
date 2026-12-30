@@ -185,17 +185,32 @@ def derive_cog_defaults(source: Path | Any) -> tuple[int, str]:
             with rasterio.open(source) as src:
                 dtype = str(src.dtypes[0])
                 band_count = int(src.count)
+                bits = src.tags(1, ns="IMAGE_STRUCTURE").get("NBITS", "8")
         else:
             dtype, band_count = str(source.dtypes[0]), int(source.count)
+            bits = source.tags(1, ns="IMAGE_STRUCTURE").get("NBITS", "8")
     except Exception as exc:  # any read failure means "use fallback"
         logger.debug("Could not inspect %s for COG defaults (%s); using fallback", source, exc)
         return FALLBACK_PREDICTOR, FALLBACK_RESAMPLING
 
     if dtype.startswith(("float", "complex")):
-        return 3, "average"
+        # GDAL takes the float predictor for these two types only.
+        return (3 if dtype in {"float32", "float64"} else 1), "average"
+    # GDAL applies a predictor to whole samples only.
+    if bits not in {"8", "16", "32", "64"}:
+        return 1, FALLBACK_RESAMPLING
     if dtype == "uint8" and band_count >= _RGB_BAND_COUNT:
         return 1, FALLBACK_RESAMPLING
     return FALLBACK_PREDICTOR, FALLBACK_RESAMPLING
+
+
+def overview_levels(width: int, height: int, tile_size: int) -> int:
+    """Count the power-of-two overviews until the coarsest one fits in one tile."""
+    longest, levels = max(width, height), 0
+    # Round up as build_overviews does. The COG driver rounds down, which also fits.
+    while -(-longest // 2**levels) > tile_size:
+        levels += 1
+    return levels
 
 
 def resolve_cog_settings(settings: CogSettings, source: Path | Any) -> CogSettings:

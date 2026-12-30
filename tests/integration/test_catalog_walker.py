@@ -130,6 +130,7 @@ class TestIterStacObjects:
         ]
 
         assert found == [("catalog.json", "Catalog")]
+        assert catalog_collections(tmp_path) == ["array", "broken"]
 
 
 class TestIterLinks:
@@ -239,6 +240,68 @@ class TestCommandsAgree:
         assert check_ids == _EXPECTED
         assert sorted(col["id"] for col in list_data["collections"]) == _EXPECTED
         assert sorted(col["collection"] for col in status_data["collections"]) == _EXPECTED
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize(
+        ("organizer_name", "readable_separate"),
+        [("catalog.json", True), ("collection.json", True), ("collection.json", False)],
+    )
+    def test_list_descends_organizing_catalogs(
+        self, mixed_catalog: Path, organizer_name: str, readable_separate: bool
+    ) -> None:
+        collection = mixed_catalog / "roads"
+        organizer = collection / "2024" / organizer_name
+        _stac(organizer, "Catalog", "./separate/collection.json")
+        item = organizer.parent / "scene-2024"
+        item.mkdir()
+        (item / "scene-2024.parquet").write_bytes(b"PAR1")
+        (item / "scene-2024.json").write_text(json.dumps({"type": "Feature"}))
+        _stac(organizer.parent / "separate/collection.json", "Collection")
+        if not readable_separate:
+            (organizer.parent / "separate/collection.json").write_text("{")
+        _track(mixed_catalog, "roads/2024/separate")
+        (organizer.parent / "README.md").write_text("Generated guide")
+        (organizer.parent / "legend.png").write_bytes(b"PNG")
+        manifest_path = collection / "versions.json"
+        manifest = json.loads(manifest_path.read_text())
+        key = "2024/scene-2024/scene-2024.parquet"
+        manifest["versions"][0]["assets"][key] = {
+            "sha256": "0" * 64,
+            "size_bytes": 4,
+            "href": f"roads/{key}",
+        }
+        manifest["versions"][0]["assets"]["2024/legend.png"] = {
+            "sha256": "0" * 64,
+            "size_bytes": 3,
+            "href": "roads/2024/legend.png",
+        }
+        manifest_path.write_text(json.dumps(manifest))
+
+        data = _invoke(mixed_catalog, "list")
+        assert isinstance(data["collections"], list)
+        collections = {col["id"]: col for col in data["collections"]}
+        assert "roads/2024" not in collections
+        items = {item["id"]: item for item in collections["roads"]["items"]}
+        assert set(items) == {"2024", "2024/scene-2024"}
+        assert [(a["path"], a["status"]) for a in items["2024"]["assets"]] == [
+            ("legend.png", "tracked")
+        ]
+        assert items["2024/scene-2024"] == {
+            "id": "2024/scene-2024",
+            "tracked": 1,
+            "untracked": 0,
+            "modified": 0,
+            "deleted": 0,
+            "assets": [
+                {
+                    "path": "scene-2024.parquet",
+                    "status": "tracked",
+                    "format": "GeoParquet",
+                    "size": 4,
+                }
+            ],
+        }
+        assert collections["roads/2024/separate"]["assets"][0]["path"] == "data.parquet"
 
     @pytest.mark.integration
     def test_check_flags_the_unlinked_collection(self, mixed_catalog: Path) -> None:

@@ -68,6 +68,20 @@ class TestRefreshCollectionFields:
         assert refresh_collection_fields(tmp_path, collection_dir) is False
         assert (collection_dir / "collection.json").read_text(encoding="utf-8") == before
 
+    @pytest.mark.parametrize("name", ["data%20literal.parquet", "data[1].parquet"])
+    def test_literal_special_characters_in_a_collection_asset_name(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        collection_dir = _collection_with_asset(tmp_path, [-20.0, 30.0, 10.0, 50.0])
+        (collection_dir / "data.parquet").rename(collection_dir / name)
+        path = collection_dir / "collection.json"
+        collection = _load(path)
+        collection["assets"]["data"]["href"] = f"./{name}"
+        path.write_text(json.dumps(collection))
+
+        assert refresh_collection_fields(tmp_path, collection_dir) is True
+        assert _load(path)["extent"]["spatial"]["bbox"] == [[1.0, 1.0, 2.0, 2.0]]
+
     def test_no_collection_json_reports_no_change(self, tmp_path: Path) -> None:
         assert refresh_collection_fields(tmp_path, tmp_path / "missing") is False
 

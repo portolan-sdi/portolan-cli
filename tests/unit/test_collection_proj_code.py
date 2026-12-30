@@ -141,6 +141,23 @@ class TestCollectionProjCode:
         assert "proj:code" not in collection.assets["tiles"].extra_fields
 
 
+def test_the_geometry_type_key_follows_the_file() -> None:
+    """A later add drops the key that an earlier one wrote for another number of types."""
+    collection = _collection_with_assets()
+    collection.extra_fields["geoparquet:geometry_type"] = ["Polygon", "MultiPolygon"]
+    metadata = _geoparquet("EPSG:4326")
+
+    metadata.geometry_type = ["Polygon", "MultiPolygon"]
+    add_collection_properties_from_metadata(collection, metadata)
+    assert "geoparquet:geometry_type" not in collection.extra_fields
+    assert collection.extra_fields["geoparquet:geometry_types"] == ["MultiPolygon", "Polygon"]
+
+    metadata.geometry_type = ["Polygon"]
+    add_collection_properties_from_metadata(collection, metadata)
+    assert collection.extra_fields["geoparquet:geometry_type"] == "Polygon"
+    assert "geoparquet:geometry_types" not in collection.extra_fields
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("crs", "code"),
@@ -149,6 +166,8 @@ class TestCollectionProjCode:
         ("IAU_2015:39900", "IAU_2015:39900"),
         ("OGC:CRS84", "OGC:CRS84"),
         (CRS("ESRI:102003").to_wkt(), "ESRI:102003"),
+        # GDAL 3.10 returns the WKT of a GeoTIFF without the id of its CRS.
+        (CRS("ESRI:102003").to_wkt().replace(',ID["ESRI",102003]', ""), "ESRI:102003"),
         ("urn:ogc:def:crs:OGC:1.3:CRS84", "OGC:CRS84"),
         (CRS("+proj=laea +lat_0=41 +lon_0=-99").to_wkt(), None),
         (None, None),

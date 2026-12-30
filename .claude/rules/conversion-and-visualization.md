@@ -24,6 +24,11 @@ reimplement geometry or raster math.
 ## Delegate, never reimplement, and guard the known crashes
 
 - Conversion goes through `geoparquet-io` (vector) and `rio-cogeo` (raster).
+- `conversion_config.overview_levels` counts the COG overviews for every writer.
+  rio-cogeo and rasterio count from the shorter side, which fails PTL-DAT-011 on
+  a raster that is over one tile on one side.
+- `add` rewrites a valid COG only without loss (`preparation._lossless`), whatever
+  `conversion.cog.compression` says. The source is often the only copy.
 - `geoparquet-io` crashes on edge inputs: multilayer conversion **aborts on
   macOS**, malformed input **segfaults on Windows**. The tests that hit those
   paths are `skipif`-guarded by platform, do not remove the guards. The skip
@@ -116,12 +121,23 @@ drop layers (that is data loss).
 
 ## CRS: reproject explicitly, and the mismatch heuristic is projected-only
 
+- `transform_bbox_to_wgs84` takes the raster `cell_size`. A global grid in
+  degrees may pass ±180 or ±90 by 1.5 cells, and the bbox snaps to the globe.
+  A local grid past a pole gets no tolerance: that is data or a wrong CRS.
+- A projected raster can hold cells outside the domain of its projection (a
+  global Mollweide grid). PROJ returns infinity or a wrapped longitude there, so
+  test each point with a round trip, not with `isfinite` alone.
 - The ArcGIS-style "coords look like lat/lon but the declared CRS is not WGS84"
   mismatch heuristic applies **only to projected CRSes**. Skip it entirely when
   `parsed_crs.is_geographic`, otherwise it false-positives on legitimate ETRS89
   (EPSG:4258) and NAD83 (EPSG:4269) data and blocks every EU INSPIRE dataset.
 - Re-derive `proj:epsg` from the actual file on **every** add, it goes stale
   after an external reprojection.
+- A raster in degrees can count its longitudes from 0 to 360, or from another turn.
+  `add` accepts at most one turn between -360 and 720 in each geographic CRS. It
+  wraps the bbox, the geometry, and the extent to ±180. It does not change
+  the pixels, `proj:bbox`, or `proj:transform`. West > east means that the bbox
+  crosses the antimeridian, and the geometry is then cut there.
 - A CRS change is a **breaking** version bump (major), per `spec/versions.md`.
 
 ## Thumbnails: one render in EPSG:3857, one draw, both paths
@@ -295,8 +311,9 @@ change there reaches both paths. Do not add a second render function.
 
 COG defaults are DEFLATE and 512x512 tiles. Predictor and overview resampling
 default to `auto`, meaning `derive_cog_defaults()` reads them off the source
-raster's dtype: floats get predictor 3 and `average`, integers get predictor 2
-and `nearest`, multi-band uint8 imagery gets no predictor. Call
+raster's dtype: float32 and float64 get predictor 3 and `average`, integers get
+predictor 2 and `nearest`, multi-band uint8 imagery gets no predictor. GDAL
+rejects a predictor for float16, complex, and odd-bit (`NBITS`) samples, so they get none. Call
 `resolve_cog_settings()` before handing a profile to rio-cogeo.
 Conversion output goes **side-by-side for vectors, in-place for rasters**.
 Accept non-cloud-native formats with a warning, do not hard-fail.

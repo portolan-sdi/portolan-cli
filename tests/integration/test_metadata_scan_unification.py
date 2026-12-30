@@ -815,41 +815,204 @@ class TestNestedCatalogPatterns:
             f"versions.json. report={report.to_dict()}"
         )
 
-    def test_pattern2_stale_is_fixable(
-        self,
-        tmp_path: Path,
-        valid_singleband_cog: Path,
-    ) -> None:
-        """--fix walks up to the collection and updates its versions.json."""
-        from portolan_cli.metadata.fix import FixAction, fix_metadata
-
+    @pytest.fixture(
+        params=[
+            ("catalog.json", False),
+            ("catalog.json", True),
+            ("collection.json", False),
+            ("collection.json", True),
+        ]
+    )
+    def versioned_year_item(
+        self, tmp_path: Path, valid_singleband_cog: Path, request: pytest.FixtureRequest
+    ) -> tuple[Path, Path, Path]:
         catalog_dir = tmp_path / "catalog"
         catalog_dir.mkdir()
         _write_catalog_json(catalog_dir)
+        (catalog_dir / ".portolan").mkdir()
+        (catalog_dir / ".portolan" / "config.yaml").write_text("{}\n")
         collection_dir = catalog_dir / "rasters"
         collection_dir.mkdir()
         _write_collection_json(collection_dir, collection_id="rasters")
-
         item_data = _write_year_subcatalog_item(collection_dir, valid_singleband_cog)
-        _write_versions_json_for(
-            collection_dir,
-            asset_filename="scene-001.tif",
-            file_path=item_data,
-        )
-        # Force STALE.
-        _bump_mtime(item_data)
+        item_path = item_data.with_suffix(".json")
+        item = json.loads(item_path.read_text())
+        item["collection"] = "rasters"
+        item["links"] = [{"rel": "collection", "href": "../../collection.json"}]
+        item_path.write_text(json.dumps(item))
+        organizer = item_data.parent.parent
+        organizer_name, own_versions = request.param
+        document_path = organizer / "catalog.json"
+        document = json.loads(document_path.read_text())
+        document["links"][0]["href"] = f"./{organizer_name}"
+        document_path.unlink()
+        (organizer / organizer_name).write_text(json.dumps(document))
+        owner = organizer if own_versions else collection_dir
+        key = item_data.relative_to(owner).as_posix()
+        _write_versions_json_for(owner, asset_filename=key, file_path=item_data)
+        versions_path = owner / "versions.json"
+        versions = json.loads(versions_path.read_text())
+        versions["versions"][0]["assets"][key]["href"] = item_data.relative_to(
+            catalog_dir
+        ).as_posix()
+        versions_path.write_text(json.dumps(versions))
+        return catalog_dir, owner, item_data
 
+    def test_pattern2_stale_is_fixable(self, versioned_year_item: tuple[Path, Path, Path]) -> None:
+        """The scan and fix use the actual version owner through organizing Catalogs."""
+        from portolan_cli.metadata.fix import FixAction, fix_metadata
+        from portolan_core.checksums import compute_checksum
+        from portolan_core.versions import read_versions
+
+        catalog_dir, owner, item_data = versioned_year_item
         report = scan_catalog_metadata(catalog_dir)
-        stale = report.filter_by_status(MetadataStatus.STALE)
-        assert any(r.file_path.name == "scene-001.tif" for r in stale)
+        assert [r.file_path for r in report.filter_by_status(MetadataStatus.FRESH)] == [item_data]
+        with item_data.open("ab") as stream:
+            stream.write(b"\x00")
+        _bump_mtime(item_data)
+        report = scan_catalog_metadata(catalog_dir)
+        assert [r.file_path for r in report.filter_by_status(MetadataStatus.STALE)] == [item_data]
 
-        # Fix called with catalog root as `directory` — must walk ancestors
-        # to find collection_dir.
         fix_report = fix_metadata(catalog_dir, report, dry_run=False)
         updated = [r for r in fix_report.results if r.action == FixAction.UPDATED]
-        assert any(r.file_path.name == "scene-001.tif" for r in updated), (
-            f"Pattern-2 STALE not updated by --fix. fix_report={fix_report.to_dict()}"
+        assert len(updated) == 1, fix_report.to_dict()
+        assert updated[0].success, fix_report.to_dict()
+        versions = read_versions(owner / "versions.json")
+        tracked = versions.versions[-1].assets[item_data.relative_to(owner).as_posix()]
+        assert tracked.source_mtime == item_data.stat().st_mtime == tracked.mtime
+        assert tracked.sha256 == compute_checksum(item_data)
+        assert tracked.size_bytes == item_data.stat().st_size
+        report = scan_catalog_metadata(catalog_dir)
+        assert [r.file_path for r in report.filter_by_status(MetadataStatus.FRESH)] == [item_data]
+
+    @pytest.mark.parametrize("tracked", [False, True])
+    def test_missing_item_is_created_in_its_collection_and_versioned_at_its_owner(
+        self, versioned_year_item: tuple[Path, Path, Path], tracked: bool
+    ) -> None:
+        from portolan_cli.metadata.fix import FixAction, fix_metadata
+        from portolan_core.versions import read_versions
+
+        catalog_dir, owner, item_data = versioned_year_item
+        collection = catalog_dir / "rasters"
+        organizer_document = next(
+            p for p in item_data.parent.parent.glob("*.json") if p.name != "versions.json"
         )
+        item_path = item_data.with_suffix(".json")
+        item_path.unlink()
+        key = item_data.relative_to(owner).as_posix()
+        versions_path = owner / "versions.json"
+        versions = json.loads(versions_path.read_text())
+        if not tracked:
+            versions["versions"][-1]["assets"] = {}
+            versions["versions"][-1]["changes"] = []
+        versions_path.write_text(json.dumps(versions))
+
+        other_data = collection / "other" / "other.tif"
+        if not tracked:
+            other_data.parent.mkdir()
+            shutil.copy(item_data, other_data)
+        expected = {item_data} if tracked else {item_data, other_data}
+        report = scan_catalog_metadata(catalog_dir)
+        assert {r.file_path for r in report.filter_by_status(MetadataStatus.MISSING)} == expected
+        fixed = fix_metadata(catalog_dir, report)
+        assert [r.action for r in fixed.results] == [FixAction.CREATED] * len(expected)
+        assert fixed.success_count == len(expected), fixed.to_dict()
+
+        item = json.loads(item_path.read_text())
+        assert item["collection"] == "rasters"
+        assert any(
+            link["rel"] == "collection"
+            and (item_path.parent / link["href"]).resolve() == collection / "collection.json"
+            for link in item["links"]
+        )
+        assert any(
+            link["rel"] == "item" and (collection / link["href"]).resolve() == item_path
+            for link in json.loads((collection / "collection.json").read_text())["links"]
+        )
+        assert json.loads(organizer_document.read_text())["type"] == "Catalog"
+        owner_assets = read_versions(versions_path).versions[-1].assets
+        assert owner_assets[key].href == item_data.relative_to(catalog_dir).as_posix()
+        assert owner_assets[key].source_path == key
+        collection_assets = read_versions(collection / "versions.json").versions[-1].assets
+        if not tracked:
+            assert other_data.relative_to(collection).as_posix() in collection_assets
+        if owner != collection:
+            assert item_data.relative_to(collection).as_posix() not in collection_assets
+        else:
+            assert not (organizer_document.parent / "versions.json").exists()
+        report = scan_catalog_metadata(catalog_dir)
+        assert expected <= {r.file_path for r in report.filter_by_status(MetadataStatus.FRESH)}
+
+    def test_rewritten_asset_stages_at_versions_owner(
+        self, versioned_year_item: tuple[Path, Path, Path]
+    ) -> None:
+        from portolan_cli.finalization import stage_rewritten
+        from portolan_cli.version_ops import commit_run
+        from portolan_core.checksums import compute_checksum
+        from portolan_core.run_state import RunState
+        from portolan_core.versions import read_versions
+
+        catalog_dir, owner, item_data = versioned_year_item
+        with item_data.open("ab") as stream:
+            stream.write(b"\x00")
+        run = RunState.open(catalog_dir)
+        stage_rewritten(run, [item_data])
+        commit_run(run)
+        key = item_data.relative_to(owner).as_posix()
+        tracked = read_versions(owner / "versions.json").versions[-1].assets[key]
+        assert (tracked.sha256, tracked.size_bytes) == (
+            compute_checksum(item_data),
+            item_data.stat().st_size,
+        )
+
+    def test_statistics_scope_through_organizing_catalog(
+        self, versioned_year_item: tuple[Path, Path, Path]
+    ) -> None:
+        from portolan_cli.metadata.update import _statistics_scope
+
+        catalog_dir, owner, item_data = versioned_year_item
+        assert _statistics_scope(item_data) == (catalog_dir, owner)
+
+    def test_rm_under_organizing_catalog_updates_versions(
+        self,
+        runner: CliRunner,
+        versioned_year_item: tuple[Path, Path, Path],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from portolan_core.versions import read_versions
+
+        catalog_dir, owner, item_data = versioned_year_item
+        key = item_data.relative_to(owner).as_posix()
+        collection_path = catalog_dir / "rasters/collection.json"
+        organizer = next(
+            p for p in item_data.parent.parent.glob("*.json") if p.name != "versions.json"
+        )
+        collection = json.loads(collection_path.read_text())
+        collection["links"].append(
+            {"rel": "child", "href": organizer.relative_to(collection_path.parent).as_posix()}
+        )
+        collection_path.write_text(json.dumps(collection))
+        catalog = json.loads(organizer.read_text())
+        catalog["links"].append(
+            {
+                "rel": "item",
+                "href": item_data.with_suffix(".json").relative_to(organizer.parent).as_posix(),
+            }
+        )
+        organizer.write_text(json.dumps(catalog))
+        result = runner.invoke(
+            cli,
+            ["rm", "--force", "--portolan-dir", str(catalog_dir), str(item_data)],
+            catch_exceptions=False,
+        )
+        assert result.exit_code == 0, result.output
+        assert not item_data.exists()
+        assert not item_data.with_suffix(".json").exists()
+        versions = read_versions(owner / "versions.json")
+        assert key in versions.versions[0].assets
+        assert key not in versions.versions[-1].assets
+        assert not (organizer.parent / "items.parquet").exists()
+        assert not any("its extent is not derived" in record.message for record in caplog.records)
 
 
 # A stray subdir without {dir_name}.{ext} → ORPHANED, not MISSING

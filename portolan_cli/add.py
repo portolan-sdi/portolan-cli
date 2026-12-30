@@ -175,7 +175,7 @@ from portolan_core.query import (  # noqa: F401 - reexport
     list_items,
 )
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import require_flat_collections
+from portolan_core.stac_links import is_collection_directory, require_flat_collections
 from portolan_core.trace import span, submit
 from portolan_core.versions import Asset, versions_asset_key
 
@@ -1408,7 +1408,9 @@ def _prepare_batch(
                 path.parent
                 for path, key in files
                 if opts.standalone_ids.get(path, key) in uncertain
-                and not (root / opts.standalone_ids.get(path, key) / "collection.json").is_file()
+                and not is_collection_directory(
+                    root / opts.standalone_ids.get(path, key), boundary=root
+                )
             }
             first = [(path, key) for path, key in files if path.parent in sources]
             files = [(path, key) for path, key in files if path.parent not in sources]
@@ -1916,7 +1918,9 @@ def _collection_targets(
         for path, key in files
         if standalone_ids.get(path, key) not in targets
         and not recorded_items.get(path)
-        and not (catalog_root / standalone_ids.get(path, key) / "collection.json").is_file()
+        and not is_collection_directory(
+            catalog_root / standalone_ids.get(path, key), boundary=catalog_root
+        )
     ]
     items: dict[Path, tuple[Path, str, str]] = {}
     collections: dict[Path, tuple[Path, str]] = {}

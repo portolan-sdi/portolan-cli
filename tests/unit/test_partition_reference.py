@@ -155,11 +155,14 @@ def test_a_refused_remote_counts_as_none(tmp_path: Path) -> None:
     assert configured_remote(tmp_path, tmp_path / "blocks") is None
 
 
-def test_a_partition_with_an_encoded_name_counts_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_href", [None, "../bad%00.parquet", "./bad%00.parquet"])
+def test_a_partition_with_an_encoded_name_counts_once(tmp_path: Path, bad_href: str | None) -> None:
     directory = tmp_path / "s=01"
     directory.mkdir()
     (directory / "a b.parquet").write_bytes(b"x")
     assets = {"data": {"href": "./a%20b.parquet", "roles": ["data"]}}
+    if bad_href is not None:
+        assets["broken"] = {"href": bad_href, "roles": ["data"]}
     (directory / "i.json").write_text(json.dumps({"type": "Feature", "assets": assets}))
     document: dict[str, Any] = {
         "type": "Collection",

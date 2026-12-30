@@ -3020,3 +3020,40 @@ async def test_extraction_validates_version_documents_before_fetch(
     with pytest.raises(InputValidationError, match=r"remote|stac_extensions"):
         await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
     fetch.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_encoded_alias_is_rejected_if_resolve_normalizes_parent_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac_io import LocalStacIO
+
+    root = tmp_path / "out"
+    collection = root / "tiles/collection.json"
+    collection.parent.mkdir(parents=True)
+    external = tmp_path / "external"
+    (external / "sub").mkdir(parents=True)
+    (root / "jump").symlink_to(external / "sub", target_is_directory=True)
+    item = external / "old item.json"
+    item.write_bytes(b"operator item")
+    collection.write_text(
+        json.dumps(
+            {"type": "Collection", "links": [{"rel": "item", "href": "../jump/../old%20item.json"}]}
+        ),
+        encoding="utf-8",
+    )
+    original_resolve = Path.resolve
+
+    def windows_resolve(path: Path, strict: bool = False) -> Path:
+        if "jump" in path.parts and ".." in path.parts:
+            return Path(os.path.abspath(path))  # noqa: PTH100 - emulate Windows lexical resolve
+        return original_resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", windows_resolve)
+    with pytest.raises(InputValidationError, match="outside"):
+        LocalStacIO(root).read_json(str(collection))
+    assert item.read_bytes() == b"operator item"

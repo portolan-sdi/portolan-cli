@@ -13,10 +13,12 @@ from typing import TYPE_CHECKING, Any
 from portolan_core.config import get_ignored_files
 from portolan_core.constants import MANAGED_FILES
 from portolan_core.format_families import FORMAT_DISPLAY_NAMES, is_geojson
-from portolan_core.stac_links import catalog_collections
+from portolan_core.stac_links import catalog_collections, is_organizing_catalog
 from portolan_core.versions import read_versions
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from portolan_core.config import ConfigSource
 
 logger = logging.getLogger(__name__)
@@ -254,6 +256,8 @@ def _scan_files(
     item_id: str,
     tracked_assets: set[str],
     ignored_patterns: list[str],
+    *,
+    managed_directory: bool,
 ) -> list[AssetInfo]:
     """List the files directly in ``directory`` with their tracking status."""
     assets: list[AssetInfo] = []
@@ -269,9 +273,9 @@ def _scan_files(
                 continue
 
             asset_key = f"{key_prefix}{filename}"
-            # A file Portolan writes into the collection directory is not
-            # untracked data. `status` applies the same rule.
-            if not key_prefix and filename in MANAGED_FILES and asset_key not in tracked_assets:
+            # Files Portolan writes beside collection or organizer documents
+            # are data only if tracked.
+            if managed_directory and filename in MANAGED_FILES and asset_key not in tracked_assets:
                 continue
             seen_keys.add(asset_key)
 
@@ -319,51 +323,85 @@ def _scan_item_directory(
     collection_id: str,
     tracked_assets: set[str],
     ignored_patterns: list[str],
+    *,
+    collection_dir: Path,
+    organizer: bool,
 ) -> ItemInfo:
     """Scan an item directory and return all files with status."""
-    item_id = item_dir.name
+    item_id = item_dir.relative_to(collection_dir).as_posix()
     return ItemInfo(
         item_id=item_id,
         collection_id=collection_id,
-        assets=_scan_files(item_dir, f"{item_id}/", item_id, tracked_assets, ignored_patterns),
+        assets=_scan_files(
+            item_dir,
+            f"{item_id}/",
+            item_dir.name,
+            tracked_assets,
+            ignored_patterns,
+            managed_directory=organizer,
+        ),
     )
+
+
+def _collection_item_directories(
+    directory: Path, catalog_root: Path
+) -> Iterator[tuple[Path, bool]]:
+    """Find item directories, descending through organizing Catalogs only."""
+    try:
+        for entry in sorted(directory.iterdir(), key=_by_name):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            document = entry / "collection.json"
+            if document.exists():
+                if not is_organizing_catalog(document, boundary=catalog_root):
+                    continue
+                organizer = True
+            else:
+                document = entry / "catalog.json"
+                organizer = document.exists() and is_organizing_catalog(
+                    document, boundary=catalog_root
+                )
+            yield entry, organizer
+            if organizer and not entry.is_symlink():
+                yield from _collection_item_directories(entry, catalog_root)
+    except OSError as e:
+        logger.debug("Cannot scan collection directory %s: %s", directory, e)
 
 
 def _scan_collection_directory(
     col_dir: Path,
     collection_id: str,
     ignored_patterns: list[str],
+    *,
+    catalog_root: Path,
 ) -> CollectionInfo:
     """Scan a collection directory and return its files and items with status."""
-    is_initialized = (col_dir / "collection.json").exists()
+    document = col_dir / "collection.json"
+    is_initialized = document.exists() and not is_organizing_catalog(
+        document, boundary=catalog_root
+    )
     tracked_assets = _get_tracked_assets(col_dir / "versions.json")
 
     items: list[ItemInfo] = []
-    try:
-        for entry in sorted(col_dir.iterdir(), key=_by_name):
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            if (entry / "collection.json").exists():
-                continue
-
-            item_info = _scan_item_directory(
-                entry,
-                collection_id,
-                tracked_assets,
-                ignored_patterns,
-            )
-
-            # Only include items that have assets
-            if item_info.assets:
-                items.append(item_info)
-    except OSError as e:
-        logger.debug("Cannot scan collection directory %s: %s", col_dir, e)
+    for entry, organizer in _collection_item_directories(col_dir, catalog_root):
+        item_info = _scan_item_directory(
+            entry,
+            collection_id,
+            tracked_assets,
+            ignored_patterns,
+            collection_dir=col_dir,
+            organizer=organizer,
+        )
+        if item_info.assets:
+            items.append(item_info)
 
     return CollectionInfo(
         collection_id=collection_id,
         is_initialized=is_initialized,
         items=items,
-        assets=_scan_files(col_dir, "", "", tracked_assets, ignored_patterns),
+        assets=_scan_files(
+            col_dir, "", "", tracked_assets, ignored_patterns, managed_directory=True
+        ),
     )
 
 
@@ -398,7 +436,9 @@ def list_catalog_contents(
         if collection_id and col_id != collection_id:
             continue
 
-        col_info = _scan_collection_directory(catalog_root / col_id, col_id, ignored_patterns)
+        col_info = _scan_collection_directory(
+            catalog_root / col_id, col_id, ignored_patterns, catalog_root=catalog_root
+        )
 
         # An uninitialized directory appears only when it holds item files
         if col_info.items or col_info.is_initialized:

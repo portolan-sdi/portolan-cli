@@ -70,6 +70,91 @@ def _points(path: Path, coords: list[tuple[float, float]], **columns: list[Any])
     frame.to_parquet(path)
 
 
+def _three_vector_item(root: Path) -> Path:
+    """Publish three distinct vector footprints as one Hive-partition Item."""
+    partition = root / "plots" / "year=2024"
+    partition.mkdir(parents=True)
+    for name, coords in (
+        ("a", [(1.0, 1.0), (2.0, 2.0)]),
+        ("b", [(5.0, 3.0), (6.0, 4.0)]),
+        ("c", [(9.0, 6.0), (10.0, 7.0)]),
+    ):
+        _points(partition / f"{name}.parquet", coords, id=[1, 2])
+    _run("add", "--portolan-dir", str(root), str(partition.parent), "--no-thumbnails")
+    item = partition / "year=2024.json"
+    document = _load(item)
+    assert document["bbox"] == [1, 1, 10, 7]
+    assert Path(document["assets"]["data"]["href"]).name == "a.parquet"
+    assert {
+        Path(asset["href"]).name
+        for asset in document["assets"].values()
+        if "data" in asset.get("roles", [])
+    } == {"a.parquet", "b.parquet", "c.parquet"}
+    return item
+
+
+def _assert_item_footprint(item_path: Path, collection: Path, expected: list[float]) -> None:
+    from portolan_core.bbox import bbox_geometry
+
+    item = _load(item_path)
+    assert item["bbox"] == expected
+    assert item["geometry"] == bbox_geometry(expected)
+    row = pd.read_parquet(collection / "items.parquet").set_index("id").loc[item["id"]]
+    assert row["bbox"] == dict(zip(("xmin", "ymin", "xmax", "ymax"), expected, strict=True))
+    assert _extent(collection) == [expected]
+
+
+def test_rm_primary_retains_the_extent_of_two_remaining_vectors(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "cat")
+    item = _three_vector_item(root)
+    collection = item.parent.parent
+
+    _run("rm", "--portolan-dir", str(root), "--force", str(item.parent / "a.parquet"))
+
+    assert not (item.parent / "a.parquet").exists()
+    assert Path(_load(item)["assets"]["data"]["href"]).name == "b.parquet"
+    assert {
+        Path(asset["href"]).name
+        for asset in _load(item)["assets"].values()
+        if "data" in asset.get("roles", [])
+    } == {"b.parquet", "c.parquet"}
+    _assert_item_footprint(item, collection, [5, 3, 10, 7])
+
+
+@pytest.mark.parametrize(
+    ("changed", "coords", "expected"),
+    [("a", [(11, 8), (12, 9)], [5, 3, 12, 9]), ("c", [(14, 10), (15, 11)], [1, 1, 15, 11])],
+)
+def test_refresh_linked_vector_item_preserves_all_data_extents(
+    tmp_path: Path, changed: str, coords: list[tuple[float, float]], expected: list[float]
+) -> None:
+    root = _catalog(tmp_path / "cat")
+    item = _three_vector_item(root)
+    collection = item.parent.parent
+    linked = collection / "linked.json"
+    document = _load(item)
+    document["id"] = "linked"
+    for asset in document["assets"].values():
+        asset["href"] = f"{item.parent.name}/{asset['href']}"
+    document["links"] = [
+        {"rel": "root", "href": "../catalog.json"},
+        {"rel": "parent", "href": "collection.json"},
+        {"rel": "collection", "href": "collection.json"},
+    ]
+    linked.write_text(json.dumps(document))
+    manifest_path = collection / "collection.json"
+    manifest = _load(manifest_path)
+    manifest["links"].append({"rel": "item", "href": linked.name})
+    manifest_path.write_text(json.dumps(manifest))
+    data_file = item.parent / f"{changed}.parquet"
+    _points(data_file, coords, id=[1, 2])
+
+    _run("add", "--portolan-dir", str(root), str(data_file), "--force", "--no-thumbnails")
+
+    _assert_item_footprint(item, collection, expected)
+    _assert_item_footprint(linked, collection, expected)
+
+
 class TestExtentFollowsTheMembers:
     """an extent can shrink, and a wrong one does not survive a rebuild."""
 

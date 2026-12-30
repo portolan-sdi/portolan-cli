@@ -580,3 +580,27 @@ def test_late_nested_refusal_preserves_existing_raster_bytes(
     assert {path: after[path] for path in before} == before
     assert not list(tmp_path.rglob("collection.json"))
     assert not list(tmp_path.rglob("*.backup"))
+
+
+def test_tabular_target_cannot_replace_organizer_above_collection(
+    tmp_path: Path, valid_points_geojson: Path
+) -> None:
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "tabular.enabled", True)
+    child = _source(tmp_path, "theme/child", valid_points_geojson)
+    assert run_add([child], tmp_path, generate_thumbnails=False).added
+    organizer = tmp_path / "theme/catalog.json"
+    organizer.rename(organizer.with_name("collection.json"))
+    table = tmp_path / "theme/data.csv"
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    independent = _source(tmp_path, "independent", valid_points_geojson)
+    before = _snapshot(tmp_path)
+
+    assert any(
+        issue.issue_type.value == "nested_collection" for issue in scan_directory(tmp_path).issues
+    )
+    with pytest.raises(NestedCollectionError, match="becomes a catalog"):
+        run_add([table, independent], tmp_path, generate_thumbnails=False)
+    assert _snapshot(tmp_path) == before

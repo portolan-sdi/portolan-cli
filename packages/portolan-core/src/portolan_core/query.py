@@ -62,7 +62,7 @@ def _collection_items(catalog_root: Path, collection_id: str) -> list[ItemInfo]:
     """The items a collection owns, read through its links."""
     items: list[ItemInfo] = []
     collection_json = catalog_root / collection_id / "collection.json"
-    for _href, item_path in owned_item_hrefs(collection_json):
+    for _href, item_path in owned_item_hrefs(collection_json, catalog_root=catalog_root):
         if not item_path.exists():
             continue
         item_data = json.loads(item_path.read_text(encoding="utf-8"))

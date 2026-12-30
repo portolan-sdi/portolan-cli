@@ -200,6 +200,25 @@ def test_a_child_that_is_not_on_disk_keeps_its_link_title(root: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("parent_component", [False, True])
+def test_scaffold_navigation_uses_contained_target_of_external_alias(
+    root: Path, *, parent_component: bool
+) -> None:
+    from portolan_cli.readme import ensure_readmes
+
+    alias = root.parent / "alias/collection.json"
+    alias.parent.mkdir()
+    alias.symlink_to(root / "blocks/collection.json")
+    href = root / ".." / "alias/collection.json" if parent_component else alias
+    _write(root, "catalog.json", links=[_child(str(href))])
+
+    assert ensure_readmes(root)
+
+    assert _child_links(root)["."] == [("Blocks", "blocks/README.md")]
+    assert (root / "blocks/README.md").is_file()
+    assert not (alias.parent / "README.md").exists()
+
+
 def test_a_collection_lists_its_organizing_catalogs(root: Path) -> None:
     _collection(root / "blocks", title="Blocks", links=[_child("./2024/catalog.json")])
     _write(root / "blocks" / "2024", "catalog.json", title="Year 2024")

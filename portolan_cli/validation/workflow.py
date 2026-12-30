@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from portolan_cli.conversion_config import CogSettings, VectorSettings
     from portolan_cli.convert import ConversionResult
-    from portolan_cli.metadata.fix import FixReport
+    from portolan_cli.metadata.fix import FixReport, FixResult
     from portolan_cli.scan.check import FixWorkflowOutcome
     from portolan_cli.validation.runner import CheckOutcome
     from portolan_core.run_state import RunState
@@ -86,10 +86,12 @@ def run_check_workflow(
     if fix:
         from portolan_cli.scan.check import resolve_catalog_root_for_check
         from portolan_cli.version_ops import owned_run
+        from portolan_core.run_state import RunState
 
         # One run state for the check, the fix, and the re-check; the block commits once before the re-check.
-        # An exception in the block commits nothing.
-        with owned_run(resolve_catalog_root_for_check(path) or path) as state:
+        # An exception in the block commits nothing, and neither does a dry run.
+        root = resolve_catalog_root_for_check(path) or path
+        with owned_run(root, RunState.open(root) if dry_run else None) as state:
             with span("check.pre"):
                 pre_outcome = run_check(
                     path, live=False, geo_assets=False, state=state, **check_kwargs
@@ -107,6 +109,7 @@ def run_check_workflow(
                     on_progress=on_progress,
                     on_fix_report=on_fix_report,
                     state=state,
+                    public_url=public_url,
                 )
 
     if fix and dry_run and pre_outcome is not None:
@@ -206,18 +209,22 @@ def _run_fix_and_repairs(
     on_progress: Callable[[ConversionResult], None] | None = None,
     on_fix_report: FixReportCallback | None = None,
     state: RunState,
+    public_url: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Apply the fixer registry, then the metadata/geo-asset fix workflow."""
     from portolan_cli.metadata.fix import FixReport
     from portolan_cli.scan.check import run_fix_workflow
     from portolan_cli.validation import build_fix_payload
 
+    # Before the registry, so that a mirror it generates holds the repaired items.
+    header_facts = _repair_header_facts(state, dry_run) if run_metadata else []
     fixer_report, applied, selected, skip_reasons = _run_fixer_registry(
         findings=findings,
         run_metadata=run_metadata,
         run_geo_assets=run_geo_assets,
         dry_run=dry_run,
         state=state,
+        public_url=public_url,
     )
 
     rewrites, mirrors = _reoptimize_targets(state.catalog_root, findings, state)
@@ -235,6 +242,10 @@ def _run_fix_and_repairs(
             state=state,
         )
         legacy_data, legacy_failed, written_items = _legacy_fix_result(outcome, on_fix_report)
+    written_items.extend(
+        result.file_path for result in header_facts if result.file_path.name != "collection.json"
+    )
+    fixer_report = FixReport(results=[*header_facts, *fixer_report.results])
     # The mirror writer rebuilds a named items.parquet, under the mirror rules.
     written_items.extend(mirrors)
 
@@ -244,7 +255,11 @@ def _run_fix_and_repairs(
 
         with span("check.fix.repair", items=len(written_items)):
             repairs = repair_written_items(
-                state.catalog_root, written_items, dry_run=dry_run, state=state
+                state.catalog_root,
+                written_items,
+                dry_run=dry_run,
+                state=state,
+                public_url=public_url,
             )
         if repairs:
             fixer_report = FixReport(results=[*fixer_report.results, *repairs])
@@ -262,6 +277,14 @@ def _run_fix_and_repairs(
         dry_run=dry_run,
     )
     return fix_data, legacy_failed or fixer_report.failure_count > 0
+
+
+def _repair_header_facts(state: RunState, dry_run: bool) -> list[FixResult]:
+    """Correct the facts of a file header that no rashid finding names."""
+    from portolan_cli.validation.fixers import repair_header_facts
+
+    with span("check.fix.header_facts"):
+        return repair_header_facts(state.catalog_root, dry_run, state)
 
 
 #: The largest internal COG tile that PTL-DAT-013 allows.
@@ -285,12 +308,11 @@ def _reoptimize_targets(
     root: Path, findings: list[Any], state: RunState | None = None
 ) -> tuple[frozenset[Path], frozenset[Path]]:
     """The files that AUTO ``convert`` findings name, then the mirrors. Settings that cannot help warn."""
-    from rashid_core.api import is_absolute_href
-
     from portolan_cli.conversion_config import get_cog_settings, get_vector_settings
     from portolan_cli.report import emit
     from portolan_cli.stac_parquet import PARQUET_FILENAME
     from portolan_cli.validation.remediation import Bucket, remediation_of
+    from portolan_core.stac_links import contained_asset_path, contained_path
 
     named: dict[Path, set[str]] = {}
     for finding in findings:
@@ -303,12 +325,17 @@ def _reoptimize_targets(
             case _:
                 continue
         node = root / finding.path
+        if contained_path(root, node) is None:
+            continue
         try:
             href = json.loads(node.read_text(encoding="utf-8"))["assets"][key]["href"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if isinstance(href, str) and not is_absolute_href(href):
-            named.setdefault((node.parent / href).resolve(), set()).add(finding.rule_id)
+        if (
+            isinstance(href, str)
+            and (path := contained_asset_path(root, node.parent, href)) is not None
+        ):
+            named.setdefault(path, set()).add(finding.rule_id)
 
     vector, cog = get_vector_settings(root, state=state), get_cog_settings(root, state=state)
     targets: set[Path] = set()
@@ -337,6 +364,7 @@ def _run_fixer_registry(
     run_geo_assets: bool,
     dry_run: bool,
     state: RunState,
+    public_url: str | None = None,
 ) -> tuple[FixReport, list[str], list[str], dict[str, list[str]]]:
     """Run the title sweep and the fixers that the AUTO findings call for."""
     from portolan_cli.catalog import apply_catalog_human_titles
@@ -363,7 +391,9 @@ def _run_fixer_registry(
         return FixReport(results=title_results), [], [], {}
     skip = {"convert"} if run_geo_assets else set()
     with span("check.fix.fixers", findings=len(findings)):
-        run = apply_fixers(catalog_root, findings, dry_run=dry_run, skip=skip, state=state)
+        run = apply_fixers(
+            catalog_root, findings, dry_run=dry_run, skip=skip, state=state, public_url=public_url
+        )
     # The report holds what the fixers did, not what the findings asked for. A
     # fixer that ran and changed nothing is a skip with a reason.
     report = FixReport(results=[*title_results, *run.report.results])

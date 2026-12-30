@@ -206,7 +206,8 @@ def test_the_geoparquet_facts_describe_every_file(tmp_path: Path) -> None:
     assert "areas" in stac["assets"]
     assert stac["table:primary_geometry"] == "geom"
     assert stac["geoparquet:feature_count"] == 4
-    assert sorted(stac["geoparquet:geometry_type"]) == ["LineString", "Point"]
+    assert stac["geoparquet:geometry_types"] == ["LineString", "Point"]
+    assert "geoparquet:geometry_type" not in stac
 
 
 def test_a_removal_updates_the_table_facts(tmp_path: Path) -> None:
@@ -229,7 +230,8 @@ def test_a_removal_updates_the_table_facts(tmp_path: Path) -> None:
     stac = _collection(root)
 
     assert stac["geoparquet:feature_count"] == 1
-    assert stac["geoparquet:geometry_type"] == ["LineString"]
+    assert stac["geoparquet:geometry_type"] == "LineString"
+    assert "geoparquet:geometry_types" not in stac
     assert stac["table:row_count"] == 5
     assert stac["table:primary_geometry"] == "geom"
     assert {column["name"] for column in stac["table:columns"]} == {"n", "geom", "code"}
@@ -852,8 +854,9 @@ def test_check_fix_refreshes_a_changed_raster(
     assert [(r.file_path.name, r.success) for r in results] == [(path.name, True)]
     assert _highest(item) == {"s1_nir.tif": 100, "s1_red.tif": 9000} | {path.name: 800}
     bbox = json.loads((item / "s1.json").read_text("utf-8"))["bbox"]
-    # The data asset gives the item its footprint.
-    assert (bbox == before) is (name != "nir")
+    # The item holds the raster that moved and the one that stayed.
+    assert before == pytest.approx([5, 51, 6, 52])
+    assert bbox == pytest.approx([5, 51, 8, 53])
     assert _data_file(item) == "s1_nir.tif"
 
 
@@ -909,7 +912,7 @@ def test_an_item_describes_the_next_raster_after_a_removal(tmp_path: Path) -> No
     band = after["assets"]["data"]["bands"][0]
     assert (band["name"], band["description"]) == ("red", "Reflectance")
     assert after["bbox"] == pytest.approx([7, 51, 9, 53])
-    assert after["properties"]["proj:transform"][1] == pytest.approx(0.002)
+    assert after["properties"]["proj:transform"][0] == pytest.approx(0.002)
     assert after["properties"]["note"] == "Written by a person."
     assert (after["id"], after["links"]) == (document["id"], document["links"])
     extent = json.loads((root / "scenes" / "collection.json").read_text("utf-8"))["extent"]
@@ -1769,7 +1772,9 @@ def test_unreadable_organizing_catalog_preserves_mirror(tmp_path: Path, missing:
     else:
         child.write_text("{", "utf-8")
 
-    with pytest.raises((ValueError, OSError)):
+    from portolan_core.errors import InvalidStacObjectError
+
+    with pytest.raises((ValueError, OSError, InvalidStacObjectError)):
         generate_items_parquet(collection.parent, state=RunState.open(root))
 
     result = CliRunner().invoke(cli, ["stac-geoparquet", "--catalog", str(root), "--json"])
@@ -2326,7 +2331,7 @@ def test_shared_raster_and_companion_refresh_both_collection_mirrors(  # noqa: P
     for path in (first, first if same_document else second):
         document = json.loads(path.read_text("utf-8"))
         assert document["bbox"] == pytest.approx([7, 51, 9, 53])
-        assert document["properties"]["proj:transform"][1] == pytest.approx(0.002)
+        assert document["properties"]["proj:transform"][0] == pytest.approx(0.002)
         assert document["geometry"]["coordinates"][0][2] == pytest.approx([9, 53])
         assert any("/projection/" in url for url in document["stac_extensions"])
         assert any("/raster/" in url for url in document["stac_extensions"])
@@ -2822,7 +2827,7 @@ def test_secondary_refresh_keeps_a_nonlocal_primary(tmp_path: Path, primary_key:
         next(key for key, asset in after["assets"].items() if "data" in asset["roles"])
         == primary_key
     )
-    assert after["bbox"] == before["bbox"]
+    assert after["bbox"] == pytest.approx([5, 51, 9, 53])
     assert after["properties"]["proj:transform"] == before["properties"]["proj:transform"]
     assert after["properties"]["note"] == "Authored"
     assert after["note"] == before["note"]
@@ -2902,8 +2907,7 @@ def test_batch_refresh_updates_shared_references_in_prepared_items(
     assert asset["bands"][0]["statistics"]["maximum"] == 800
     assert asset["title"] == "Shared"
     assert after["properties"]["description"] == "Authored"
-    expected = [7, 51, 9, 53] if shared_primary else [5, 51, 6, 52]
-    assert after["bbox"] == pytest.approx(expected)
+    assert after["bbox"] == pytest.approx([5, 51, 9, 53])
     rows = pq.read_table(first.parent / "items.parquet").to_pylist()
     assert (
         next(row for row in rows if row["id"] == "s2")["assets"][key]["file:checksum"] == checksum
@@ -3027,7 +3031,7 @@ def test_flat_batch_refresh_keeps_original_primary_and_asset_metadata(
     for key, asset in before.items():
         assert after["assets"][key]["title"] == asset["title"]
         assert after["assets"][key]["provider:detail"] == asset["provider:detail"]
-    assert after["bbox"] == pytest.approx([7, 51, 9, 53])
+    assert after["bbox"] == pytest.approx([5, 51, 9, 53])
     assert {
         Path(asset["href"]).name: asset["bands"][0]["statistics"]["maximum"]
         for asset in after["assets"].values()
@@ -3287,7 +3291,7 @@ def test_flat_batch_refresh_preserves_recorded_raster_identity(tmp_path: Path, c
         assert after["data"]["bands"][0]["statistics"]["maximum"] == 12000
 
 
-def test_refresh_raster_secondary_of_vector_drops_unused_raster_extension(tmp_path: Path) -> None:
+def test_refresh_raster_secondary_of_vector_keeps_asset_grid_extension(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     directory = _scene(root, 100)
     vector = directory / "dutch.parquet"
@@ -3295,7 +3299,10 @@ def test_refresh_raster_secondary_of_vector_drops_unused_raster_extension(tmp_pa
     _add(root, vector, collection_id="scenes")
     path = directory / "s1.json"
     before = json.loads(path.read_text("utf-8"))
-    assert not any("/raster/" in url for url in before["stac_extensions"])
+    assert any("/raster/" in url for url in before["stac_extensions"])
+    assert _raster_assets(directory)["s1_nir.tif"]["raster:spatial_resolution"] == pytest.approx(
+        0.001
+    )
     before["stac_extensions"].append("https://example.org/authored/schema.json")
     path.write_text(json.dumps(before), "utf-8")
 
@@ -3304,7 +3311,10 @@ def test_refresh_raster_secondary_of_vector_drops_unused_raster_extension(tmp_pa
     after = json.loads(path.read_text("utf-8"))
     assert after["assets"]["data"]["href"] == before["assets"]["data"]["href"]
     assert "raster:spatial_resolution" not in after["properties"]
-    assert not any("/raster/" in url for url in after["stac_extensions"])
+    assert any("/raster/" in url for url in after["stac_extensions"])
+    assert _raster_assets(directory)["s1_nir.tif"]["raster:spatial_resolution"] == pytest.approx(
+        0.001
+    )
     assert "https://example.org/authored/schema.json" in after["stac_extensions"]
 
 
@@ -3525,7 +3535,7 @@ def test_output_first_reconversion_describes_final_raster(tmp_path: Path) -> Non
 
     after = json.loads((directory / "s1.json").read_text("utf-8"))
     assert after["bbox"] == pytest.approx([7, 51, 9, 53])
-    assert after["properties"]["proj:transform"][:6] == pytest.approx([7, 0.002, 0, 53, 0, -0.002])
+    assert after["properties"]["proj:transform"][:6] == pytest.approx([0.002, 0, 7, 0, -0.002, 53])
     assert after["assets"]["data"]["bands"][0]["statistics"]["maximum"] == 200
     assert (
         after["assets"]["data"]["file:checksum"] == "1220" + sha256(output.read_bytes()).hexdigest()

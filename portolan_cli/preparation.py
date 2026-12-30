@@ -17,6 +17,9 @@ from pyproj import CRS
 
 from portolan_cli.collection_id import normalize_collection_id, validate_collection_id
 from portolan_cli.conversion_config import (
+    AUTO,
+    PREDICTOR_COMPRESSIONS,
+    CogSettings,
     VectorSettings,
     get_cog_settings,
     get_vector_settings,
@@ -57,7 +60,7 @@ from portolan_cli.metadata.geoparquet import (
     open_footer,
 )
 from portolan_cli.metadata.pmtiles import PMTilesMetadata
-from portolan_cli.metadata.statistics import embedded_statistics
+from portolan_cli.metadata.statistics import embedded_statistics, is_lossy
 from portolan_cli.metadata_yaml import (
     NodataMismatchError,
     apply_raster_nodata_defaults,
@@ -65,6 +68,17 @@ from portolan_cli.metadata_yaml import (
     validate_metadata,
 )
 from portolan_cli.plugins.formats import FormatContext, extension_of, handler_for
+from portolan_cli.raster_assets import (
+    RASTER_SUFFIXES,
+    DataFiles,
+    covering_bbox,
+    declare_grid_extensions,
+    described_raster,
+    is_data_asset,
+    raster_header,
+    shift_notice,
+    state_grids,
+)
 from portolan_cli.readme import README_FILENAME
 from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
@@ -90,6 +104,7 @@ from portolan_cli.stac_parquet import (
 from portolan_cli.viz.pmtiles_links import PMTILES_MEDIA_TYPE, pmtiles_asset_key
 from portolan_cli.viz.style import enrich_cog_assets
 from portolan_core import extension_registry as _reg
+from portolan_core.bbox import bbox_geometry
 from portolan_core.checksums import (
     compute_checksum,
     compute_dir_checksum,
@@ -117,6 +132,7 @@ from portolan_core.run_state import RunState
 from portolan_core.stac_links import (
     GDAL_PAM_SUFFIX,
     ItemFile,
+    contained_asset_path,
     data_asset_key,
     href_names,
     local_file,
@@ -253,6 +269,7 @@ def _scan_item_assets(
     collection_level: bool = False,
     ignored_patterns: list[str] | None = None,
     state: RunState | None = None,
+    version_dir: Path | None = None,
 ) -> tuple[dict[str, pystac.Asset], dict[str, tuple[Path, str, int]], list[str]]:
     """Scan an item directory for all trackable assets."""
     state = state or RunState.open(collection_dir)
@@ -272,7 +289,7 @@ def _scan_item_assets(
                 other_items.setdefault(name, []).append(item)
     foreign = _foreign_collection_files(item_dir, collection_dir, item_id, state)
     collection_files = in_collection_dir or (item_dir / "collection.json").is_file()
-    tracked = state.tracked_assets(collection_dir)
+    tracked = state.tracked_assets(version_dir or collection_dir)
     root = state.catalog_root.resolve()
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
@@ -308,7 +325,7 @@ def _scan_item_assets(
             continue
         measured = _measure(file_path, state)
         if measured is not None:
-            key = versions_asset_key(file_path, collection_dir)
+            key = versions_asset_key(file_path, version_dir or collection_dir)
             href = file_path.resolve().relative_to(root).as_posix()
             record = tracked.get(key)
             if record is not None and record.href != href:
@@ -496,6 +513,8 @@ class PreparedItem:
     force: bool = False
     measured_bands: list[dict[str, Any]] | None = None
     statistics_read: bool = False
+    #: The versions owner when it differs from the STAC Collection.
+    version_owner_id: str | None = None
 
 
 def _pre_validate_geometry(path: Path) -> None:
@@ -681,7 +700,8 @@ def wgs84_bbox(metadata: AllMetadata, data_path: Path | None = None) -> list[flo
         if measured is not None:
             return list(measured)
 
-    return list(transform_bbox_to_wgs84(metadata.bbox, source_crs))  # type: ignore[arg-type]
+    cell_size = metadata.resolution if isinstance(metadata, COGMetadata) else None
+    return list(transform_bbox_to_wgs84(metadata.bbox, source_crs, cell_size=cell_size))  # type: ignore[arg-type]
 
 
 def _warn_if_source_newer(source_path: Path, output_path: Path) -> None:
@@ -1351,6 +1371,20 @@ def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
         prepared.stac_assets = updated
 
 
+def warn_about_longitudes(items: list[PreparedItem], state: RunState) -> None:
+    """Say once per run that some web maps cut a raster with longitudes outside -180 to 180."""
+    files = {
+        path
+        for item in items
+        for path, _checksum, _size in item.asset_files.values()
+        if path.suffix.lower() in RASTER_SUFFIXES
+    }
+    headers = {path: raster_header(path, state) for path in sorted(files)}
+    notice = shift_notice({path: header for path, header in headers.items() if header is not None})
+    if notice is not None:
+        emit("warn", notice)
+
+
 def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:
     """Describe every file of each item, once all of its files are converted.
 
@@ -1371,6 +1405,11 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         lead = _earlier_lead(group, path.stem, catalog_root, state)
         first, item = lead or _primary_preparation(group, path)
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
+        version_dir = (
+            state.collection_dir(first.version_owner_id)
+            if first.version_owner_id
+            else collection_dir
+        )
         files = first.asset_files
         before = item.to_dict(include_self_link=False, transform_hrefs=False)
         if first.source_paths:
@@ -1381,7 +1420,7 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
                 outputs
                 | {file for member, _ in group for file in member.batch_files}
                 | {
-                    (collection_dir / source).resolve()
+                    (version_dir / source).resolve()
                     for member, _ in group
                     for source in member.source_paths.values()
                 }
@@ -1403,8 +1442,9 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
         item.stac_extensions = document["stac_extensions"]
         for prepared, _item in group:
             prepared.asset_files = files.copy()
+
         sources = _merged_sources(
-            [prepared for prepared, _item in group], lead and lead[0], collection_dir, state
+            [prepared for prepared, _item in group], lead and lead[0], version_dir, state
         )
         for prepared, _item in group:
             prepared.stac_item = item
@@ -1542,6 +1582,29 @@ def _drop_written_items(prepared: PreparedItem, state: RunState) -> None:
                 del assets[key]
 
 
+def _refresh_linked_grids(
+    document: dict[str, Any], old: ItemFile, state: RunState, *, preserve_unread: bool = True
+) -> None:
+    """Keep the grids and union of an item with more than one data file."""
+    from portolan_cli.metadata.update import _data_files, _refresh_other_rasters
+
+    data_assets = [asset for asset in document["assets"].values() if is_data_asset(asset)]
+    if len(data_assets) <= 1:
+        return
+    files = _data_files(document, old.path.parent, state)
+    primary = data_asset_key(document["assets"]) or ""
+    if files.headers:
+        _refresh_other_rasters(document, primary, files)
+    if document.get("geometry") is None or primary in files.unread:
+        return
+    boxes = list(files.boxes.values())
+    if preserve_unread and files.unread and isinstance(old.item.get("bbox"), list):
+        boxes.append(old.item["bbox"])
+    bbox = covering_bbox(boxes)
+    if bbox is not None and bbox != document.get("bbox"):
+        document["bbox"], document["geometry"] = bbox, bbox_geometry(bbox)
+
+
 def _record_again(
     item: ItemFile,
     measured: list[tuple[Path, str, int]],
@@ -1597,6 +1660,7 @@ def _record_again(
                 _refresh_linked_primary(document, file, owner, state)
 
     if document != item.item:
+        _refresh_linked_grids(document, item, state)
         _reconcile_item_extensions(document, item.item)
     document_changed = document != item.item
     if document_changed:
@@ -1780,6 +1844,7 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
         "assets": merged_assets,
         "stac_extensions": after.get("stac_extensions", []),
     }
+    _refresh_linked_grids(document, listed, state, preserve_unread=False)
     _reconcile_item_extensions(document, before, _item_extension_fields(after))
     validate_extraction_stac_destination(item_path)
     write_json_atomic(item_path, document)
@@ -1802,6 +1867,7 @@ _FILE_FIELDS = frozenset(
         "vector:geometry_types",
         "raster:spatial_resolution",
         "geoparquet:geometry_type",
+        "geoparquet:geometry_types",
         "geoparquet:feature_count",
         "flatgeobuf:geometry_type",
         "flatgeobuf:feature_count",
@@ -1823,33 +1889,32 @@ def _comes_from(output: Path, source: Path, state: RunState) -> bool:
 
 
 def _merged_sources(
-    members: list[PreparedItem], lead: PreparedItem | None, collection_dir: Path, state: RunState
+    members: list[PreparedItem], lead: PreparedItem | None, version_dir: Path, state: RunState
 ) -> dict[Path, str]:
     """The source of each file of an item, from the copies of the item and the last version.
 
     A file that is its own source was added as is. The batch and the last version can say more.
     """
-    tracked = state.tracked_assets(collection_dir)
+    tracked = state.tracked_assets(version_dir)
     sources: dict[Path, str] = {}
     for member in members:
         for file, source in member.source_paths.items():
-            if file not in sources or source != versions_asset_key(file, collection_dir):
+            if file not in sources or source != versions_asset_key(file, version_dir):
                 sources[file] = source
     for file, checksum, _size in members[0].asset_files.values():
-        key = versions_asset_key(file, collection_dir)
+        key = versions_asset_key(file, version_dir)
         recorded = tracked[key].source_path if key in tracked else None
         if not recorded or recorded == sources.get(file):
             continue
         if file not in sources or (
             sources[file] == key
             and (
-                checksum == tracked[key].sha256
-                or _comes_from(file, collection_dir / recorded, state)
+                checksum == tracked[key].sha256 or _comes_from(file, version_dir / recorded, state)
             )
         ):
             sources[file] = recorded
     for file, source in (lead.source_paths if lead else {}).items():
-        if source != versions_asset_key(file, collection_dir):
+        if source != versions_asset_key(file, version_dir):
             sources[file] = source
         sources.setdefault(file, source)
     return sources
@@ -1889,6 +1954,7 @@ def _earlier_lead(
                 # The file name of an item can differ from its id.
                 item_id=stem,
                 item_datetime=item.datetime,
+                version_owner_id=first.version_owner_id,
                 exclude_sibling_paths=first.exclude_paths,
                 conflicting_outputs=first.conflicting_outputs,
                 batch_files=first.batch_files,
@@ -1958,6 +2024,9 @@ def _rescan_assets(
         include_paths=group_paths,
         ignored_patterns=get_ignored_files(catalog_root, state=state),
         state=state,
+        version_dir=state.collection_dir(first.version_owner_id)
+        if first.version_owner_id
+        else collection_dir,
     )
     enrich_cog_assets(assets, catalog_root, state=state)
     current = ItemFile(item_json_path, item.to_dict(include_self_link=False, transform_hrefs=False))
@@ -2016,6 +2085,55 @@ def _read_bands(
             if value is not None:
                 band.setdefault("nodata", value)
     return bands, statistics_read
+
+
+def describe_item_rasters(items: list[PreparedItem], state: RunState, catalog_root: Path) -> None:
+    """Make each item describe all of its files. ``complete_items`` gives one item per path first.
+
+    The item properties describe one raster. Each other raster states the grid fields that differ.
+    """
+    groups: dict[Path, list[PreparedItem]] = {}
+    for prepared in items:
+        if prepared.item_json_path is not None and prepared.stac_item is not None:
+            groups.setdefault(prepared.item_json_path, []).append(prepared)
+    for path, group in groups.items():
+        item = cast("pystac.Item", group[0].stac_item)
+        paths = {
+            key: contained_asset_path(catalog_root, path.parent, asset.href)
+            for key, asset in item.assets.items()
+            if is_data_asset({"href": asset.href, "roles": asset.roles})
+        }
+        if len(paths) <= 1 and len(group) == 1:
+            continue
+        files = DataFiles.read(paths, catalog_root, state)
+        fields = {key: asset.extra_fields for key, asset in item.assets.items()}
+        first = described_raster(files.headers, item.properties)
+        changed = state_grids(fields, item.properties, files, first)
+        item.stac_extensions = declare_grid_extensions(item.stac_extensions, changed)
+        primary = data_asset_key({key: asset.to_dict() for key, asset in item.assets.items()})
+        if item.geometry is None or primary in files.unread:
+            continue
+        placed = [prepared.bbox for prepared in group if _is_placed(prepared)]
+        # Without a CRS on any file, the bbox of the first file stands. The shared item holds it.
+        bbox = (
+            covering_bbox(
+                [
+                    *placed,
+                    *files.boxes.values(),
+                    *([item.bbox] if files.unread and item.bbox else []),
+                ]
+            )
+            or item.bbox
+            or group[0].bbox
+        )
+        item.bbox, item.geometry = bbox, bbox_geometry(bbox)
+        for prepared in group:
+            prepared.bbox = bbox
+
+
+def _is_placed(prepared: PreparedItem) -> bool:
+    """Whether the file of an item states its CRS. Pixel numbers can look like degrees."""
+    return not (isinstance(prepared.metadata, COGMetadata) and prepared.metadata.crs is None)
 
 
 def describe_vector_item(
@@ -2226,6 +2344,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
     exclude_sibling_paths: frozenset[Path] = frozenset(),
     conflicting_outputs: frozenset[Path] = frozenset(),
     describe_only: Path | None = None,
+    version_owner_id: str | None = None,
     state: RunState | None = None,
     recorded_item: tuple[Path, str] | None = None,
     batch_files: AbstractSet[Path] = frozenset(),
@@ -2240,7 +2359,6 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
     handler = handler_for(path, catalog_root, state=state)
     if handler is None:
         raise ValueError(f"Unsupported format: {path.suffix}")
-    format_type = handler.family
 
     # Every footer read of this item goes through the run memo, so the source is hashed once.
     if state is None:
@@ -2250,6 +2368,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
 
     # Step 2: Set up paths
     collection_dir = catalog_root / Path(*collection_id.split("/"))
+    version_dir = state.collection_dir(version_owner_id) if version_owner_id else collection_dir
     item_id_resolved, is_collection_level_asset = (
         (recorded_item[1], False)
         if recorded_item is not None and item_id is None
@@ -2277,10 +2396,10 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
         with in_run(state):
             metadata = cast("AllMetadata", handler.read_metadata(path))
     else:
-        state.require_local_asset_key(path, collection_dir)
+        state.require_local_asset_key(path, version_dir)
         planned_output = handler.output_path(path, item_dir)
         target = claim_output(path, planned_output, state=state)
-        state.require_local_asset_key(target, collection_dir)
+        state.require_local_asset_key(target, version_dir)
         item_json_path, item_id_resolved = _item_document(
             target,
             item_dir,
@@ -2304,7 +2423,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
                 state=state,
             )
     created_output = created_output and output_path == target
-    source_paths = {output_path: versions_asset_key(path, collection_dir)}
+    source_paths = {output_path: versions_asset_key(path, version_dir)}
     if isinstance(metadata, GeoParquetMetadata) and output_path.is_file():
         # The handler API takes no state. Give the run the footer the handler
         # read, so finalization does not read it again.
@@ -2356,6 +2475,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
             collection_level=collection_level,
             ignored_patterns=get_ignored_files(catalog_root, state=state),
             state=state,
+            version_dir=version_dir,
         )
         retain_primary = describe_only is None and _retains_primary(
             previous, output_path, path, asset_files, state, batch_files
@@ -2395,7 +2515,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
         return PreparedItem(
             item_id=item_id_resolved,
             collection_id=collection_id,
-            format_type=format_type,
+            format_type=handler.family,
             bbox=bbox,
             asset_files=asset_files,
             item_json_path=None,  # No item.json for collection-level vector
@@ -2406,13 +2526,14 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
             format_name=handler.name,
             created_output=created_output,
             source_paths=source_paths,
+            version_owner_id=version_owner_id,
             force=force,
         )
 
     # Item-level: create STAC item and save item.json
     stats_enabled = bool(_setting("statistics.enabled", catalog_root, collection_dir, state))
     statistics_read = (
-        format_type == RASTER
+        handler.family == RASTER
         and stats_enabled
         and _extract_statistics_best_effort(
             output_path, RASTER, catalog_root, collection_dir, state
@@ -2441,7 +2562,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
         item_json_path=item_json_path,
         preserved_assets=preserved_assets,
         data_changed=describe_only is None
-        and _data_changed(output_path, collection_dir, asset_files, state),
+        and _data_changed(output_path, version_dir, asset_files, state),
         retain_primary=retain_primary,
         previous=previous,
         stats_enabled=stats_enabled,
@@ -2455,7 +2576,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
     return PreparedItem(
         item_id=item_id_resolved,
         collection_id=collection_id,
-        format_type=format_type,
+        format_type=handler.family,
         bbox=bbox,
         asset_files=asset_files,
         item_json_path=item_json_path,
@@ -2466,6 +2587,7 @@ def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs 
         created_output=created_output,
         source_paths=source_paths,
         earlier_data=earlier_data,
+        version_owner_id=version_owner_id,
         force=force,
         measured_bands=measured_bands,
         statistics_read=statistics_read,
@@ -2807,7 +2929,6 @@ def convert_raster(
     """
     import rasterio
 
-    from portolan_cli.conversion_config import get_cog_settings
     from portolan_cli.convert import place_cog, read_cog, remember_cog, write_cog
 
     claim_state = (
@@ -2824,8 +2945,20 @@ def convert_raster(
         embedded = embedded_statistics(src)
         # Read before the rewrite. It computes statistics that src then holds.
         read = read_cog(src)
-        if embedded == "missing":
+        striped = _is_striped(src)
+        bare = _lacks_overviews(src, striped)
+        needs_pyramid = bare and striped and not is_lossy(src)
+        if embedded == "missing" and not needs_pyramid:
             scratch = _embed_statistics(src, source, output_path)
+    if needs_pyramid:
+        settings = _lossless(get_cog_settings(catalog_root))
+        return write_cog(source, dest_dir, settings, target=output_path)
+    if bare:
+        emit(
+            "warn",
+            f"{source.name} has no overviews (PTL-DAT-011). 'portolan check --fix' adds them, "
+            "and rewrites the file with the configured compression.",
+        )
     if scratch is not None and _warn_on_failure(source, lambda: place_cog(scratch, output_path)):
         return output_path
     if embedded == "lossy":
@@ -2849,6 +2982,25 @@ _LOSSLESS_COG_CODECS = frozenset({"DEFLATE", "LZW", "ZSTD", "LZMA", "NONE"})
 
 #: The PREDICTOR tag values of a GeoTIFF, as the GDAL COG driver names them.
 _COG_PREDICTOR_NAMES = {"1": "NO", "2": "STANDARD", "3": "FLOATING_POINT"}
+
+
+def _is_striped(src: Any) -> bool:
+    """Whether a raster has no tiles. rasterio reports a raster one tile wide as striped too."""
+    block_height, block_width = src.block_shapes[0]
+    return bool(block_width == src.width and block_height != block_width)
+
+
+def _lacks_overviews(src: Any, striped: bool) -> bool:
+    """Whether a raster over one tile has no overviews, which PTL-DAT-011 rejects."""
+    tile = CogSettings.tile_size if striped else max(src.block_shapes[0])
+    return max(src.width, src.height) > tile and not src.overviews(1)
+
+
+def _lossless(settings: CogSettings) -> CogSettings:
+    """The settings for a rewrite nobody asked for: it must keep each pixel of any data type."""
+    exact = PREDICTOR_COMPRESSIONS | {"RAW", "PACKBITS"}
+    codec = settings.compression if settings.compression in exact else "DEFLATE"
+    return replace(settings, compression=codec, quality=None, predictor=AUTO)
 
 
 def _embed_statistics(src: Any, source: Path, output: Path) -> Path | None:

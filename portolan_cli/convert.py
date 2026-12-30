@@ -22,6 +22,7 @@ from portolan_cli.conversion_config import (
     VectorSettings,
     get_cog_settings,
     get_vector_settings,
+    overview_levels,
     resolve_cog_settings,
     settings_override,
 )
@@ -948,15 +949,13 @@ def write_cog(
 
 def _cog_options(settings: CogSettings, width: int, height: int) -> dict[str, Any]:
     """Return the GDAL COG driver options for a lossless codec."""
-    from rasterio.rio.overview import get_maximum_overview_level
-
     options: dict[str, Any] = {
         "compress": GDAL_COMPRESS_NAMES.get(settings.compression, settings.compression),
         "blocksize": settings.tile_size,
         "resampling": settings.resampling.replace("_", "").upper(),
         "bigtiff": "IF_SAFER",
     }
-    levels = get_maximum_overview_level(width, height, minsize=settings.tile_size)
+    levels = overview_levels(width, height, settings.tile_size)
     if levels:
         options["overview_count"] = levels
         # AUTO reuses source overviews, even when their resampling differs.
@@ -1076,6 +1075,7 @@ def _rio_cogeo_cog(
             str(scratch),
             profile,
             quiet=True,
+            overview_level=overview_levels(src.width, src.height, settings.tile_size),
             overview_resampling=cast("ResamplingMethod", settings.resampling),
             forward_band_tags=True,
             additional_cog_metadata=(

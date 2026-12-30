@@ -1903,3 +1903,53 @@ def test_scan_missing_shapefile_handler_does_not_report_orphan(tmp_path: Path) -
     assert [(issue.path, issue.issue_type) for issue in result.issues] == [
         (col / "roads.shp", IssueType.FORMAT_HANDLER)
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("setting", ["disabled", "environment", "scoped", "legacy", "manifest"])
+def test_plain_parquet_nesting_skips_planning_only_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.scan import core
+
+    monkeypatch.delenv("PORTOLAN_TABULAR_ENABLED", raising=False)
+    for directory in (tmp_path / "col", tmp_path / "col/sub"):
+        directory.mkdir()
+        pq.write_table(pa.table({"id": [1]}), directory / "data.parquet")
+    if setting == "environment":
+        monkeypatch.setenv("PORTOLAN_TABULAR_ENABLED", "true")
+    elif setting in {"scoped", "legacy"}:
+        config = tmp_path / ("col/.portolan" if setting == "scoped" else ".portolan")
+        config.mkdir()
+        content = "tabular:\n  enabled: true\n"
+        if setting == "legacy":
+            content = "collections:\n  col:\n    tabular:\n      enabled: true\n"
+        (config / "config.yaml").write_text(content, encoding="utf-8")
+    elif setting == "manifest":
+        (tmp_path / "col/versions.json").write_text("invalid JSON", encoding="utf-8")
+
+    with patch.object(
+        core, "_scan_collection_targets", wraps=core._scan_collection_targets
+    ) as plan:
+        result = core.scan_directory(tmp_path)
+    assert len(result.skipped) >= 2
+    nested = [
+        issue for issue in result.issues if issue.issue_type == core.IssueType.NESTED_COLLECTION
+    ]
+    if setting == "disabled":
+        plan.assert_not_called()
+        assert not nested
+    else:
+        plan.assert_called_once()
+        assert nested
+        if setting == "manifest":
+            assert any("versions.json" in issue.message for issue in nested)
+        else:
+            assert any(
+                "'col/sub'" in issue.message and "'col'" in issue.message for issue in nested
+            )
