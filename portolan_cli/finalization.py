@@ -36,23 +36,34 @@ from portolan_cli.stac import (
     apply_human_providers,
     apply_human_titles,
     apply_provenance,
+    build_stac_extensions,
     create_collection,
     declare_file_extension,
     derive_collection_fields,
+    holds_other_vectors,
+    is_hand_written_column,
+    merge_table_columns,
     summarize_tables,
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
 from portolan_cli.utils import href_root, relative_href
+from portolan_core.collection_facts import read_object
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
 from portolan_core.stac_links import (
-    contained_link_target,
+    ItemFile,
     file_href,
     in_link_order,
     is_glob_href,
+    is_stac_item,
     iter_links,
+    local_file,
+    local_item_path,
+    owned_item_hrefs,
+    owned_item_links,
+    published_base,
 )
 from portolan_core.versions import (
     Asset,
@@ -164,29 +175,28 @@ def _fix_item_links(
     collection_json_path: Path,
     catalog_root: Path,
     collection_dir: Path,
-    collection_data: dict[str, Any] | None = None,
 ) -> None:
     """Repoint the structural links of every item this collection owns."""
-    if collection_data is None:
-        if not collection_json_path.exists():
-            return
-        collection_data = json.loads(collection_json_path.read_text(encoding="utf-8"))
-    for _link, href, _path in iter_links(collection_data, collection_dir, ("item",)):
-        # The repair writes only inside the catalog, after symlinks resolve.
-        item_path = contained_link_target(catalog_root, collection_dir, href)
-        if item_path is None or not item_path.exists():
+    collection_path = local_item_path(catalog_root, collection_dir / collection_json_path.name)
+    if collection_path is None:
+        return
+    root = catalog_root.resolve()
+    # Read the same incoming links as ownership discovery, including organizing catalogs.
+    seen: set[Path] = set()
+    for _href, item_path, parent in owned_item_links(collection_path, within=root):
+        if item_path in seen:
             continue
-
-        item_data = json.loads(item_path.read_text(encoding="utf-8"))
+        seen.add(item_path)
+        item = ItemFile.read_stac(item_path)
+        if item is None:
+            continue
+        item_data = item.item
         item_dir = item_path.parent
         item_links: list[dict[str, Any]] = item_data.setdefault("links", [])
-        collection_href = relative_href(item_dir, collection_dir / "collection.json")
 
-        _set_structural_link(
-            item_links, "root", relative_href(item_dir, catalog_root / "catalog.json")
-        )
-        _set_structural_link(item_links, "parent", collection_href)
-        _set_structural_link(item_links, "collection", collection_href)
+        _set_structural_link(item_links, "root", relative_href(item_dir, root / "catalog.json"))
+        _set_structural_link(item_links, "parent", relative_href(item_dir, parent))
+        _set_structural_link(item_links, "collection", relative_href(item_dir, collection_path))
         item_data["links"] = in_link_order(item_links)
         write_json_atomic(item_path, item_data)
 
@@ -218,18 +228,25 @@ def _load_collection(path: Path) -> pystac.Collection:
 class _HoldCollectionIO(DefaultStacIO):
     """Write each item that PySTAC saves, and hold the collection dict."""
 
-    def __init__(self, collection_json_path: Path) -> None:
+    def __init__(self, collection_json_path: Path, state: RunState) -> None:
         super().__init__()
         self._target = collection_json_path.resolve()
+        self._state = state
         self.held: dict[str, Any] | None = None
 
     def save_json(self, dest: Any, json_dict: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         href = dest.get_absolute_href() if isinstance(dest, pystac.Link) else str(dest)
-        if href is not None and Path(href).resolve() == self._target:
+        path = local_item_path(self._state.catalog_root, Path(href)) if href is not None else None
+        if path == self._target and json_dict.get("type") == "Collection":
             self.held = json_dict
             return
-        if href is not None:
-            _encode_tree_links(json_dict, Path(href).parent)
+        if (
+            path is None
+            or self._target.parent not in self._state.item_collections(path)
+            or not is_stac_item(json_dict)
+        ):
+            return
+        _encode_tree_links(json_dict, path.parent)
         super().save_json(dest, json_dict, *args, **kwargs)
 
 
@@ -256,6 +273,25 @@ def _declare_conformance_links(
         _ensure_readme_link(collection_dir, collection_data)
 
 
+def _deduplicate_owned_links(data: dict[str, Any], collection_path: Path, root: Path) -> None:
+    """Keep incoming links via organizing catalogs, and one direct link per local target."""
+    root = root.resolve()
+    collection_path = collection_path.resolve()
+    prior = owned_item_links(collection_path, within=root)
+    direct = {path for _href, path, parent in prior if parent == collection_path}
+    through_catalog = {path for _href, path, parent in prior if parent != collection_path}
+    seen = through_catalog - direct
+    duplicate: set[int] = set()
+    for link, _href, target in iter_links(
+        data, collection_path.parent, ("item",), within=root, published_base=published_base(root)
+    ):
+        if target in seen:
+            duplicate.add(id(link))
+        seen.add(target)
+    if duplicate:
+        data["links"] = [link for link in data["links"] if id(link) not in duplicate]
+
+
 def _save_collection_with_links(
     collection: pystac.Collection,
     collection_dir: Path,
@@ -270,20 +306,25 @@ def _save_collection_with_links(
     collection_json_path = collection_dir / "collection.json"
     _deduplicate_collection_item_links(collection)
     collection.set_self_href(str(collection_json_path))
-    collection.normalize_hrefs(href_root(collection_dir), strategy=AsIsLayoutStrategy())
-    stac_io = _HoldCollectionIO(collection_json_path)
+    collection.normalize_hrefs(
+        href_root(collection_dir), strategy=AsIsLayoutStrategy(), skip_unresolved=True
+    )
+    from portolan_core.run_state import RunState
+
+    stac_io = _HoldCollectionIO(collection_json_path, state or RunState.open(catalog_root))
     collection.save(catalog_type=pystac.CatalogType.SELF_CONTAINED, stac_io=stac_io)
     data = stac_io.held
     if data is None:
         raise RuntimeError(f"PySTAC did not save {collection_json_path}")
 
     _set_collection_links(data, catalog_root, collection_dir)
+    _deduplicate_owned_links(data, collection_json_path, catalog_root)
     if finish is not None:
         finish(data)
     _declare_conformance_links(data, collection_dir, readme_link=readme_link)
     write_json_atomic(collection_json_path, data)
 
-    _fix_item_links(collection_json_path, catalog_root, collection_dir, data)
+    _fix_item_links(collection_json_path, catalog_root, collection_dir)
     _update_catalog_links(catalog_root, collection_id)
 
     from portolan_core.agents_md import ensure_agents_md
@@ -311,6 +352,26 @@ def _item_member(item: pystac.Item) -> CollectionMember:
         start=start,
         end=end,
         properties=props,
+        extensions=tuple(
+            dict.fromkeys(
+                [
+                    *item.stac_extensions,
+                    *build_stac_extensions(
+                        dict.fromkeys(
+                            [
+                                *props,
+                                *item.extra_fields,
+                                *(
+                                    key
+                                    for asset in item.assets.values()
+                                    for key in asset.extra_fields
+                                ),
+                            ]
+                        )
+                    ),
+                ]
+            )
+        ),
     )
 
 
@@ -349,22 +410,28 @@ def _read_wgs84_bbox(
         return None
 
 
-def _linked_items(collection: pystac.Collection) -> list[pystac.Item]:
-    """Every item the collection links, skipping a link whose file is gone."""
-    try:
-        return list(collection.get_items(recursive=True))
-    except Exception:  # fall back to resolving each link alone
-        logger.debug("Collection '%s' links an unreadable item", collection.id, exc_info=True)
-    items: list[pystac.Item] = []
-    for link in collection.get_links(pystac.RelType.ITEM):
-        try:
-            target = link.resolve_stac_object(root=collection.get_root()).target
-        except Exception:  # a dead link contributes no member
-            logger.debug("Skipping the dead item link %s", link.href)
-            continue
-        if isinstance(target, pystac.Item):
-            items.append(target)
-    return items
+def _linked_items(collection: pystac.Collection, catalog_root: Path) -> list[pystac.Item]:
+    """The collection's local members, including items newly prepared in memory."""
+    members: dict[Path, pystac.Item] = {}
+    href = collection.get_self_href()
+    if href is not None:
+        for _href, path in owned_item_hrefs(Path(href), within=catalog_root, strict=True):
+            item = ItemFile.read_stac(path)
+            if item is None:
+                raise ValueError(f"Cannot read STAC Item {path}")
+            try:
+                members[path] = pystac.Item.from_dict(item.item, href=str(path))
+            except (*_UNREADABLE, ValueError, OSError) as exc:
+                raise ValueError(f"Cannot read STAC Item {path}: {exc}") from exc
+    for link in collection.get_item_links():
+        if isinstance(link.target, pystac.Item):
+            item_href = link.target.get_self_href()
+            local = (
+                local_item_path(catalog_root, Path(item_href)) if item_href is not None else None
+            )
+            if local is not None:
+                members[local] = link.target
+    return list(members.values())
 
 
 def collection_members(
@@ -374,10 +441,18 @@ def collection_members(
     catalog_root: Path | None = None,
     known_bboxes: dict[str, list[float]] | None = None,
     state: RunState | None = None,
+    items: Iterable[pystac.Item] | None = None,
 ) -> list[CollectionMember]:
     """Every item and collection-level data asset of a collection, from disk."""
     known = known_bboxes or {}
-    members = [_item_member(item) for item in _linked_items(collection)]
+    members = [
+        _item_member(item)
+        for item in (
+            _linked_items(collection, catalog_root or collection_dir.parent)
+            if items is None
+            else items
+        )
+    ]
     for asset in collection.assets.values():
         path = _asset_member_path(collection_dir, asset)
         if path is None:
@@ -398,12 +473,19 @@ def derive_and_apply_fields(
     state: RunState | None = None,
 ) -> None:
     """Replace the derived fields of an in-memory collection from its members."""
+    try:
+        items = _linked_items(collection, catalog_root or collection_dir.parent)
+    except (ValueError, OSError) as exc:
+        logger.warning("%s keeps its extent and summaries: %s", collection_dir, exc)
+        return
+    declare_file_extension(collection, items=items)
     members = collection_members(
         collection,
         collection_dir,
         catalog_root=catalog_root,
         known_bboxes=known_bboxes,
         state=state,
+        items=items,
     )
     own = (
         state.metadata(collection_dir, inherit=False)
@@ -411,6 +493,10 @@ def derive_and_apply_fields(
         else load_own_metadata(collection_dir)
     )
     apply_collection_fields(collection, derive_collection_fields(members, own))
+
+
+#: What pystac raises for a document that is not a valid STAC object.
+_UNREADABLE = (pystac.STACError, pystac.STACTypeError, KeyError, TypeError, AttributeError)
 
 
 def refresh_collection_fields(
@@ -422,12 +508,13 @@ def refresh_collection_fields(
         return False
     try:
         collection = _load_collection(path)
-    except (pystac.STACError, pystac.STACTypeError, ValueError, OSError):
+    except (*_UNREADABLE, ValueError, OSError):
         # Not a collection pystac can read: nothing to derive, and check
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
         return False
-    members = collection_members(collection, collection_dir, catalog_root=catalog_root)
+    items = _linked_items(collection, catalog_root)
+    members = collection_members(collection, collection_dir, catalog_root=catalog_root, items=items)
     own = (
         state.metadata(collection_dir, inherit=False)
         if state is not None
@@ -569,6 +656,25 @@ def _add_prepared_items_to_collection(
         elif p.stac_item is not None:
             # Item-level: add item link to collection
             add_item_to_collection(collection, p.stac_item)
+
+
+def _drop_item_documents(
+    collection: pystac.Collection, collection_dir: Path, collection_id: str, state: RunState
+) -> None:
+    """Drop the assets that an older release made from the item of another collection."""
+    by_href: dict[str, set[str]] = {}
+    for name, record in state.tracked_assets(collection_dir).items():
+        by_href.setdefault(record.href, set()).add(name)
+    for key, asset in list(collection.assets.items()):
+        if "://" in asset.href:
+            continue
+        path = local_file(collection_dir, asset.href)
+        if state.owns_item(path):
+            del collection.assets[key]
+            href = path.resolve().relative_to(state.catalog_root.resolve()).as_posix()
+            removed = by_href.get(href)
+            if removed:
+                state.stage(collection_id, removed=removed)
 
 
 def _collect_parquet_metadata_from_disk(
@@ -912,7 +1018,13 @@ def add_companion_assets(
         metadata = extract_tabular_metadata(path)
         if metadata is None:
             continue
-        document_tabular_table(collection_data, key, metadata, merge_strategy)
+        document_tabular_table(
+            collection_data,
+            key,
+            metadata,
+            merge_strategy,
+            first_parquet=not _holds_parquet(collection_dir),
+        )
         if metadata.temporal_interval is not None:
             set_temporal_extent(collection_data, metadata.temporal_interval)
     sync_file_extension(collection_data, assets, collection_dir / "collection.json")
@@ -1005,7 +1117,28 @@ def _describe_collection(
             handler.describe_collection(collection, metadata, context)
 
 
-_TABLE_FACTS = ("table:row_count", "table:primary_geometry", "table:columns")
+#: The facts with one value. ``table:columns`` has an entry per column.
+_PARQUET_FACTS = (
+    "table:row_count",
+    "table:primary_geometry",
+    "geoparquet:feature_count",
+    "geoparquet:geometry_type",
+)
+
+
+#: The roles of ``items.parquet``, which holds items and no data.
+_MIRROR_ROLES = {"collection-mirror", "stac-items"}
+
+
+def _holds_parquet(collection_dir: Path) -> bool:
+    """Whether the saved collection has a Parquet asset, before this run changes it."""
+    assets = (read_object(collection_dir / "collection.json") or {}).get("assets")
+    return isinstance(assets, dict) and any(
+        isinstance(asset, dict)
+        and str(asset.get("href")).lower().endswith(".parquet")
+        and not _MIRROR_ROLES & set(asset.get("roles") or [])
+        for asset in assets.values()
+    )
 
 
 def aggregate_table_extension(
@@ -1030,37 +1163,48 @@ def aggregate_table_extension(
     )
     if all_parquet_metadata:
         aggregated = aggregate_table_metadata(all_parquet_metadata)
-        add_table_extension(collection, aggregated, merge_strategy=context.merge_strategy)
+        add_table_extension(
+            collection,
+            aggregated,
+            merge_strategy=context.merge_strategy,
+            first_parquet=not _holds_parquet(context.collection_dir),
+        )
         add_geoparquet_facts(collection, all_parquet_metadata)
 
 
-def refresh_table_facts(collection_dir: Path) -> bool:
-    """Read the ``table:*`` and ``geoparquet:*`` fields again, after a file left the collection."""
+@dataclass(frozen=True)
+class ParquetFacts:
+    """The collection fields that Portolan writes for the Parquet files of a collection."""
+
+    files: frozenset[str]
+    fields: dict[str, Any]
+    #: False when a file is absent or unreadable, so ``fields`` does not cover it.
+    complete: bool
+
+
+def read_parquet_facts(collection_dir: Path) -> ParquetFacts | None:
+    """Derive the facts from the files, or None when Portolan does not derive them here."""
     path = collection_dir / "collection.json"
     if not path.is_file():
-        return False
-    data = json.loads(path.read_text(encoding="utf-8"))
-    stated = {k for k in data if k.startswith("geoparquet:") or k in _TABLE_FACTS}
-    assets = [a for a in (data.get("assets") or {}).values() if isinstance(a, dict)]
-    # A partition field or pattern stands for files that this function does not read.
-    partitioned = any(key.startswith("partition:") for key in data)
-    if not stated or partitioned or any("*" in str(asset.get("href")) for asset in assets):
-        return False
+        return None
     try:
         collection = pystac.Collection.from_file(str(path))
-    except (pystac.STACError, pystac.STACTypeError) as exc:
+    except _UNREADABLE as exc:
         raise ValueError(f"{path} is not a STAC collection: {exc}") from exc
-    metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
-    counted = {
+    # A partition field or pattern stands for files that this function does not read.
+    if any(key.startswith("partition:") for key in collection.extra_fields) or any(
+        "*" in asset.href for asset in collection.assets.values()
+    ):
+        return None
+    files = frozenset(
         asset.href.removeprefix("./")
         for asset in collection.assets.values()
         if asset.href.lower().endswith(".parquet")
-        and not {"collection-mirror", "stac-items"} & set(asset.roles or [])
+        and not _MIRROR_ROLES & set(asset.roles or [])
         and ("://" not in asset.href or "data" in (asset.roles or []))
-    }
-    if len(metadata) < len(counted):
-        logger.warning("%s keeps its counts, because some files are not here", path)
-        return False
+    )
+    metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    complete = len(metadata) >= len(files)
     if not any(m.has_geo for m in metadata):
         # Beside spatial files, a plain table holds its columns on its own asset.
         for key in [k for k, a in collection.assets.items() if "table:columns" in a.extra_fields]:
@@ -1068,14 +1212,61 @@ def refresh_table_facts(collection_dir: Path) -> bool:
         metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
     fresh = pystac.Collection("fresh", "", collection.extent)
     if metadata:
-        fresh.extra_fields["table:columns"] = data.get("table:columns", [])
         add_table_extension(fresh, summarize_tables(metadata))
         add_geoparquet_facts(fresh, metadata)
-    updated = {k: v for k, v in data.items() if k not in stated} | fresh.extra_fields
+    return ParquetFacts(files, fresh.extra_fields, complete)
+
+
+def refresh_table_facts(collection_dir: Path, before: ParquetFacts) -> bool:
+    """Update the facts of a collection that lost a Parquet file. Other fields stay."""
+    after = read_parquet_facts(collection_dir)
+    if after is None or after.files == before.files:
+        return False
+    path = collection_dir / "collection.json"
+    if not after.complete:
+        logger.warning("%s keeps its counts, because some files are not here", path)
+        return False
+    data = json.loads(path.read_text(encoding="utf-8"))
+    updated = dict(data)
+    for key in _PARQUET_FACTS:
+        # Each add of a Parquet file writes the row count. Only a spatial file writes the others.
+        if key == "table:row_count" or key in before.fields or not before.complete:
+            updated.pop(key, None)
+        if key in after.fields:
+            updated[key] = after.fields[key]
+    columns = _remaining_columns(data, before, after)
+    if columns:
+        updated["table:columns"] = columns
+    elif columns is not None:
+        updated.pop("table:columns", None)
     if updated == data:
         return False
     write_json_atomic(path, updated)
     return True
+
+
+def _remaining_columns(
+    data: dict[str, Any], before: ParquetFacts, after: ParquetFacts
+) -> list[Any] | None:
+    """The columns of the remaining files, then those that no removed file explains."""
+    existing = data.get("table:columns", [])
+    if not isinstance(existing, list):
+        return None
+    removed = {column["name"] for column in before.fields.get("table:columns", [])}
+    schema = {column["name"]: column["type"] for column in after.fields.get("table:columns", [])}
+    mixed = holds_other_vectors(data.get("assets"))
+
+    def stays(column: Any) -> bool:
+        if not isinstance(column, dict) or "name" not in column:
+            return True
+        if column["name"] in schema or (before.complete and column["name"] not in removed):
+            return column["name"] not in schema
+        return is_hand_written_column(column) and (mixed or not before.complete)
+
+    return [
+        *merge_table_columns(existing, schema, MergeStrategy.SMART),
+        *(column for column in existing if stays(column)),
+    ]
 
 
 def _emit_partition_warnings(
@@ -1145,9 +1336,7 @@ def _finalize_collection(
 
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
-    from portolan_cli.preparation import complete_items
-
-    complete_items(items, catalog_root, state)
+    _drop_item_documents(collection, collection_dir, collection_id, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
 
@@ -1159,8 +1348,6 @@ def _finalize_collection(
 
     # Add partition extension if any items have partition metadata
     _emit_partition_warnings(collection, collection_dir, items)
-
-    declare_file_extension(collection)
 
     # Extent, summaries, and the extensions the summaries use come from the
     # members, never from the stored values.
@@ -1245,8 +1432,22 @@ def _finalize_batch(
     by_collection: dict[str, list[PreparedItem]] = defaultdict(list)
     for p in prepared:
         by_collection[p.collection_id].append(p)
+        if p.item_json_path is not None:
+            state.mark_item_written(p.item_json_path, state.collection_dir(p.collection_id))
 
+    from portolan_cli.preparation import (
+        complete_items,
+        rank_collection_batch_assets,
+        refresh_linked_items,
+    )
+
+    for items in by_collection.values():
+        rank_collection_batch_assets(items)
     _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
+
+    for items in by_collection.values():
+        complete_items(items, catalog_root, state)
+    affected = refresh_linked_items(prepared, state)
 
     results: list[ItemInfo] = []
     for collection_id, items in by_collection.items():
@@ -1260,6 +1461,12 @@ def _finalize_batch(
                 companions.get(collection_id),
             )
         )
+
+    for directory in sorted(affected):
+        try:
+            refresh_collection_fields(catalog_root, directory, state=state)
+        except (ValueError, OSError) as exc:
+            logger.warning("Cannot refresh collection fields of %s: %s", directory, exc)
 
     from portolan_cli.catalog import (
         apply_catalog_human_titles,

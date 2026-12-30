@@ -169,6 +169,76 @@ def collection_with_items(tmp_path: Path) -> Path:
     return collection_dir
 
 
+@pytest.mark.unit
+def test_standalone_nested_mirror_uses_the_root_link(collection_with_items: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import count_items, generate_items_parquet
+
+    root = collection_with_items.parent
+    group = root / "group"
+    group.mkdir()
+    collection = collection_with_items.rename(group / collection_with_items.name)
+    base = "https://example.org/catalog/"
+    catalog = root / "catalog.json"
+    document = json.loads(catalog.read_text())
+    document["links"].append({"rel": "self", "href": base + "catalog.json"})
+    catalog.write_text(json.dumps(document))
+    path = collection / "collection.json"
+    document = json.loads(path.read_text())
+    for link in document["links"]:
+        if link["rel"] == "root":
+            link["href"] = "../../catalog.json"
+        if link["rel"] == "item":
+            link["href"] = base + "group/landsat/" + link["href"].removeprefix("./")
+    document["links"].append({"rel": "item", "href": "https://foreign.example/item.json"})
+    path.write_text(json.dumps(document))
+
+    assert count_items(collection) == 5
+    assert pq.read_table(generate_items_parquet(collection)).num_rows == 5
+
+
+@pytest.mark.unit
+def test_failed_mirror_write_preserves_previous_file(
+    collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stac_geoparquet.arrow
+
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
+
+    mirror = generate_items_parquet(collection_with_items)
+    register_mirror_asset(collection_with_items)
+    before = mirror.read_bytes()
+
+    def fail(_table: object, dest: Path) -> None:
+        dest.write_bytes(b"partial output")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(stac_geoparquet.arrow, "to_parquet", fail)
+    with pytest.raises(OSError, match="write failed"):
+        generate_items_parquet(collection_with_items)
+    assert mirror.read_bytes() == before
+
+
+@pytest.mark.unit
+def test_standalone_mirror_from_catalog_root_alias(
+    collection_with_items: Path, tmp_path: Path
+) -> None:
+    from portolan_cli.stac_parquet import count_items, generate_items_parquet
+
+    root = collection_with_items.parent
+    (root / ".portolan").mkdir()
+    (root / ".portolan" / "config.yaml").write_text("{}")
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlinks are unavailable")
+    collection = alias / collection_with_items.name
+    assert count_items(collection) == 5
+    assert generate_items_parquet(collection).is_file()
+
+
 @pytest.fixture
 def collection_with_organizing_catalogs(tmp_path: Path) -> Path:
     """A collection whose items hang off organizing catalogs (core.md:168-170)."""
@@ -792,10 +862,11 @@ class TestFullWorkflow:
         """Test that regenerating parquet overwrites existing file."""
         import pyarrow.parquet as pq
 
-        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
         # Generate first time
         generate_items_parquet(collection_with_items)
+        register_mirror_asset(collection_with_items)
 
         # Add a new item to the collection
         item_id = "scene-new"
@@ -1652,6 +1723,7 @@ def _stale_collection(tmp_path: Path) -> Path:
     stale = {"file:size": 1, "file:checksum": "1220" + "0" * 64}
     item = {
         "type": "Feature",
+        "stac_version": "1.1.0",
         "id": "scene",
         "stac_extensions": [],
         "properties": {"table:column_statistics": {}},
@@ -1809,3 +1881,12 @@ class TestMirrorOnPluginBackend:
         latest = read_versions(collection_with_items / "versions.json").versions[-1]
         assert latest.version == "1.0.0"
         assert sorted(latest.assets) == ["items.parquet", "scene-000.tif"]
+
+        from portolan_cli.validation.fixers import _retire_mirror
+
+        _retire_mirror(collection_with_items, catalog_root, None)
+
+        assert published == []
+        latest = read_versions(collection_with_items / "versions.json").versions[-1]
+        assert sorted(latest.assets) == ["scene-000.tif"]
+        assert not (collection_with_items / "items.parquet").exists()

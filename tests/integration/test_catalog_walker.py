@@ -385,6 +385,19 @@ class TestEncodedItemHrefs:
             (f"./{_ENCODED}/{_ENCODED}.json", roads / _NAME / f"{_NAME}.json")
         ]
 
+    @pytest.mark.unit
+    def test_owned_item_hrefs_accepts_a_catalog_root_alias(self, tmp_path: Path) -> None:
+        root = tmp_path / "c"
+        roads = _encoded_item_catalog(root, item_link=True)
+        alias = tmp_path / "alias"
+        try:
+            alias.symlink_to(root, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks are unavailable")
+        assert owned_item_hrefs(alias / "roads" / "collection.json", within=alias) == [
+            (f"./{_ENCODED}/{_ENCODED}.json", roads.resolve() / _NAME / f"{_NAME}.json")
+        ]
+
     @pytest.mark.integration
     def test_the_mirror_loads_the_item(self, tmp_path: Path) -> None:
         from portolan_cli.stac_parquet import generate_items_parquet

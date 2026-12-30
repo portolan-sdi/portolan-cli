@@ -34,6 +34,7 @@ class BandStatistics:
     mean: float
     stddev: float
     valid_percent: float | None = None
+    band_index: int | None = None  # Zero-based index, including gaps in cached reads.
 
     def to_stac_dict(self) -> dict[str, float]:
         """Format for STAC bands[].statistics.
@@ -99,6 +100,7 @@ def band_statistics_of(
                     mean=float(tags["STATISTICS_MEAN"]),
                     stddev=float(tags["STATISTICS_STDDEV"]),
                     valid_percent=float(tags.get("STATISTICS_VALID_PERCENT", 100)),
+                    band_index=band_idx - 1,
                 )
             )
             continue
@@ -118,6 +120,7 @@ def band_statistics_of(
                 maximum=_as_gdal_stores(stat.max),
                 mean=_as_gdal_stores(stat.mean),
                 stddev=_as_gdal_stores(stat.std),
+                band_index=band_idx - 1,
             )
         )
 

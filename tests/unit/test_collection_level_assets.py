@@ -59,7 +59,7 @@ def _run_deferred(
         source_to_item_dir=source_to_item_dir,
         source_to_collection_dir=source_to_collection_dir,
     )
-    plan = _plan_deferred(proc, catalog_root, failures, state)
+    plan = _plan_deferred(proc, catalog_root, failures, state, recorded_items={})
     _write_deferred(
         plan,
         set(),

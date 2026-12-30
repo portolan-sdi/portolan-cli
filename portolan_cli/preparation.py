@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import fnmatch
-import functools
 import json
 import logging
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -70,11 +70,14 @@ from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
 from portolan_cli.stac import (
     STEM_RANK_SOURCE,
+    MergeStrategy,
+    _declared_extensions,
     _require_wgs84,
     add_projection_extension,
     add_raster_extension,
     add_vector_extension,
     create_item,
+    merge_table_columns,
     proj_code,
     projjson_of,
     stem_rank,
@@ -104,19 +107,27 @@ from portolan_core.errors import (
     RewriteFidelityError,
 )
 from portolan_core.format_families import (
-    GEOJSON_TYPES,
     RASTER,
     RASTER_EXTENSIONS,
     VECTOR,
-    is_geojson,
 )
+from portolan_core.json_io import write_json_atomic
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import GDAL_PAM_SUFFIX, ItemFile
+from portolan_core.stac_links import (
+    GDAL_PAM_SUFFIX,
+    ItemFile,
+    data_asset_key,
+    href_names,
+    local_file,
+    local_item_path,
+    owned_asset_index,
+)
 from portolan_core.trace import count, span
-from portolan_core.versions import versions_asset_key
+from portolan_core.versions import Asset, versions_asset_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Set as AbstractSet
     from datetime import datetime
 
     import pyarrow.parquet as pq
@@ -195,6 +206,39 @@ def ignored_by(file_path: Path, patterns: list[str]) -> str | None:
     return next((p for p in patterns if fnmatch.fnmatch(file_path.name, p)), None)
 
 
+def _foreign_collection_files(
+    item_dir: Path, collection_dir: Path, item_id: str, state: RunState
+) -> set[Path]:
+    """Local assets registered by a nested collection or its items."""
+    from portolan_core.collection_facts import read_object
+
+    if item_dir.resolve() == collection_dir.resolve():
+        return set()
+
+    def files_of(base: Path, assets: dict[str, Any]) -> set[Path]:
+        files = set()
+        for asset in assets.values():
+            href = asset.get("href") if isinstance(asset, dict) else None
+            if not isinstance(href, str) or "://" in href:
+                continue
+            try:
+                files.add(local_file(base, href))
+            except (OSError, ValueError, RuntimeError):
+                logger.warning("Invalid asset href %r in %s", href, base)
+        return files
+
+    nested = read_object(item_dir / "collection.json") or {}
+    assets = nested.get("assets") if nested.get("type") == "Collection" else None
+    foreign = files_of(item_dir, assets) if isinstance(assets, dict) else set()
+    for item in _items_in(item_dir, state):
+        if collection_dir.resolve() not in state.item_collections(item.path):
+            foreign.update(files_of(item.path.parent, item.assets))
+    current = ItemFile.read_stac(item_dir / f"{item_id}.json")
+    if current is not None and collection_dir.resolve() in state.item_collections(current.path):
+        foreign.difference_update(files_of(item_dir, current.assets))
+    return foreign
+
+
 def _scan_item_assets(
     item_dir: Path,
     item_id: str,
@@ -202,40 +246,54 @@ def _scan_item_assets(
     collection_dir: Path,
     *,
     collection_id: str,
-    exclude_names: frozenset[str] = frozenset(),
+    exclude_paths: frozenset[Path] = frozenset(),
+    conflicting_outputs: frozenset[Path] = frozenset(),
+    include_paths: AbstractSet[Path] = frozenset(),
     collection_level: bool = False,
     ignored_patterns: list[str] | None = None,
     state: RunState | None = None,
 ) -> tuple[dict[str, pystac.Asset], dict[str, tuple[Path, str, int]], list[str]]:
     """Scan an item directory for all trackable assets."""
-    in_collection_dir = item_dir.resolve() == collection_dir.resolve()
+    state = state or RunState.open(collection_dir)
+    resolved_dir = item_dir.resolve()
+    in_collection_dir = resolved_dir == collection_dir.resolve()
     # Prune cross-item siblings only for collection-level (flat) scans. Resolve once, not per file.
-    is_flat = bool(exclude_names) and in_collection_dir
     # The item JSON sits in item_dir, so an item's hrefs are bare names.
     href_prefix = "./" if collection_level else ""
 
     found = _items_in(item_dir, state) if in_collection_dir else []
-    others = [item for item in found if item.path.stem != item_id]
-    other_paths = {item.path for item in others}
+    others = [item for item in found if collection_level or item.path.stem != item_id]
     stems = _primary_stems(others) | {primary_file.stem}
-    # A worker can write the item of a batch sibling during this scan.
-    other_paths |= {item_dir / f"{Path(name).stem}.json" for name in exclude_names if is_flat}
+    other_items: dict[str, list[ItemFile]] = {}
+    if collection_level:
+        for item in others:
+            for name in item.keys:
+                other_items.setdefault(name, []).append(item)
+    foreign = _foreign_collection_files(item_dir, collection_dir, item_id, state)
+    collection_files = in_collection_dir or (item_dir / "collection.json").is_file()
+    tracked = state.tracked_assets(collection_dir)
+    root = state.catalog_root.resolve()
     scanned: list[_ScannedFile] = []
     # Sorted, so the keys never depend on the filesystem listing order.
     for file_path in sorted(item_dir.iterdir()):
         if _is_never_an_asset(file_path):
             continue
-        # Skip siblings that belong to OTHER items in this batch; keep the primary, its same-stem
-        # sidecars, and loose companions.
+        # Only exact source and output paths assigned to other batch items are excluded.
         if (
-            is_flat
-            and primary_file.stem not in (file_path.stem, _distinct_stem(file_path))
-            and _in_batch(file_path.name, exclude_names)
+            file_path != primary_file
+            and (
+                resolved_dir / file_path.name in conflicting_outputs
+                or (in_collection_dir and resolved_dir / file_path.name in exclude_paths)
+            )
+            and resolved_dir / file_path.name not in include_paths
         ):
             continue
-        if file_path.name in IGNORED_FILES or file_path.name == f"{item_id}.json":
+        if file_path.name in IGNORED_FILES or state.owns_item(file_path):
             continue
-        if file_path in other_paths and file_path != primary_file:
+        if file_path != primary_file and (
+            file_path.resolve() in foreign
+            or any(item.keys_of(file_path) for item in other_items.get(file_path.name, ()))
+        ):
             continue
         if _owned_by(file_path, stems) not in (None, primary_file.stem):
             continue
@@ -245,10 +303,15 @@ def _scan_item_assets(
             continue
         # The collection README is a rel="describedby" link, never an asset. The item mirror has
         # one writer, register_mirror_asset.
-        if in_collection_dir and file_path.name in (README_FILENAME, PARQUET_FILENAME):
+        if collection_files and file_path.name in (README_FILENAME, PARQUET_FILENAME):
             continue
         measured = _measure(file_path, state)
         if measured is not None:
+            key = versions_asset_key(file_path, collection_dir)
+            href = file_path.resolve().relative_to(root).as_posix()
+            record = tracked.get(key)
+            if record is not None and record.href != href:
+                raise AssetKeyCollisionError(collection_id, key, record.href, href)
             scanned.append(measured)
 
     stac_assets: dict[str, pystac.Asset] = {}
@@ -272,14 +335,14 @@ def _distinct_stem(source: Path) -> str:
     return distinct_output_path(source, source.with_suffix(".parquet")).stem
 
 
-def _items_in(directory: Path, state: RunState | None) -> list[ItemFile]:
-    """The STAC items in ``directory``, without plain GeoJSON. A run reads each item file once."""
-    paths = sorted(directory.glob("*.json"))
-    if state is None:
-        found = [ItemFile.read(path) for path in paths]
-    else:
-        found = [state.memo("stac.item", path, ItemFile.read) for path in paths]
-    return [item for item in found if item is not None and "stac_version" in item.item]
+def _items_in(directory: Path, state: RunState) -> list[ItemFile]:
+    """The owned items in ``directory``, read once per run."""
+    found = [
+        state.memo("stac.item", path, ItemFile.read)
+        for path in sorted(directory.glob("*.json"))
+        if state.owns_item(path)
+    ]
+    return [item for item in found if item is not None]
 
 
 def _primary_stems(items: list[ItemFile]) -> set[str]:
@@ -300,15 +363,6 @@ def _owned_by(file_path: Path, stems: set[str]) -> str | None:
     name = file_path.name
     prefixes = (name[:i] for i in range(len(name) - 1, 0, -1) if name[i] == ".")
     return next((prefix for prefix in prefixes if prefix in stems), None)
-
-
-def _in_batch(name: str, batch_names: frozenset[str]) -> bool:
-    """Report whether ``name`` is a batch source, its output, or its distinct output."""
-    if name in batch_names:
-        return True
-    stem = name.rpartition(".")[0]
-    base, dash, extension = stem.rpartition("-")
-    return bool(dash) and f"{base}.{extension}" in batch_names
 
 
 def _measure(file_path: Path, state: RunState | None = None) -> _ScannedFile | None:
@@ -345,6 +399,12 @@ def _stem_rank(scanned_file: _ScannedFile, *, read_footer: bool) -> int:
     )
 
 
+def _asset_group_stem(path: Path, stems: set[str]) -> str:
+    """Keep a conversion source with its distinct output when present."""
+    distinct = _distinct_stem(path)
+    return distinct if distinct in stems else path.stem
+
+
 def _resolve_assets(
     scanned: list[_ScannedFile], primary_file: Path, *, collection_id: str, collection_level: bool
 ) -> dict[str, tuple[_ScannedFile, str]]:
@@ -357,8 +417,7 @@ def _resolve_assets(
             role_files.append(scanned_file)
             continue
         # A source whose output took the distinct name joins that output.
-        distinct = _distinct_stem(scanned_file.path)
-        stem = distinct if distinct in stems else scanned_file.path.stem
+        stem = _asset_group_stem(scanned_file.path, stems)
         groups.setdefault(stem, []).append(scanned_file)
 
     resolved: dict[str, tuple[_ScannedFile, str]] = {}
@@ -429,6 +488,13 @@ class PreparedItem:
     source_paths: dict[Path, str] = field(default_factory=dict)
     #: The file of the ``data`` asset in the item that this preparation replaced.
     earlier_data: Path | None = None
+    #: Files of the batch that belong to other items, when the item lies in the collection directory.
+    exclude_paths: frozenset[Path] = frozenset()
+    conflicting_outputs: frozenset[Path] = frozenset()
+    batch_files: frozenset[Path] = frozenset()
+    force: bool = False
+    measured_bands: list[dict[str, Any]] | None = None
+    statistics_read: bool = False
 
 
 def _pre_validate_geometry(path: Path) -> None:
@@ -681,41 +747,45 @@ def _extract_statistics_best_effort(
     catalog_root: Path,
     collection_path: Path | None = None,
     state: ConfigSource | None = None,
-) -> tuple[list[Any], dict[str, Any]]:
-    """Extract statistics with best-effort error handling."""
-    band_stats: list[Any] = []
-    parquet_stats: dict[str, Any] = {}
-    stats_enabled = _setting("statistics.enabled", catalog_root, collection_path, state)
-    if not stats_enabled:
-        return band_stats, parquet_stats
+) -> tuple[list[Any] | None, dict[str, Any]]:
+    """Extract statistics; None means the raster statistics read failed."""
+    if not _setting("statistics.enabled", catalog_root, collection_path, state):
+        return [], {}
+    if format_type == RASTER:
+        raster_mode = _setting("statistics.raster_mode", catalog_root, collection_path, state)
+        mode = cast(
+            "Literal['cached', 'approx', 'exact']",
+            raster_mode if raster_mode in ("cached", "approx", "exact") else "approx",
+        )
 
-    try:
-        if format_type == RASTER:
-            raster_mode = _setting("statistics.raster_mode", catalog_root, collection_path, state)
-            mode = cast(
-                "Literal['cached', 'approx', 'exact']",
-                raster_mode if raster_mode in ("cached", "approx", "exact") else "approx",
-            )
-            # The conversion put the embedded statistics in the run memo.
-            # ``exact`` computes them again, so it reads the file.
-            read = functools.partial(extract_band_statistics, mode=mode)
-            band_stats = (
+        def read(path: Path) -> list[Any] | None:
+            try:
+                return extract_band_statistics(path, mode=mode)
+            except Exception:
+                logger.debug("Statistics extraction failed for %s", path, exc_info=True)
+                return None
+
+        try:
+            return (
                 state.memo(f"cog.statistics.{mode}", output_path, read)
-                if isinstance(state, RunState) and mode != "exact"
-                else read(output_path)
+                if isinstance(state, RunState)
+                else read(output_path),
+                {},
             )
-        else:
-            parquet_stats = extract_parquet_statistics(output_path)
+        except OSError:
+            logger.debug("Statistics extraction failed for %s", output_path, exc_info=True)
+            return None, {}
+    try:
+        return [], extract_parquet_statistics(output_path)
     except Exception:
-        # Statistics are optional. Continue without them and record why.
         logger.debug("Statistics extraction failed for %s", output_path, exc_info=True)
-    return band_stats, parquet_stats
+        return [], {}
 
 
 def _add_statistics_to_properties(
     stac_properties: dict[str, Any],
     format_type: str | None,
-    band_stats: list[Any],
+    band_stats: list[Any] | None,
     parquet_stats: dict[str, Any],
     stats_enabled: bool,
 ) -> None:
@@ -725,8 +795,10 @@ def _add_statistics_to_properties(
 
     if format_type == RASTER and band_stats:
         for i, stats in enumerate(band_stats):
-            if i < len(stac_properties.get("bands", [])):
-                stac_properties["bands"][i]["statistics"] = stats.to_stac_dict()
+            index = getattr(stats, "band_index", None)
+            band_index = index if isinstance(index, int) else i
+            if band_index < len(stac_properties.get("bands", [])):
+                stac_properties["bands"][band_index]["statistics"] = stats.to_stac_dict()
     elif format_type == VECTOR and parquet_stats:
         col_stats = {
             name: stat.to_stac_dict() for name, stat in parquet_stats.items() if stat.to_stac_dict()
@@ -735,10 +807,12 @@ def _add_statistics_to_properties(
             stac_properties["table:column_statistics"] = col_stats
 
 
-def _stored_times(item_json_path: Path) -> dict[str, Any]:
+def _stored_times(previous: ItemFile | None) -> dict[str, Any]:
     """The temporal properties of the item on disk, or none when they are not a valid set."""
+    if previous is None:
+        return {}
     try:
-        stored = json.loads(item_json_path.read_text(encoding="utf-8"))["properties"]
+        stored = previous.item["properties"]
         times = {key: stored[key] for key in _TIME_PROPERTIES if key in stored}
         # A null datetime needs both ends of the range.
         given = [key for key in times if times[key] is not None]
@@ -760,7 +834,305 @@ def _data_changed(
     return tracked is not None and measured is not None and tracked.sha256 != measured[1]
 
 
-def _create_and_save_item(
+def _retains_primary(
+    item: ItemFile | None,
+    output: Path,
+    source: Path,
+    files: dict[str, tuple[Path, str, int]],
+    state: RunState,
+    batch_files: AbstractSet[Path] = frozenset(),
+) -> bool:
+    """Whether a different, recorded primary should keep describing the item."""
+    if item is None or item.primary is None:
+        return False
+    named = set(item.keys_of(source)) | set(item.keys_of(output))
+    if item.primary in named:
+        return False
+    primary = item.primary_file()
+    if primary is not None and primary.parent == item.path.parent.resolve():
+        return any(file.resolve() == primary for file, _, _ in files.values()) or (
+            bool(named) and _retained_reference(item, primary, state, batch_files)
+        )
+    return bool(named)
+
+
+def _retained_reference(
+    item: ItemFile, file: Path, state: RunState, batch_files: AbstractSet[Path]
+) -> bool:
+    """Whether an eligible unscanned reference is shared or prepared in this item."""
+    if (
+        not file.is_file()
+        or state.owns_item(file)
+        or ignored_by(file, get_ignored_files(state.catalog_root, state=state))
+    ):
+        return False
+    if file in batch_files:
+        return True
+    by_file, _ = state.memo(
+        "owned.asset.index",
+        state.catalog_root,
+        lambda _: owned_asset_index(state.owned_item_paths()),
+    )
+    return any(other.path != item.path for other in by_file.get(file, ()))
+
+
+def _unmeasured_assets(
+    item: ItemFile,
+    measured_keys: set[str],
+    state: RunState,
+    *,
+    retain_primary: bool,
+    batch_files: AbstractSet[Path] = frozenset(),
+) -> dict[str, pystac.Asset]:
+    """Keep nonlocal and shared references that the directory scan did not measure."""
+    preserved: dict[str, pystac.Asset] = {}
+    for key, record in item.assets.items():
+        href = record.get("href") if isinstance(record, dict) else None
+        if not isinstance(href, str) or not href:
+            continue
+        if key in measured_keys or (key == item.primary and not retain_primary):
+            continue
+        try:
+            if (
+                "://" not in href
+                and local_file(item.path.parent, href).parent == item.path.parent.resolve()
+            ):
+                file = item.asset_file(key)
+                if key != item.primary and (
+                    file is None or not _retained_reference(item, file, state, batch_files)
+                ):
+                    continue
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Invalid asset href %r in %s", href, item.path)
+        preserved[key] = pystac.Asset.from_dict(copy.deepcopy(record))
+    return preserved
+
+
+def _scan_keys(
+    assets: dict[str, pystac.Asset],
+    previous: ItemFile | None,
+    primary_file: Path,
+    collection_id: str,
+    state: RunState,
+    *,
+    retain_primary: bool,
+    batch_files: AbstractSet[Path] = frozenset(),
+) -> dict[str, pystac.Asset]:
+    """Reserve recorded asset keys before assigning keys to the rest of the scan."""
+    if previous is None:
+        return {}
+    recorded = {
+        key: previous.keys_of(primary_file.parent / asset.href) for key, asset in assets.items()
+    }
+    measured_keys = {old for keys in recorded.values() for old in keys}
+    preserved = _unmeasured_assets(
+        previous, measured_keys, state, retain_primary=retain_primary, batch_files=batch_files
+    )
+    matched: dict[str, pystac.Asset] = {}
+    remaining: dict[str, pystac.Asset] = {}
+    free_data_key = "data" not in preserved and (
+        previous.primary == "data" or "data" not in previous.assets
+    )
+    for key, asset in assets.items():
+        keys = recorded[key]
+        if not retain_primary and key == "data" and previous.primary not in keys and free_data_key:
+            keys = []
+        if key != "data" and not retain_primary:
+            keys = [old for old in keys if old != previous.primary]
+        if keys:
+            for old in keys:
+                matched[old] = asset.clone()
+        else:
+            remaining[key] = asset
+    for proposed, asset in remaining.items():
+        key = proposed
+        if (
+            key in matched
+            or key in preserved
+            or (key == "data" and retain_primary and previous.primary != "data")
+        ):
+            key = PurePosixPath(asset.href).name
+        if key in matched or key in preserved:
+            holder = (matched | preserved)[key]
+            raise AssetKeyCollisionError(collection_id, key, holder.href, asset.href)
+        matched[key] = asset
+
+    primary_key = (
+        previous.primary
+        if retain_primary
+        else next((key for key, asset in matched.items() if asset.href == primary_file.name), None)
+    )
+    assets.clear()
+    if primary_key in matched:
+        assets[primary_key] = matched.pop(primary_key)
+    assets.update(matched)
+    return preserved
+
+
+def _merge_measured_asset(
+    fresh: dict[str, Any],
+    old: dict[str, Any],
+    *,
+    stats_enabled: bool | None = None,
+    statistics_read: bool = False,
+    prepared_output: bool = False,
+) -> dict[str, Any]:
+    """Keep authored fields and update the fields read from disk."""
+    from portolan_cli.metadata.update import merge_raster_bands
+
+    merged = {**old, **fresh, "href": old["href"]}
+    old_roles = old.get("roles")
+    fresh_roles = fresh.get("roles") or []
+    if isinstance(old_roles, list) and old_roles:
+        converts_to_source = "data" in old_roles and ROLE_SOURCE in fresh_roles
+        promotes_source = prepared_output and old_roles == [ROLE_SOURCE] and "data" in fresh_roles
+        if not (converts_to_source or promotes_source):
+            merged["roles"] = old_roles
+    bands = fresh.get("bands")
+    if isinstance(bands, list):
+        merged["bands"] = merge_raster_bands(
+            bands, old.get("bands"), stats_enabled=stats_enabled, statistics_read=statistics_read
+        )
+    return merged
+
+
+def _merge_item_properties(
+    stated: dict[str, Any],
+    fresh: dict[str, Any],
+    metadata: AllMetadata | None,
+    *,
+    retain_primary: bool = False,
+) -> dict[str, Any]:
+    """Merge a primary's derived fields with the item's authored properties."""
+    derived = stated if retain_primary else fresh
+    properties = {
+        **{key: value for key, value in fresh.items() if key not in _FILE_FIELDS},
+        **{key: value for key, value in stated.items() if key not in _FILE_FIELDS},
+        **{key: value for key, value in derived.items() if key in _FILE_FIELDS},
+    }
+    if retain_primary:
+        return properties
+    if isinstance(stated.get("table:columns"), list) and isinstance(
+        metadata, (GeoParquetMetadata, FlatGeobufMetadata)
+    ):
+        properties["table:columns"] = merge_table_columns(
+            stated["table:columns"], metadata.schema, MergeStrategy.SMART
+        )
+    if (
+        "table:row_count" in stated
+        and isinstance(metadata, (GeoParquetMetadata, FlatGeobufMetadata))
+        and metadata.feature_count is not None
+    ):
+        properties["table:row_count"] = metadata.feature_count
+    if (
+        "table:primary_geometry" in stated
+        and isinstance(metadata, GeoParquetMetadata)
+        and metadata.geometry_column
+    ):
+        properties["table:primary_geometry"] = metadata.geometry_column
+    return properties
+
+
+def _merge_item_document(
+    document: dict[str, Any],
+    previous: ItemFile,
+    metadata: AllMetadata | None,
+    *,
+    retain_primary: bool,
+    stats_enabled: bool | None = None,
+    statistics_read: bool = False,
+    unmeasured_keys: AbstractSet[str] = frozenset(),
+    output_path: Path,
+) -> dict[str, Any]:
+    """Replace measured fields while preserving authored document and asset metadata."""
+    before = previous.item
+    fresh_fields = _item_extension_fields(document)
+    fresh = document["properties"]
+    properties = _merge_item_properties(
+        before.get("properties") or {}, fresh, metadata, retain_primary=retain_primary
+    )
+    if retain_primary:
+        document["bbox"], document["geometry"] = before.get("bbox"), before["geometry"]
+    for key in _TIME_PROPERTIES:
+        properties.pop(key, None)
+        if key in fresh:
+            properties[key] = fresh[key]
+    properties = {
+        **{key: properties[key] for key in before.get("properties", {}) if key in properties},
+        **properties,
+    }
+    assets = document["assets"]
+    for key, asset in assets.items():
+        if key in unmeasured_keys:
+            continue
+        matched = previous.keys_of(previous.path.parent / asset["href"])
+        old = (
+            previous.assets.get(key)
+            if key in matched
+            else (previous.assets[matched[0]] if matched else None)
+        )
+        if old is not None:
+            assets[key] = _merge_measured_asset(
+                asset,
+                old,
+                stats_enabled=stats_enabled,
+                statistics_read=statistics_read,
+                prepared_output=href_names(previous.path.parent, asset["href"], output_path),
+            )
+    if retain_primary and previous.primary in assets:
+        assets = {previous.primary: assets[previous.primary], **assets}
+    merged = {
+        **before,
+        **document,
+        "properties": properties,
+        "assets": assets,
+        "links": [
+            link
+            for link in before.get("links", document["links"])
+            if link.get("rel") not in ("self", "root", "parent", "collection")
+        ],
+    }
+    if retain_primary and "bbox" not in before:
+        merged.pop("bbox", None)
+    _reconcile_item_extensions(merged, before, fresh_fields)
+    return merged
+
+
+def _item_extension_fields(document: dict[str, Any]) -> dict[str, Any]:
+    """Collect field names on an item, its assets, and their band arrays."""
+    assets = [asset for asset in document.get("assets", {}).values() if isinstance(asset, dict)]
+    return dict.fromkeys(
+        [
+            *document,
+            *(document.get("properties") or {}),
+            *(key for asset in assets for key in asset),
+            *(
+                key
+                for asset in assets
+                for band in (asset["bands"] if isinstance(asset.get("bands"), list) else [])
+                if isinstance(band, dict)
+                for key in band
+            ),
+        ]
+    )
+
+
+def _reconcile_item_extensions(
+    document: dict[str, Any], before: dict[str, Any], fresh_fields: dict[str, Any] | None = None
+) -> None:
+    document["stac_extensions"] = _declared_extensions(
+        list(
+            dict.fromkeys(
+                [*before.get("stac_extensions", ()), *document.get("stac_extensions", ())]
+            )
+        ),
+        _item_extension_fields(before) | (fresh_fields or {}),
+        _item_extension_fields(document),
+        (),
+    )
+
+
+def _create_and_save_item(  # noqa: PLR0913 - item construction and refresh inputs
     *,
     item_id: str,
     bbox: list[float],
@@ -770,13 +1142,17 @@ def _create_and_save_item(
     describe: Callable[[pystac.Item], None],
     metadata: AllMetadata,
     item_json_path: Path,
+    preserved_assets: dict[str, pystac.Asset],
     data_changed: bool,
-) -> tuple[pystac.Item, Path | None]:
-    """Create, describe, and save a STAC item. The last value is the data file of the item it replaced.
-
-    Without ``item_datetime``, a new version of an item keeps the times that it already has.
-    """
-    kept = {} if item_datetime is not None else _stored_times(item_json_path)
+    retain_primary: bool,
+    previous: ItemFile | None,
+    stats_enabled: bool,
+    statistics_read: bool,
+    output_path: Path,
+    save: bool = True,
+) -> tuple[pystac.Item, Path | None, list[dict[str, Any]] | None]:
+    """Create and save an item; return its previous primary and newly measured bands."""
+    kept = {} if item_datetime is not None else _stored_times(previous)
     if kept and data_changed:
         times = [kept["datetime"]] if kept["datetime"] else [kept[k] for k in _TIME_PROPERTIES[1:]]
         shown = [t if isinstance(t, str) else pystac.utils.datetime_to_str(t) for t in times]
@@ -799,16 +1175,41 @@ def _create_and_save_item(
         item.properties.update(kept)
     add_projection_extension(item, metadata)
     describe(item)
+    for key, asset in preserved_assets.items():
+        item.add_asset(key, asset)
     # The item carries file:* on its assets and may carry table:* statistics, so it declares those extensions.
     document = item.to_dict(include_self_link=False, transform_hrefs=False)
-    if declare_extensions_in_use(document):
+    measured_bands = next(
+        (
+            asset.get("bands")
+            for asset in document["assets"].values()
+            if isinstance(asset.get("bands"), list)
+            and href_names(item_json_path.parent, asset.get("href"), output_path)
+        ),
+        None,
+    )
+    if save and previous is not None:
+        document = _merge_item_document(
+            document,
+            previous,
+            metadata,
+            retain_primary=retain_primary,
+            stats_enabled=stats_enabled,
+            statistics_read=statistics_read,
+            unmeasured_keys=preserved_assets.keys(),
+            output_path=output_path,
+        )
+        for key in ("title", "description"):
+            if key in stac_properties:
+                document["properties"][key] = stac_properties[key]
+        item = pystac.Item.from_dict(document, href=str(item_json_path), migrate=False)
+    elif declare_extensions_in_use(document):
         item.stac_extensions = document["stac_extensions"]
-
     item.set_self_href(str(item_json_path))
-    earlier_data = _data_file_of(item_json_path)
-    item.save_object()
-
-    return item, earlier_data
+    earlier_data = previous.primary_file() if save and previous is not None else None
+    if save:
+        item.save_object()
+    return item, earlier_data, measured_bands
 
 
 def _apply_nodata_defaults_to_bands(
@@ -887,7 +1288,66 @@ def describe_raster_item(
     # Raster nodata defaults: applied to bands missing nodata values
     if context.defaults and isinstance(metadata, COGMetadata) and context.source is not None:
         _apply_nodata_defaults_to_bands(item.properties, metadata, context.defaults, context.source)
-    add_raster_extension(item, metadata)
+    asset_key = next((key for key, asset in item.assets.items() if asset.href == output.name), None)
+    add_raster_extension(item, metadata, asset_key=asset_key)
+
+
+def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
+    """Resolve competing stem keys and source roles across the collection's separate scans."""
+    entries: list[tuple[int, str, _ScannedFile]] = []
+    for index, prepared in enumerate(items):
+        for key, asset in (prepared.stac_assets or {}).items():
+            name = PurePosixPath(asset.href).name
+            stem = PurePosixPath(name).stem
+            facts = prepared.asset_files.get(name)
+            if (
+                key not in (stem, name)
+                or facts is None
+                or asset.roles not in (["data"], [ROLE_SOURCE])
+            ):
+                continue
+            file, checksum, size = facts
+            scanned = _ScannedFile(
+                file.resolve(), checksum, size, _get_media_type(file), _get_asset_role(file)
+            )
+            entries.append((index, key, scanned))
+
+    stems = {scanned.path.stem for _, _, scanned in entries}
+    claims: dict[str, list[tuple[int, str, _ScannedFile]]] = {}
+    for index, key, scanned in entries:
+        stem = _asset_group_stem(scanned.path, stems)
+        claims.setdefault(stem, []).append((index, key, scanned))
+
+    reassigned: dict[int, dict[str, tuple[str, str]]] = {}
+    for stem, members in claims.items():
+        files = {scanned.path: scanned for _, _, scanned in members}
+        if len(files) <= 1 or not any(key == stem for _, key, _ in members):
+            continue
+        ranked = _resolve_assets(
+            list(files.values()),
+            min(files),
+            collection_id=items[0].collection_id,
+            collection_level=True,
+        )
+        keys_and_roles = {scanned.path: (key, role) for key, (scanned, role) in ranked.items()}
+        for index, key, scanned in members:
+            reassigned.setdefault(index, {})[key] = keys_and_roles[scanned.path]
+
+    for index, assignments in reassigned.items():
+        prepared = items[index]
+        updated: dict[str, pystac.Asset] = {}
+        for old_key, asset in (prepared.stac_assets or {}).items():
+            if old_key in assignments:
+                key, role = assignments[old_key]
+                asset.roles = [role]
+            else:
+                key = old_key
+            if key in updated:
+                raise AssetKeyCollisionError(
+                    prepared.collection_id, key, updated[key].href, asset.href
+                )
+            updated[key] = asset
+        prepared.stac_assets = updated
 
 
 def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunState) -> None:
@@ -897,39 +1357,458 @@ def complete_items(items: list[PreparedItem], catalog_root: Path, state: RunStat
     """
     groups: dict[Path, list[tuple[PreparedItem, pystac.Item]]] = {}
     for prepared in items:
+        _drop_written_items(prepared, state)
         if prepared.item_json_path is not None and prepared.stac_item is not None:
             groups.setdefault(prepared.item_json_path, []).append((prepared, prepared.stac_item))
     for path, group in groups.items():
         # Workers finish in any order, and the data asset must not depend on it.
-        group.sort(key=lambda entry: min(entry[0].source_paths, default=path))
+        group.sort(
+            key=lambda entry: min(
+                (file.resolve() for file in entry[0].source_paths), default=path.resolve()
+            )
+        )
         lead = _earlier_lead(group, path.stem, catalog_root, state)
-        first, item = lead or group[0]
+        first, item = lead or _primary_preparation(group, path)
         collection_dir = catalog_root / Path(*first.collection_id.split("/"))
-        if (len(group) > 1 or lead) and first.source_paths:
-            files = _rescan_assets(item, path, first, collection_dir, catalog_root, state)
-            for prepared, _item in group:
-                prepared.asset_files.update(files)
-        recorded = {
-            asset.href: asset.extra_fields["bands"]
-            for _prepared, other in group
-            for asset in other.assets.values()
-            if "bands" in asset.extra_fields
-        }
-        for asset in item.assets.values():
-            file = path.parent / PurePosixPath(asset.href).name
-            is_raster = file.suffix.lower() in RASTER_EXTENSIONS and "data" in (asset.roles or [])
-            if is_raster and "bands" not in asset.extra_fields:
-                bands = recorded.get(asset.href)
-                bands = bands or _read_bands(file, catalog_root, collection_dir, state)
-                if bands:
-                    asset.extra_fields["bands"] = bands
+        files = first.asset_files
+        before = item.to_dict(include_self_link=False, transform_hrefs=False)
+        if first.source_paths:
+            others = group[0][0].exclude_paths
+            outputs = {file.resolve() for member, _ in group for file in member.source_paths}
+            outputs.update(file.resolve() for file in first.source_paths)
+            group_paths = (
+                outputs
+                | {file for member, _ in group for file in member.batch_files}
+                | {
+                    (collection_dir / source).resolve()
+                    for member, _ in group
+                    for source in member.source_paths.values()
+                }
+            )
+            files = _rescan_assets(
+                item,
+                path,
+                first,
+                collection_dir,
+                catalog_root,
+                state,
+                others,
+                outputs,
+                group_paths=group_paths,
+            )
+        _complete_raster_bands(item, path, group, lead, files, collection_dir, state)
+        document = item.to_dict(include_self_link=False, transform_hrefs=False)
+        _reconcile_item_extensions(document, before)
+        item.stac_extensions = document["stac_extensions"]
+        for prepared, _item in group:
+            prepared.asset_files = files.copy()
         sources = _merged_sources(
             [prepared for prepared, _item in group], lead and lead[0], collection_dir, state
         )
         for prepared, _item in group:
             prepared.stac_item = item
-            # Every copy lists all files, so every copy needs their sources.
+            prepared.bbox = list(item.bbox or [])
             prepared.source_paths = sources
+
+
+def _primary_preparation(
+    group: list[tuple[PreparedItem, pystac.Item]], path: Path
+) -> tuple[PreparedItem, pystac.Item]:
+    """Prefer the last preparation of the recorded primary, in conversion order."""
+    first = group[0]
+    primary = (
+        first[0].earlier_data
+        or ItemFile(
+            path, first[1].to_dict(include_self_link=False, transform_hrefs=False)
+        ).primary_file()
+    )
+    return next(
+        (
+            entry
+            for entry in reversed(group)
+            if any(file.resolve() == primary for file in entry[0].source_paths)
+        ),
+        first,
+    )
+
+
+def _complete_raster_bands(
+    item: pystac.Item,
+    path: Path,
+    group: list[tuple[PreparedItem, pystac.Item]],
+    lead: tuple[PreparedItem, pystac.Item] | None,
+    files: dict[str, tuple[Path, str, int]],
+    collection_dir: Path,
+    state: RunState,
+) -> None:
+    """Assign the bands measured for each raster to the asset naming that raster."""
+    from portolan_cli.metadata.update import merge_raster_bands
+
+    recorded = {
+        file.resolve(): (prepared.measured_bands, prepared.statistics_read)
+        for prepared, _ in [*group, *([lead] if lead else [])]
+        for file in prepared.source_paths
+        if prepared.measured_bands is not None
+    }
+    measured = {file.resolve() for file, _, _ in files.values()}
+    stats_enabled = bool(_setting("statistics.enabled", state.catalog_root, collection_dir, state))
+    for asset in item.assets.values():
+        if "://" in asset.href or not (
+            "data" in (asset.roles or []) or "bands" in asset.extra_fields
+        ):
+            continue
+        try:
+            file = local_file(path.parent, asset.href).resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if file not in measured or file.suffix.lower() not in RASTER_EXTENSIONS:
+            continue
+        bands, statistics_read = recorded.get(file) or _read_bands(
+            file, state.catalog_root, collection_dir, state
+        )
+        if bands:
+            asset.extra_fields["bands"] = merge_raster_bands(
+                bands,
+                asset.extra_fields.get("bands"),
+                stats_enabled=stats_enabled,
+                statistics_read=statistics_read,
+            )
+
+
+def refresh_linked_items(items: list[PreparedItem], state: RunState) -> set[Path]:
+    """Refresh every recorded reference and owner of the files measured by the batch."""
+    prepared_objects: dict[int, list[PreparedItem]] = {}
+    prepared_paths: set[Path] = set()
+    measured_by_owner: dict[Path, set[Path]] = {}
+    measured: dict[Path, tuple[Path, str, int]] = {}
+    forced: set[Path] = set()
+    for prepared in items:
+        if prepared.item_json_path is not None and prepared.stac_item is not None:
+            prepared_objects.setdefault(id(prepared.stac_item), []).append(prepared)
+            prepared_paths.add(prepared.item_json_path.resolve())
+        owner = state.collection_dir(prepared.collection_id).resolve()
+        for facts in prepared.asset_files.values():
+            file = facts[0].resolve()
+            measured[file] = (file, facts[1], facts[2])
+            measured_by_owner.setdefault(owner, set()).add(file)
+            if prepared.force:
+                forced.add(file)
+
+    affected: set[Path] = set()
+    cache = _LinkedOwnerCache(state, forced)
+    for group in prepared_objects.values():
+        first = group[0]
+        if first.stac_item is None or first.item_json_path is None:
+            continue
+        item = ItemFile(
+            first.item_json_path,
+            first.stac_item.to_dict(include_self_link=False, transform_hrefs=False),
+        )
+        files = {
+            referenced
+            for key in item.assets
+            if (referenced := item.asset_file(key)) is not None and referenced in measured
+        }
+        affected.update(
+            _record_again(item, [measured[file] for file in files], group, measured_by_owner, cache)
+        )
+
+    by_file, _ = owned_asset_index(state.owned_item_paths() - prepared_paths)
+    related: dict[Path, list[tuple[Path, str, int]]] = {}
+    for file, facts in measured.items():
+        for item in by_file.get(file, ()):
+            related.setdefault(item.path, []).append(facts)
+    for path, facts_list in related.items():
+        found = ItemFile.read_stac(path)
+        if found is not None:
+            affected.update(_record_again(found, facts_list, [], measured_by_owner, cache))
+    return affected
+
+
+def _drop_written_items(prepared: PreparedItem, state: RunState) -> None:
+    """Drop each asset that this batch replaced with an item after the scan of ``prepared``."""
+    item = prepared.stac_item
+    assets = (item.assets if item is not None else prepared.stac_assets) or {}
+    directory = (
+        prepared.item_json_path.parent
+        if prepared.item_json_path is not None
+        else state.collection_dir(prepared.collection_id)
+    )
+    for name, (file, _checksum, _size) in list(prepared.asset_files.items()):
+        if state.owns_item(file):
+            del prepared.asset_files[name]
+            for key in [k for k, a in assets.items() if href_names(directory, a.href, file)]:
+                del assets[key]
+
+
+def _record_again(
+    item: ItemFile,
+    measured: list[tuple[Path, str, int]],
+    prepared: list[PreparedItem],
+    measured_by_owner: dict[Path, set[Path]],
+    cache: _LinkedOwnerCache,
+) -> set[Path]:
+    """Update an item's remaining references and every valid collection owner."""
+    from portolan_cli.metadata.update import merge_raster_bands
+
+    state = cache.state
+
+    document = copy.deepcopy(item.item)
+    related = [(file, checksum, size) for file, checksum, size in measured if item.keys_of(file)]
+    valid, changes = _linked_owner_changes(item, related, measured_by_owner, cache)
+
+    affected: set[Path] = set(changes)
+    measured_here = {
+        file.resolve() for member in prepared for file, _, _ in member.asset_files.values()
+    }
+    for file, checksum, size in related:
+        if file not in valid:
+            continue
+        fields = file_fields_from(checksum, size)
+        for key in item.keys_of(file):
+            asset = document["assets"][key]
+            changed = not fields.items() <= asset.items()
+            refresh = changed or (file in cache.forced and file not in measured_here)
+            if not refresh:
+                continue
+            asset.update(fields)
+            owner = max(
+                valid[file],
+                key=lambda directory: (
+                    file in measured_by_owner.get(directory, ()),
+                    len(directory.parts),
+                ),
+            )
+            if file.suffix.lower() in RASTER_EXTENSIONS and (
+                data_asset_key({key: asset}) is not None or "bands" in asset
+            ):
+                bands, statistics_read = _read_bands(file, state.catalog_root, owner, state)
+                if bands:
+                    asset["bands"] = merge_raster_bands(
+                        bands,
+                        asset.get("bands"),
+                        stats_enabled=bool(
+                            _setting("statistics.enabled", state.catalog_root, owner, state)
+                        ),
+                        statistics_read=statistics_read,
+                    )
+            if key == item.primary and (changed or file.suffix.lower() not in RASTER_EXTENSIONS):
+                _refresh_linked_primary(document, file, owner, state)
+
+    if document != item.item:
+        _reconcile_item_extensions(document, item.item)
+    document_changed = document != item.item
+    if document_changed:
+        if prepared:
+            refreshed = pystac.Item.from_dict(document, href=str(item.path), migrate=False)
+            for member in prepared:
+                member.stac_item = refreshed
+                member.bbox = list(refreshed.bbox or [])
+        else:
+            write_json_atomic(item.path, document)
+    # A prepared item can already be newer than another owner's mirror.
+    if prepared or document_changed:
+        affected.update(owner for owners in valid.values() for owner in owners)
+    prepared_owners = {state.collection_dir(member.collection_id).resolve() for member in prepared}
+    other_owners = affected - prepared_owners
+    for owner_dir in other_owners | changes.keys():
+        state.stage(
+            owner_dir.relative_to(state.catalog_root.resolve()).as_posix(),
+            assets=changes.get(owner_dir, {}),
+        )
+        cache.tracked[owner_dir].update(changes.get(owner_dir, {}))
+    return other_owners
+
+
+@dataclass
+class _LinkedOwnerCache:
+    """One mutable tracked snapshot and one validation per owner and file."""
+
+    state: RunState
+    forced: set[Path] = field(default_factory=set)
+    tracked: dict[Path, dict[str, Asset]] = field(default_factory=dict)
+    keys: dict[tuple[Path, Path], str | None] = field(default_factory=dict)
+
+    def key(self, owner: Path, file: Path) -> str | None:
+        if owner not in self.tracked:
+            self.tracked[owner] = self.state.tracked_assets(owner)
+        pair = owner, file
+        if pair not in self.keys:
+            try:
+                self.keys[pair] = self.state.require_local_asset_key(
+                    file, owner, tracked=self.tracked[owner]
+                )
+            except ValueError as err:
+                logger.warning("Cannot refresh %s: %s", file, err)
+                self.keys[pair] = None
+        return self.keys[pair]
+
+
+def _linked_owner_changes(
+    item: ItemFile,
+    related: list[tuple[Path, str, int]],
+    measured_by_owner: dict[Path, set[Path]],
+    cache: _LinkedOwnerCache,
+) -> tuple[dict[Path, set[Path]], dict[Path, dict[str, Asset]]]:
+    """Validate the exact version key in each owner before refreshing a linked asset."""
+    valid: dict[Path, set[Path]] = {}
+    changes: dict[Path, dict[str, Asset]] = {}
+    for owner_dir in cache.state.item_collections(item.path):
+        for file, checksum, size in related:
+            key = cache.key(owner_dir, file)
+            if key is None:
+                continue
+            valid.setdefault(file, set()).add(owner_dir)
+            if file.resolve() in measured_by_owner.get(owner_dir, ()):
+                continue
+            record = cache.tracked[owner_dir].get(key)
+            if record is not None and (record.sha256, record.size_bytes) != (checksum, size):
+                changes.setdefault(owner_dir, {})[key] = replace(
+                    record, sha256=checksum, size_bytes=size, mtime=file.stat().st_mtime
+                )
+
+    return valid, changes
+
+
+def _refresh_linked_primary(
+    document: dict[str, Any], file: Path, owner: Path, state: RunState
+) -> None:
+    """Refresh the linked primary's measured footprint and format properties."""
+    handler = handler_for(file, state.catalog_root, state=state)
+    if handler is None:
+        return
+    try:
+        with in_run(state):
+            metadata = cast(
+                "AllMetadata", state.memo(f"{handler.name}.metadata", file, handler.read_metadata)
+            )
+        fresh = create_item(
+            item_id=document["id"],
+            bbox=wgs84_bbox(metadata, file),
+            properties=metadata.to_stac_properties(),
+        )
+        add_projection_extension(fresh, metadata)
+        if handler.family == RASTER:
+            add_raster_extension(fresh, metadata)
+        else:
+            handler.describe_item(
+                fresh,
+                file,
+                metadata,
+                FormatContext(
+                    catalog_root=state.catalog_root,
+                    collection_dir=owner,
+                    source=file,
+                    defaults=state.metadata(owner).get("defaults", {}),
+                    state=state,
+                ),
+            )
+    except Exception:
+        logger.warning(
+            "Cannot refresh footprint of %s from %s", document["id"], file, exc_info=True
+        )
+        return
+    document["bbox"], document["geometry"] = fresh.bbox, fresh.geometry
+    stated = document["properties"]
+    properties = _merge_item_properties(stated, fresh.properties, metadata)
+    for key in _TIME_PROPERTIES:
+        properties.pop(key, None)
+        if key in stated:
+            properties[key] = stated[key]
+    document["properties"] = properties
+    document["stac_extensions"] = list(
+        dict.fromkeys([*document.get("stac_extensions", []), *fresh.stac_extensions])
+    )
+
+
+def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state: RunState) -> bool:
+    """Describe an item from another of its data files. The fields that a person wrote stay."""
+    if not state.owns_item(item_path):
+        return False
+    root = state.catalog_root.resolve()
+    before = json.loads(item_path.read_text(encoding="utf-8"))
+    try:
+        prepared = prepare_item(
+            path=data_file,
+            catalog_root=root,
+            collection_id=collection_dir.relative_to(root).as_posix(),
+            item_id=item_path.stem,
+            describe_only=item_path,
+            state=state,
+        )
+    except Exception:
+        logger.warning("Cannot describe %s from %s", item_path, data_file, exc_info=True)
+        return False
+    if prepared.stac_item is None:
+        return False
+    after = prepared.stac_item.to_dict(include_self_link=False, transform_hrefs=False)
+    # A file that no add has seen is in no version, so the item does not list it yet.
+    listed = ItemFile(item_path, before)
+    assets = dict(before["assets"])
+    described = {}
+    successor_key = data_asset_key({key: listed.assets[key] for key in listed.keys_of(data_file)})
+    for asset in after["assets"].values():
+        successor = href_names(data_file.parent, asset["href"], data_file)
+        for old in listed.keys_of(data_file.parent / asset["href"]):
+            if old not in assets:
+                continue
+            stated_asset = assets.pop(old)
+            # Only one data reference becomes the primary; aliases keep their keys and roles.
+            new = (
+                "data"
+                if successor
+                and "data" not in listed.assets
+                and "data" not in described
+                and old == successor_key
+                else old
+            )
+            described[new] = _merge_measured_asset(
+                {**asset, **stated_asset, "roles": asset.get("roles", [])},
+                stated_asset,
+                prepared_output=successor and old == successor_key,
+            )
+    stated = before.get("properties") or {}
+    properties = _merge_item_properties(stated, after["properties"], prepared.metadata)
+    merged_assets = {**assets, **described}
+    document = {
+        **before,
+        "bbox": after["bbox"],
+        "geometry": after["geometry"],
+        "properties": properties,
+        "assets": merged_assets,
+        "stac_extensions": after.get("stac_extensions", []),
+    }
+    _reconcile_item_extensions(document, before, _item_extension_fields(after))
+    write_json_atomic(item_path, document)
+    return True
+
+
+# The item properties derived from the primary file.
+_FILE_FIELDS = frozenset(
+    {
+        "proj:epsg",
+        "proj:code",
+        "proj:projjson",
+        "proj:bbox",
+        "proj:shape",
+        "proj:transform",
+        "table:columns",
+        "table:primary_geometry",
+        "table:row_count",
+        "table:column_statistics",
+        "vector:geometry_types",
+        "raster:spatial_resolution",
+        "geoparquet:geometry_type",
+        "geoparquet:feature_count",
+        "flatgeobuf:geometry_type",
+        "flatgeobuf:feature_count",
+        "pmtiles:min_zoom",
+        "pmtiles:max_zoom",
+        "pmtiles:tile_type",
+        "pmtiles:center",
+        "pmtiles:layers",
+    }
+)
 
 
 def _comes_from(output: Path, source: Path, state: RunState) -> bool:
@@ -978,15 +1857,26 @@ def _earlier_lead(
 ) -> tuple[PreparedItem, pystac.Item] | None:
     """Prepare the earlier data file of an item when this batch holds only its other files."""
     batch = {path for prepared, _item in group for path in prepared.source_paths}
+    measured = {
+        file.resolve() for prepared, _ in group for file, _, _ in prepared.asset_files.values()
+    }
     earlier = {
         prepared.earlier_data
         for prepared, _item in group
-        if prepared.earlier_data is not None and prepared.earlier_data not in batch
+        if prepared.earlier_data is not None
+        and prepared.item_json_path is not None
+        and prepared.earlier_data.parent == prepared.item_json_path.parent
+        and prepared.earlier_data in measured
+        and prepared.earlier_data not in batch
     }
     ignored = get_ignored_files(catalog_root, state=state)
     first, item = group[0]
+    if item.geometry is None:
+        return None
     for path in sorted(p for p in earlier if not ignored_by(p, ignored)):
         try:
+            handler = handler_for(path, catalog_root, state=state)
+            in_place = handler is not None and handler.output_path(path, path.parent) == path
             lead = prepare_item(
                 path=path,
                 catalog_root=catalog_root,
@@ -996,7 +1886,11 @@ def _earlier_lead(
                 # The file name of an item can differ from its id.
                 item_id=stem,
                 item_datetime=item.datetime,
+                exclude_sibling_paths=first.exclude_paths,
+                conflicting_outputs=first.conflicting_outputs,
+                batch_files=first.batch_files,
                 state=state,
+                describe_only=first.item_json_path if in_place else None,
             )
         except Exception:
             logger.warning("Cannot read %s again; it is no longer the data asset", path)
@@ -1009,18 +1903,31 @@ def _earlier_lead(
                 lead.stac_item.properties.pop(key, None)
                 if key in item.properties:
                     lead.stac_item.properties[key] = item.properties[key]
+            previous = ItemFile(
+                first.item_json_path or path,
+                item.to_dict(include_self_link=False, transform_hrefs=False),
+            )
+            document = _merge_item_document(
+                lead.stac_item.to_dict(include_self_link=False, transform_hrefs=False),
+                previous,
+                lead.metadata,
+                retain_primary=False,
+                output_path=next(iter(lead.source_paths)),
+                statistics_read=lead.statistics_read,
+                stats_enabled=bool(
+                    _setting(
+                        "statistics.enabled",
+                        catalog_root,
+                        state.collection_dir(first.collection_id),
+                        state,
+                    )
+                ),
+            )
+            lead.stac_item = pystac.Item.from_dict(
+                document, href=str(first.item_json_path), migrate=False
+            )
             return lead, lead.stac_item
     return None
-
-
-def _data_file_of(item_json_path: Path) -> Path | None:
-    """The file of the ``data`` asset of a saved item, when both exist."""
-    try:
-        href = json.loads(item_json_path.read_text(encoding="utf-8"))["assets"]["data"]["href"]
-        path = item_json_path.parent / PurePosixPath(href).name
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return path if path.is_file() else None
 
 
 def _rescan_assets(
@@ -1030,6 +1937,10 @@ def _rescan_assets(
     collection_dir: Path,
     catalog_root: Path,
     state: RunState,
+    exclude_paths: frozenset[Path],
+    outputs: set[Path],
+    *,
+    group_paths: set[Path],
 ) -> dict[str, tuple[Path, str, int]]:
     """List and measure the files of an item again. A later file of the batch changed them."""
     item_dir = item_json_path.parent
@@ -1039,30 +1950,60 @@ def _rescan_assets(
         next(iter(first.source_paths)),
         collection_dir,
         collection_id=first.collection_id,
+        exclude_paths=exclude_paths,
+        conflicting_outputs=first.conflicting_outputs,
+        include_paths=group_paths,
         ignored_patterns=get_ignored_files(catalog_root, state=state),
         state=state,
     )
     enrich_cog_assets(assets, catalog_root, state=state)
+    current = ItemFile(item_json_path, item.to_dict(include_self_link=False, transform_hrefs=False))
+    primary_file = next(iter(first.source_paths))
+    retain_primary = _retains_primary(
+        current, primary_file, primary_file, files, state, group_paths
+    )
+    assets.update(
+        _scan_keys(
+            assets,
+            current,
+            primary_file,
+            first.collection_id,
+            state,
+            retain_primary=retain_primary,
+            batch_files=group_paths,
+        )
+    )
     for key, asset in assets.items():
-        known = item.assets.get(key)
-        if known is None or known.href != asset.href:
-            item.add_asset(key, asset)
+        known = current.assets.get(key)
+        if known is not None and (
+            known.get("href") == asset.href
+            or key in current.keys_of(item_json_path.parent / asset.href)
+        ):
+            item.add_asset(
+                key,
+                pystac.Asset.from_dict(
+                    _merge_measured_asset(
+                        asset.to_dict(),
+                        known,
+                        prepared_output=current.asset_file(key) in outputs,
+                    )
+                ),
+            )
         else:
-            known.roles, known.media_type = asset.roles, asset.media_type
-            known.extra_fields.update(asset.extra_fields)
-    for key in item.assets.keys() - assets.keys():
-        if not (item_dir / PurePosixPath(item.assets[key].href).name).exists():
-            del item.assets[key]
+            item.add_asset(key, asset)
+    item.assets = {key: item.assets[key] for key in assets}
+    if current.primary in item.assets:
+        item.assets = {current.primary: item.assets[current.primary], **item.assets}
     return files
 
 
 def _read_bands(
     path: Path, catalog_root: Path, collection_dir: Path, state: RunState
-) -> list[dict[str, Any]]:
-    """Read the bands of a raster that this batch did not prepare."""
-    from portolan_cli.metadata.update import extract_raster_bands
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read the bands and statistics outcome of a raster not prepared in this batch."""
+    from portolan_cli.metadata.update import read_raster_bands
 
-    bands = extract_raster_bands(path, state, scope=(catalog_root, collection_dir))
+    bands, statistics_read = read_raster_bands(path, state, scope=(catalog_root, collection_dir))
     defaults = state.metadata(collection_dir).get("defaults") or {}
     # A default that lists another number of bands does not apply to this file.
     with contextlib.suppress(NodataMismatchError):
@@ -1071,7 +2012,7 @@ def _read_bands(
         for band, value in zip(bands, values, strict=True):
             if value is not None:
                 band.setdefault("nodata", value)
-    return bands
+    return bands, statistics_read
 
 
 def describe_vector_item(
@@ -1167,41 +2108,69 @@ def _item_document(
     *,
     reuse: bool,
     collection_level: bool,
+    collection_dir: Path,
     state: RunState,
+    recorded_item: tuple[Path, str] | None = None,
 ) -> tuple[Path, str]:
     """The item file and id for ``data_file``: with ``reuse``, those of the item it already has."""
     path = item_dir / f"{item_id}.json"
-    if collection_level:
+    if recorded_item is not None:
+        path, item_id = recorded_item
+        if path.parent.resolve() != item_dir.resolve():
+            raise ValueError(f"Cannot re-describe {path} from data in {item_dir}")
+        item = ItemFile.read_stac(path)
+    elif collection_level:
         return path, item_id
-    if reuse:
-        item = _item_for(data_file, item_id, _items_in(item_dir, state))
+    elif reuse:
+        item = _item_for(
+            data_file,
+            item_id,
+            [
+                item
+                for item in _items_in(item_dir, state)
+                if collection_dir.resolve() in state.item_collections(item.path)
+            ],
+        )
     else:
-        item = state.memo("stac.item", path, ItemFile.read) if path.is_file() else None
-    if item is None or item.path == path:
-        _require_free(path)
+        item = next(
+            (
+                found
+                for found in _items_in(item_dir, state)
+                if collection_dir.resolve() in state.item_collections(found.path)
+                and found.item.get("id") == item_id
+            ),
+            None,
+        )
+        if item is None and state.owns_item(path):
+            raise ItemFileTakenError(path.name)
+    _require_free(item.path if item is not None else path, state, collection_dir=collection_dir)
     if item is None:
         return path, item_id
-    found_id = str(item.item.get("id") or item_id) if reuse else item_id
+    found_id = str(item.item.get("id") or item_id) if reuse and recorded_item is None else item_id
     href = _data_href(item)
-    if "://" in href:
+    if "://" in href and not item.keys_of(data_file):
         emit("info", f"Item '{found_id}' now names {data_file.name} on disk in place of {href}")
     return item.path, found_id
 
 
-def _require_free(path: Path) -> None:
-    """Refuse to write an item over a GeoJSON file of the user."""
-    if not path.is_file():
+def _require_free(
+    path: Path, state: RunState | None = None, *, collection_dir: Path | None = None
+) -> None:
+    """Refuse an item destination occupied by a file the catalog does not own."""
+    if (
+        path.name in IGNORED_FILES
+        or path.is_symlink()
+        or (state is not None and local_item_path(state.catalog_root, path) is None)
+    ):
+        raise ItemFileTakenError(path.name)
+    if not path.exists():
         return
-    try:
-        document = json.loads(path.read_text(encoding="utf-8-sig"))
-        taken = (
-            isinstance(document, dict)
-            and "stac_version" not in document
-            and document.get("type") in GEOJSON_TYPES
-        )
-    except (OSError, ValueError):
-        taken = is_geojson(path)
-    if taken:
+    owners = state.item_collections(path) if state is not None else frozenset()
+    if (
+        not owners
+        or (collection_dir is not None and collection_dir.resolve() not in owners)
+        or ItemFile.read_stac(path) is None
+    ):
         raise ItemFileTakenError(path.name)
 
 
@@ -1229,7 +2198,18 @@ def _item_for(data_file: Path, item_id: str, items: list[ItemFile]) -> ItemFile 
     return next(iter(found), None)
 
 
-def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
+def _owned_conflicts(previous: ItemFile | None, conflicts: frozenset[Path]) -> set[Path]:
+    """The conflicting destinations this Item explicitly names."""
+    if previous is None or not conflicts:
+        return set()
+    return {
+        file
+        for key in previous.assets
+        if (file := previous.asset_file(key)) is not None and file in conflicts
+    }
+
+
+def prepare_item(  # noqa: PLR0913, PLR0914, PLR0915 - per-file pipeline inputs and steps
     *,
     path: Path,
     catalog_root: Path,
@@ -1240,10 +2220,17 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
     item_datetime: datetime | None = None,
     force: bool = False,
     reconvert: bool = False,
-    exclude_sibling_names: frozenset[str] = frozenset(),
+    exclude_sibling_paths: frozenset[Path] = frozenset(),
+    conflicting_outputs: frozenset[Path] = frozenset(),
+    describe_only: Path | None = None,
     state: RunState | None = None,
+    recorded_item: tuple[Path, str] | None = None,
+    batch_files: AbstractSet[Path] = frozenset(),
 ) -> PreparedItem:
-    """Prepare files for addition (convert, extract metadata, create STAC item)."""
+    """Prepare files for addition (convert, extract metadata, create STAC item).
+
+    With ``describe_only``, describe the existing item in memory without conversion or writes.
+    """
     # Step 1: Validate inputs
     _validate_collection_id(collection_id)
 
@@ -1260,10 +2247,10 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
 
     # Step 2: Set up paths
     collection_dir = catalog_root / Path(*collection_id.split("/"))
-    item_id_resolved, is_collection_level_asset = _derive_item_id_and_asset_level(
-        path=path,
-        collection_dir=collection_dir,
-        item_id=item_id,
+    item_id_resolved, is_collection_level_asset = (
+        (recorded_item[1], False)
+        if recorded_item is not None and item_id is None
+        else _derive_item_id_and_asset_level(path, collection_dir, item_id)
     )
     item_dir = path.parent
 
@@ -1280,27 +2267,39 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
 
     # Step 3: Convert and extract metadata. The output never replaces a file
     # that the source did not make (claim_output).
-    target = claim_output(path, handler.output_path(path, item_dir), state=state)
-    item_json_path, item_id_resolved = _item_document(
-        target,
-        item_dir,
-        item_id_resolved,
-        reuse=item_id is None and not is_collection_level_asset,
-        collection_level=collection_level,
-        state=state,
-    )
-    created_output = not target.exists()
-    with in_run(state):
-        output_path, metadata = _convert_and_extract_metadata(
-            path,
+    if describe_only is not None:
+        item_json_path = describe_only
+        target = output_path = planned_output = path
+        created_output = False
+        with in_run(state):
+            metadata = cast("AllMetadata", handler.read_metadata(path))
+    else:
+        state.require_local_asset_key(path, collection_dir)
+        planned_output = handler.output_path(path, item_dir)
+        target = claim_output(path, planned_output, state=state)
+        state.require_local_asset_key(target, collection_dir)
+        item_json_path, item_id_resolved = _item_document(
+            target,
             item_dir,
-            handler,
-            target=target,
-            catalog_root=catalog_root,
-            force=force,
-            reconvert=reconvert,
+            item_id_resolved,
+            reuse=item_id is None and not is_collection_level_asset,
+            collection_level=collection_level,
+            collection_dir=collection_dir,
             state=state,
+            recorded_item=recorded_item,
         )
+        created_output = not target.exists()
+        with in_run(state):
+            output_path, metadata = _convert_and_extract_metadata(
+                path,
+                item_dir,
+                handler,
+                target=target,
+                catalog_root=catalog_root,
+                force=force,
+                reconvert=reconvert,
+                state=state,
+            )
     created_output = created_output and output_path == target
     source_paths = {output_path: versions_asset_key(path, collection_dir)}
     if isinstance(metadata, GeoParquetMetadata) and output_path.is_file():
@@ -1334,16 +2333,38 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
 
     # Step 5: Scan assets and compute statistics
     try:
+        previous = (
+            None
+            if collection_level
+            else (state.original_item(item_json_path) or ItemFile.read_stac(item_json_path))
+        )
+        exclude_paths = exclude_sibling_paths if item_id is None else frozenset()
+        conflicting_outputs |= {planned_output.resolve()} - {target.resolve()}
+        batch_files = frozenset(batch_files) | _owned_conflicts(previous, conflicting_outputs)
         stac_assets, asset_files, _asset_paths = _scan_item_assets(
             item_dir=item_dir,
             item_id=item_json_path.stem,
             primary_file=output_path,
             collection_dir=collection_dir,
             collection_id=collection_id,
-            exclude_names=exclude_sibling_names,
+            exclude_paths=exclude_paths,
+            conflicting_outputs=conflicting_outputs,
+            include_paths=batch_files | {path.resolve(), output_path.resolve()},
             collection_level=collection_level,
             ignored_patterns=get_ignored_files(catalog_root, state=state),
             state=state,
+        )
+        retain_primary = describe_only is None and _retains_primary(
+            previous, output_path, path, asset_files, state, batch_files
+        )
+        preserved_assets = _scan_keys(
+            stac_assets,
+            previous,
+            output_path,
+            collection_id,
+            state,
+            retain_primary=retain_primary,
+            batch_files=batch_files,
         )
     except AssetKeyCollisionError:
         # The add stops before any STAC or versions.json write. A file this
@@ -1382,10 +2403,20 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
             format_name=handler.name,
             created_output=created_output,
             source_paths=source_paths,
+            force=force,
         )
 
     # Item-level: create STAC item and save item.json
-    item, earlier_data = _create_and_save_item(
+    stats_enabled = bool(_setting("statistics.enabled", catalog_root, collection_dir, state))
+    statistics_read = (
+        format_type == RASTER
+        and stats_enabled
+        and _extract_statistics_best_effort(
+            output_path, RASTER, catalog_root, collection_dir, state
+        )[0]
+        is not None
+    )
+    item, earlier_data, measured_bands = _create_and_save_item(
         item_id=item_id_resolved,
         bbox=bbox,
         item_datetime=effective_datetime,
@@ -1405,9 +2436,19 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         ),
         metadata=metadata,
         item_json_path=item_json_path,
-        data_changed=_data_changed(output_path, collection_dir, asset_files, state),
+        preserved_assets=preserved_assets,
+        data_changed=describe_only is None
+        and _data_changed(output_path, collection_dir, asset_files, state),
+        retain_primary=retain_primary,
+        previous=previous,
+        stats_enabled=stats_enabled,
+        statistics_read=statistics_read,
+        output_path=output_path,
+        save=describe_only is None,
     )
 
+    if describe_only is None:
+        state.mark_item_written(item_json_path, collection_dir)
     return PreparedItem(
         item_id=item_id_resolved,
         collection_id=collection_id,
@@ -1422,6 +2463,13 @@ def prepare_item(  # noqa: PLR0914 - the whole per-file pipeline in one sequence
         created_output=created_output,
         source_paths=source_paths,
         earlier_data=earlier_data,
+        force=force,
+        measured_bands=measured_bands,
+        statistics_read=statistics_read,
+        # With an --item-id, the rasters of the directory are one item.
+        exclude_paths=exclude_paths,
+        conflicting_outputs=conflicting_outputs,
+        batch_files=frozenset(batch_files),
     )
 
 
