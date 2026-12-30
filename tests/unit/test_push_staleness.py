@@ -1216,3 +1216,60 @@ def test_recovery_href_normalization_keeps_literal_object_store_prefix() -> None
         external,
         f"{base}/",
     ]
+
+
+def test_recovery_href_normalization_handles_windows_absolute_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import PureWindowsPath
+    from typing import cast
+
+    from portolan_cli.sync import transport
+
+    class WindowsPath(PureWindowsPath):
+        def resolve(self) -> WindowsPath:
+            return self
+
+    monkeypatch.setattr(transport, "Path", WindowsPath)
+    root = cast("Path", WindowsPath("C:/catalog"))
+    document = {
+        "links": [
+            {"rel": "item", "href": r"C:\catalog\roads\north\north.json"},
+            {"rel": "style", "href": "C:/catalog/roads/my%20style.json"},
+            {"rel": "style", "href": r"C:\outside\style.json"},
+            {"rel": "style", "href": r"C:roads\style.json"},
+        ]
+    }
+    normalized = transport._relative_document_hrefs(document, "roads/collection.json", root=root)
+    assert [link["href"] for link in normalized["links"]] == [
+        "north/north.json",
+        "my%20style.json",
+        r"C:\outside\style.json",
+        r"C:roads\style.json",
+    ]
+
+
+def test_recovery_href_normalization_resolves_contained_file_uri(tmp_path: Path) -> None:
+    from portolan_cli.sync.transport import _relative_document_hrefs
+
+    root = tmp_path / "catalog"
+    contained = (root / "roads/my style.json").as_uri()
+    external = (tmp_path / "other.json").as_uri()
+    document = {"links": [{"rel": "style", "href": href} for href in (contained, external)]}
+    normalized = _relative_document_hrefs(document, "roads/collection.json", root=root)
+    assert [link["href"] for link in normalized["links"]] == ["my%20style.json", external]
+
+
+def test_structural_source_diagnostic_uses_portable_href(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import PureWindowsPath
+    from typing import cast
+
+    from portolan_cli.sync import push
+
+    root = cast("Path", PureWindowsPath("C:/catalog"))
+    path = root / "roads/sub/versions.json"
+    monkeypatch.setattr(push, "_source_path", lambda *_args, **_kwargs: path)
+    with pytest.raises(PushConflictError, match=r"roads/sub/versions\.json"):
+        push._required_source(root, path, "Feature")

@@ -7,9 +7,10 @@ import json
 import posixpath
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.request import url2pathname
 
 from portolan_cli.catalog import init_catalog, intermediate_catalog_ids
 from portolan_cli.sync.download import download_file
@@ -284,10 +285,17 @@ def _relative_document_hrefs(
                 return quote(
                     posixpath.relpath(path.removeprefix(f"{prefix}/"), directory), safe="/"
                 )
-        local_file = not parts.scheme and not parts.netloc and parts.path.startswith("/")
+        if root is None:
+            return href
+        local_file = not parts.netloc and (
+            (not parts.scheme and parts.path.startswith("/")) or PureWindowsPath(href).is_absolute()
+        )
         file_uri = parts.scheme == "file" and parts.netloc in ("", "localhost")
-        if root is not None and (local_file or file_uri):
-            target = Path(unquote(href if local_file else parts.path)).resolve()
+        if local_file or file_uri:
+            target = Path(unquote(href) if local_file else url2pathname(parts.path))
+            if not target.is_absolute():
+                return href
+            target = target.resolve()
             if target.is_relative_to(root.resolve()):
                 return quote(
                     posixpath.relpath(target.relative_to(root.resolve()).as_posix(), directory),

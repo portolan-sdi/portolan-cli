@@ -38,7 +38,7 @@ def safe_path(root: Path, href: str) -> Path:
     from portolan_cli.sync.push import _security_excluded
 
     path = Path(href)
-    if path.is_absolute() or (len(href) > 1 and href[1] == ":") or "\\" in href:
+    if href.startswith("/") or (len(href) > 1 and href[1] == ":") or "\\" in href:
         raise ValueError(f"Absolute href not allowed: {href}")
     if ".." in path.parts:
         raise ValueError(f"Invalid href with path traversal: {href}")

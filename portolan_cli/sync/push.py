@@ -918,13 +918,14 @@ def _required_source(
         for pattern in patterns
     ):
         raise PushConflictError(
-            f"Refused excluded structural document: {path.relative_to(catalog_root)}"
+            f"Refused excluded structural document: {path.relative_to(catalog_root).as_posix()}"
         )
     for candidate in (path, target):
         expected = STRUCTURAL_FILE_TYPES.get(candidate.name.casefold())
         if expected is not None and expected != kind:
             raise PushConflictError(
-                f"Refused structural document {path.relative_to(catalog_root)}: expected {expected}"
+                f"Refused structural document {path.relative_to(catalog_root).as_posix()}: "
+                f"expected {expected}"
             )
     return target
 

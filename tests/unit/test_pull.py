@@ -948,6 +948,19 @@ def test_writer_refuses_unsafe_paths(tmp_path: Path, href: str, message: str) ->
 
 
 @pytest.mark.unit
+def test_safe_path_refuses_posix_absolute_href_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import PureWindowsPath
+
+    from portolan_cli.sync import pull_plan
+
+    monkeypatch.setattr(pull_plan, "Path", PureWindowsPath)
+    with pytest.raises(ValueError, match="Absolute href"):
+        pull_plan.safe_path(tmp_path, "/etc/passwd")
+
+
+@pytest.mark.unit
 def test_writer_accepts_safe_nested_paths(tmp_path: Path) -> None:
     _pull_writer(tmp_path).write("data/subdir/file.parquet", b"remote")
     assert (tmp_path / "data/subdir/file.parquet").read_bytes() == b"remote"
