@@ -124,7 +124,8 @@ def _encode_tree_links(document: dict[str, Any], base: Path, *, uri_owner: bool 
             and (not uri_owner or Path(href).is_absolute())
             and (base / href).is_file()
         ):
-            link["href"] = file_href(href)
+            path = Path(href)
+            link["href"] = file_href(relative_href(base, path) if path.is_absolute() else href)
 
 
 def _set_collection_links(

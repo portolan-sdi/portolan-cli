@@ -51,7 +51,9 @@ def _parse_href(href: str) -> ParseResult:
 
 def _extension_object_links(document: dict[str, Any]) -> list[str]:
     """Get PySTAC's applicable object relations without parsing link destinations."""
-    extensions = document.get("stac_extensions", [])
+    extensions = document.get("stac_extensions")
+    if extensions is None:
+        extensions = []
     if not isinstance(extensions, list) or not all(isinstance(ext, str) for ext in extensions):
         raise InputValidationError("STAC stac_extensions must be a list of strings")
     object_type = document.get("type")
