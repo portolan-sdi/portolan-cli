@@ -3482,6 +3482,29 @@ def test_same_stem_collection_batch_uses_ranked_keys(
     assert Path(assets["roads.fgb"]["href"]).name == fgb.name
 
 
+@pytest.mark.parametrize("roads_first", [True, False])
+def test_collection_batch_preserves_conversion_source_role(
+    tmp_path: Path, roads_first: bool
+) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = root / "v"
+    directory.mkdir()
+    roads = directory / "roads.parquet"
+    other = directory / "z.parquet"
+    source = directory / "roads.geojson"
+    frame = geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326")
+    frame.to_parquet(roads)
+    frame.to_parquet(other)
+    frame.to_file(source)
+
+    paths = [roads, other] if roads_first else [other, roads]
+    _add(root, *paths, collection_id="v", workers=1, force=True)
+
+    assets = _collection(root)["assets"]
+    assert Path(assets["roads"]["href"]).name == roads.name
+    assert assets["roads.geojson"]["roles"] == ["source"]
+
+
 def test_directory_refresh_keeps_recorded_flat_item(tmp_path: Path) -> None:
     root = _catalog(tmp_path / "c")
     nested = _scene(root, 100, 200)

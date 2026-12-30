@@ -1315,11 +1315,12 @@ def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
             collection_id=items[0].collection_id,
             collection_level=True,
         )
-        keys = {scanned.path: key for key, (scanned, _) in ranked.items()}
+        keys_and_roles = {scanned.path: (key, role) for key, (scanned, role) in ranked.items()}
         for prepared, scanned in members:
             assets = prepared.stac_assets or {}
             asset = assets[stem]
-            key = keys[scanned.path]
+            key, role = keys_and_roles[scanned.path]
+            asset.roles = [role]
             if key == stem:
                 continue
             if key in assets:
