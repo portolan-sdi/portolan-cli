@@ -407,9 +407,19 @@ def test_push_works_when_one_collection_holds_another(
     valid_points_geojson: Path,
     tmp_path: Path,
 ) -> None:
+    from portolan_cli.stac import create_collection
+    from portolan_core.json_io import write_json_atomic
+
     root = tmp_path / "nested"
     (root / "col" / "sub").mkdir(parents=True)
     run_cli("init", "--auto", "--license", "CC-BY-4.0", str(root))
+    for collection_id in ("col", "col/sub"):
+        collection = create_collection(
+            collection_id=collection_id,
+            description=collection_id,
+            license="CC-BY-4.0",
+        )
+        write_json_atomic(root / collection_id / "collection.json", collection.to_dict())
     for rel in ("col/d.geojson", "col/sub/e.geojson"):
         shutil.copy(valid_points_geojson, root / rel)
     run_cli("add", ".", cwd=root)
