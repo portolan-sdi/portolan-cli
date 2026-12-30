@@ -105,7 +105,7 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(  # noqa: P
     import pyarrow.parquet as pq
 
     from portolan_cli.readme import generate_readme_for_collection
-    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
     collection = collection_with_items
     document = collection / "collection.json"
@@ -128,8 +128,10 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(  # noqa: P
         )
     )
     mirror = generate_items_parquet(collection)
+    register_mirror_asset(collection)
     assert pq.read_table(mirror).num_rows == 5
     before = mirror.read_bytes()
+    data = json.loads(document.read_text())
     if damage == "missing":
         bad.unlink()
     elif damage in {"dangling", "outside"}:
@@ -264,6 +266,52 @@ def test_document_generation_does_not_make_mirror_traversal_tolerant(  # noqa: P
         assert json.loads(bad.read_text()) == {"type": "Catalog"}
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("winerror", [None, 1921])
+def test_mirror_reports_a_symlink_loop_from_stat(
+    collection_with_items: Path, monkeypatch: pytest.MonkeyPatch, winerror: int | None
+) -> None:
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
+    from portolan_core.errors import InvalidStacObjectError
+    from portolan_core.stac_links import owned_item_hrefs
+
+    collection = collection_with_items
+    mirror = generate_items_parquet(collection)
+    register_mirror_asset(collection)
+    before = mirror.read_bytes()
+    document = collection / "collection.json"
+    loop = collection / "broken/catalog.json"
+    loop.parent.mkdir()
+    loop.symlink_to(loop)
+    data = json.loads(document.read_text())
+    data["links"].append({"rel": "child", "href": "broken/catalog.json"})
+    document.write_text(json.dumps(data))
+    resolve = type(loop).resolve
+
+    def resolve_loop(path: Path, strict: bool = False) -> Path:
+        return path if path == loop and not strict else resolve(path, strict=strict)
+
+    monkeypatch.setattr(type(loop), "resolve", resolve_loop)
+    if winerror is not None:
+        read_stat = type(loop).stat
+
+        class SymlinkLoopError(OSError):
+            winerror: int
+
+        def stat_loop(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path == loop and follow_symlinks:
+                error = SymlinkLoopError("The name of the file cannot be resolved")
+                error.winerror = winerror
+                raise error
+            return read_stat(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(type(loop), "stat", stat_loop)
+    assert len(owned_item_hrefs(document, logical=True, tolerate_invalid=True)) == 5
+    with pytest.raises(InvalidStacObjectError, match=r"broken/catalog\.json"):
+        generate_items_parquet(collection)
+    assert mirror.read_bytes() == before
+
+
 def _scaffold_damaged_organizer(damage: str, root: Path, organizer: Path) -> None:
     if damage == "no_links_readme":
         from portolan_cli.readme import ensure_readmes
@@ -304,7 +352,11 @@ def test_mirror_classifies_children_by_document_type(
 ) -> None:
     import pyarrow.parquet as pq
 
-    from portolan_cli.stac_parquet import generate_items_parquet, generate_stac_geoparquet
+    from portolan_cli.stac_parquet import (
+        generate_items_parquet,
+        generate_stac_geoparquet,
+        register_mirror_asset,
+    )
     from portolan_core.errors import InvalidStacObjectError
     from portolan_core.query import list_items
     from portolan_core.stac_links import owned_item_hrefs
@@ -312,6 +364,7 @@ def test_mirror_classifies_children_by_document_type(
     collection = collection_with_organizing_catalogs
     document = collection / "collection.json"
     mirror = generate_items_parquet(collection)
+    register_mirror_asset(collection)
     before = mirror.read_bytes()
     data = json.loads(document.read_text())
     organizer = collection / "2024/collection.json"
@@ -369,7 +422,7 @@ def test_repair_item_beneath_renamed_organizer_refreshes_owning_collection(
 ) -> None:
     import pyarrow.parquet as pq
 
-    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
     from portolan_cli.validation.fixers import repair_written_items
     from portolan_core.bbox import bbox_geometry
 
@@ -383,6 +436,7 @@ def test_repair_item_beneath_renamed_organizer_refreshes_owning_collection(
             link["href"] = "2024/collection.json"
     document.write_text(json.dumps(data))
     mirror = generate_items_parquet(collection)
+    register_mirror_asset(collection)
     item = organizer.parent / "scene-2024/scene-2024.json"
     item_data = json.loads(item.read_text())
     for link in item_data["links"]:
@@ -584,11 +638,9 @@ def test_scaffold_restamps_cross_collection_readmes_and_stays_fresh(
 
 
 @pytest.mark.unit
-def test_mirror_replaces_a_symlink_without_overwriting_its_target(
+def test_mirror_refuses_a_symlink_without_overwriting_its_target(
     collection_with_items: Path,
 ) -> None:
-    import pyarrow.parquet as pq
-
     from portolan_cli.stac_parquet import generate_items_parquet
 
     target = collection_with_items / "unrelated.tif"
@@ -596,11 +648,12 @@ def test_mirror_replaces_a_symlink_without_overwriting_its_target(
     mirror = collection_with_items / "items.parquet"
     mirror.symlink_to(target)
 
-    assert generate_items_parquet(collection_with_items) == mirror
+    with pytest.raises(ValueError, match="symbolic link"):
+        generate_items_parquet(collection_with_items)
 
     assert target.read_bytes() == b"other catalog data"
-    assert not mirror.is_symlink()
-    assert pq.read_table(mirror).num_rows == 5
+    assert mirror.is_symlink()
+    assert mirror.resolve() == target
 
 
 @pytest.mark.unit
@@ -612,7 +665,7 @@ def test_mirror_replaces_a_symlink_without_overwriting_its_target(
 def test_mirror_replacement_permissions(
     collection_with_items: Path, old_mode: int | None, *, symlink: bool
 ) -> None:
-    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
     mirror = collection_with_items / "items.parquet"
     target = collection_with_items / "other.parquet" if symlink else mirror
@@ -621,6 +674,14 @@ def test_mirror_replacement_permissions(
         target.chmod(old_mode)
     if symlink:
         mirror.symlink_to(target)
+        with pytest.raises(ValueError, match="symbolic link"):
+            generate_items_parquet(collection_with_items)
+        assert mirror.is_symlink()
+        assert target.read_bytes() == b"old mirror"
+        assert stat.S_IMODE(target.stat().st_mode) == old_mode
+        return
+    if old_mode is not None:
+        register_mirror_asset(collection_with_items)
 
     mask = os.umask(0o027)
     try:
@@ -628,11 +689,8 @@ def test_mirror_replacement_permissions(
     finally:
         os.umask(mask)
 
-    expected_mode = 0o640 if old_mode is None or symlink else old_mode
+    expected_mode = 0o640 if old_mode is None else old_mode
     assert stat.S_IMODE(mirror.stat().st_mode) == expected_mode
-    if symlink:
-        assert target.read_bytes() == b"old mirror"
-        assert stat.S_IMODE(target.stat().st_mode) == old_mode
 
 
 @pytest.mark.unit
@@ -641,10 +699,11 @@ def test_failed_mirror_write_preserves_previous_mirror(
 ) -> None:
     import stac_geoparquet.arrow
 
-    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
     mirror = collection_with_items / "items.parquet"
     mirror.write_bytes(b"old mirror")
+    register_mirror_asset(collection_with_items)
     before = set(collection_with_items.iterdir())
 
     def partial_write(_table: object, path: Path) -> None:
@@ -777,6 +836,76 @@ def collection_with_items(tmp_path: Path) -> Path:
     (collection_dir / "collection.json").write_text(json.dumps(collection_json, indent=2))
 
     return collection_dir
+
+
+@pytest.mark.unit
+def test_standalone_nested_mirror_uses_the_root_link(collection_with_items: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import count_items, generate_items_parquet
+
+    root = collection_with_items.parent
+    group = root / "group"
+    group.mkdir()
+    collection = collection_with_items.rename(group / collection_with_items.name)
+    base = "https://example.org/catalog/"
+    catalog = root / "catalog.json"
+    document = json.loads(catalog.read_text())
+    document["links"].append({"rel": "self", "href": base + "catalog.json"})
+    catalog.write_text(json.dumps(document))
+    path = collection / "collection.json"
+    document = json.loads(path.read_text())
+    for link in document["links"]:
+        if link["rel"] == "root":
+            link["href"] = "../../catalog.json"
+        if link["rel"] == "item":
+            link["href"] = base + "group/landsat/" + link["href"].removeprefix("./")
+    document["links"].append({"rel": "item", "href": "https://foreign.example/item.json"})
+    path.write_text(json.dumps(document))
+
+    assert count_items(collection) == 5
+    assert pq.read_table(generate_items_parquet(collection)).num_rows == 5
+
+
+@pytest.mark.unit
+def test_failed_mirror_write_preserves_previous_file(
+    collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stac_geoparquet.arrow
+
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
+
+    mirror = generate_items_parquet(collection_with_items)
+    register_mirror_asset(collection_with_items)
+    before = mirror.read_bytes()
+
+    def fail(_table: object, dest: Path) -> None:
+        dest.write_bytes(b"partial output")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(stac_geoparquet.arrow, "to_parquet", fail)
+    with pytest.raises(OSError, match="write failed"):
+        generate_items_parquet(collection_with_items)
+    assert mirror.read_bytes() == before
+
+
+@pytest.mark.unit
+def test_standalone_mirror_from_catalog_root_alias(
+    collection_with_items: Path, tmp_path: Path
+) -> None:
+    from portolan_cli.stac_parquet import count_items, generate_items_parquet
+
+    root = collection_with_items.parent
+    (root / ".portolan").mkdir()
+    (root / ".portolan" / "config.yaml").write_text("{}")
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlinks are unavailable")
+    collection = alias / collection_with_items.name
+    assert count_items(collection) == 5
+    assert generate_items_parquet(collection).is_file()
 
 
 @pytest.fixture
@@ -1017,6 +1146,34 @@ class TestOwnedItemHrefs:
         assert owned_item_hrefs(path) == before
 
     @pytest.mark.unit
+    def test_native_unc_structural_href_does_not_resolve_on_the_filesystem(
+        self, collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from portolan_core import stac_links
+
+        path = collection_with_items / "collection.json"
+        before = stac_links.owned_item_hrefs(path)
+        remote = r"\\server\share\item.json"
+        data = json.loads(path.read_text())
+        data["links"].append({"rel": "item", "href": remote})
+        path.write_text(json.dumps(data))
+        absolute = type(path).is_absolute
+        resolve = stac_links._local_link_path
+
+        monkeypatch.setattr(
+            type(path),
+            "is_absolute",
+            lambda candidate: str(candidate) == remote or absolute(candidate),
+        )
+
+        def local(root: Path, base: Path, href: str, *, logical: bool = False) -> Path | None:
+            assert href != remote, "A UNC href must never reach filesystem resolution"
+            return resolve(root, base, href, logical=logical)
+
+        monkeypatch.setattr(stac_links, "_local_link_path", local)
+        assert stac_links.owned_item_hrefs(path) == before
+
+    @pytest.mark.unit
     def test_descends_organizing_catalogs(self, collection_with_organizing_catalogs: Path) -> None:
         """Items behind an organizing catalog still belong to the collection."""
         from portolan_core.stac_links import owned_item_hrefs
@@ -1038,7 +1195,7 @@ class TestOwnedItemHrefs:
         from typing import Any
 
         from portolan_cli.readme import generate_readme_for_collection
-        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
         from portolan_core.errors import InvalidStacObjectError
         from portolan_core.stac_links import owned_item_hrefs
 
@@ -1046,6 +1203,7 @@ class TestOwnedItemHrefs:
             pytest.skip("FIFOs are unavailable")
         collection = collection_with_items
         mirror = generate_items_parquet(collection)
+        register_mirror_asset(collection)
         before = mirror.read_bytes()
         child = collection / "other.json"
         os.mkfifo(child)
@@ -1489,10 +1647,11 @@ class TestFullWorkflow:
         """Test that regenerating parquet overwrites existing file."""
         import pyarrow.parquet as pq
 
-        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
 
         # Generate first time
         generate_items_parquet(collection_with_items)
+        register_mirror_asset(collection_with_items)
 
         # Add a new item to the collection
         item_id = "scene-new"
@@ -2372,6 +2531,7 @@ def _stale_collection(tmp_path: Path) -> Path:
     stale = {"file:size": 1, "file:checksum": "1220" + "0" * 64}
     item = {
         "type": "Feature",
+        "stac_version": "1.1.0",
         "id": "scene",
         "stac_extensions": [],
         "properties": {"table:column_statistics": {}},
@@ -2778,3 +2938,12 @@ class TestMirrorOnPluginBackend:
         latest = read_versions(collection_with_items / "versions.json").versions[-1]
         assert latest.version == "1.0.0"
         assert sorted(latest.assets) == ["items.parquet", "scene-000.tif"]
+
+        from portolan_cli.validation.fixers import _retire_mirror
+
+        _retire_mirror(collection_with_items, catalog_root, None)
+
+        assert published == []
+        latest = read_versions(collection_with_items / "versions.json").versions[-1]
+        assert sorted(latest.assets) == ["scene-000.tif"]
+        assert not (collection_with_items / "items.parquet").exists()

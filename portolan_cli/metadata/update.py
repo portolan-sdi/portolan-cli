@@ -92,8 +92,9 @@ def update_item_metadata(
     is_data = key == data_key or is_data_asset(data_asset)
     files = _data_files(item_data, item_path.parent, state) if is_data else None
     if file_path.suffix.lower() in RASTER_EXTENSIONS:
-        raster = _raster_metadata(file_path)
-        _refresh_raster_bands(data_asset, file_path, raster, state)
+        raster = files.headers.get(key) if files is not None else _raster_metadata(file_path, state)
+        if raster is not None:
+            refresh_raster_bands(data_asset, file_path, state, raster=raster)
         # The item properties describe the first raster, which the others inherit from.
         if raster is not None and key == data_key:
             _refresh_grid(item_data, raster)
@@ -110,19 +111,16 @@ def update_item_metadata(
     return ItemModel.from_dict(item_data)
 
 
-def _raster_metadata(file_path: Path) -> COGMetadata | None:
+def _raster_metadata(file_path: Path, state: ConfigSource | None = None) -> COGMetadata | None:
     """The metadata of a raster header, or None when the raster does not open."""
     # Imported here, because `portolan check` must not load rasterio early.
     import rasterio
 
-    from portolan_cli.metadata.cog import extract_cog_metadata
+    from portolan_cli.raster_assets import raster_header
+    from portolan_core.run_state import RunState
 
     with rasterio.Env(GDAL_PAM_ENABLED="NO"):
-        try:
-            return extract_cog_metadata(file_path)
-        except Exception:
-            logger.warning("Raster metadata extraction failed for '%s'", file_path, exc_info=True)
-            return None
+        return raster_header(file_path, state if isinstance(state, RunState) else None)
 
 
 def _refresh_grid(item_data: dict[str, Any], raster: COGMetadata) -> None:
@@ -154,6 +152,7 @@ def _data_files(item_data: dict[str, Any], item_dir: Path, state: ConfigSource |
     """Read each local data file of an item."""
     from portolan_cli.catalog import find_catalog_root
     from portolan_cli.raster_assets import DataFiles, is_data_asset
+    from portolan_core.run_state import RunState
 
     hrefs = {
         key: str(asset.get("href"))
@@ -166,7 +165,7 @@ def _data_files(item_data: dict[str, Any], item_dir: Path, state: ConfigSource |
         for key, href in hrefs.items()
         for file in (contained_asset_path(root or item_dir, item_dir, href),)
     }
-    return DataFiles.read(paths, root, None)
+    return DataFiles.read(paths, root, state if isinstance(state, RunState) else None)
 
 
 def _refresh_extent(
@@ -178,7 +177,14 @@ def _refresh_extent(
     from portolan_core.bbox import bbox_geometry
 
     # This raises for a file with a wrong CRS, before anything is written.
-    bbox, geometry = _extract_geometry_from_file(file_path)
+    if key in files.headers:
+        from portolan_cli.crs import transform_bbox_to_wgs84
+
+        header = files.headers[key]
+        bbox = list(transform_bbox_to_wgs84(header.bbox, header.crs, cell_size=header.resolution))
+        geometry = bbox_geometry(bbox)
+    else:
+        bbox, geometry = _extract_geometry_from_file(file_path)
     boxes: list[list[float] | None] = [box for other, box in files.boxes.items() if other != key]
     if key not in files.headers or files.headers[key].crs is not None:
         boxes.append(bbox)
@@ -206,14 +212,17 @@ def _refresh_other_rasters(item_data: dict[str, Any], data_key: str, files: Data
         item_data["stac_extensions"] = declared
 
 
-def _refresh_raster_bands(
+def refresh_raster_bands(
     data_asset: dict[str, Any],
     file_path: Path,
-    raster: COGMetadata | None,
     state: ConfigSource | None,
+    *,
+    raster: COGMetadata | None = None,
 ) -> None:
     """Refresh raster band metadata on the asset."""
-    fresh = [] if raster is None else extract_raster_bands(file_path, state, raster=raster)
+    if file_path.suffix.lower() not in RASTER_EXTENSIONS:
+        return
+    fresh = extract_raster_bands(file_path, state, raster=raster)
     if not fresh:
         logger.warning(
             "Could not re-extract bands from '%s'; keeping the recorded array",
@@ -221,14 +230,25 @@ def _refresh_raster_bands(
         )
         return
 
-    existing = data_asset.get("bands")
+    data_asset["bands"] = merge_raster_bands(fresh, data_asset.get("bands"))
+
+
+def merge_raster_bands(
+    fresh: list[dict[str, Any]],
+    existing: object,
+    *,
+    stats_enabled: bool | None = None,
+    statistics_read: bool = False,
+) -> list[dict[str, Any]]:
+    """Keep authored band fields, respecting add's statistics and nodata settings when supplied."""
     if isinstance(existing, list) and len(existing) == len(fresh):
-        fresh = [
-            _merge_band(new, old) if isinstance(old, dict) else new
+        return [
+            _merge_band(new, old, stats_enabled=stats_enabled, statistics_read=statistics_read)
+            if isinstance(old, dict)
+            else new
             for new, old in zip(fresh, existing, strict=True)
         ]
-
-    data_asset["bands"] = fresh
+    return fresh
 
 
 def extract_raster_bands(
@@ -238,6 +258,17 @@ def extract_raster_bands(
     raster: COGMetadata | None = None,
 ) -> list[dict[str, Any]]:
     """The ``bands`` array ``portolan add`` would write for this raster."""
+    return read_raster_bands(file_path, state, scope, raster=raster)[0]
+
+
+def read_raster_bands(
+    file_path: Path,
+    state: ConfigSource | None,
+    scope: tuple[Path, Path] | None = None,
+    *,
+    raster: COGMetadata | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Read the bands and whether statistics were successfully inspected."""
     # Imported here: `preparation` imports this package (cycle), and `portolan check` must not load rasterio early.
     import rasterio
 
@@ -246,16 +277,17 @@ def extract_raster_bands(
         _extract_statistics_best_effort,
     )
 
-    raster = raster or _raster_metadata(file_path)
+    raster = raster or _raster_metadata(file_path, state)
     if raster is None:
-        return []
+        return [], False
     with rasterio.Env(GDAL_PAM_ENABLED="NO"):
         try:
             stac_properties = raster.to_stac_properties()
         except Exception:
-            logger.warning("Band extraction failed for '%s'", file_path, exc_info=True)
-            return []
+            logger.warning("Raster metadata extraction failed for '%s'", file_path, exc_info=True)
+            return [], False
 
+        statistics_read = False
         # Statistics are a configured enrichment, so they need the catalog whose
         # settings gate them. A raster outside any catalog gets the band shape only.
         catalog_root, collection_dir = scope or _statistics_scope(file_path)
@@ -263,6 +295,7 @@ def extract_raster_bands(
             band_stats, parquet_stats = _extract_statistics_best_effort(
                 file_path, RASTER, catalog_root, collection_path=collection_dir, state=state
             )
+            statistics_read = band_stats is not None
             # The statistics.enabled gate already ran, so the flag is always True.
             _add_statistics_to_properties(
                 stac_properties, RASTER, band_stats, parquet_stats, stats_enabled=True
@@ -270,8 +303,8 @@ def extract_raster_bands(
 
     bands = stac_properties.get("bands")
     if not isinstance(bands, list):
-        return []
-    return [band for band in bands if isinstance(band, dict)]
+        return [], False
+    return [band for band in bands if isinstance(band, dict)], statistics_read
 
 
 def _statistics_scope(file_path: Path) -> tuple[Path | None, Path | None]:
@@ -287,9 +320,19 @@ def _statistics_scope(file_path: Path) -> tuple[Path | None, Path | None]:
     )
 
 
-def _merge_band(fresh: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:
+def _merge_band(
+    fresh: dict[str, Any],
+    existing: dict[str, Any],
+    *,
+    stats_enabled: bool | None,
+    statistics_read: bool = False,
+) -> dict[str, Any]:
     """Fresh band values over the recorded ones, keeping what pixels cannot say."""
     merged = {**existing, **fresh}
+    if stats_enabled is not None and "nodata" not in fresh:
+        merged.pop("nodata", None)
+    if stats_enabled is False or (statistics_read and "statistics" not in fresh):
+        merged.pop("statistics", None)
 
     name = existing.get("name")
     if isinstance(name, str) and name and not _GENERATED_BAND_NAME.match(name):

@@ -220,19 +220,33 @@ def _items_collection(root: Path, n: int) -> Path:
 
 
 @pytest.fixture
-def mirror_writes(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """Record each path written by ``stac_geoparquet.arrow.to_parquet``."""
+def mirror_writes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, bytes, bytes | None]]:
+    """Record staged mirror writes and the destination bytes before publication."""
+
     import stac_geoparquet.arrow
 
-    writes: list[Path] = []
+    writes: list[tuple[Path, bytes, bytes | None]] = []
     write = stac_geoparquet.arrow.to_parquet
 
     def spy(table: Any, output_path: str | Path, **kwargs: Any) -> None:
-        writes.append(Path(output_path))
+        temporary = Path(output_path)
+        assert temporary.parent.name.startswith(".portolan-mirror-")
+        mirror = temporary.parent.parent / "items.parquet"
         write(table, output_path, **kwargs)
+        writes.append(
+            (temporary, temporary.read_bytes(), mirror.read_bytes() if mirror.exists() else None)
+        )
 
     monkeypatch.setattr(stac_geoparquet.arrow, "to_parquet", spy)
     return writes
+
+
+def _assert_published_mirror(mirror: Path, write: tuple[Path, bytes, bytes | None]) -> None:
+    temporary, data, _ = write
+    assert temporary.parent.parent == mirror.parent
+    assert temporary.name == mirror.name
+    assert not temporary.parent.exists()
+    assert mirror.read_bytes() == data
 
 
 class TestItemsParquetMirror:
@@ -251,19 +265,22 @@ class TestItemsParquetMirror:
         assert counters("checksum.files") == 2
 
     def test_unchanged_rerun_writes_no_mirror(
-        self, catalog: Path, mirror_writes: list[Path], monkeypatch: pytest.MonkeyPatch
+        self,
+        catalog: Path,
+        mirror_writes: list[tuple[Path, bytes, bytes | None]],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from portolan_cli.stac_parquet import generate_parquet_mirrors
 
         monkeypatch.setitem(sys.modules, "stac_geoparquet.arrow._to_parquet", None)
         coll = _items_collection(catalog, 3)
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        [written] = mirror_writes
-        assert written.parent == coll
-        assert not written.exists()
-        assert (coll / "items.parquet").is_file()
+        assert len(mirror_writes) == 1
+        assert mirror_writes[0][2] is None
+        _assert_published_mirror(coll / "items.parquet", mirror_writes[0])
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        assert mirror_writes == [written]
+        assert len(mirror_writes) == 1
+        _assert_published_mirror(coll / "items.parquet", mirror_writes[0])
 
     def test_fingerprint_is_in_the_versions_record(self, catalog: Path) -> None:
         import pyarrow.parquet as pq
@@ -278,16 +295,22 @@ class TestItemsParquetMirror:
         metadata = pq.read_schema(coll / "items.parquet").metadata
         assert sorted(metadata) == [b"geo", b"stac-geoparquet"]
 
-    def test_replaced_mirror_rebuilds(self, catalog: Path, mirror_writes: list[Path]) -> None:
+    def test_replaced_mirror_rebuilds(
+        self, catalog: Path, mirror_writes: list[tuple[Path, bytes, bytes | None]]
+    ) -> None:
         from portolan_cli.stac_parquet import generate_parquet_mirrors
 
         coll = _items_collection(catalog, 3)
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        (coll / "items.parquet").write_bytes(b"not the recorded bytes")
+        mirror = coll / "items.parquet"
+        assert len(mirror_writes) == 1
+        _assert_published_mirror(mirror, mirror_writes[0])
+        invalid = b"not the recorded bytes"
+        mirror.write_bytes(invalid)
         generate_parquet_mirrors(catalog, {"c"}, generate_parquet=True)
-        assert [path.parent for path in mirror_writes] == [coll, coll]
-        assert not any(path.exists() for path in mirror_writes)
-        assert (coll / "items.parquet").read_bytes() != b"not the recorded bytes"
+        assert len(mirror_writes) == 2
+        assert mirror_writes[1][2] == invalid
+        _assert_published_mirror(mirror, mirror_writes[1])
 
     def test_changed_item_rebuilds(self, catalog: Path) -> None:
         import pyarrow.parquet as pq

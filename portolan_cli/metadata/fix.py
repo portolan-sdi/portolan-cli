@@ -114,7 +114,7 @@ def skipped_outside_paths(root: Path, paths: Iterable[Path]) -> FixResult:
     """Report skipped paths outside the catalog in one message."""
     names = []
     for path in sorted(paths):
-        name = str(path.relative_to(root) if path.is_relative_to(root) else path)
+        name = (path.relative_to(root) if path.is_relative_to(root) else path).as_posix()
         if path.is_symlink() and not path.is_dir():
             name += ": a symlink, not rewritten in place"
         names.append(name)

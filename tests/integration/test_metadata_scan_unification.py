@@ -974,12 +974,32 @@ class TestNestedCatalogPatterns:
         assert _statistics_scope(item_data) == (catalog_dir, owner)
 
     def test_rm_under_organizing_catalog_updates_versions(
-        self, runner: CliRunner, versioned_year_item: tuple[Path, Path, Path]
+        self,
+        runner: CliRunner,
+        versioned_year_item: tuple[Path, Path, Path],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         from portolan_core.versions import read_versions
 
         catalog_dir, owner, item_data = versioned_year_item
         key = item_data.relative_to(owner).as_posix()
+        collection_path = catalog_dir / "rasters/collection.json"
+        organizer = next(
+            p for p in item_data.parent.parent.glob("*.json") if p.name != "versions.json"
+        )
+        collection = json.loads(collection_path.read_text())
+        collection["links"].append(
+            {"rel": "child", "href": organizer.relative_to(collection_path.parent).as_posix()}
+        )
+        collection_path.write_text(json.dumps(collection))
+        catalog = json.loads(organizer.read_text())
+        catalog["links"].append(
+            {
+                "rel": "item",
+                "href": item_data.with_suffix(".json").relative_to(organizer.parent).as_posix(),
+            }
+        )
+        organizer.write_text(json.dumps(catalog))
         result = runner.invoke(
             cli,
             ["rm", "--force", "--portolan-dir", str(catalog_dir), str(item_data)],
@@ -991,6 +1011,8 @@ class TestNestedCatalogPatterns:
         versions = read_versions(owner / "versions.json")
         assert key in versions.versions[0].assets
         assert key not in versions.versions[-1].assets
+        assert not (organizer.parent / "items.parquet").exists()
+        assert not any("its extent is not derived" in record.message for record in caplog.records)
 
 
 # A stray subdir without {dir_name}.{ext} → ORPHANED, not MISSING

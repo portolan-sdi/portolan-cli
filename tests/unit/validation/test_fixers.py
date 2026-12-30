@@ -2459,7 +2459,7 @@ class TestItemMirrorCogPredicate:
     ) -> None:
         import pyarrow.parquet as pq
 
-        from portolan_cli.stac_parquet import generate_items_parquet
+        from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
         from portolan_core.bbox import bbox_geometry
 
         changed = []
@@ -2479,6 +2479,7 @@ class TestItemMirrorCogPredicate:
             _write_json(item_path, item)
             if refresh:
                 generate_items_parquet(collection)
+                register_mirror_asset(collection)
             item["bbox"] = [2.0, 3.0, 3.0, 4.0]
             item["geometry"] = bbox_geometry(item["bbox"])
             _write_json(item_path, item)

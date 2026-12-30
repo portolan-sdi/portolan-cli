@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import itertools
 import json
+import logging
 import os
 import posixpath
 import stat
@@ -17,6 +18,12 @@ from portolan_core.errors import InvalidStacObjectError
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
 
+
+logger = logging.getLogger(__name__)
+
+
+# Windows ERROR_CANT_RESOLVE_FILENAME, returned for a symbolic-link loop.
+_WIN_CANT_RESOLVE_FILENAME = 1921
 
 #: Link order for a written catalog, collection, or item: the order the links
 #: fixer rebuilds (``validation.fixers._rebuild_links``). Other rels follow in
@@ -425,12 +432,17 @@ def _file_names(base_dir: Path, href: object) -> set[str]:
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
     """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
     # The name decides first, because only a match is worth a look at the disk.
-    if not isinstance(href, str) or file_path.name not in _file_names(base_dir, href):
+    if not isinstance(href, str) or "://" in href:
         return False
-    target = file_path.resolve()
-    return target == (base_dir / href).resolve() or (
-        "\x00" not in unquote(href) and target == resolve_href(base_dir, href).resolve()
-    )
+    try:
+        if file_path.name not in _file_names(base_dir, href):
+            return False
+        target = file_path.resolve()
+        return target == (base_dir / href).resolve() or (
+            "\x00" not in unquote(href) and target == resolve_href(base_dir, href).resolve()
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def data_asset_key(assets: dict[str, Any]) -> str | None:
@@ -445,6 +457,17 @@ def data_asset_key(assets: dict[str, Any]) -> str | None:
     return "data" if "data" in keys else next(iter(keys), None)
 
 
+def is_stac_item(data: object) -> bool:
+    """Whether a JSON document identifies itself as a STAC Item."""
+    return (
+        isinstance(data, dict)
+        and data.get("type") == "Feature"
+        and isinstance(data.get("assets"), dict)
+        and isinstance(data.get("stac_version"), str)
+        and bool(data["stac_version"].strip())
+    )
+
+
 class ItemFile:
     """An item on disk, with its asset keys by the file names that the hrefs give."""
 
@@ -457,7 +480,11 @@ class ItemFile:
         self.keys: dict[str, list[str]] = {}
         for key, asset in self.assets.items():
             href = asset.get("href") if isinstance(asset, dict) else None
-            for name in _file_names(path.parent, href):
+            try:
+                names = _file_names(path.parent, href)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            for name in names:
                 self.keys.setdefault(name, []).append(key)
 
     @classmethod
@@ -471,6 +498,30 @@ class ItemFile:
             return None
         return cls(path, document)
 
+    @classmethod
+    def read_stac(cls, path: Path) -> ItemFile | None:
+        """Read a recognizable STAC Item, rather than a plain GeoJSON feature."""
+        item = cls.read(path)
+        if item is None or not is_stac_item(item.item):
+            return None
+        return item
+
+    def primary_file(self) -> Path | None:
+        """The resolved local primary data file, when the item names one."""
+        return self.asset_file(self.primary) if self.primary is not None else None
+
+    def asset_file(self, key: str) -> Path | None:
+        """Resolve one local asset, skipping unresolvable links."""
+        asset = self.assets.get(key)
+        href = asset.get("href") if isinstance(asset, dict) else None
+        if not isinstance(href, str) or not href or "://" in href:
+            return None
+        try:
+            return local_file(self.path.parent, href).resolve()
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Invalid asset href %r in %s", href, self.path)
+            return None
+
     def keys_of(self, file_path: Path) -> list[str]:
         """The keys of the assets that name ``file_path``."""
         return [
@@ -480,14 +531,40 @@ class ItemFile:
         ]
 
 
+def owned_asset_index(
+    paths: Iterable[Path],
+) -> tuple[dict[Path, list[ItemFile]], dict[tuple[Path, str], ItemFile]]:
+    """Index the catalog's linked items by local asset path and directory/item ID."""
+    by_file: dict[Path, list[ItemFile]] = {}
+    by_id: dict[tuple[Path, str], ItemFile] = {}
+    for path in sorted(paths):
+        item = ItemFile.read_stac(path)
+        if item is None:
+            continue
+        files = {file for key in item.assets if (file := item.asset_file(key)) is not None}
+        for file in files:
+            by_file.setdefault(file, []).append(item)
+        item_id = item.item.get("id")
+        if isinstance(item_id, str) and item_id:
+            by_id[(path.parent, item_id)] = item
+    return by_file, by_id
+
+
 class ItemIndex:
     """The items of one directory, read once, for many ``item_of`` calls."""
 
-    def __init__(self, directory: Path, *, catalog_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        catalog_root: Path | None = None,
+        owns: Callable[[Path], bool] | None = None,
+    ) -> None:
         found = (
             ItemFile.read(path)
             for path in sorted(directory.glob("*.json"))
-            if catalog_root is None or contained_path(catalog_root, path) is not None
+            if (catalog_root is None or contained_path(catalog_root, path) is not None)
+            and (owns is None or owns(path))
         )
         self.items = {item.path.name: item for item in found if item is not None}
         self._by_name: dict[str, list[ItemFile]] = {}
@@ -588,32 +665,85 @@ def iter_links(
     data: dict[str, Any],
     base_dir: Path,
     rels: Iterable[str],
+    *,
+    within: Path | None = None,
+    published_base: str | None = None,
 ) -> Iterator[tuple[dict[str, Any], str, Path]]:
     """Yield ``(link, href, path)`` for each link of ``data`` with a rel in ``rels``."""
     for link, href in _iter_link_hrefs(data, rels):
         if "\x00" in unquote(_href_path(href)):
             continue
         try:
-            path = resolve_href(base_dir, _href_path(href))
+            path = (
+                resolve_href(base_dir, _href_path(href))
+                if within is None
+                else _structural_path(within, base_dir, href, published_base)
+            )
         except (OSError, RuntimeError, ValueError):
             continue
-        yield link, href, path
+        if path is not None:
+            yield link, href, path
+
+
+def local_item_path(root: Path, path: Path) -> Path | None:
+    """Normalize a catalog-root alias without transferring ownership through other symlinks."""
+    absolute_root = root.absolute()
+    root = root.resolve()
+    path = path.absolute()
+    try:
+        if path.is_relative_to(absolute_root):
+            path = root / path.relative_to(absolute_root)
+        elif not path.is_relative_to(root):
+            alias = next((parent for parent in path.parents if parent.resolve() == root), None)
+            if alias is not None:
+                path = root / path.relative_to(alias)
+        return path if path.is_relative_to(root) and path.resolve() == path else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _structural_path(
+    root: Path, base_dir: Path, href: str, published_base: str | None, *, logical: bool = False
+) -> Path | None:
+    """Resolve a local or same-published-base structural href within the catalog."""
+    if not _is_local_link(href):
+        if published_base is None or not href.startswith(published_base):
+            return None
+        href = href[len(published_base) :]
+        base_dir = root
+    path = contained_link_target(root, base_dir, href, logical=True)
+    return path if logical or path is None else local_item_path(root, path)
+
+
+def published_base(root: Path) -> str | None:
+    """Read the root's published base with Rashid's structural URL policy."""
+    from rashid_core.api import CatalogGraph
+
+    data = read_object(root / "catalog.json", boundary=root)
+    return (
+        CatalogGraph.from_documents(root, {"catalog.json": data}).published_base() if data else None
+    )
 
 
 def owned_item_hrefs(
     node_json_path: Path,
     *,
+    within: Path | None = None,
+    strict: bool | None = None,
     catalog_root: Path | None = None,
     logical: bool = False,
     tolerate_invalid: bool = False,
 ) -> list[tuple[str, Path]]:
-    """Every (href, path) for local items the object owns, including missing local files.
-
-    With ``logical``, paths retain symlink names; ``tolerate_invalid`` skips damaged links and owners.
-    """
-    return _owned_item_hrefs(
-        node_json_path, set(), catalog_root or node_json_path.parent, logical, tolerate_invalid
-    )
+    """Every (href, path) for local items the object owns, including missing local files."""
+    return [
+        (href, path)
+        for href, path, _parent in owned_item_links(
+            node_json_path,
+            within=within or catalog_root,
+            strict=(within is None and not tolerate_invalid) if strict is None else strict,
+            logical=logical,
+        )
+    ]
 
 
 def guide_walk_root(
@@ -638,93 +768,139 @@ def _is_local_link(href: str) -> bool:
     from rashid_core.api import is_absolute_href
 
     raw = _href_path(href)
-    return not raw.startswith("//") and (Path(raw).is_absolute() or not is_absolute_href(raw))
+    return (
+        not raw.startswith("//")
+        and not PureWindowsPath(raw).drive.startswith("\\\\")
+        and (Path(raw).is_absolute() or not is_absolute_href(raw))
+    )
 
 
-def _owner_links_valid(path: Path, data: dict[str, Any], *, tolerate_invalid: bool) -> bool:
+def _owner_links_valid(path: Path, data: dict[str, Any], *, strict: bool) -> bool:
     """Validate an owner's link array before walking it."""
     links = data.get("links")
     if not isinstance(links, list):
-        if not tolerate_invalid:
+        if strict:
             raise InvalidStacObjectError(str(path), "expected a links array")
         return False
-    if not tolerate_invalid and not all(_valid_link(link) for link in links):
+    if strict and not all(_valid_link(link) for link in links):
         raise InvalidStacObjectError(str(path), "invalid STAC link")
     return True
 
 
 def _structural_target(
-    catalog_root: Path, base_dir: Path, href: str, rel: str, *, tolerate_invalid: bool
+    root: Path,
+    base_dir: Path,
+    href: str,
+    rel: str,
+    published_base: str | None,
+    *,
+    strict: bool,
+    logical: bool,
 ) -> Path | None:
     """Validate a local document link, retaining missing items for stale-link reporting."""
+    if not _is_local_link(href) and (published_base is None or not href.startswith(published_base)):
+        return None
     try:
         if "\x00" not in unquote(_href_path(href)):
-            path = contained_link_target(catalog_root, base_dir, href, logical=True)
-            if path is not None and _regular_document(
-                path, strict=True, allow_missing=rel == "item"
+            path = _structural_path(root, base_dir, href, published_base, logical=True)
+            if path is not None:
+                # Organizers retain their logical base for their incoming item links.
+                target = path if logical or rel == "child" else local_item_path(root, path)
+                if target is None:
+                    return None
+                if _regular_document(target, strict=True, allow_missing=rel == "item"):
+                    return target
+    except (OSError, RuntimeError, ValueError) as exc:
+        if strict:
+            if isinstance(exc, OSError) and (
+                exc.errno == errno.ELOOP
+                or getattr(exc, "winerror", None) == _WIN_CANT_RESOLVE_FILENAME
             ):
-                return path
-    except (OSError, RuntimeError, ValueError):
-        if not tolerate_invalid:
+                raise InvalidStacObjectError(href, str(exc)) from exc
             raise
-    if not tolerate_invalid:
+    if strict:
         raise InvalidStacObjectError(href, "invalid or uncontained local structural link")
     return None
 
 
-def _owned_item_hrefs(
+def owned_item_links(
+    node_json_path: Path,
+    *,
+    within: Path | None = None,
+    strict: bool = False,
+    logical: bool = False,
+) -> list[tuple[str, Path, Path]]:
+    """Every (href, target, linking document) for the items below a collection."""
+    root = within or node_json_path.parent
+    path = node_json_path if logical else local_item_path(root, node_json_path)
+    if path is None:
+        return []
+    return _owned_item_links(
+        path, set(), root, published_base(root), strict=strict, logical=logical
+    )
+
+
+def _owned_item_links(
     node_json_path: Path,
     active: set[Path],
-    catalog_root: Path,
-    logical: bool,
-    tolerate_invalid: bool,
-) -> list[tuple[str, Path]]:
-    """Walk ``owned_item_hrefs`` with ``active``, the catalogs in the current branch."""
-    key = contained_path(catalog_root, node_json_path)
-    data = read_object(node_json_path, strict=not tolerate_invalid) if key is not None else None
+    root: Path,
+    base: str | None,
+    *,
+    strict: bool = False,
+    logical: bool = False,
+) -> list[tuple[str, Path, Path]]:
+    """Walk items with the catalogs in the current branch as the cycle guard."""
+    key = contained_path(root, node_json_path)
+    data = read_object(node_json_path, strict=strict) if key is not None else None
     if data is None:
-        if active and not tolerate_invalid:
+        if active and strict:
             raise InvalidStacObjectError(str(node_json_path), "missing or uncontained child")
         return []
     kind = data.get("type")
-    if active and kind != "Catalog" and not (tolerate_invalid and kind is None):
-        if not tolerate_invalid and (kind != "Collection" or key in active):
+    if active and kind != "Catalog" and not (not strict and logical and kind is None):
+        if strict and (kind != "Collection" or key in active):
             raise InvalidStacObjectError(
                 str(node_json_path), "expected a Catalog or separate Collection"
             )
         return []
-    if (
-        key is None
-        or key in active
-        or not _owner_links_valid(node_json_path, data, tolerate_invalid=tolerate_invalid)
-    ):
+    if key is None or key in active or not _owner_links_valid(node_json_path, data, strict=strict):
         return []
-    owned: list[tuple[str, Path]] = []
+    owned: list[tuple[str, Path, Path]] = []
     active.add(key)
-
     for link, href in _iter_link_hrefs(data, ("item", "child")):
-        if not _is_local_link(href):
-            continue
         path = _structural_target(
-            catalog_root,
-            node_json_path.parent,
-            href,
-            link["rel"],
-            tolerate_invalid=tolerate_invalid,
+            root, node_json_path.parent, href, link["rel"], base, strict=strict, logical=logical
         )
         if path is None:
             continue
         if link["rel"] == "item":
-            target = path if logical else contained_path(catalog_root, path)
-            if target is not None:
-                owned.append((href, target))
-            elif not tolerate_invalid:
-                raise InvalidStacObjectError(href, "uncontained item target")
+            owned.append((href, path, node_json_path))
         else:
-            owned.extend(_owned_item_hrefs(path, active, catalog_root, logical, tolerate_invalid))
-
+            owned.extend(
+                _owned_item_links(path, active, root, base, strict=strict, logical=logical)
+            )
     active.discard(key)
     return owned
+
+
+def catalog_item_owners(root: Path) -> dict[Path, set[Path]]:
+    """Each recognizable local item and the collection directories that link to it."""
+    root = root.resolve()
+    owners: dict[Path, set[Path]] = {}
+    base = published_base(root)
+    for collection in _visible_files(root, "collection.json"):
+        if local_item_path(root, collection) is None or is_organizing_catalog(
+            collection, boundary=root
+        ):
+            continue
+        try:
+            owned = _owned_item_links(collection, set(), root, base)
+            for _href, path, _parent in owned:
+                if path in owners or ItemFile.read_stac(path) is not None:
+                    owners.setdefault(path, set()).add(collection.parent)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return owners
 
 
 def visible_stac_files(catalog_root: Path) -> list[Path]:

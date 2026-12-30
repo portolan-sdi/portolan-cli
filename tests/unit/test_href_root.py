@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import ast
 from pathlib import Path
 
 import pytest
@@ -14,6 +14,16 @@ from tests.source_roots import CORE_ROOT, REPO_ROOT, SOURCE_ROOTS
 def _sources() -> list[Path]:
     """The Python files of both source folders."""
     return sorted(path for root in SOURCE_ROOTS for path in root.rglob("*.py"))
+
+
+def _normalize_href_calls(source: Path) -> list[ast.Call]:
+    return [
+        node
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "normalize_hrefs"
+    ]
 
 
 class TestHrefRoot:
@@ -58,12 +68,19 @@ class TestEveryCallSiteUsesTheHelper:
         offenders: list[str] = []
 
         for source in _sources():
-            for lineno, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
-                if not re.search(r"\.normalize_hrefs\(", line):
-                    continue
-                if "href_root(" not in line:
+            for call in _normalize_href_calls(source):
+                root = (
+                    call.args[0]
+                    if call.args
+                    else next((arg.value for arg in call.keywords if arg.arg == "root_href"), None)
+                )
+                if not (
+                    isinstance(root, ast.Call)
+                    and isinstance(root.func, ast.Name)
+                    and root.func.id == "href_root"
+                ):
                     rel = source.relative_to(REPO_ROOT)
-                    offenders.append(f"{rel}:{lineno}: {line.strip()}")
+                    offenders.append(f"{rel}:{call.lineno}: {ast.unparse(call)}")
 
         assert offenders == [], (
             "normalize_hrefs must take its root from href_root(), which "
@@ -73,10 +90,9 @@ class TestEveryCallSiteUsesTheHelper:
     @pytest.mark.unit
     def test_the_guard_sees_the_known_call_sites(self) -> None:
         call_sites = [
-            f"{source.relative_to(REPO_ROOT)}:{lineno}"
+            f"{source.relative_to(REPO_ROOT)}:{call.lineno}"
             for source in _sources()
-            for lineno, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1)
-            if re.search(r"\.normalize_hrefs\(", line)
+            for call in _normalize_href_calls(source)
         ]
 
         assert len(call_sites) == 2, f"expected 2 normalize_hrefs call sites, found {call_sites}"
