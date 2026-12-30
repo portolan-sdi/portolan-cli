@@ -2147,6 +2147,7 @@ async def test_imageserver_refuses_aliased_write_before_fetch(
         (item / "old.json").write_text(
             '{"type":"Feature","stac_version":"1.0.0","id":"old","assets":{"data":{"href":"old.tiff"}}}'
         )
+        _register_owned_tile_item(out, item / "old.json")
     elif destination == "hardlink":
         (item / "tile_0_0_raw.tif").hardlink_to(operator)
     elif destination == "raw-alias":
@@ -2199,6 +2200,19 @@ def _catalog_with_tile(tmp_path: Path, valid_rgb_cog: Path) -> tuple[Path, Path]
     raster.parent.mkdir(parents=True)
     shutil.copyfile(valid_rgb_cog, raster)
     return out, raster
+
+
+def _register_owned_tile_item(root: Path, item: Path) -> None:
+    import json
+
+    from portolan_cli.stac import create_collection
+    from portolan_core.stac_links import file_href
+
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["links"].append(
+        {"rel": "item", "href": file_href(item.relative_to(root / "tiles").as_posix())}
+    )
+    (root / "tiles/collection.json").write_text(json.dumps(collection))
 
 
 @pytest.mark.integration
@@ -2288,7 +2302,7 @@ async def test_imageserver_refuses_occupied_geojson_item_before_fetch(
     original = b'{"type":"FeatureCollection","features":[]}'
     item.write_bytes(original)
     fetch = _mock_discovery_without_fetch(monkeypatch, small_extent_metadata)
-    with pytest.raises(ItemFileTakenError, match=r"tile_0_0\.json.*holds GeoJSON"):
+    with pytest.raises(ItemFileTakenError, match=r"tile_0_0\.json.*catalog does not own"):
         await extract_imageserver("https://example.com/ImageServer", tmp_path, license_id="CC0-1.0")
     fetch.assert_not_awaited()
     assert item.read_bytes() == original
@@ -2315,6 +2329,7 @@ def test_tile_preflight_allows_conflict_for_optional_earlier_asset(
     item = create_item(item_id="tile_0_0", bbox=[0, 0, 1, 1])
     item.add_asset("data", pystac.Asset(href=earlier.name, roles=["data"]))
     raster.with_suffix(".json").write_text(json.dumps(item.to_dict()))
+    _register_owned_tile_item(out, raster.with_suffix(".json"))
     occupied = [earlier.with_suffix(".tif"), earlier.with_name("old-tiff.tif")]
     for path in occupied:
         path.write_bytes(b"operator data")
@@ -2346,6 +2361,7 @@ def test_catalog_init_preserves_real_item_and_raster_destinations(
     if kind == "fragment":
         item.add_asset("data", pystac.Asset(href=raster.name, roles=["data"]))
         item_path = item_dir / "tile_0_0.tif#old.json"
+        collection["links"].append({"rel": "item", "href": "tile_0_0/tile_0_0.tif%23old.json"})
     elif kind == "encoded-alias":
         external = tmp_path / "external"
         (external / "sub").mkdir(parents=True)
@@ -2428,7 +2444,9 @@ async def test_catalog_refuses_unsafe_item_write_paths_before_fetch(
         )
     elif kind in {"fragment", "query", "backslash"}:
         delimiter = {"fragment": "#", "query": "?", "backslash": "\\"}[kind]
-        (item_dir / f"tile_0_0.tif{delimiter}old.json").write_bytes(original)
+        item_path = item_dir / f"tile_0_0.tif{delimiter}old.json"
+        item_path.write_bytes(original)
+        _register_owned_tile_item(out, item_path)
     elif kind == "fifo":
         path = item_dir / "tile_0_0.json"
         os.mkfifo(path)
@@ -2489,6 +2507,7 @@ def test_catalog_init_validates_all_raster_preparation_paths(
         item = create_item(item_id="tile_0_0", bbox=[0, 0, 1, 1])
         item.add_asset("data", pystac.Asset(href="old.tiff", roles=["data"]))
         (item_dir / "tile_0_0.json").write_text(json.dumps(item.to_dict()))
+        _register_owned_tile_item(out, item_dir / "tile_0_0.json")
         shutil.copyfile(valid_rgb_cog, operator)
         if kind == "earlier-lead":
             (item_dir / "old.tiff").symlink_to(operator)
@@ -2499,6 +2518,8 @@ def test_catalog_init_validates_all_raster_preparation_paths(
             elif kind == "earlier-thumbnail":
                 (item_dir / "old.thumb.jpg").symlink_to(foreign_thumbnail)
     original = operator.read_bytes()
+    collection_path = out / "tiles/collection.json"
+    before_collection = collection_path.read_bytes() if collection_path.exists() else None
     if kind == "regular":
         assert _auto_init_catalog(out)
         assert (item_dir / "old.tif").is_file()
@@ -2506,7 +2527,9 @@ def test_catalog_init_validates_all_raster_preparation_paths(
     else:
         with pytest.raises(InputValidationError, match=r"outside|alias"):
             _auto_init_catalog(out)
-        assert not (out / "tiles/collection.json").exists()
+        assert (
+            collection_path.read_bytes() if collection_path.exists() else None
+        ) == before_collection
         assert raster.read_bytes() == valid_rgb_cog.read_bytes()
     assert operator.read_bytes() == original
     assert not foreign_thumbnail.exists()
@@ -2602,19 +2625,21 @@ def test_catalog_link_title_handles_unrelated_target(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("decoded_exists", [True, False])
-@pytest.mark.parametrize("child_name", ["child.json", "old child.json"])
+@pytest.mark.parametrize("child_name", ["child", "old child"])
 def test_file_uri_child_uses_same_encoded_item_as_preflight(
     tmp_path: Path, valid_rgb_cog: Path, decoded_exists: bool, child_name: str
 ) -> None:
     import json
+
+    import pystac
 
     from portolan_cli.extract.arcgis.imageserver.extractor import _auto_init_catalog
     from portolan_cli.input_hardening import InputValidationError
     from portolan_cli.stac import create_collection, create_item
 
     out, _ = _catalog_with_tile(tmp_path, valid_rgb_cog)
-    child_dir = out / "old"
-    child_dir.mkdir()
+    child_dir = out / "old" / child_name
+    child_dir.mkdir(parents=True)
     original = json.dumps(create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict())
     operator = tmp_path / "operator.json"
     operator.write_text(original)
@@ -2622,12 +2647,10 @@ def test_file_uri_child_uses_same_encoded_item_as_preflight(
     decoded = child_dir / "old item.json"
     if decoded_exists:
         decoded.write_text(original)
-    child = create_collection(collection_id="old", description="Old").to_dict()
+    child = pystac.Catalog(id="old", description="Old").to_dict()
     child["links"].append({"rel": "item", "href": "old%20item.json"})
-    child_path = child_dir / child_name
+    child_path = child_dir / "catalog.json"
     child_path.write_text(json.dumps(child))
-    if " " in child_name:
-        (child_dir / child_name.replace(" ", "%20")).hardlink_to(operator)
     collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
     collection["links"].append({"rel": "child", "href": child_path.as_uri()})
     (out / "tiles/collection.json").write_text(json.dumps(collection))

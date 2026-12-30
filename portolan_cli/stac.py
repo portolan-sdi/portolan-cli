@@ -25,6 +25,7 @@ from portolan_core.bbox import (
 from portolan_core.constants import PARTITION_EXTENSION_URI, PORTOLAN_SCHEMA_URI, ROLE_VISUAL
 from portolan_core.errors import AssetKeyCollisionError, InvalidBboxError
 from portolan_core.extension_registry import EXTENSION_REGISTRY
+from portolan_core.format_families import VECTOR_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
@@ -772,16 +773,21 @@ def build_stac_extensions(properties: dict[str, object]) -> list[str]:
     return extensions
 
 
-def _merge_table_columns(
-    existing_columns: list[dict[str, object]],
+def merge_table_columns(
+    existing_columns: list[Any],
     new_schema: dict[str, str],
     strategy: MergeStrategy,
+    *,
+    keep_others: bool = False,
+    first_parquet: bool = False,
 ) -> list[dict[str, object]]:
     """Build table:columns from the schema, keeping the human fields of each column."""
     if strategy == MergeStrategy.OVERWRITE:
         return [{"name": name, "type": dtype} for name, dtype in new_schema.items()]
 
-    existing_by_name = {col["name"]: col for col in existing_columns if "name" in col}
+    existing_by_name = {
+        col["name"]: col for col in existing_columns if isinstance(col, dict) and "name" in col
+    }
 
     merged_columns = []
     for name, dtype in new_schema.items():
@@ -800,7 +806,34 @@ def _merge_table_columns(
             # New column: just name and type
             merged_columns.append({"name": name, "type": dtype})
 
+    if keep_others:
+        # Before the first Parquet file, Portolan wrote no column at all.
+        merged_columns += [
+            col
+            for col in existing_columns
+            if (first_parquet or is_hand_written_column(col))
+            and not (isinstance(col, dict) and col.get("name") in new_schema)
+        ]
     return merged_columns
+
+
+def is_hand_written_column(column: object) -> bool:
+    """Whether a column entry has a field that Portolan does not write, such as a description."""
+    return isinstance(column, dict) and bool(column.keys() - {"name", "type", "statistics"})
+
+
+def holds_other_vectors(assets: object) -> bool:
+    """Whether a collection has a vector file that Portolan reads no columns from.
+
+    A person writes the columns of such a file, so ``add`` must not drop them.
+    """
+    found = assets.values() if isinstance(assets, dict) else ()
+    return any(
+        isinstance(asset, dict)
+        and "data" in (asset.get("roles") or [])
+        and PurePosixPath(str(asset.get("href"))).suffix.lower() in VECTOR_EXTENSIONS - {".parquet"}
+        for asset in found
+    )
 
 
 def add_table_extension(
@@ -808,6 +841,7 @@ def add_table_extension(
     metadata: object,
     *,
     merge_strategy: MergeStrategy = MergeStrategy.SMART,
+    first_parquet: bool = False,
 ) -> None:
     """Add Table extension fields to a collection from GeoParquet metadata.
 
@@ -815,6 +849,7 @@ def add_table_extension(
         collection: The collection to add extension fields to.
         metadata: A GeoParquetMetadata-like object with feature_count, geometry_column, and schema attributes.
         merge_strategy: How to handle conflicts with existing metadata.
+        first_parquet: Whether the saved collection holds no Parquet file yet.
     """
     # Set row count (machine-derivable: always update in SMART/OVERWRITE)
     if hasattr(metadata, "feature_count") and metadata.feature_count is not None:
@@ -827,10 +862,14 @@ def add_table_extension(
     # Set columns from schema with merge logic
     if hasattr(metadata, "schema") and metadata.schema:
         existing_columns = collection.extra_fields.get("table:columns", [])
-        collection.extra_fields["table:columns"] = _merge_table_columns(
+        collection.extra_fields["table:columns"] = merge_table_columns(
             existing_columns if isinstance(existing_columns, list) else [],
             metadata.schema,
             merge_strategy,
+            keep_others=holds_other_vectors(
+                {key: asset.to_dict() for key, asset in collection.assets.items()}
+            ),
+            first_parquet=first_parquet,
         )
 
     # Update stac_extensions if not already present
@@ -858,6 +897,8 @@ def document_tabular_table(
     asset_key: str,
     metadata: TabularMetadata,
     merge_strategy: MergeStrategy,
+    *,
+    first_parquet: bool = False,
 ) -> None:
     """Document a plain-Parquet asset's columns with the table extension."""
     assets = collection_data.get("assets", {})
@@ -870,10 +911,12 @@ def document_tabular_table(
     target: dict[str, Any] = assets[asset_key] if others_hold_the_collection else collection_data
 
     existing = target.get("table:columns")
-    target["table:columns"] = _merge_table_columns(
+    target["table:columns"] = merge_table_columns(
         existing if isinstance(existing, list) else [],
         metadata.schema,
         merge_strategy,
+        keep_others=target is collection_data and holds_other_vectors(assets),
+        first_parquet=first_parquet,
     )
     target["table:row_count"] = metadata.row_count
 
@@ -1197,8 +1240,12 @@ def _build_bands_from_metadata(metadata: object) -> list[dict[str, object]] | No
 def _set_bands_on_data_assets(
     item: pystac.Item,
     bands: list[dict[str, object]],
+    asset_key: str | None,
 ) -> None:
     """Attach the STAC v1.1.0 unified ``bands`` array to the item's data asset."""
+    if asset_key is not None:
+        item.assets[asset_key].extra_fields["bands"] = bands
+        return
     data_asset = item.assets.get("data")
     if data_asset is None:
         data_asset = next(
@@ -1212,12 +1259,15 @@ def _set_bands_on_data_assets(
 def add_raster_extension(
     item: pystac.Item,
     metadata: object,
+    *,
+    asset_key: str | None = None,
 ) -> None:
     """Add Raster extension fields to an item from COG metadata.
 
     Args:
         item: The STAC item to add extension fields to.
         metadata: A metadata object with resolution and band information.
+        asset_key: The data asset described by the metadata, when known.
     """
     stac_props = _get_stac_properties(metadata)
 
@@ -1241,7 +1291,7 @@ def add_raster_extension(
         else:
             bands = _build_bands_from_metadata(metadata)
     if bands:
-        _set_bands_on_data_assets(item, bands)
+        _set_bands_on_data_assets(item, bands, asset_key)
 
     # Declare raster only when a raster:-prefixed field was written; raster v2.0.0
     # rejects a declaration with no raster field.
@@ -1304,6 +1354,7 @@ class CollectionMember:
     start: datetime | None = None
     end: datetime | None = None
     properties: Mapping[str, Any] = field(default_factory=dict)
+    extensions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1313,6 +1364,7 @@ class CollectionFields:
     spatial: pystac.SpatialExtent | None
     temporal: pystac.TemporalExtent | None
     summaries: dict[str, Any]
+    item_extensions: tuple[str, ...] = ()
 
 
 def build_spatial_extent(
@@ -1375,6 +1427,9 @@ def derive_collection_fields(
         spatial=spatial,
         temporal=_temporal_extent(members),
         summaries=summarize_properties(m.properties for m in members if m.properties),
+        item_extensions=tuple(
+            dict.fromkeys(url for member in members for url in member.extensions)
+        ),
     )
 
 
@@ -1389,13 +1444,14 @@ def _declared_extensions(
     stored: Mapping[str, Any],
     derived: Mapping[str, Any],
     other_keys: Iterable[str],
+    item_extensions: Sequence[str] = (),
 ) -> list[str]:
     """The extension URLs a collection declares once its summaries are derived."""
-    needed = build_stac_extensions(dict(derived))
+    needed = [*build_stac_extensions(dict(derived)), *item_extensions]
     in_use = set(needed) | set(build_stac_extensions(dict.fromkeys(other_keys)))
     stale = set(build_stac_extensions(dict(stored))) - in_use
     result = [url for url in declared if url not in stale]
-    result.extend(url for url in needed if url not in result)
+    result.extend(url for url in dict.fromkeys(needed) if url not in result)
     return result
 
 
@@ -1412,7 +1468,7 @@ def apply_collection_fields(collection: pystac.Collection, fields: CollectionFie
         *(key for asset in collection.assets.values() for key in asset.extra_fields),
     ]
     collection.stac_extensions = _declared_extensions(
-        collection.stac_extensions, stored, fields.summaries, other_keys
+        collection.stac_extensions, stored, fields.summaries, other_keys, fields.item_extensions
     )
 
 
@@ -1435,15 +1491,21 @@ def apply_collection_fields_to_dict(data: dict[str, Any], fields: CollectionFiel
         *(key for asset in assets.values() if isinstance(asset, dict) for key in asset),
     ]
     declared = _declared_extensions(
-        data.get("stac_extensions") or [], stored, fields.summaries, other_keys
+        data.get("stac_extensions") or [],
+        stored,
+        fields.summaries,
+        other_keys,
+        fields.item_extensions,
     )
     if declared or "stac_extensions" in data:
         data["stac_extensions"] = declared
 
 
-def declare_file_extension(collection: pystac.Collection) -> None:
+def declare_file_extension(
+    collection: pystac.Collection, *, items: Iterable[pystac.Item] | None = None
+) -> None:
     """Declare the STAC file extension when an asset under the collection uses it."""
-    if not _any_asset_declares_file_fields(collection):
+    if not _any_asset_declares_file_fields(collection, items=items):
         return
 
     file_ext_url = EXTENSION_URLS["file"]
@@ -1451,13 +1513,15 @@ def declare_file_extension(collection: pystac.Collection) -> None:
         collection.stac_extensions.append(file_ext_url)
 
 
-def _any_asset_declares_file_fields(collection: pystac.Collection) -> bool:
+def _any_asset_declares_file_fields(
+    collection: pystac.Collection, *, items: Iterable[pystac.Item] | None = None
+) -> bool:
     """Whether any asset on the collection or its items carries ``file:size``."""
     if any(_has_file_size(asset) for asset in collection.assets.values()):
         return True
     return any(
         _has_file_size(asset)
-        for item in collection.get_items(recursive=True)
+        for item in (collection.get_items(recursive=True) if items is None else items)
         for asset in item.assets.values()
     )
 

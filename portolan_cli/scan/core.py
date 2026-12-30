@@ -714,6 +714,7 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
         _collect_files_for_add,
         _collection_targets,
         _pmtiles_rendered,
+        _RecordedItem,
         _without_lone_pmtiles,
     )
     from portolan_core.run_state import RunState
@@ -748,6 +749,8 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
         groups[resolved.parent].append(resolved)
     collected: dict[Path, list[tuple[Path, str]]] = {}
     outputs: dict[Path, Path | None] = {}
+    recorded: dict[Path, list[_RecordedItem]] = {}
+    standalone_ids: dict[Path, str] = {}
     for directory, paths in groups.items():
         with report_errors(directory):
             collected[directory] = _collect_files_for_add(
@@ -761,13 +764,19 @@ def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) 
                 excluded_paths=ctx.failed_handlers,
                 plans=ctx.handler_plans,
                 deferred_outputs=outputs,
+                recorded_items=recorded,
+                standalone_ids=standalone_ids,
             )
     rendered = _pmtiles_rendered(outputs)
     targets: set[str] = set()
     for directory, files in collected.items():
         with report_errors(directory):
             eligible = _without_lone_pmtiles(files, rendered, lambda _path, _reason: None)
-            targets.update(_collection_targets(eligible, root, state))
+            targets.update(
+                _collection_targets(
+                    eligible, root, state, recorded_items=recorded, standalone_ids=standalone_ids
+                )
+            )
     return targets
 
 

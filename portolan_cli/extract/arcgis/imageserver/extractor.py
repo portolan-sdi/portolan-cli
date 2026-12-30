@@ -741,7 +741,13 @@ def _validate_tile_destinations(
 
 
 def _validate_tile_preparation(
-    root: Path, data: Path, collection_id: str, state: RunState, *, item_id: str | None = None
+    root: Path,
+    data: Path,
+    collection_id: str,
+    state: RunState,
+    *,
+    item_id: str | None = None,
+    recorded_item: tuple[Path, str] | None = None,
 ) -> Path | None:
     """Check the input, conversion candidates, and item document that preparation selects."""
     from portolan_cli.convert import claim_output
@@ -760,19 +766,27 @@ def _validate_tile_preparation(
     if handler is None:
         return None
     collection_dir = root / collection_id
-    derived, flat = _derive_item_id_and_asset_level(data, collection_dir, item_id)
+    derived, flat = (
+        (recorded_item[1], False)
+        if recorded_item is not None and item_id is None
+        else _derive_item_id_and_asset_level(data, collection_dir, item_id)
+    )
     collection_level = flat and handler.asset_level == "collection"
     validate_extraction_json_candidates(root, data.parent.relative_to(root))
     target = claim_output(
         data, handler.output_path(data, data.parent), state=state, validate_candidate=validate
     )
+    state.require_local_asset_key(data, collection_dir)
+    state.require_local_asset_key(target, collection_dir)
     item, _ = _item_document(
         target,
         data.parent,
         derived,
         reuse=item_id is None and not flat,
         collection_level=collection_level,
+        collection_dir=collection_dir,
         state=state,
+        recorded_item=recorded_item,
     )
     validate(thumbnail_path_for(target))
     if collection_level:
@@ -781,11 +795,34 @@ def _validate_tile_preparation(
     return item
 
 
+def _validate_earlier_tile_data(root: Path, item_path: Path) -> Path | None:
+    """Check the recorded primary's actual path before the earlier-data preparation."""
+    from portolan_core.stac_links import ItemFile, resolve_href
+
+    item = ItemFile.read_stac(item_path)
+    if item is None or item.primary is None:
+        return None
+    href = item.assets[item.primary].get("href")
+    if not isinstance(href, str) or not href or "://" in href:
+        return None
+    literal = item_path.parent / href
+    candidate = (
+        literal
+        if literal.exists() or literal.is_symlink()
+        else resolve_href(item_path.parent, href)
+    )
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    validate_extraction_destinations(root, [relative_write_path(root, candidate)])
+    return item.primary_file()
+
+
 def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> None:
     """Use add's input expansion, output ownership and item selection before extracting tiles."""
-    from portolan_cli.add import _collect_files_for_add
+    from portolan_cli.add import AddFailure, _collect_files_for_add, _RecordedItem
     from portolan_cli.discovery import get_sidecars
-    from portolan_cli.preparation import _data_file_of, ignored_by
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.preparation import ignored_by
     from portolan_core.config import get_ignored_files
     from portolan_core.errors import ItemFileTakenError, OutputExistsError
     from portolan_core.run_state import RunState
@@ -796,9 +833,26 @@ def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> Non
     data_paths = [root / path for path in files]
     sidecars = {path.relative_to(root) for data in data_paths for path in get_sidecars(data)}
     validate_extraction_destinations(root, sorted(sidecars))
+    # Ownership discovery also reads existing collection documents.
+    validate_extraction_catalog(root, ())
     state = RunState.open(root)
-    candidates = _collect_files_for_add(data_paths, root, None, [], force=True, state=state)
-    collections = {collection_id for _, collection_id in candidates}
+    recorded: dict[Path, list[_RecordedItem]] = {}
+    failures: list[AddFailure] = []
+    candidates = _collect_files_for_add(
+        data_paths,
+        root,
+        None,
+        [],
+        force=True,
+        state=state,
+        recorded_items=recorded,
+        failures=failures,
+    )
+    if failures:
+        raise InputValidationError(failures[0].error)
+    collections = {collection_id for _, collection_id in candidates} | {
+        owner for entries in recorded.values() for _, owner, _ in entries
+    }
     for collection_id in collections:
         validate_collection_id(collection_id)
     validate_extraction_catalog(root, (Path(key) for key in collections))
@@ -806,11 +860,26 @@ def _validate_catalog_tile_items(output_dir: Path, paths: Iterable[Path]) -> Non
 
     ignored = get_ignored_files(root, state=state)
     for data, collection_id in candidates:
-        item = _validate_tile_preparation(root, data, collection_id, state)
+        recorded_item = next(
+            (
+                (path, item_id)
+                for path, owner, item_id in recorded.get(data, ())
+                if owner == collection_id
+            ),
+            None,
+        )
+        item = _validate_tile_preparation(
+            root, data, collection_id, state, recorded_item=recorded_item
+        )
         if item is None:
             continue
-        earlier = _data_file_of(item)
-        if earlier is not None and earlier != data and not ignored_by(earlier, ignored):
+        earlier = _validate_earlier_tile_data(root, item)
+        if (
+            earlier is not None
+            and earlier.is_file()
+            and earlier != data
+            and not ignored_by(earlier, ignored)
+        ):
             with contextlib.suppress(ItemFileTakenError, OutputExistsError):
                 _validate_tile_preparation(root, earlier, collection_id, state, item_id=item.stem)
 

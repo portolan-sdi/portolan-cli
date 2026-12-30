@@ -1226,6 +1226,9 @@ class TestMultiAssetProperties:
             # Create structural files that should be ignored
             for ignored in IGNORED_FILES:
                 (item_dir / ignored).write_text("{}")
+            (item_dir / "versions.json").write_text(
+                '{"spec_version": "1.0.0", "current_version": null, "versions": []}'
+            )
 
             # Create a regular file
             (item_dir / "readme.txt").write_text("hello")
@@ -1243,7 +1246,7 @@ class TestMultiAssetProperties:
                 assert filename not in IGNORED_FILES, f"Structural {filename} included"
 
             # But regular files should be
-            assert "readme.txt" in asset_files or "data.parquet" in asset_files
+            assert set(asset_files) == {"readme.txt", "data.parquet"}
 
 
 # Property: catalog root detection for add.

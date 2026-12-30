@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 import pytest
 
-from portolan_core.stac_links import published_files, published_tree, resolve_href
+from portolan_core.stac_links import owned_item_links, published_files, published_tree, resolve_href
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -76,3 +76,41 @@ def test_the_tree_walk_reads_no_document_outside_the_catalog(tmp_path: Path) -> 
     published = published_tree(catalog_root, ["catalog.json"])
 
     assert published == {"catalog.json", "README.md", "AGENTS.md"}
+
+
+@pytest.mark.parametrize("kind", ["file-uri", "localhost", "native", "encoded", "reenter"])
+def test_owned_links_resolve_contained_local_paths(tmp_path: Path, kind: str) -> None:
+    root = tmp_path / "catalog"
+    collection = root / "tiles/collection.json"
+    collection.parent.mkdir(parents=True)
+    item = root / "old item.json"
+    item.write_text("{}")
+    href = {
+        "file-uri": item.as_uri(),
+        "localhost": item.as_uri().replace("file://", "file://localhost"),
+        "native": str(item),
+        "encoded": "../old%20item.json",
+        "reenter": "../../catalog/old%20item.json",
+    }[kind]
+    external = tmp_path / "outside.json"
+    external.write_text("{}")
+    alias = collection.parent / "alias.json"
+    hrefs = [href, external.as_uri()]
+    try:
+        alias.symlink_to(item)
+    except OSError:
+        pass
+    else:
+        hrefs.append(alias.name)
+    collection.write_text(
+        json.dumps(
+            {
+                "type": "Collection",
+                "links": [{"rel": "item", "href": value} for value in hrefs],
+            }
+        )
+    )
+
+    assert owned_item_links(collection, within=root) == [
+        (href, item.resolve(), collection.resolve())
+    ]

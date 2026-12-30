@@ -256,7 +256,7 @@ class ItemAlreadyExistsError(ItemError):
 
 
 class ItemFileTakenError(ItemError):
-    """Raised when the file name of a new item belongs to a GeoJSON file.
+    """Raised when the destination name of an item is unavailable.
 
     Error code: PRTLN-ITM003
     """
@@ -266,7 +266,7 @@ class ItemFileTakenError(ItemError):
 
     def __init__(self, path: str) -> None:
         super().__init__(
-            f"'{path}' holds GeoJSON data, and the new item needs that file name. "
+            f"'{path}' is reserved or holds a file that the catalog does not own. "
             "Rename the file, or set another name with --item-id.",
             path=path,
         )

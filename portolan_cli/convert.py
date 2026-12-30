@@ -1511,8 +1511,9 @@ def convert_multilayer_file(
     settings: VectorSettings | None = None,
     *,
     state: RunState | None = None,
+    validate_output: Callable[[Path], None] | None = None,
 ) -> list[LayerConversionResult]:
-    """Convert all layers in a multi-layer file to separate GeoParquet files."""
+    """Convert all layers to GeoParquet, validating their destinations before writing."""
     from portolan_cli.formats import list_layers
 
     if not source.exists():
@@ -1529,16 +1530,23 @@ def convert_multilayer_file(
             "FileGDB requires GDAL; GeoPackage should work with sqlite3."
         )
 
-    results: list[LayerConversionResult] = []
-
+    outputs: list[tuple[str, Path | OutputExistsError]] = []
     for layer_name in layers:
         default_path = output_dir / f"{source.stem}_{layer_name}.parquet"
         try:
-            output_path = claim_output(source, default_path, state=state)
+            claimed_path = claim_output(source, default_path, state=state)
         except OutputExistsError as err:
-            results.append(LayerConversionResult(source, layer_name, None, False, str(err)))
+            outputs.append((layer_name, err))
             continue
+        if validate_output is not None:
+            validate_output(claimed_path)
+        outputs.append((layer_name, claimed_path))
 
+    results: list[LayerConversionResult] = []
+    for layer_name, output_path in outputs:
+        if isinstance(output_path, OutputExistsError):
+            results.append(LayerConversionResult(source, layer_name, None, False, str(output_path)))
+            continue
         # The provenance record hashes the source through the run memo, so a
         # file of N layers is hashed once, not N times.
         hashing = in_run(state) if state is not None else contextlib.nullcontext()

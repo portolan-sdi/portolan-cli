@@ -227,42 +227,43 @@ def _add_to_tiles(root: Path, raster: Path, child_href: str) -> None:
 def test_add_reads_and_saves_decoded_file_uri_child(
     conformant_catalog: Path, valid_rgb_cog: Path, uri_prefix: str, item_name: str, child_name: str
 ) -> None:
-    from portolan_cli.stac import create_collection, create_item
+    import pystac
+
+    from portolan_cli.stac import create_item
     from portolan_core.stac_links import file_href, resolve_href
 
     root = conformant_catalog
     raster = root / "tiles/tile_0_0/tile_0_0.tif"
     raster.parent.mkdir(parents=True)
     raster.write_bytes(valid_rgb_cog.read_bytes())
-    child_dir = root / "old"
-    child_dir.mkdir()
+    child_dir = root / "old" / child_name
+    child_dir.mkdir(parents=True)
 
     item = child_dir / item_name
     item_data = create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()
-    item_data["collection"] = "old"
-    item_data["links"].append({"rel": "collection", "href": file_href(child_name)})
+    item_data["collection"] = "tiles"
+    item_data["links"].append({"rel": "collection", "href": "../../tiles/collection.json"})
     item.write_text(json.dumps(item_data))
     other_item = child_dir / (
         "old%20item.json" if item_name == "old item.json" else "old item.json"
     )
     other_item.write_text(json.dumps(create_item(item_id="other", bbox=[2, 2, 3, 3]).to_dict()))
     other_original = other_item.read_bytes()
-    child = create_collection(collection_id="old", description="Old").to_dict()
+    child = pystac.Catalog(id="old", description="Old").to_dict()
     child["links"].append({"rel": "item", "href": file_href(item_name)})
-    decoded = child_dir / child_name
+    decoded = child_dir / "catalog.json"
     decoded.write_text(json.dumps(child))
-    decoy = child_dir / file_href(child_name)
-    decoy.write_text(
-        json.dumps(create_collection(collection_id="decoy", description="Decoy").to_dict())
-    )
-    original = decoy.read_bytes()
+    decoy = child_dir.parent / file_href(child_name) / "catalog.json"
+    decoy.parent.mkdir()
+    decoy.write_text(json.dumps(pystac.Catalog(id="decoy", description="Decoy").to_dict()))
     _add_to_tiles(root, raster, decoded.as_uri().replace("file://", uri_prefix))
 
-    assert decoy.read_bytes() == original
+    assert json.loads(decoy.read_text())["id"] == "decoy"
     assert other_item.read_bytes() == other_original
     tiles = root / "tiles/collection.json"
-    _assert_relative_links(item, {"root": tiles, "parent": decoded, "collection": decoded})
-    _assert_relative_links(decoded, {"root": tiles, "parent": tiles})
+    _assert_relative_links(
+        item, {"root": root / "catalog.json", "parent": decoded, "collection": tiles}
+    )
     saved = json.loads(decoded.read_text())
     assert saved["id"] == "old"
     assert [
@@ -289,6 +290,30 @@ def _assert_relative_links(document: Path, expected: dict[str, Path]) -> None:
         assert resolve_href(document.parent, href) == target
 
 
+def test_add_does_not_save_unowned_file_uri_child_collection(
+    conformant_catalog: Path, valid_rgb_cog: Path
+) -> None:
+    from portolan_cli.stac import create_collection, create_item
+
+    root = conformant_catalog
+    raster = root / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    raster.write_bytes(valid_rgb_cog.read_bytes())
+    child_dir = root / "old"
+    child_dir.mkdir()
+    item = child_dir / "old item.json"
+    item.write_text(json.dumps(create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()))
+    child = create_collection(collection_id="old", description="Old").to_dict()
+    child["links"].append({"rel": "item", "href": "old%20item.json"})
+    foreign = child_dir / "child#collection.json"
+    foreign.write_text(json.dumps(child))
+    before = {path: path.read_bytes() for path in (foreign, item)}
+
+    _add_to_tiles(root, raster, foreign.as_uri())
+
+    assert {path: path.read_bytes() for path in before} == before
+
+
 @pytest.mark.parametrize("uri_owner", [False, True])
 @pytest.mark.parametrize("kind", ["fragment", "query", "dot-segments"])
 def test_add_preserves_distinct_item_link_targets(
@@ -296,7 +321,9 @@ def test_add_preserves_distinct_item_link_targets(
 ) -> None:
     import os
 
-    from portolan_cli.stac import create_collection, create_item
+    import pystac
+
+    from portolan_cli.stac import create_item
     from portolan_core.stac_links import resolve_href
 
     if kind == "query" and os.name == "nt":
@@ -319,21 +346,22 @@ def test_add_preserves_distinct_item_link_targets(
         item = child_dir / ("old.json#copy.json" if kind == "fragment" else "old.json?copy.json")
         href = item.name.replace("#", "%23").replace("?", "%3F")
     item_data = create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()
-    item_data["collection"] = "old"
-    item_data["links"].append({"rel": "collection", "href": "child.json"})
+    item_data["collection"] = "tiles"
+    item_data["links"].append({"rel": "collection", "href": "../tiles/collection.json"})
     item.write_text(json.dumps(item_data))
     decoy.write_text(json.dumps(create_item(item_id="other", bbox=[2, 2, 3, 3]).to_dict()))
     original = decoy.read_bytes()
-    child = create_collection(collection_id="old", description="Old").to_dict()
+    child = pystac.Catalog(id="old", description="Old").to_dict()
     child["links"].append({"rel": "item", "href": href})
-    child_path = child_dir / "child.json"
+    child_path = child_dir / "catalog.json"
     child_path.write_text(json.dumps(child))
-    _add_to_tiles(root, raster, child_path.as_uri() if uri_owner else "../old/child.json")
+    _add_to_tiles(root, raster, child_path.as_uri() if uri_owner else "../old/catalog.json")
 
     assert decoy.read_bytes() == original
     tiles = root / "tiles/collection.json"
-    _assert_relative_links(item, {"root": tiles, "parent": child_path, "collection": child_path})
-    _assert_relative_links(child_path, {"root": tiles, "parent": tiles})
+    _assert_relative_links(
+        item, {"root": root / "catalog.json", "parent": child_path, "collection": tiles}
+    )
     saved = json.loads(child_path.read_text())
     assert [
         resolve_href(child_dir, link["href"]) for link in saved["links"] if link["rel"] == "item"

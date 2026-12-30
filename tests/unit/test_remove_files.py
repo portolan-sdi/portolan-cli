@@ -44,13 +44,16 @@ def catalog(tmp_path: Path) -> Path:
 
     coll_dir = root / "mycoll"
     coll_dir.mkdir()
-    (coll_dir / "collection.json").write_text("{}\n", encoding="utf-8")
+    (coll_dir / "collection.json").write_text(
+        '{"links": [{"rel": "item", "href": "./districts/item.json"}]}', encoding="utf-8"
+    )
     (coll_dir / "tunnels.parquet").write_bytes(b"fake")
 
     item_dir = coll_dir / "districts"
     item_dir.mkdir()
     (item_dir / "item.json").write_text(
-        '{"type": "Feature", "assets": {"data": {"href": "./districts.parquet", "roles": ["data"]}}}',
+        '{"type": "Feature", "stac_version": "1.1.0", "assets": '
+        '{"data": {"href": "./districts.parquet", "roles": ["data"]}}}',
         encoding="utf-8",
     )
     (item_dir / "districts.parquet").write_bytes(b"fake")

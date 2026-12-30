@@ -208,3 +208,9 @@ def current_extraction_io() -> LocalStacIO | None:
     """Use the bounded reader and writer only within an extraction."""
     root = _extraction_root.get()
     return LocalStacIO(root) if root is not None else None
+
+
+def validate_extraction_stac_destination(path: Path) -> None:
+    """Apply the scoped STAC write-path check before a direct JSON write."""
+    if (io := current_extraction_io()) is not None:
+        io.local_path(path.absolute().as_uri())

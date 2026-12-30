@@ -2712,6 +2712,7 @@ class TestPartitionedOutputWithGeoparquetIO:
             is_collection_level_asset=True,
             format_name="geoparquet",
             created_output=created_output,
+            source_paths={path: path.name},
         )
 
     @pytest.mark.unit
@@ -2770,7 +2771,7 @@ class TestPartitionedOutputWithGeoparquetIO:
             force=True,
             reconvert=False,
             skip_partitioning=False,
-            batch_exclude_names=frozenset(),
+            batch_exclude_paths=frozenset(),
         )
 
         prepared, failures, skips = add._prepare_multilayer_file(gpkg, "coll", opts)
@@ -2829,7 +2830,7 @@ class TestPartitionedOutputWithGeoparquetIO:
             force=True,
             reconvert=False,
             skip_partitioning=True,
-            batch_exclude_names=frozenset(),
+            batch_exclude_paths=frozenset(),
         )
 
         prepared, failures, skips = add._prepare_multilayer_file(gpkg, "coll", opts)
