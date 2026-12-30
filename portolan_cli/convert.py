@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import shutil
 import tempfile
 import time
 import warnings
@@ -490,13 +491,11 @@ def _provenance_path(source: Path, state: RunState | None = None) -> tuple[str, 
     return "absolute", resolved.as_posix()
 
 
-def with_provenance(table: Any, source: Path, *, require_geometry: bool = False) -> Any:
+def with_provenance(table: Any, source: Path) -> Any:
     """Return a geoparquet-io table whose footer will name ``source``."""
     from geoparquet_io.api.table import Table
 
     if not isinstance(table, Table):
-        return table
-    if require_geometry and table.geometry_column is None:
         return table
     arrow = table.table
     metadata = dict(arrow.schema.metadata or {})
@@ -601,7 +600,7 @@ def claim_output(source: Path, output: Path, *, state: RunState | None = None) -
         )
         if available and (state is None or state.reserve_output(source, candidate)):
             return candidate
-    raise OutputExistsError(source.name, output.name)
+    raise OutputExistsError(source.name, output.name, distinct_output_path(source, output).name)
 
 
 def _batch_has_output_inputs(paths: list[Path], catalog_root: Path, state: RunState | None) -> bool:
@@ -640,7 +639,6 @@ def _convert_to(
     target: Path,
 ) -> Path:
     """Convert ``source`` with its handler and store the output at ``target``."""
-    import shutil
     import tempfile
 
     stem = handler.output_path(source, output_dir).stem

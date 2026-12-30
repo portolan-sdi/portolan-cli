@@ -1230,8 +1230,7 @@ def _fix_partition(root: Path, dry_run: bool, _state: RunState | None = None) ->
                     "or delete the field and run this again"
                     if authored
                     else "partition:glob needs a bucket URL: set PORTOLAN_REMOTE and run this again, "
-                    "or run `portolan push`, which writes it to the published copy (add --force "
-                    "when the collection has no new version)",
+                    "or run `portolan push`, which writes it to the published copy",
                 )
             )
     return results
@@ -1558,6 +1557,50 @@ def repair_written_items(
             report_failure=owned_items is not None,
         )
     )
+    return results
+
+
+def record_replaced_files(
+    state: RunState, *, dry_run: bool, scope: Path | None = None
+) -> list[FixResult]:
+    """Record the new bytes of each tracked file that ``add`` does not process, such as a thumbnail.
+
+    A changed source waits for ``add``. ``scope`` limits the work to one file or directory.
+    """
+    from portolan_cli.derived_assets import source_for_add
+    from portolan_cli.finalization import stage_rewritten
+    from portolan_core.run_state import stat_matches
+    from portolan_core.stac_links import catalog_collections, local_item_path, versioned_collections
+
+    root = state.catalog_root
+    within = (scope or root).resolve()
+    results: list[FixResult] = []
+    for collection in sorted(set(catalog_collections(root)) | set(versioned_collections(root))):
+        directory = state.collection_dir(collection)
+        try:
+            if local_item_path(root, directory / "versions.json") is None:
+                continue
+            assets = state.tracked_assets(directory)
+            replaced = [
+                path
+                for key, asset in assets.items()
+                if (path := root / asset.href).is_file()
+                and path.resolve().is_relative_to(within)
+                and state.tracked_local_asset(path, directory, tracked=assets) == (key, asset)
+                and not stat_matches(path.stat(), asset.mtime, asset.size_bytes)
+                and source_for_add(root, asset.href) is None
+                and state.checksum(path) != asset.sha256
+            ]
+            if not dry_run:
+                replaced = stage_rewritten(state, replaced, collection_dir=directory)
+        except (OSError, ValueError) as exc:
+            path = directory / "versions.json"
+            results.append(FixResult(path, FixAction.SKIPPED, False, f"Cannot read assets: {exc}"))
+            continue
+        results.extend(
+            FixResult(path, FixAction.UPDATED, True, "Recorded the new size and checksum")
+            for path in replaced
+        )
     return results
 
 

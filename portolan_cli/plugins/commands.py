@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
+from portolan_cli.emit import emit_error
 from portolan_cli.output import warn
 from portolan_cli.plugins.manager import (
     COMMANDS_ENTRY_POINT_GROUP,
@@ -13,6 +14,7 @@ from portolan_cli.plugins.manager import (
     is_builtin,
     shadowed_entry_points,
 )
+from portolan_core.errors import PortolanError
 
 if TYPE_CHECKING:
     from importlib.metadata import EntryPoint
@@ -105,6 +107,41 @@ class PluginGroup(click.Group):
             warn(f"Plugin command '{cmd_name}' from {_distribution(ep)} is not a Click command.")
             return None
         return loaded
+
+    def invoke(self, ctx: click.Context) -> Any:
+        """Run a command, and print a Portolan error that it lets through as an error."""
+        arguments = [*ctx._protected_args, *ctx.args]
+        try:
+            return super().invoke(ctx)
+        except PortolanError as error:
+            if "--" in arguments:
+                # The words after the terminator are values, not options.
+                arguments = arguments[: arguments.index("--")]
+            as_json = (ctx.find_root().obj or {}).get("format") == "json" or "--json" in arguments
+            path = [*_group_path(ctx).split("."), *self._command_names(ctx, arguments)]
+            emit_error(
+                " ".join(filter(None, path)),
+                type(error).__name__,
+                str(error),
+                use_json=as_json,
+                code=error.code,
+            )
+            ctx.exit(1)
+
+    def _command_names(self, ctx: click.Context, arguments: list[str]) -> list[str]:
+        """Return the invoked command, and the commands below it in a plain Click group."""
+        names: list[str] = []
+        command: click.Command | None = self
+        while isinstance(command, click.Group) and arguments:
+            names.append(arguments[0])
+            command = command.get_command(ctx, arguments[0])
+            if isinstance(command, click.Group):
+                # This parse only finds the names, so it must raise no usage error.
+                nested = click.Context(
+                    command, parent=ctx, resilient_parsing=True, **command.context_settings
+                )
+                _, arguments, _ = command.make_parser(nested).parse_args(arguments[1:])
+        return names
 
     def _rows(self, ctx: click.Context) -> list[tuple[str, str | click.Command]]:
         """Return each visible command with its built-in or its plugin label."""

@@ -55,7 +55,6 @@ from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
 from portolan_core.stac_links import (
     ItemFile,
-    collection_ancestor,
     contained_asset_path,
     contained_path,
     file_href,
@@ -1077,34 +1076,41 @@ def stage_companions(state: RunState, collection_id: str, paths: list[Path]) -> 
     state.stage(collection_id, assets=records, minor=True)
 
 
-def stage_rewritten(state: RunState, paths: Iterable[Path]) -> None:
-    """Stage the new bytes of each tracked file that a pass rewrote, as ``add`` records them."""
+def stage_rewritten(
+    state: RunState, paths: Iterable[Path], *, collection_dir: Path | None = None
+) -> list[Path]:
+    """Stage rewritten tracked files in their recorded owners, and return the staged paths."""
     root = state.catalog_root.resolve()
+    staged: list[Path] = []
     for path in paths:
-        collection_dir = collection_ancestor(
-            path.resolve().parent, boundary=root, include_versions=True
-        )
         if collection_dir is None:
-            continue
-        key = versions_asset_key(path, collection_dir)
-        previous = state.tracked_assets(collection_dir).get(key)
-        if previous is None:
+            owners = state.tracked_local_owners(path)
+        else:
+            tracked = state.tracked_local_asset(path, collection_dir)
+            owners = [(collection_dir.resolve(), *tracked)] if tracked is not None else []
+        if not owners:
             continue
         state.invalidate(path)
         stat = path.stat()
-        _, feature_count, fingerprint = _asset_freshness_fields(
-            path, is_collection_level=path.parent.resolve() == collection_dir, state=state
-        )
-        record = replace(
-            previous,
-            sha256=state.checksum(path),
-            size_bytes=stat.st_size,
-            mtime=stat.st_mtime,
-            source_mtime=None if previous.source_mtime is None else stat.st_mtime,
-        )
-        if fingerprint is not None:
-            record = replace(record, feature_count=feature_count, schema_fingerprint=fingerprint)
-        state.stage(collection_dir.relative_to(root).as_posix(), assets={key: record})
+        checksum = state.checksum(path)
+        for directory, key, previous in owners:
+            _, feature_count, fingerprint = _asset_freshness_fields(
+                path, is_collection_level=path.parent.resolve() == directory, state=state
+            )
+            record = replace(
+                previous,
+                sha256=checksum,
+                size_bytes=stat.st_size,
+                mtime=stat.st_mtime,
+                source_mtime=None if previous.source_mtime is None else stat.st_mtime,
+            )
+            if fingerprint is not None:
+                record = replace(
+                    record, feature_count=feature_count, schema_fingerprint=fingerprint
+                )
+            state.stage(directory.relative_to(root).as_posix(), assets={key: record})
+        staged.append(path)
+    return staged
 
 
 def _emit_stale_asset_warnings(

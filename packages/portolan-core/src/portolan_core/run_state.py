@@ -311,6 +311,45 @@ class RunState:
             raise ValueError(f"Version key '{key}' holds '{record.href}', expected '{href}'")
         return key
 
+    def tracked_local_asset(
+        self, path: Path, collection_dir: Path, *, tracked: dict[str, Asset] | None = None
+    ) -> tuple[str, Asset] | None:
+        """Return the exact local version key and record without following asset or owner aliases."""
+        local = local_item_path(self.catalog_root, path)
+        owner = local_item_path(self.catalog_root, collection_dir)
+        if (
+            local is None
+            or owner is None
+            or local_item_path(self.catalog_root, owner / "versions.json") is None
+        ):
+            return None
+        records = self.tracked_assets(owner) if tracked is None else tracked
+        try:
+            key = self.require_local_asset_key(local, owner, tracked=records)
+        except ValueError:
+            return None
+        record = records.get(key)
+        return (key, record) if record is not None else None
+
+    def tracked_local_owners(self, path: Path) -> list[tuple[Path, str, Asset]]:
+        """Every ancestor version owner that records the exact local asset."""
+        local = local_item_path(self.catalog_root, path)
+        if local is None:
+            return []
+        owners: list[tuple[Path, str, Asset]] = []
+        for directory in local.parents:
+            if directory == self._resolved_root:
+                break
+            if not any(
+                (directory / name).is_file() for name in ("versions.json", "collection.json")
+            ):
+                continue
+            tracked = self.tracked_local_asset(local, directory)
+            if tracked is not None:
+                key, asset = tracked
+                owners.append((directory, key, asset))
+        return owners
+
     # ── checksums and change checks ─────────────────────────────────────────
 
     def checksum(self, path: Path) -> str:

@@ -135,6 +135,7 @@ def test_pull_collection_restore(
         "local_version": "1.0.0",
         "remote_version": "1.0.0",
         "up_to_date": False,
+        "conflicts": [],
     }
     assert (parity.root / ASSET).read_bytes() == (source_catalog / ASSET).read_bytes()
     assert tree(parity.root) == tree(source_catalog)
@@ -160,6 +161,7 @@ def test_pull_catalog_restore(
         "failed_collections": 0,
         "total_files_downloaded": 1,
         "collection_errors": {},
+        "conflicts": [],
     }
     assert tree(parity.root) == tree(source_catalog)
 
@@ -195,6 +197,7 @@ def test_pull_dry_run_touches_no_store_and_writes_nothing(
         "local_version": "1.0.0",
         "remote_version": None,
         "up_to_date": False,
+        "conflicts": [],
     }
     assert tree(parity.root) == tree(source_catalog)
 

@@ -2699,7 +2699,7 @@ def convert_vector(
             gpio.convert(str(source)), resolved, partitioned=partition_dir is not None
         )
         if partition_dir is None:
-            with_provenance(table, source, require_geometry=True).write(str(output_path))
+            with_provenance(table, source).write(str(output_path))
         else:
             _write_partitioned(table, partition_dir, resolved)
 

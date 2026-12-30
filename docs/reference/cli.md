@@ -117,6 +117,7 @@ Smart behavior:
 - Changed files are re-extracted with new metadata
 - Sidecar files (.dbf, .shx, .prj for shapefiles) are auto-detected
 - All files in the item directory are tracked, not just geo files
+- Excel files are not converted. Save each sheet as CSV and add that
 
 ```text
 Large file partitioning:
@@ -288,7 +289,7 @@ portolan check [OPTIONS] [PATH]
 | ---- | ---- | ----------- | ------- |
 | `--json` | boolean | Output results as JSON | `False` |
 | `--verbose`, `-v` | boolean | Show all validation rules, not just failures. For log messages, use the root flag: portolan -v check. | `False` |
-| `--fix` | boolean | Fix issues: convert geo-assets to cloud-native, rewrite the data files that a finding names, update stale metadata | `False` |
+| `--fix` | boolean | Fix issues: convert geo-assets to cloud-native, rewrite the data files that a finding names, update stale metadata, record a replaced thumbnail or other asset file | `False` |
 | `--dry-run` | boolean | Preview what would be fixed (use with --fix) | `False` |
 | `--remove-legacy` | boolean | Remove source files after successful conversion (use with --fix) | `False` |
 | `--force` | boolean | Re-optimize every valid COG by re-applying current COG settings, also the COGs that no finding names (use with --fix; rasters only) | `False` |
@@ -1228,6 +1229,14 @@ REMOTE_URL is the remote catalog URL (e.g., s3://bucket/catalog).
 If --collection is specified, pulls that collection only. If --collection
 is omitted, pulls all collections in the catalog.
 
+Pull also brings the STAC files, README, AGENTS.md, and styles, with or
+without a new version. It keeps a file that only you changed. When both
+sides changed a file, pull takes the remote one, names it, and keeps your
+file in a directory of this pull below .portolan/replaced/. When you have
+a version that you did not push, pull keeps your file and puts the remote
+one below .portolan/incoming/. Merge it into your file, and delete it.
+Push and sync stop until then.
+
 ```text
 Examples:
     # Pull a single collection
@@ -1283,14 +1292,64 @@ If not provided, uses 'remote' from PORTOLAN_REMOTE env var or .env file.
 If --collection is specified, pushes that collection only.
 If --collection is omitted, pushes all collections in the catalog.
 
+Push compares each STAC file, README, style, thumbnail, and other metadata
+file with the store. It uploads each one that differs in its bytes or its
+Content-Type, with or without a new version.
+
+Push remembers what it last saw on the remote. When another writer
+changed one of these files and you did not, push leaves it and tells you
+to run `portolan pull`. When both of you changed the same file, push
+uploads nothing and names it, also when it pushes all collections. Run
+`portolan pull`, which keeps both copies and prints their paths. Merge
+them, and push again. Push stops as long as a remote copy lies below
+.portolan/incoming/, so delete each copy after the merge. --force
+uploads your copy without a merge. A
+checkout that never read the remote, such as a new CI checkout, has no
+such memory: push uploads its files and lists the ones that it replaces.
+
+When you keep the catalog in git, run `portolan pull` after each
+`git pull`. Git does not carry this memory, and without the pull, push
+can report a conflict with a change that you already have.
+
+Push stores the SHA-256 of each uploaded file in the object metadata
+(x-amz-meta-sha256 on S3). When push replaces an object, it keeps the
+other user metadata and the Cache-Control, Content-Disposition, and
+Content-Language headers. It keeps nothing else, such as the tags, the
+ACL, the storage class, the KMS key, or the Expires header. Set those
+with a bucket policy or a lifecycle rule, or set them again after the push.
+
+Push stops when a tracked asset to upload is a symbolic link to a file
+outside the catalog.
+
+Push first compares each tracked file on disk with the size and checksum
+that the catalog records. When one differs, push names each such file,
+uploads nothing, and exits with an error. Run `portolan add` on changed
+data. Run `portolan check --fix` for any other file, such as a thumbnail.
+When only a sidecar of a shapefile changed, such as the .dbf file, run
+`portolan add --force --reconvert` on the .shp file.
+Then push again. Push does not read a file whose size and modification
+time match versions.json. It hashes each other file, so the first push
+after a clone or a pull reads all local data. A file that is not on disk
+is not compared. With --dry-run, push reports the same files.
+
 Push skips an asset when the remote manifest records the same sha256.
 Push does not read the object for that decision. Use --verify to check
 each skipped asset in the store. Push then sends one HEAD per skipped
-asset. It uploads the asset again when the object is missing or its size
-differs from the manifest. This works with no new version, and it adds
-no version. With no new version and no --force, push uploads only those
-assets and keeps the remote versions.json as is. The check compares
-sizes only. It cannot find a wrong object of the same size.
+asset. It uploads the asset again when the object is missing, or when
+its size or its recorded SHA-256 differs from the manifest. This works
+with no new version, and it adds no version. With no new version and no
+--force, push uploads only those assets and keeps the remote
+versions.json as is.
+
+An object that another tool or an older portolan uploaded can lack the
+recorded SHA-256. Push then compares only the size, and it reports how
+many objects that covers.
+
+--verify also corrects a wrong Content-Type of a skipped asset. On S3 it
+copies the object onto itself, which uploads no data. That needs the
+`portolan-cli[aws]` extra. Push names the object and leaves it as it is
+on another store, above 5 GiB, when the object has its own ACL, when
+its bucket uses Object Lock, or when S3 refuses the copy.
 
 On Source Cooperative, use the repository as the bucket and put the
 account in the endpoint. With the account as the bucket, push cannot
@@ -1346,7 +1405,7 @@ portolan push [OPTIONS] [DESTINATION]
 | `--chunk-concurrency` | integer range (between `1` and `50`) | Maximum concurrent chunks per file upload (default: 4). Per-worker connections = concurrency × chunk-concurrency; catalog-wide total = workers × concurrency × chunk-concurrency. Lower values are safer for home networks. | `4` |
 | `--max-connections` | integer range (`1` and above) | Maximum total concurrent HTTP connections. If set, auto-adjusts concurrency and chunk-concurrency to stay within limit. Recommended for flaky or metered connections. | None |
 | `--adaptive` / `--no-adaptive` | boolean | Enable adaptive concurrency (default: on). Starts with low concurrency, ramps up on success, backs off on errors. Safer for home networks. | `True` |
-| `--verify` | boolean | Send a HEAD for each asset that push skips as unchanged. Upload the asset again when the object is missing or its size differs from the manifest. Works with no new version. A size check cannot find a wrong object of the same size. Without this flag, push sends no request for a skipped asset. | `False` |
+| `--verify` | boolean | Send a HEAD for each asset that push skips as unchanged. Upload the asset again when the object is missing, or its size or recorded SHA-256 differs from the manifest. Correct a wrong Content-Type without an upload where the store allows it. Works with no new version. Without this flag, push sends no request for a skipped asset. | `False` |
 | `--json` | boolean | Output as JSON. | `False` |
 | `--verbose`, `-v` | boolean | Show per-file upload details with size and speed. | `False` |
 | `--help` | boolean | Show this message and exit. | `False` |

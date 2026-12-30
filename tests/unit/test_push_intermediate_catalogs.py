@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import obstore
 import pytest
 
 from portolan_cli.sync.push import (
@@ -342,20 +343,10 @@ def _push_unchanged_collection(
 
     from portolan_cli.sync.push import push_async
 
-    local_versions = json.loads((catalog_root / collection / "versions.json").read_text())
-    uploaded_keys: list[str] = []
-
-    async def record_put(store: object, key: str, content: object, **kwargs: object) -> None:
-        uploaded_keys.append(key)
-
-    remote = AsyncMock(return_value=(local_versions, "etag-1"))
-    store = MagicMock(return_value=(MagicMock(), "prefix"))
-    with (
-        patch.multiple(
-            "portolan_cli.sync.push", setup_store=store, _fetch_remote_versions_async=remote
-        ),
-        patch("portolan_cli.sync.push.obs.put_async", new=record_put),
-    ):
+    manifest = (catalog_root / collection / "versions.json").read_bytes()
+    with memory_remote("prefix") as store, pytest.MonkeyPatch.context() as patcher:
+        obstore.put(store, f"prefix/{collection}/versions.json", manifest)
+        uploaded_keys = record_puts(patcher)
         result = asyncio.run(
             push_async(
                 catalog_root=catalog_root,

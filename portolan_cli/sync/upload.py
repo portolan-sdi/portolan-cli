@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import codecs
 import configparser
+import hashlib
+import json
 import mimetypes
 import os
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import obstore as obs
+from obstore.exceptions import AlreadyExistsError, PreconditionError
 from obstore.store import (
     AzureStore,
     GCSStore,
@@ -24,10 +31,13 @@ from obstore.store import (
 )
 
 from portolan_cli.sync.report import Report, tell
+from portolan_core.checksums import compute_checksum, normalized_sha256
 from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsError
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
+
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
 
@@ -57,6 +67,27 @@ class UploadResult:
 
 
 # URL Parsing
+
+
+class UnpublishedPathError(ValueError):
+    """A path reserved for local control state."""
+
+
+def join_remote_url(base: str, path: str) -> str:
+    """Append an object path before an HTTP URL's query and fragment."""
+    if base.casefold().startswith(("http://", "https://")):
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(base)
+        href = urlsplit(path)
+        return urlunsplit(
+            parts._replace(
+                path=f"{parts.path.rstrip('/')}/{href.path.lstrip('/')}",
+                query=href.query or parts.query,
+                fragment=href.fragment or parts.fragment,
+            )
+        )
+    return f"{base.rstrip('/')}/{path}"
 
 
 def parse_object_store_url(url: str) -> tuple[str, str]:
@@ -651,6 +682,13 @@ _CONTENT_TYPES: dict[str, str] = {
     ".pmtiles": "application/vnd.pmtiles",
     ".png": "image/png",
     ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".html": "text/html",
+    ".csv": "text/csv",
+    ".jsonl": "application/x-ndjson",
+    ".ndjson": "application/x-ndjson",
+    # PROJJSON has no media type of its own.
+    ".projjson": "application/json",
     # The stdlib reads the Windows registry, which maps .xml to text/xml.
     ".xml": "application/xml",
 }
@@ -661,11 +699,64 @@ MIN_PART_SIZE = 5 * 1024 * 1024
 _MAX_PARTS = 9000
 
 
-def content_type_for(key: str) -> str:
-    """Return the Content-Type for an object key, from its extension."""
-    suffix = PurePosixPath(key).suffix.lower()
-    guessed = _CONTENT_TYPES.get(suffix) or mimetypes.guess_type(key)[0]
+_STYLE_CONTENT_TYPE = "application/vnd.mapbox.style+json"
+_STAC_DOCUMENTS = frozenset({"catalog.json", "collection.json", "versions.json"})
+
+
+def _is_style_key(path: PurePosixPath) -> bool:
+    """Report whether a key holds a MapLibre style: ``style.json`` or ``styles/<name>.json``."""
+    if path.name == "style.json":
+        return True
+    # A collection or an item can have the id "styles", and a sprite index is plain JSON.
+    return (
+        path.suffix == ".json"
+        and path.parent.name == "styles"
+        and path.name not in _STAC_DOCUMENTS
+        and path.stem != "styles"
+        and not path.name.startswith("sprite")
+    )
+
+
+def _is_stac(data: bytes | Path) -> bool:
+    """Report whether a JSON document is STAC. An item can have the ID ``style``."""
+    try:
+        document = json.loads(data if isinstance(data, bytes) else data.read_bytes())
+    except ValueError:
+        return False
+    return isinstance(document, dict) and "stac_version" in document
+
+
+def _is_utf8(data: bytes | Path) -> bool:
+    """Report whether all bytes decode as UTF-8, in 1 MiB chunks."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    with BytesIO(data) if isinstance(data, bytes) else data.open("rb") as stream:
+        try:
+            while chunk := stream.read(1 << 20):
+                decoder.decode(chunk)
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return False
+    return True
+
+
+def content_type_for(key: str, data: bytes | Path) -> str:
+    """Return the Content-Type of an object. A text type states UTF-8 when the bytes are UTF-8."""
+    path = PurePosixPath(key)
+    if _is_style_key(path) and not _is_stac(data):
+        return _STYLE_CONTENT_TYPE
+    guessed = _CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(key)[0]
+    if guessed is not None and guessed.startswith("text/") and _is_utf8(data):
+        return f"{guessed}; charset=utf-8"
     return guessed or "application/octet-stream"
+
+
+def content_type_drifted(key: str, data: bytes | Path, served: str | None) -> bool:
+    """Report whether a store serves another Content-Type than a put writes. No type is no drift."""
+
+    def parts(value: str) -> set[str]:
+        return {part.strip().lower() for part in value.split(";")}
+
+    return served is not None and parts(served) != parts(content_type_for(key, data))
 
 
 def multipart_chunk_size(size: int) -> int:
@@ -673,13 +764,82 @@ def multipart_chunk_size(size: int) -> int:
     return max(MIN_PART_SIZE, -(-size // _MAX_PARTS))
 
 
+# The object metadata name for the SHA-256 of all bytes, such as x-amz-meta-sha256 on S3.
+# Azure takes C# identifiers only, so the name has no hyphen.
+SHA256_ATTRIBUTE = "sha256"
+
+
+class ETag(str):
+    """The ETag of an object, with the version that GCS needs for a conditional write."""
+
+    __slots__ = ("version",)
+    version: str | None
+
+
+def etag_of(meta: Mapping[str, Any]) -> ETag | None:
+    """Return the ETag in the metadata of an object or in the result of a put."""
+    if not meta.get("e_tag"):
+        return None
+    etag = ETag(meta["e_tag"])
+    etag.version = meta.get("version")
+    return etag
+
+
+@dataclass(frozen=True)
+class ObjectStat:
+    """What one HEAD tells about an object. ``sha256`` is None when the object does not record it."""
+
+    size: int
+    etag: str | None
+    content_type: str | None
+    sha256: str | None
+    #: The headers and the user metadata that the next upload of the object repeats.
+    kept: Mapping[str, Any] = field(default_factory=dict)
+
+
+# These attributes describe the old bytes. A new upload keeps every other one.
+_REWRITTEN_ATTRIBUTES = {"content-type", "content-encoding", SHA256_ATTRIBUTE}
+
+
+def kept_attributes(attributes: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the headers and the user metadata that a new upload of an object repeats."""
+    return {k: v for k, v in attributes.items() if k.lower() not in _REWRITTEN_ATTRIBUTES}
+
+
+async def stat_object_async(store: ObjectStore, key: str) -> ObjectStat:
+    """Read the size, the ETag, the Content-Type, and the recorded SHA-256 with one HEAD."""
+    # obs.head returns no attributes. A get with this option sends a HEAD and returns them.
+    result = await obs.get_async(store, key, options={"head": True})
+    attributes = result.attributes
+    recorded = normalized_sha256(attributes.get(SHA256_ATTRIBUTE))
+    return ObjectStat(
+        size=result.meta["size"],
+        etag=etag_of(result.meta),
+        content_type=attributes.get("Content-Type"),
+        # A composite multipart checksum ("<value>-<parts>") does not match, so it is no digest.
+        sha256=recorded,
+        kept=kept_attributes(attributes),
+    )
+
+
 def _put_kwargs(
-    key: str, data: bytes | Path, mode: PutMode | None, max_concurrency: int | None
+    key: str,
+    data: bytes | Path,
+    mode: PutMode | None,
+    max_concurrency: int | None,
+    kept: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Build the obstore put arguments. The parameters are those of ``put_object``."""
-    size = data.stat().st_size if isinstance(data, Path) else len(data)
+    if isinstance(data, Path):
+        size, sha256 = data.stat().st_size, compute_checksum(data)
+    else:
+        size, sha256 = len(data), hashlib.sha256(data).hexdigest()
     kwargs: dict[str, Any] = {
-        "attributes": {"Content-Type": content_type_for(key)},
+        "attributes": {
+            **(kept or {}),
+            "Content-Type": content_type_for(key, data),
+            SHA256_ATTRIBUTE: sha256,
+        },
         "chunk_size": multipart_chunk_size(size),
     }
     if mode is not None:
@@ -689,6 +849,21 @@ def _put_kwargs(
     return kwargs
 
 
+@contextmanager
+def _track_put(
+    attempted: dict[str, str | None] | None, key: str, kwargs: dict[str, Any]
+) -> Iterator[None]:
+    """Record the submitted digest before a PUT and retain uncertainty on a conflict."""
+    if attempted is not None:
+        attempted[key] = kwargs["attributes"][SHA256_ATTRIBUTE]
+    try:
+        yield
+    except (PreconditionError, AlreadyExistsError):
+        if attempted is not None:
+            attempted[key] = None
+        raise
+
+
 def put_object(
     store: ObjectStore,
     key: str,
@@ -696,9 +871,16 @@ def put_object(
     *,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
+    kept: Mapping[str, Any] | None = None,
+    attempted: dict[str, str | None] | None = None,
 ) -> PutResult:
-    """Write one object. Every write in portolan goes through this function."""
-    return obs.put(store, key, data, **_put_kwargs(key, data, mode, max_concurrency))
+    """Write one object. Every write in portolan goes through this function.
+
+    ``kept`` are attributes of the object that this one replaces (``kept_attributes``).
+    """
+    kwargs = _put_kwargs(key, data, mode, max_concurrency, kept)
+    with _track_put(attempted, key, kwargs):
+        return obs.put(store, key, data, **kwargs)
 
 
 async def put_object_async(
@@ -706,23 +888,80 @@ async def put_object_async(
     key: str,
     data: bytes | Path,
     *,
+    kept: Mapping[str, Any] | None = None,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
+    attempted: dict[str, str | None] | None = None,
 ) -> PutResult:
     """Write one object without blocking the event loop.
 
     The arguments are those of ``put_object``.
     """
-    return await obs.put_async(store, key, data, **_put_kwargs(key, data, mode, max_concurrency))
+    if isinstance(data, Path):
+        # The hash of a large file must not block the other uploads.
+        kwargs = await asyncio.to_thread(_put_kwargs, key, data, mode, max_concurrency, kept)
+    else:
+        kwargs = _put_kwargs(key, data, mode, max_concurrency, kept)
+    with _track_put(attempted, key, kwargs):
+        return await obs.put_async(store, key, data, **kwargs)
 
 
 # S3 CopyObject refuses a source above 5 GiB. A larger object streams through
 # the client, in the multipart part size of an upload of the same size.
 COPY_SOURCE_LIMIT = 5 * 2**30
+CONDITIONAL_RESTORE_LIMIT = 64 * 2**20
 
 
-async def copy_object_async(store: ObjectStore, src: str, dst: str, size: int | None) -> None:
-    """Copy ``src`` to ``dst``. A source of unknown size tries the server copy."""
+def require_conditional_restoration(store: ObjectStore, size: int | None) -> None:
+    """Reject stores without conditional updates and bound the non-multipart put."""
+    if isinstance(store, (LocalStore, HTTPStore)):
+        raise NotImplementedError("the store does not support conditional restoration")
+    if size is None or size > min(COPY_SOURCE_LIMIT, CONDITIONAL_RESTORE_LIMIT):
+        raise NotImplementedError(
+            "conditional restoration is unavailable for unknown or large sizes"
+        )
+
+
+async def backup_object_async(store: ObjectStore, src: str, dst: str) -> tuple[int, str] | None:
+    """Copy the exact generation returned by GET, or record that the source is absent."""
+    try:
+        source = await obs.get_async(store, src)
+    except FileNotFoundError:
+        return None
+    size = int(source.meta["size"])
+    require_conditional_restoration(store, size)
+    generation = etag_of(source.meta)
+    if generation is None:
+        raise ValueError("conditional restoration requires an object ETag")
+    await obs.put_async(
+        store,
+        dst,
+        source.stream(),
+        attributes=source.attributes,
+        chunk_size=multipart_chunk_size(size),
+    )
+    return size, generation
+
+
+async def copy_object_async(
+    store: ObjectStore,
+    src: str,
+    dst: str,
+    size: int | None,
+    *,
+    mode: PutMode | None = None,
+    check_digest: Callable[[], Awaitable[str | None]] | None = None,
+) -> None:
+    """Copy an object, checking its ownership and generation just before a conditional put."""
+    if mode is not None:
+        source = await obs.get_async(store, src)
+        require_conditional_restoration(store, source.meta["size"])
+        content = bytes(await source.bytes_async())
+        required_digest = await check_digest() if check_digest is not None else None
+        if required_digest is not None and hashlib.sha256(content).hexdigest() != required_digest:
+            raise ValueError("backup does not match the newer manifest's digest")
+        await obs.put_async(store, dst, content, attributes=source.attributes, mode=mode)
+        return
     if size is None or size <= COPY_SOURCE_LIMIT:
         await obs.copy_async(store, src, dst)
         return
@@ -734,6 +973,153 @@ async def copy_object_async(store: ObjectStore, src: str, dst: str, size: int | 
         source.stream(min_chunk_size=chunk),
         attributes=source.attributes,
         chunk_size=chunk,
+    )
+
+
+# Metadata-only Change
+
+# A copy that replaces the metadata drops each of these unless the request repeats it.
+_KEPT_FIELDS = (
+    "BucketKeyEnabled",
+    "CacheControl",
+    "ContentDisposition",
+    "ContentEncoding",
+    "ContentLanguage",
+    "Expires",
+    "Metadata",
+    "ServerSideEncryption",
+    "SSEKMSKeyId",
+    "StorageClass",
+    "WebsiteRedirectLocation",
+)
+
+
+def _s3_client(store: S3Store) -> Any:
+    """Build a boto3 client with the endpoint and the credentials of ``store``."""
+    import boto3
+    from botocore import UNSIGNED
+    from botocore.config import Config
+
+    config: dict[str, Any] = dict(store.config)
+    provider = store.credential_provider
+    credential: Any = provider() if provider is not None else config
+    # obstore ignores the endpoint_url of an AWS profile that the store does not use.
+    settings: dict[str, Any] = {"ignore_configured_endpoint_urls": True}
+    if str(config.get("virtual_hosted_style_request", "")).lower() == "false":
+        settings["s3"] = {"addressing_style": "path"}
+    if str(config.get("skip_signature", "")).lower() == "true":
+        settings["signature_version"] = UNSIGNED
+    return boto3.client(
+        "s3",
+        endpoint_url=config.get("endpoint") or os.environ.get("AWS_ENDPOINT_URL"),
+        region_name=config.get("region"),
+        aws_access_key_id=credential.get("access_key_id"),
+        aws_secret_access_key=credential.get("secret_access_key"),
+        aws_session_token=credential.get("token") or credential.get("session_token"),
+        config=Config(**settings),
+    )
+
+
+async def delete_object_if_match(store: ObjectStore, key: str, etag: str) -> None:
+    """Delete only the observed object, or refuse if conditional deletion is unavailable."""
+    if not isinstance(store, S3Store):
+        raise NotImplementedError("the store does not support conditional deletion")
+    try:
+        client = _s3_client(store)
+    except ImportError:
+        raise NotImplementedError("conditional deletion requires the aws extra") from None
+    await asyncio.to_thread(
+        client.delete_object, Bucket=store.config["bucket"], Key=key, IfMatch=etag
+    )
+
+
+def server_of(store: ObjectStore) -> str:
+    """Return the endpoint or the account of a store, which its URL does not give."""
+    config: dict[str, Any] = dict(getattr(store, "config", {}))
+    endpoint = config.get("endpoint")
+    if type(store).__name__ == "S3Store":
+        endpoint = endpoint or os.environ.get("AWS_ENDPOINT_URL")
+    elif type(store).__name__ == "AzureStore":
+        # obstore reads the account from the environment and leaves it out of the config.
+        names = ("STORAGE_ENDPOINT", "ENDPOINT", "STORAGE_ACCOUNT_NAME", "ACCOUNT_NAME")
+        given = [os.environ.get(f"AZURE_{name}") for name in names]
+        endpoint = next(filter(None, [endpoint, config.get("account_name"), *given]), None)
+    return str(endpoint or "").rstrip("/")
+
+
+def content_type_writer(store: ObjectStore) -> Callable[[str, str, ObjectStat], None] | None:
+    """Return ``write(key, content_type, stat)``, or None when no copy can change the type.
+
+    obstore cannot change metadata in a copy. boto3 can, on S3, and the ``aws`` extra installs it.
+    """
+    if not isinstance(store, S3Store):
+        return None
+    try:
+        client = _s3_client(store)
+    except ImportError:
+        return None
+    bucket = store.config["bucket"]
+    locks: list[bool] = []
+
+    def bucket_has_locks() -> bool:
+        if not locks:
+            locks.append(_bucket_has_locks(client, bucket))
+        return locks[0]
+
+    def write(key: str, content_type: str, stat: ObjectStat) -> None:
+        if stat.size > COPY_SOURCE_LIMIT:
+            # A larger copy takes several requests, and none of them can refuse another writer.
+            raise ValueError("S3 cannot copy an object above 5 GiB in one request")
+        if stat.etag is None:
+            raise ValueError("the store returns no ETag for the object")
+        if _has_custom_acl(client, bucket, key):
+            raise ValueError("the copy would drop the ACL of the object")
+        head = client.head_object(Bucket=bucket, Key=key, IfMatch=stat.etag)
+        # The HEAD omits a lock that the caller may not read, so the bucket decides.
+        if head.get("VersionId") and bucket_has_locks():
+            raise ValueError("the bucket has Object Lock, and the copy would drop a lock")
+        client.copy_object(
+            **{name: head[name] for name in _KEPT_FIELDS if head.get(name)},
+            Bucket=bucket,
+            Key=key,
+            CopySource={"Bucket": bucket, "Key": key},
+            CopySourceIfMatch=stat.etag,
+            ContentType=content_type,
+            MetadataDirective="REPLACE",
+        )
+
+    return write
+
+
+def _bucket_has_locks(client: Any, bucket: str) -> bool:
+    from botocore.exceptions import ClientError
+
+    try:
+        client.get_object_lock_configuration(Bucket=bucket)
+    except ClientError as error:
+        absent = {"ObjectLockConfigurationNotFoundError", "NotImplemented", "MethodNotAllowed"}
+        if error.response["Error"]["Code"] in absent:
+            return False
+        raise
+    return True
+
+
+def _has_custom_acl(client: Any, bucket: str, key: str) -> bool:
+    """Report whether an object grants access to anyone but its owner. A copy resets the ACL."""
+    from botocore.exceptions import ClientError
+
+    try:
+        acl = client.get_object_acl(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if error.response["Error"]["Code"] in {"NotImplemented", "MethodNotAllowed", "501"}:
+            return False
+        raise
+    # MinIO sends one grant without an ID, and an owner with an empty ID.
+    owner = acl.get("Owner", {}).get("ID") or None
+    grantees = [grant["Grantee"] for grant in acl.get("Grants", [])]
+    return any(
+        grantee.get("URI") or grantee.get("EmailAddress") or (grantee.get("ID") or None) != owner
+        for grantee in grantees
     )
 
 

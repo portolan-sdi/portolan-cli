@@ -12,13 +12,14 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from portolan_cli.async_utils import (
+    AdaptiveConcurrencyManager,
     AsyncIOExecutor,
     AsyncProgressReporter,
     CircuitBreaker,
     CircuitBreakerError,
     get_default_concurrency,
 )
-from tests.memory_remote import memory_remote, record_puts, stored_keys
+from tests.memory_remote import memory_remote, record_local_bytes, record_puts, stored_keys
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -108,6 +109,7 @@ def async_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
@@ -186,6 +188,7 @@ def many_files_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
@@ -357,6 +360,59 @@ class TestCircuitBreaker:
 
         # Circuit should trip after threshold failures
         assert fail_count >= 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("adaptive", [False, True])
+    async def test_queued_items_do_not_start_after_the_breaker_opens(self, adaptive: bool) -> None:
+        """Items that wait for a slot when the breaker opens never run, and the running ones end."""
+        started: list[str] = []
+        ended: list[str] = []
+
+        async def operation(item: str) -> str:
+            started.append(item)
+            # Item 1 ends last. Its success would reset the count of the breaker.
+            await asyncio.sleep(0)
+            # One error leaves the adaptive executor one slot, so item 1 must not hold it.
+            while item == "1" and not (adaptive or executor._circuit_breaker.is_open):
+                await asyncio.sleep(0)
+            ended.append(item)
+            if item == "1":
+                return item
+            raise ValueError("store is down")
+
+        manager = AdaptiveConcurrencyManager(max_concurrency=2) if adaptive else None
+        executor = AsyncIOExecutor[str](
+            concurrency=2, circuit_breaker_threshold=3, adaptive_manager=manager
+        )
+        with pytest.raises(CircuitBreakerError):
+            await executor.execute([str(i) for i in range(50)], operation)
+
+        assert len(started) <= 5
+        assert sorted(ended) == sorted(started)
+
+    @pytest.mark.asyncio
+    async def test_failed_callback_stops_the_queue_and_keeps_its_error(self) -> None:
+        """A closed pipe under the progress output must not upload the rest of the collection."""
+        started: list[str] = []
+
+        async def operation(item: str) -> str:
+            started.append(item)
+            await asyncio.sleep(0.001)
+            return item
+
+        def on_complete(item: str, *_rest: object) -> None:
+            if item == "1":
+                raise BrokenPipeError("stdout is closed")
+
+        with pytest.raises(BrokenPipeError):
+            await AsyncIOExecutor[str](concurrency=2).execute(
+                [str(i) for i in range(50)], operation, on_complete=on_complete
+            )
+        stopped_at = len(started)
+        # A task that the executor left behind would start the next operations here.
+        rest = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.gather(*rest, return_exceptions=True)
+        assert len(started) == stopped_at <= 5
 
 
 # AsyncProgressReporter Tests

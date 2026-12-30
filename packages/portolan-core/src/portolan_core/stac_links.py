@@ -87,12 +87,42 @@ def carry_link_fields(
 
 # The links that walk the catalog tree. Every other relative link of a STAC
 # object names a file beside it, such as a style or a logo.
+STRUCTURAL_FILE_TYPES = {
+    "versions.json": "versions",
+    "catalog.json": "Catalog",
+    "collection.json": "Collection",
+}
 TREE_RELS = frozenset({"child", "item", "self", "root", "parent"})
 # A catalog or a collection carries these files with or without a link.
 SIDE_FILES = ("README.md", "AGENTS.md")
 # The GDAL persistent auxiliary metadata (PAM) sidecar, such as x.tif.aux.xml.
 # GDAL writes it beside a raster when it computes statistics.
 GDAL_PAM_SUFFIX = ".aux.xml"
+
+
+def validate_stac_document(document: object, expected_type: str) -> dict[str, Any]:
+    """Check the JSON shape needed to walk a STAC object and compare its links."""
+    if not isinstance(document, dict):
+        raise ValueError("STAC document must be a JSON object")
+    if document.get("type") != expected_type:
+        raise ValueError(f"STAC document must have type {expected_type}")
+    links = document.get("links", [])
+    if not isinstance(links, list) or any(
+        not isinstance(link, dict)
+        or not isinstance(link.get("rel"), str)
+        or not isinstance(link.get("href"), str)
+        for link in links
+    ):
+        raise ValueError("STAC links must be a list of objects with rel and href strings")
+    # Collection assets may contain null placeholders, while item assets must be objects.
+    assets = document.get("assets", {})
+    if not isinstance(assets, dict) or any(
+        not (asset is None and expected_type == "Collection")
+        and (not isinstance(asset, dict) or not isinstance(asset.get("href"), str))
+        for asset in assets.values()
+    ):
+        raise ValueError("STAC assets must be an object of assets with href strings")
+    return document
 
 
 def _published_path(base: str, href: object) -> str | None:
@@ -115,13 +145,34 @@ def _published_path(base: str, href: object) -> str | None:
     return None if path == ".." or path.startswith("../") else path
 
 
-def published_files(document: dict[str, Any], document_rel: str) -> tuple[set[str], set[str]]:
-    """Return the files that one STAC object publishes, and its item documents."""
+def published_files(
+    document: dict[str, Any], document_rel: str, *, in_collection: bool = False
+) -> tuple[set[str], set[str]]:
+    """Return the files that one STAC object publishes, and the documents below it."""
+    files, below = published_files_with_types(document, document_rel, in_collection=in_collection)
+    return files, set(below)
+
+
+def published_files_with_types(
+    document: dict[str, Any],
+    document_rel: str,
+    *,
+    in_collection: bool = False,
+    catalog_children: bool = False,
+) -> tuple[set[str], dict[str, str]]:
+    """Return published files and each document's type from the link that leads to it."""
     base = posixpath.dirname(document_rel)
-    links = [link for link in document.get("links", []) if isinstance(link, dict)]
-    named = [asset.get("href") for asset in document.get("assets", {}).values()]
+    raw_links, raw_assets = document.get("links"), document.get("assets")
+    links = (
+        [link for link in raw_links if isinstance(link, dict)]
+        if isinstance(raw_links, list)
+        else []
+    )
+    assets = raw_assets.values() if isinstance(raw_assets, dict) else ()
+    named = [asset.get("href") for asset in assets if isinstance(asset, dict)]
     named += [link.get("href") for link in links if link.get("rel") not in TREE_RELS]
-    items = [link.get("href") for link in links if link.get("rel") == "item"]
+    below = [link.get("href") for link in links if link.get("rel") == "item"]
+    children = [link.get("href") for link in links if link.get("rel") == "child"]
 
     def resolve(hrefs: list[Any]) -> set[str]:
         paths = (_published_path(base, href) for href in hrefs)
@@ -129,18 +180,47 @@ def published_files(document: dict[str, Any], document_rel: str) -> tuple[set[st
 
     files = resolve(named) | {posixpath.join(base, name) for name in SIDE_FILES}
     files |= {f + GDAL_PAM_SUFFIX for f in files if f.lower().endswith((".tif", ".tiff"))}
-    return files, resolve(items)
+    # The name of a child counts after the decoding, as in catalog%2ejson.
+    grouping = {c: "Catalog" for c in resolve(children) if posixpath.basename(c) == "catalog.json"}
+    if catalog_children:
+        grouping.update(
+            {
+                c: "Collection"
+                for c in resolve(children)
+                if posixpath.basename(c) == "collection.json"
+            }
+        )
+    return files, {
+        **(grouping if in_collection or catalog_children else {}),
+        **dict.fromkeys(resolve(below), "Feature"),
+    }
 
 
-def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:
-    """Return the files that local STAC objects, and the items below them, publish."""
-    pending = list(documents)
+def published_tree(
+    catalog_root: Path,
+    documents: Iterable[str],
+    *,
+    visit_document: Callable[[Path, str], None] | None = None,
+) -> set[str]:
+    """Return the files named by the local STAC tree, including its structural documents."""
+    pending = [
+        (
+            rel,
+            "Collection" if posixpath.basename(rel) == "collection.json" else "Catalog",
+            posixpath.basename(rel) == "collection.json",
+        )
+        for rel in documents
+    ]
     files: set[str] = set()
     read: set[str] = set()
     while pending:
-        rel = pending.pop()
+        rel, kind, in_collection = pending.pop()
         path = catalog_root / rel
-        if rel in read or not path.is_file():
+        if rel in read:
+            continue
+        if visit_document is not None:
+            visit_document(path, kind)
+        if not path.is_file():
             continue
         read.add(rel)
         try:
@@ -149,9 +229,9 @@ def published_tree(catalog_root: Path, documents: Iterable[str]) -> set[str]:
             continue
         if not isinstance(document, dict):
             continue
-        named, items = published_files(document, rel)
+        named, below = published_files_with_types(document, rel, in_collection=in_collection)
         files |= named
-        pending += sorted(items)
+        pending += [(child, below[child], in_collection) for child in sorted(below)]
     return files | read
 
 

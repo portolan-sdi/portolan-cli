@@ -212,7 +212,7 @@ def plan_catalog(
     for key, style in styles.items():
         content[key] = ((json.dumps(style, indent=2, ensure_ascii=False) + "\n").encode(), _STYLE)
     for key, text in documentation.items():
-        content[key] = (text.encode(), _MARKDOWN)
+        content[key] = (text.encode(), f"{_MARKDOWN}; charset=utf-8")
 
     def _full(key: str) -> str:
         return f"{prefix}/{key}" if prefix else key

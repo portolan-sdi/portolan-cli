@@ -3,25 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import fnmatch  # Module-level import for performance (used in hot path)
+import hashlib
 import json
+import os
 import posixpath
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import obstore as obs
-from obstore.exceptions import AlreadyExistsError, PreconditionError
+from obstore.exceptions import (
+    AlreadyExistsError,
+    NotSupportedError,
+    PermissionDeniedError,
+    PreconditionError,
+)
 
 from portolan_cli.async_utils import (
     AsyncIOExecutor,
     AsyncProgressReporter,
     CircuitBreakerError,
+    drain_task,
+    gather_ended,
     get_default_concurrency,
 )
 from portolan_cli.catalog import intermediate_catalog_ids
@@ -33,20 +44,65 @@ from portolan_cli.partitioning import (
     reference_published_partitions,
     require_partitions,
 )
-from portolan_cli.sync.report import Report, tell
+from portolan_cli.sync.drift import drifted_assets, recording_commands
+from portolan_cli.sync.remote_record import (
+    RemoteRecord,
+    Side,
+    changed_side,
+    document_digest,
+    list_conflicts,
+    merge_root_catalog,
+    merge_root_index,
+    open_conflicts,
+    safe_remote_async,
+    safe_remote_exception,
+    safe_remote_message,
+    safe_remote_report,
+    safe_remote_url,
+    without_dead_links,
+)
+from portolan_cli.sync.report import Report, silent, tell
 from portolan_cli.sync.upload import (
+    ObjectStat,
     ObjectStore,
+    UnpublishedPathError,
+    backup_object_async,
+    content_type_drifted,
+    content_type_for,
+    content_type_writer,
     copy_object_async,
+    delete_object_if_match,
+    etag_of,
+    kept_attributes,
     put_object,
     put_object_async,
+    require_conditional_restoration,
+    server_of,
     setup_store,
+    stat_object_async,
 )
-from portolan_core.checksums import compute_checksum
-from portolan_core.errors import PushVerifyError
-from portolan_core.stac_links import published_tree
+from portolan_core.checksums import compute_checksum, normalized_sha256
+from portolan_core.errors import (
+    ConfigError,
+    LinkOutsideCatalogError,
+    PartitionFilesMissingError,
+    PushDriftError,
+    PushVerifyError,
+)
+from portolan_core.run_state import RunState
+from portolan_core.stac_links import (
+    STRUCTURAL_FILE_TYPES,
+    published_files_with_types,
+    published_tree,
+    validate_stac_document,
+    versioned_collections,
+)
 from portolan_core.trace import count, span, submit
+from portolan_core.versions import _parse_versions_file
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Collection, Container, Iterable, Mapping
+
     from obstore import PutMode, PutResult
 
 _KIB = 1024
@@ -84,22 +140,36 @@ class PushConflictError(Exception):
 
 @dataclass
 class VerifyReport:
-    """Counts from ``push --verify``."""
+    """Counts from ``push --verify``.
+
+    ``size_only`` objects record no SHA-256. ``type_unfixed`` ones keep a wrong Content-Type.
+    """
 
     checked: int = 0
     mismatched: int = 0
+    size_only: int = 0
+    type_fixed: int = 0
+    type_unfixed: int = 0
 
     def merge(self, other: VerifyReport) -> None:
         """Add the counts of another report to this one."""
-        self.checked += other.checked
-        self.mismatched += other.mismatched
+        for item in fields(self):
+            setattr(self, item.name, getattr(self, item.name) + getattr(other, item.name))
 
 
 def verify_data(verify: VerifyReport | None) -> dict[str, Any]:
     """Return the ``verify`` field of the push JSON data, or no field without a verify."""
     if verify is None:
         return {}
-    return {"verify": {"checked": verify.checked, "mismatched": verify.mismatched}}
+    return {
+        "verify": {
+            "checked": verify.checked,
+            "mismatched": verify.mismatched,
+            "size_only": verify.size_only,
+            "type_fixed": verify.type_fixed,
+            "type_unfixed": verify.type_unfixed,
+        }
+    }
 
 
 @dataclass
@@ -273,7 +343,9 @@ def _read_local_versions(catalog_root: Path, collection: str) -> dict[str, Any]:
 
     try:
         count("versions_json.reads")
-        data: dict[str, Any] = json.loads(versions_path.read_text(encoding="utf-8"))
+        data = json.loads(_source_path(catalog_root, versions_path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid versions.json schema: the document is not an object")
         return data
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON in versions.json: {e}") from e
@@ -287,9 +359,11 @@ def _parse_remote_versions(content_bytes: bytes, meta: Any) -> tuple[dict[str, A
 
     The ETag comes from the same get() result, which avoids a TOCTOU race.
     """
-    etag = meta.get("e_tag") if meta else None
+    etag = etag_of(meta) if meta else None
     count("versions_json.reads")
-    versions_data: dict[str, Any] = json.loads(content_bytes)
+    versions_data = json.loads(content_bytes)
+    if not isinstance(versions_data, dict):
+        raise ValueError("Invalid versions.json schema: the document is not an object")
     return versions_data, etag
 
 
@@ -325,14 +399,60 @@ def _snapshot_entries(snapshot: dict[str, Any] | None) -> dict[str, dict[str, An
         return {}
 
     entries: dict[str, dict[str, Any]] = {}
-    for asset_name, asset_data in snapshot.get("assets", {}).items():
-        entries[asset_data.get("href", asset_name)] = asset_data
+    assets = snapshot.get("assets", {})
+    if not isinstance(assets, dict):
+        raise ValueError("Invalid versions.json schema: assets must be an object")
+    for asset_name, asset_data in assets.items():
+        if not isinstance(asset_data, dict):
+            raise ValueError("Invalid versions.json schema: invalid asset entry")
+        href = asset_data.get("href", asset_name)
+        if not isinstance(href, str) or not href:
+            raise ValueError("Invalid versions.json schema: invalid asset href")
+        digest = normalized_sha256(asset_data.get("sha256"))
+        if href in entries and (
+            normalized_sha256(entries[href].get("sha256")) or entries[href].get("sha256")
+        ) != (digest or asset_data.get("sha256")):
+            raise PushConflictError(f"Conflicting manifest checksums at {href}")
+        entries[href] = (
+            {**asset_data, "sha256": digest}
+            if digest is not None and digest != asset_data.get("sha256")
+            else asset_data
+        )
     return entries
 
 
 def _snapshot_hashes(snapshot: dict[str, Any] | None) -> dict[str, str | None]:
     """Map each href in a version snapshot to its sha256."""
     return {href: entry.get("sha256") for href, entry in _snapshot_entries(snapshot).items()}
+
+
+def _validated_manifest_claims(data: dict[str, Any]) -> dict[str, str | None]:
+    _parse_versions_file(data)
+    claims = _snapshot_hashes(_current_snapshot(data))
+    for href, digest in claims.items():
+        path = Path(href)
+        if _security_excluded(path):
+            continue
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or "\\" in href
+            or normalized_sha256(digest) is None
+        ):
+            raise ValueError(f"Invalid manifest asset entry: {href}")
+    return claims
+
+
+def _publishable_entries(
+    snapshot: dict[str, Any] | None, catalog_root: Path | None = None
+) -> dict[str, dict[str, Any]]:
+    """The snapshot entries whose files may be published, without changing its history."""
+    root = catalog_root.resolve() if catalog_root is not None else None
+    return {
+        href: entry
+        for href, entry in _snapshot_entries(snapshot).items()
+        if not _security_excluded(Path(href), root)
+    }
 
 
 def _matches_remote(local_sha256: str | None, remote_sha256: str | None) -> bool:
@@ -343,26 +463,17 @@ def _matches_remote(local_sha256: str | None, remote_sha256: str | None) -> bool
 def _skipped_entries(
     versions_data: dict[str, Any],
     remote_versions_data: dict[str, Any] | None,
+    catalog_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return the local current entries that the snapshot diff skips."""
     remote_assets = _snapshot_hashes(_current_snapshot(remote_versions_data))
     return {
         href: entry
-        for href, entry in _snapshot_entries(_current_snapshot(versions_data)).items()
+        for href, entry in _publishable_entries(
+            _current_snapshot(versions_data), catalog_root
+        ).items()
         if _matches_remote(entry.get("sha256"), remote_assets.get(href))
     }
-
-
-def _skipped_asset_sizes(
-    versions_data: dict[str, Any],
-    remote_versions_data: dict[str, Any] | None,
-) -> dict[str, int | None]:
-    """Map each href that the snapshot diff skips to its recorded size."""
-    sizes: dict[str, int | None] = {}
-    for href, entry in _skipped_entries(versions_data, remote_versions_data).items():
-        size = entry.get("size_bytes")
-        sizes[href] = size if isinstance(size, int) else None
-    return sizes
 
 
 async def _verify_skipped_assets_async(
@@ -372,47 +483,136 @@ async def _verify_skipped_assets_async(
     remote_versions_data: dict[str, Any] | None,
     *,
     concurrency: int,
+    catalog_root: Path | None = None,
     report: Report | None = None,
-) -> tuple[dict[str, str | None], VerifyReport]:
-    """Find the skipped assets whose remote object disagrees with the manifest."""
-    sizes = _skipped_asset_sizes(versions_data, remote_versions_data)
-    if not sizes:
-        return {}, VerifyReport()
+) -> tuple[dict[str, str | None], VerifyReport, dict[str, ObjectStat]]:
+    """Return the ETags of the skipped assets that differ in the store, the counts, and the rest."""
+    entries = _skipped_entries(versions_data, remote_versions_data, catalog_root)
+    if not entries:
+        return {}, VerifyReport(), {}
 
-    async def disagrees(href: str) -> tuple[bool, str | None]:
-        key = f"{prefix}/{href}".lstrip("/")
+    async def read(href: str) -> ObjectStat | None:
         try:
-            meta = await obs.head_async(store, key)
+            return await stat_object_async(store, f"{prefix}/{href}".lstrip("/"))
         except FileNotFoundError:
-            return True, None
-        expected = sizes[href]
-        mismatched = expected is not None and meta["size"] != expected
-        etag = meta.get("e_tag")
-        if mismatched and not etag:
-            raise PushVerifyError([f"{href}: cannot safely repair an object without an ETag"])
-        return mismatched, etag
+            return None
 
-    executor = AsyncIOExecutor[tuple[bool, str | None]](
+    executor = AsyncIOExecutor[ObjectStat | None](
         concurrency=concurrency, circuit_breaker_threshold=5
     )
     try:
-        results = await executor.execute(items=list(sizes), operation=disagrees)
+        results = await executor.execute(items=list(entries), operation=read)
     except CircuitBreakerError as e:
         raise PushVerifyError([f"too many failed HEAD requests: {e}"]) from e
 
     failures = [f"{r.item}: {r.error}" for r in results if r.error is not None]
+    mismatched: dict[str, str | None] = {}
+    current: dict[str, ObjectStat] = {}
+    for result in results:
+        href, stat = result.item, result.result
+        if stat is not None and _agrees(stat, entries[href]):
+            current[href] = stat
+        elif stat is None or stat.etag:
+            mismatched[href] = None if stat is None else stat.etag
+        else:
+            failures.append(f"{href}: cannot safely repair an object without an ETag")
     if failures:
         raise PushVerifyError(failures)
 
-    mismatched = {r.item: r.result[1] for r in results if r.result and r.result[0]}
-    counts = VerifyReport(checked=len(sizes), mismatched=len(mismatched))
+    size_only = sum(1 for stat in current.values() if stat.sha256 is None)
+    counts = VerifyReport(checked=len(entries), mismatched=len(mismatched), size_only=size_only)
     tell(
         report,
         "info",
         f"Verified {counts.checked} skipped asset(s) against the store, "
-        f"{counts.mismatched} missing or with another size",
+        f"{counts.mismatched} missing or with other bytes",
     )
-    return mismatched, counts
+    if size_only:
+        tell(
+            report,
+            "info",
+            f"{size_only} of them record no sha256 in the store, so push compared only their size",
+        )
+    return mismatched, counts, current
+
+
+def _agrees(stat: ObjectStat, entry: dict[str, Any]) -> bool:
+    """Compare the size of an object, and its digest when it records one, with the manifest."""
+    size = entry.get("size_bytes")
+    if isinstance(size, int) and stat.size != size:
+        return False
+    return stat.sha256 is None or stat.sha256 == entry.get("sha256")
+
+
+async def _repair_content_types_async(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    current: dict[str, ObjectStat],
+    counts: VerifyReport,
+    *,
+    concurrency: int,
+    report: Report | None = None,
+) -> None:
+    """Correct the Content-Type of the verified assets without an upload, or name each one."""
+    semaphore = asyncio.Semaphore(concurrency)
+    wrong: dict[str, str] = {}
+
+    async def compare(href: str, stat: ObjectStat) -> None:
+        path = catalog_root / href
+        if path.is_file():
+            async with semaphore:
+                if await asyncio.to_thread(content_type_drifted, href, path, stat.content_type):
+                    wrong[href] = await asyncio.to_thread(content_type_for, href, path)
+
+    await asyncio.gather(*(compare(href, stat) for href, stat in current.items()))
+    if not wrong:
+        return
+    named = ", ".join(f"{href} ({current[href].content_type})" for href in sorted(wrong))
+    needs = "Push can correct that without an upload only on S3, with 'portolan-cli[aws]' installed"
+    try:
+        write = content_type_writer(store)
+    except Exception as e:  # a bad endpoint or a failing credential provider
+        write, needs = None, f"The S3 client did not start: {e}"
+    if write is None:
+        counts.type_unfixed = len(wrong)
+        tell(
+            report,
+            "warn",
+            f"{len(wrong)} object(s) are served with a wrong Content-Type: {named}. {needs}.",
+        )
+        return
+
+    async def correct(href: str, content_type: str) -> str | None:
+        async with semaphore:
+            try:
+                key = f"{prefix}/{href}".lstrip("/")
+                await asyncio.to_thread(write, key, content_type, current[href])
+            except Exception as e:
+                return f"{href} ({current[href].content_type}): {e}"
+        return None
+
+    outcomes = await asyncio.gather(*(correct(*item) for item in wrong.items()))
+    # The bytes are right, so a refused copy does not stop the push.
+    refused = [message for message in outcomes if message is not None]
+    counts.type_unfixed = len(refused)
+    counts.type_fixed = len(wrong) - len(refused)
+    for message in refused:
+        tell(report, "warn", f"Cannot correct the Content-Type of {message}")
+    if counts.type_fixed:
+        tell(report, "success", f"Corrected the Content-Type of {counts.type_fixed} object(s)")
+
+
+def _drifted_assets(catalog_root: Path, collection: str, state: RunState) -> list[str]:
+    """Return the drifted assets of the local current version. One run checks a collection once."""
+
+    def check(_versions_path: Path) -> list[str]:
+        snapshot = _current_snapshot(_read_local_versions(catalog_root, collection))
+        return drifted_assets(
+            catalog_root, collection, _publishable_entries(snapshot, catalog_root), state
+        )
+
+    return state.memo("push.drift", catalog_root / collection / "versions.json", check)
 
 
 def _resolve_local_asset(
@@ -420,8 +620,12 @@ def _resolve_local_asset(
 ) -> Path | None:
     """Return the local file of an asset to upload, or None to skip it."""
     asset_path = catalog_root / href
+    if Path(href).name.casefold() in STRUCTURAL_FILE_TYPES:
+        raise PushConflictError(f"Manifest asset is a structural document: {href}")
     if asset_path.exists():
-        return asset_path.resolve()
+        _source_path(catalog_root, asset_path)
+        # The key comes from the href. A link to another catalog file keeps its own name.
+        return Path(os.path.normpath(asset_path))
     # The spec calls visual, thumbnail, style and collection-mirror optional derivatives.
     # An absent one must not fail a push. data and source stay a hard error.
     if is_optional_derivative(catalog_root, href):
@@ -449,7 +653,7 @@ def _get_assets_to_upload(
     assets_to_upload: list[Path] = []
     skipped_count = 0
 
-    for href in _snapshot_entries(local_current):
+    for href in _publishable_entries(local_current, catalog_root):
         if href in skipped and href not in reupload:
             skipped_count += 1
             continue
@@ -480,7 +684,7 @@ def _get_reupload_assets(
     local_current = _current_snapshot(versions_data)
     version_str = local_current.get("version") if local_current else None
     paths: list[Path] = []
-    for href, entry in _snapshot_entries(local_current).items():
+    for href, entry in _publishable_entries(local_current, catalog_root).items():
         if href in reupload:
             asset_path = _resolve_local_asset(catalog_root, href, version_str, report=report)
             if asset_path is not None:
@@ -577,6 +781,7 @@ async def _back_up(
     concurrency: int,
     *,
     report: Report | None = None,
+    generations: dict[str, str | None] | None = None,
 ) -> dict[str, str]:
     """Copy each key that the push will overwrite to a backup key."""
     base = f"{prefix}/.portolan/push-backup/{uuid.uuid4().hex}".lstrip("/")
@@ -588,14 +793,25 @@ async def _back_up(
             if stopped:
                 return None
             try:
-                await copy_object_async(store, key, f"{base}/{key}", sizes[key])
+                if generations is None:
+                    await copy_object_async(store, key, f"{base}/{key}", sizes[key])
+                else:
+                    captured = await backup_object_async(store, key, f"{base}/{key}")
+                    if captured is None:
+                        generations[key] = None
+                        return None
+                    sizes[key], generations[key] = captured
                 return f"{base}/{key}"
             except Exception as e:
-                if not (isinstance(e, FileNotFoundError) or _is_not_found(e)):
+                if generations is not None or not (
+                    isinstance(e, FileNotFoundError) or _is_not_found(e)
+                ):
                     tell(
                         report,
                         "warn",
-                        f"Cannot back up {key}, a failed push leaves its new bytes: {e}",
+                        f"Cannot back up {key}: {e}"
+                        if generations is not None
+                        else f"Cannot back up {key}, a failed push leaves its new bytes: {e}",
                     )
                 return None
 
@@ -692,56 +908,154 @@ def _cleanup_uploaded_assets(
 # STAC Metadata File Discovery and Upload
 
 
-def _discover_stac_files(
+def _required_source(
+    catalog_root: Path, path: Path, kind: str, patterns: list[str] | None = None
+) -> Path:
+    target = _source_path(catalog_root, path, required=True)
+    if patterns is not None and any(
+        _matches_exclude_pattern(candidate, pattern, catalog_root)
+        for candidate in (path, target)
+        for pattern in patterns
+    ):
+        raise PushConflictError(
+            f"Refused excluded structural document: {path.relative_to(catalog_root).as_posix()}"
+        )
+    for candidate in (path, target):
+        expected = STRUCTURAL_FILE_TYPES.get(candidate.name.casefold())
+        if expected is not None and expected != kind:
+            raise PushConflictError(
+                f"Refused structural document {path.relative_to(catalog_root).as_posix()}: "
+                f"expected {expected}"
+            )
+    return target
+
+
+def _refuse_manifest_source(
+    catalog_root: Path, path: Path, target: Path, versioned: Container[str]
+) -> None:
+    if (
+        path.relative_to(catalog_root).as_posix() in versioned
+        or target.relative_to(catalog_root.resolve()).as_posix() in versioned
+        or (isinstance(versioned, _ProtectedPaths) and target in versioned.sources)
+    ):
+        raise PushConflictError(f"Manifest asset is a required structural document: {path}")
+
+
+def _linked_documents(
     catalog_root: Path,
     collection: str,
+    versioned: Container[str],
+    patterns: list[str],
     *,
-    include_catalog: bool = False,
-    report: Report | None = None,
-) -> dict[str, list[Path]]:
-    """Discover STAC metadata files that should be uploaded for a collection."""
-    stac_files: dict[str, list[Path]] = {
-        "catalog": [],
-        "collection": [],
-        "items": [],
-        "readmes": [],
-    }
+    validate_assets: bool = True,
+) -> dict[Path, str]:
+    documents: dict[Path, str] = {}
 
-    # 1. Root catalog.json and README.md (only if requested)
-    if include_catalog:
-        catalog_json = catalog_root / "catalog.json"
-        if catalog_json.exists():
-            stac_files["catalog"].append(catalog_json)
-        # Root README.md
-        root_readme = catalog_root / "README.md"
-        if root_readme.exists():
-            stac_files["readmes"].append(root_readme)
-        # Intermediate catalog files only for a standalone push (include_catalog=True).
-        # A catalog-wide push uploads them once after all collections succeed.
-        for inter_file in _discover_intermediate_catalog_files(
-            catalog_root, [collection], report=report
-        ):
-            key = "readmes" if inter_file.name == "README.md" else "catalog"
-            stac_files[key].append(inter_file)
-
-    # 2. Collection's collection.json (required) and README.md (optional)
-    collection_dir = catalog_root / collection
-    collection_json = collection_dir / "collection.json"
-    if not collection_json.exists():
-        raise FileNotFoundError(
-            f"collection.json not found for '{collection}': {collection_json}. "
-            "Run 'portolan add' to create STAC metadata before pushing."
+    def visit(path: Path, kind: str) -> None:
+        _local_required_document(
+            catalog_root, path, kind, versioned, patterns, validate_assets=validate_assets
         )
-    stac_files["collection"].append(collection_json)
-    # Collection-level README.md
-    collection_readme = collection_dir / "README.md"
-    if collection_readme.exists():
-        stac_files["readmes"].append(collection_readme)
+        documents[path] = kind
 
+    published_tree(catalog_root, [f"{collection}/collection.json"], visit_document=visit)
+    return documents
+
+
+def _local_required_document(
+    root: Path,
+    path: Path,
+    kind: str,
+    versioned: Container[str],
+    patterns: list[str],
+    *,
+    validate_assets: bool = True,
+) -> dict[str, Any] | None:
+    target = _required_source(root, path, kind, patterns)
+    _refuse_manifest_source(root, path, target, versioned)
+    if not target.is_file():
+        return None
+    try:
+        document = json.loads(target.read_bytes())
+        if not isinstance(document, dict):
+            raise ValueError("STAC document must be a JSON object")
+        validate_stac_document(document if validate_assets else {**document, "assets": {}}, kind)
+        return document
+    except (OSError, ValueError, RecursionError) as error:
+        raise PushConflictError(
+            f"Invalid required document {path.relative_to(root).as_posix()}: {error}"
+        ) from None
+
+
+async def _verify_missing_documents(
+    store: ObjectStore,
+    prefix: str,
+    root: Path,
+    collection: str,
+    versioned: Container[str],
+    destination: str,
+) -> None:
+    """Verify the complete remote branch of each required link omitted locally."""
+    if not (root / collection / "collection.json").is_file():
+        return
+    patterns = _get_effective_exclude_patterns(root)
+    documents = _linked_documents(root, collection, versioned, patterns)
+    pending = [(path, kind, True) for path, kind in documents.items() if not path.is_file()]
+    await _verify_remote_documents(store, prefix, root, pending, versioned, patterns, destination)
+
+
+def _relative_required_children(
+    document: dict[str, Any], rel: str, destination: str
+) -> dict[str, Any]:
+    from portolan_cli.sync.transport import _relative_document_hrefs
+
+    return _relative_document_hrefs(document, rel, remote_url=destination)
+
+
+async def _verify_remote_documents(
+    store: ObjectStore,
+    prefix: str,
+    root: Path,
+    pending: list[tuple[Path, str, bool]],
+    versioned: Container[str],
+    patterns: list[str],
+    destination: str,
+) -> None:
+    seen: set[tuple[Path, str, bool]] = set()
+    while pending:
+        path, kind, inside = key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        target = _required_source(root, path, kind, patterns)
+        _refuse_manifest_source(root, path, target, versioned)
+        rel = path.relative_to(root).as_posix()
+        try:
+            content = await _read_object(store, _target_key(root, prefix, path))
+            document = validate_stac_document(json.loads(content), kind)
+        except ConfigError:
+            raise
+        except Exception as error:
+            raise PushConflictError(
+                f"Missing or invalid required document {rel}: {error}"
+            ) from None
+        inside = inside or kind == "Collection"
+        _, below = published_files_with_types(
+            _relative_required_children(document, rel, destination),
+            rel,
+            in_collection=inside,
+            catalog_children=not inside,
+        )
+        pending.extend((root / child, role, inside) for child, role in below.items())
+
+
+def _canonical_item_files(
+    catalog_root: Path, collection: str, versioned: Container[str], report: Report | None
+) -> list[Path]:
     # 3. All item STAC files: {item_id}/{item_id}.json, not item.json.
     visited_paths: set[Path] = set()
+    found: list[Path] = []
 
-    for item_dir in collection_dir.iterdir():
+    for item_dir in (catalog_root / collection).iterdir():
         # Skip non-directories and hidden directories
         if not item_dir.is_dir() or item_dir.name.startswith("."):
             continue
@@ -761,8 +1075,105 @@ def _discover_stac_files(
         # Look for {item_id}.json where item_id = directory name
         item_id = item_dir.name
         item_json = item_dir / f"{item_id}.json"
-        if item_json.exists():
-            stac_files["items"].append(item_json)
+        if item_json.relative_to(catalog_root).as_posix() in versioned:
+            continue
+        if item_json.exists() or item_json.is_symlink():
+            found.append(item_json)
+
+    return found
+
+
+def _required_stac_files(stac_files: dict[str, list[Path]]) -> set[Path]:
+    return {path for group in ("collection", "items", "groups") for path in stac_files[group]} | {
+        path for path in stac_files["catalog"] if path.name == "catalog.json"
+    }
+
+
+def _discover_stac_files(
+    catalog_root: Path,
+    collection: str,
+    *,
+    include_catalog: bool = False,
+    report: Report | None = None,
+    asset_paths: Container[str] | None = None,
+    validate_assets: bool = True,
+) -> dict[str, list[Path]]:
+    """Discover STAC metadata files that should be uploaded for a collection."""
+    stac_files: dict[str, list[Path]] = {
+        "catalog": [],
+        "collection": [],
+        "items": [],
+        # _stale_documents moves the catalogs that group items here.
+        "groups": [],
+        "readmes": [],
+    }
+
+    # 1. Root catalog.json and README.md (only if requested)
+    if include_catalog:
+        for directory in ("", *intermediate_catalog_ids(collection)):
+            _source_path(catalog_root, catalog_root / directory / "catalog.json", required=True)
+        catalog_json = catalog_root / "catalog.json"
+        if catalog_json.exists():
+            stac_files["catalog"].append(catalog_json)
+        # Root README.md
+        root_readme = catalog_root / "README.md"
+        if root_readme.exists():
+            stac_files["readmes"].append(root_readme)
+        # Intermediate catalog files only for a standalone push (include_catalog=True).
+        # A catalog-wide push uploads them once after all collections succeed.
+        for inter_file in _discover_intermediate_catalog_files(
+            catalog_root, [collection], report=report, asset_paths=asset_paths
+        ):
+            key = "readmes" if inter_file.name == "README.md" else "catalog"
+            stac_files[key].append(inter_file)
+
+    # 2. Collection's collection.json (required) and README.md (optional)
+    collection_dir = catalog_root / collection
+    collection_json = collection_dir / "collection.json"
+    _source_path(catalog_root, collection_json, required=True)
+    if not collection_json.exists():
+        raise FileNotFoundError(
+            f"collection.json not found for '{collection}': {collection_json}. "
+            "Run 'portolan add' to create STAC metadata before pushing."
+        )
+    stac_files["collection"].append(collection_json)
+    # Collection-level README.md
+    collection_readme = collection_dir / "README.md"
+    if collection_readme.exists():
+        stac_files["readmes"].append(collection_readme)
+
+    versioned = (
+        asset_paths
+        if asset_paths is not None
+        else _load_versioned_asset_paths(catalog_root, collection)
+    )
+    stac_files["items"].extend(_canonical_item_files(catalog_root, collection, versioned, report))
+    patterns = _get_effective_exclude_patterns(catalog_root)
+    linked = _linked_documents(
+        catalog_root, collection, versioned, patterns, validate_assets=validate_assets
+    )
+    for path, kind in linked.items():
+        group = _DOCUMENT_GROUPS.get(kind)
+        if group is not None and path.is_file():
+            stac_files[group].append(path)
+    for group in ("items", "groups"):
+        stac_files[group] = list(dict.fromkeys(stac_files[group]))
+    for path in _required_stac_files(stac_files):
+        if path not in linked:
+            _local_required_document(
+                catalog_root,
+                path,
+                STRUCTURAL_FILE_TYPES.get(path.name.casefold(), "Feature"),
+                versioned,
+                patterns,
+                validate_assets=validate_assets,
+            )
+    for group in ("readmes", "catalog"):
+        stac_files[group] = [
+            path
+            for path in stac_files[group]
+            if path.relative_to(catalog_root).as_posix() not in versioned
+        ]
 
     return stac_files
 
@@ -826,6 +1237,22 @@ _SECURITY_EXCLUDE_PATTERNS: frozenset[str] = frozenset(
 )
 
 
+def _security_excluded(path: Path, resolved_root: Path | None = None) -> bool:
+    """Report whether a path names local control files, on a disk that ignores case too."""
+    if any(
+        fnmatch.fnmatchcase(part.casefold(), pattern.rstrip("/").casefold())
+        for part in path.parts
+        for pattern in _SECURITY_EXCLUDE_PATTERNS
+    ):
+        return True
+    if resolved_root is not None:
+        target = (resolved_root / path).resolve()
+        return target.is_relative_to(resolved_root) and _security_excluded(
+            target.relative_to(resolved_root)
+        )
+    return False
+
+
 def _get_effective_exclude_patterns(
     catalog_root: Path | None = None,
     additional_patterns: list[str] | None = None,
@@ -846,32 +1273,724 @@ def _get_effective_exclude_patterns(
 
 
 def _load_versioned_asset_paths(catalog_root: Path, collection: str) -> set[str]:
-    """Load versioned asset relative paths from versions.json."""
-    versions_file = catalog_root / collection / "versions.json"
-    if not versions_file.exists():
-        return set()
-
+    """Return the hrefs of the current versions.json snapshot, which the asset phase uploads."""
     try:
-        count("versions_json.reads")
-        data = json.loads(versions_file.read_text(encoding="utf-8"))
-        versioned_paths: set[str] = set()
-
-        # Extract asset paths from all versions
-        for version_entry in data.get("versions", []):
-            assets = version_entry.get("assets", {})
-            for asset_key, asset_info in assets.items():
-                # asset_key is typically the relative path like "data.parquet"
-                # or can be nested like "v1/data.parquet"
-                if isinstance(asset_info, dict):
-                    # Check for explicit href if available
-                    href = asset_info.get("href", asset_key)
-                    versioned_paths.add(href)
-                versioned_paths.add(asset_key)
-
-        return versioned_paths
-    except (json.JSONDecodeError, KeyError, TypeError):
+        return set(
+            _snapshot_entries(_current_snapshot(_read_local_versions(catalog_root, collection)))
+        )
+    except (OSError, ValueError, AttributeError, TypeError):
         # Invalid versions.json - return empty set, don't fail discovery
         return set()
+
+
+def _catalog_manifest_paths(catalog_root: Path, collections: list[str] | None = None) -> set[str]:
+    return {
+        Path(href).as_posix()
+        for collection in (
+            versioned_collections(catalog_root) if collections is None else collections
+        )
+        for href in _load_versioned_asset_paths(catalog_root, collection)
+    }
+
+
+@dataclass(frozen=True)
+class _ProtectedPaths:
+    local: set[str]
+    sources: set[Path]
+    remote: dict[str, dict[str, str | None]]
+    released: set[str]
+    complete: bool
+
+    def __contains__(self, href: object) -> bool:
+        if not isinstance(href, str):
+            return False
+        owners = self.remote.get(href, {})
+        return href in self.local or bool(owners.keys() - self.released)
+
+
+def _candidate_ancestors(candidates: Callable[[], Iterable[str]] | None) -> set[str]:
+    if candidates is None:
+        return set()
+    return {
+        parent.as_posix()
+        for href in candidates()
+        if not Path(href).is_absolute() and ".." not in Path(href).parts
+        for parent in Path(href).parents
+        if parent != Path() and not _security_excluded(parent)
+    }
+
+
+async def _remote_collection_ids(
+    store: ObjectStore,
+    prefix: str,
+    destination: str,
+    report: Report | None,
+    *,
+    candidates: Callable[[], Iterable[str]] | None = None,
+    missing_catalogs: set[str] | None = None,
+) -> tuple[set[str], bool]:
+    """Find remote manifest owners and report whether listing succeeded."""
+    from portolan_cli.sync.transport import _collection_href_name, list_remote_collections_async
+
+    base = _collection_href_name(destination, destination).rstrip("/")
+
+    async def fetch(url: str) -> dict[str, Any]:
+        name = _collection_href_name(destination, url).rstrip("/")
+        if name != base and not name.startswith(f"{base}/"):
+            return {"type": "Catalog", "links": []}
+        directory = name.removeprefix(base).strip("/")
+        key = "/".join(filter(None, (prefix, directory, "catalog.json")))
+        try:
+            content = await _read_object(store, key)
+        except FileNotFoundError:
+            if directory and missing_catalogs is not None:
+                missing_catalogs.add(directory)
+            return {"type": "Catalog", "links": []}
+        return validate_stac_document(json.loads(content), "Catalog")
+
+    collections = set(
+        await list_remote_collections_async(destination, fetch, max_depth=None, contained_only=True)
+    )
+    try:
+        index = json.loads(await _read_object(store, f"{prefix}/versions.json".lstrip("/")))
+    except FileNotFoundError:
+        pass
+    else:
+        entries = index.get("collections", ()) if isinstance(index, dict) else ()
+        if not isinstance(entries, (dict, type(None))):
+            raise ValueError("Invalid remote catalog versions.json")
+        collections.update(entries or {})
+    below = f"{prefix}/" if prefix else ""
+    complete = True
+    try:
+        async for page in obs.list(store, prefix=prefix):
+            for meta in page:
+                key = str(meta["path"])
+                if key.startswith(below):
+                    rel = key.removeprefix(below)
+                    if rel.endswith("/versions.json") and not _security_excluded(Path(rel)):
+                        collections.add(posixpath.dirname(rel))
+    except (PermissionDeniedError, NotSupportedError, NotImplementedError):
+        complete = False
+        tell(
+            report,
+            "warn",
+            "Could not list remote manifests; ownership discovery is incomplete. "
+            "Checking advertised owners and candidate ancestors",
+        )
+        collections.update(_candidate_ancestors(candidates))
+    for collection in collections:
+        if Path(collection).is_absolute() or ".." in Path(collection).parts:
+            raise ValueError(f"Invalid remote collection path: {collection}")
+    return collections, complete
+
+
+@dataclass
+class _CoordinatedPush:
+    members: set[str] = field(default_factory=set)
+    uploaders: dict[str, str] = field(default_factory=dict)
+    prepared: dict[str, _CoordinatedBackup] = field(default_factory=dict)
+    document_baseline: dict[str, str | None] = field(default_factory=dict)
+    document_cache: dict[str, tuple[dict[str, Any], str, str]] = field(default_factory=dict)
+
+    def add(
+        self,
+        href: str,
+        old: dict[str, str | None],
+        final: dict[str, str | None],
+        replacing: set[str],
+    ) -> None:
+        participants = (old.keys() | final.keys()) & replacing
+        uploaders = final.keys() & replacing
+        if uploaders and len(participants) > 1 and set(old.values()) != set(final.values()):
+            self.members.update(participants)
+            self.uploaders[href] = min(uploaders)
+
+    async def finish(
+        self,
+        results: list[Any],
+        destination: str,
+        original: dict[str, tuple[dict[str, Any] | None, str | None]],
+        report: Report | None,
+        *,
+        aborted: bool = False,
+    ) -> dict[str, list[str]]:
+        succeeded = {
+            outcome[0]
+            for outcome in results
+            if isinstance(outcome, tuple) and outcome[1] is not None and outcome[1].success
+        }
+        keep = not aborted and self.members <= succeeded
+        errors: dict[str, list[str]] = {}
+        if not keep and self.prepared:
+            # Restore every manifest before deciding which payloads can be restored.
+            for collection, backup in self.prepared.items():
+                errors[collection] = await backup.reconcile_attempts()
+            for collection, backup in self.prepared.items():
+                errors[collection] += await backup.restore({backup.manifest_key})
+            claims = partial(self._current_claims, destination, original, report)
+            structural = [
+                (collection, backup, key, group)
+                for collection, backup in reversed(self.prepared.items())
+                for key, group in backup.structural.items()
+            ]
+            for collection, backup, key, _ in sorted(
+                structural, key=lambda entry: (entry[3] == "items", entry[2].count("/"), entry[2])
+            ):
+                errors[collection] += await backup.restore({key}, claims)
+            for collection, backup in reversed(self.prepared.items()):
+                errors[collection] += await backup.restore(
+                    (backup.backups.keys() | backup.written.keys())
+                    - {backup.manifest_key}
+                    - backup.structural.keys(),
+                    claims,
+                )
+                errors[collection].insert(
+                    0, "Shared asset owner failed to push. Snapshot rollback attempted"
+                )
+        elif keep:
+            for collection, backup in self.prepared.items():
+                errors[collection] = await backup.finish()
+
+        errors = {
+            collection: [safe_remote_message(destination, problem) for problem in problems]
+            for collection, problems in errors.items()
+        }
+        for problems in errors.values():
+            for problem in problems:
+                tell(report, "warn", problem)
+        for outcome in results:
+            if not isinstance(outcome, tuple):
+                continue
+            collection, result, _ = outcome
+            if result is not None and errors.get(collection):
+                result.errors.extend(errors[collection])
+                result.success = False
+                if not keep:
+                    result.landed = False
+                    result.versions_pushed = 0
+        return errors
+
+    async def _current_claims(
+        self,
+        destination: str,
+        original: dict[str, tuple[dict[str, Any] | None, str | None]],
+        report: Report | None,
+    ) -> dict[str, set[str | None]]:
+        """Collect current manifest digests and dependencies of surviving document edits."""
+        first = next(iter(self.prepared.values()))
+        store, prefix = first.store, first.prefix
+        written = {key for backup in self.prepared.values() for key in backup.written}
+        if not written:
+            return {}
+        try:
+            discovered, complete = await _remote_collection_ids(
+                store,
+                prefix,
+                destination,
+                report,
+                candidates=lambda: (key.removeprefix(f"{prefix}/") for key in written),
+            )
+            if not complete:
+                raise PushConflictError("remote manifest ownership discovery is incomplete")
+            tracked: dict[str, set[str | None]] = {}
+            changed_targets: set[str] = set()
+            surviving: dict[str, bool] = {}
+            absent: set[str] = set()
+            for collection in sorted(discovered | original.keys()):
+                current, _ = await _fetch_remote_versions_async(store, prefix, collection)
+                if current is None:
+                    if collection not in original or original[collection][0] is not None:
+                        raise PushConflictError(f"Missing manifest during recovery: {collection}")
+                    surviving[collection] = False
+                    absent.add(collection)
+                    continue
+                claims = _validated_manifest_claims(current)
+                changed = current != original.get(collection, (None, None))[0]
+                surviving[collection] = changed
+                for href, digest in claims.items():
+                    path = Path(href)
+                    if _security_excluded(path):
+                        continue
+                    key = f"{prefix}/{path.as_posix()}".lstrip("/")
+                    tracked.setdefault(key, set()).add(normalized_sha256(digest))
+                    if changed:
+                        changed_targets.add(key)
+            documents, named = await self._current_documents(
+                store, prefix, surviving, destination, absent=absent
+            )
+            # A changed manifest can constrain restoring the exact pre-write asset state.
+            protected = {key: tracked[key] for key in changed_targets}
+            for key in named - tracked.keys():
+                protected.setdefault(key, {None})
+            for key in documents:
+                protected.setdefault(key, set()).add(None)
+            return protected
+        except Exception as error:
+            tell(
+                report,
+                "warn",
+                safe_remote_message(
+                    destination,
+                    f"Could not recheck current manifest ownership during rollback: {error}",
+                ),
+            )
+            return {key: {None} for key in written}
+
+    async def read_documents(
+        self,
+        store: ObjectStore,
+        prefix: str,
+        destination: str,
+        original: dict[str, tuple[dict[str, Any] | None, str | None]],
+    ) -> None:
+        await self._current_documents(
+            store,
+            prefix,
+            dict.fromkeys(original, False),
+            destination,
+            absent={c for c, (data, _) in original.items() if data is None},
+            initial=True,
+        )
+
+    async def _observe_document(
+        self, store: ObjectStore, key: str, kind: str
+    ) -> tuple[dict[str, Any], str, str | None] | None:
+        """Reuse only document links verified against their current object generation."""
+        cached = self.document_cache.get(key)
+        if cached is not None:
+            with contextlib.suppress(Exception):
+                generation = etag_of(await obs.head_async(store, key))
+                if generation is not None and _same_generation(generation, cached[2]):
+                    return cached
+        self.document_cache.pop(key, None)
+        try:
+            result = await obs.get_async(store, key)
+        except FileNotFoundError:
+            return None
+        content = bytes(await result.bytes_async())
+        document = validate_stac_document(json.loads(content), kind)
+        links = {name: document[name] for name in ("type", "links", "assets") if name in document}
+        digest = hashlib.sha256(content).hexdigest()
+        generation = etag_of(result.meta)
+        if generation is not None:
+            self.document_cache[key] = links, digest, generation
+        return links, digest, generation
+
+    async def _current_documents(  # noqa: PLR0914 - per-scan observations and traversal state
+        self,
+        store: ObjectStore,
+        prefix: str,
+        collections: dict[str, bool],
+        destination: str,
+        *,
+        absent: set[str],
+        initial: bool = False,
+    ) -> tuple[set[str], set[str]]:
+        """Walk changed publications, including document edits with unchanged manifests."""
+        from portolan_cli.sync.transport import _relative_document_hrefs
+
+        documents: set[str] = set()
+        named: set[str] = set()
+        written = {
+            key: generation
+            for backup in self.prepared.values()
+            for key, generation in backup.written.items()
+            if key not in backup.retained
+        }
+        pending = [
+            (f"{c}/collection.json", "Collection", True, changed)
+            for c, changed in collections.items()
+        ]
+        pending.append(("catalog.json", "Catalog", False, False))
+        for collection, changed in collections.items():
+            pending.extend(
+                (rel, "Catalog", False, changed)
+                for rel in (
+                    "catalog.json",
+                    *(f"{c}/catalog.json" for c in intermediate_catalog_ids(collection)),
+                )
+            )
+        optional = {f"{c}/collection.json" for c in absent}
+        retained = {key for backup in self.prepared.values() for key in backup.retained}
+        for backup in self.prepared.values():
+            for key in backup.retained & backup.structural.keys():
+                group = backup.structural[key]
+                kind = {"items": "Feature", "collection": "Collection"}.get(group, "Catalog")
+                pending.append((key.removeprefix(f"{prefix}/"), kind, group != "catalog", True))
+        visited: set[tuple[str, str, bool, bool]] = set()
+        observed: dict[str, tuple[dict[str, Any], str, str | None] | None] = {}
+        while pending:
+            rel, kind, inside, protect = visit = pending.pop()
+            if visit in visited or _security_excluded(Path(rel)):
+                continue
+            visited.add(visit)
+            key = f"{prefix}/{rel}".lstrip("/")
+            expected = STRUCTURAL_FILE_TYPES.get(Path(rel).name.casefold())
+            if expected is not None and expected != kind:
+                raise PushConflictError(f"Invalid structural document role: {rel}")
+            if key not in observed:
+                observed[key] = await self._observe_document(store, key, kind)
+            value = observed[key]
+            if value is None:
+                required = (inside or kind == "Feature") and (rel not in optional or protect)
+                if required or self.document_baseline.get(key) is not None:
+                    raise PushConflictError(f"Missing required remote document: {rel}")
+                if initial:
+                    self.document_baseline[key] = None
+                continue
+            document, digest, generation = value
+            validate_stac_document(document, kind)
+            if initial:
+                self.document_baseline[key] = digest
+            changed = (
+                not initial
+                and digest != self.document_baseline.get(key)
+                and (
+                    key not in written
+                    or generation is None
+                    or not _same_generation(generation, written[key])
+                )
+            )
+            protect = protect or changed
+            files, below = published_files_with_types(
+                _relative_document_hrefs(document, rel, remote_url=destination),
+                rel,
+                in_collection=inside,
+                catalog_children=(changed or key in retained) and not inside,
+            )
+            pending.extend(
+                (name, role, inside or role == "Collection", protect)
+                for name, role in below.items()
+            )
+            if protect:
+                documents.add(key)
+                named.update(
+                    f"{prefix}/{name}".lstrip("/")
+                    for name in files
+                    if "*" not in name and not _security_excluded(Path(name))
+                )
+        return documents, named
+
+
+@dataclass
+class _PushOwnership:
+    """The actual manifest destinations protected during one push."""
+
+    collections: list[str]
+    local_paths: set[str]
+    local_sources: set[Path]
+    local_versions: dict[str, set[str]]
+    local_owners: dict[str, dict[str, str | None]]
+    selected: set[str] = field(default_factory=set)
+    replacing: set[str] = field(default_factory=set)
+    final_owners: dict[str, dict[str, str | None]] = field(default_factory=dict)
+    coordinated: _CoordinatedPush = field(default_factory=_CoordinatedPush)
+    discovered: bool = False
+    complete: bool = False
+    remote: dict[str, tuple[dict[str, Any] | None, str | None]] = field(default_factory=dict)
+    remote_owners: dict[str, dict[str, str | None]] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @classmethod
+    def read_local(cls, root: Path) -> _PushOwnership:
+        collections = versioned_collections(root)
+        owners: dict[str, dict[str, str | None]] = {}
+        versions: dict[str, set[str]] = {}
+        for collection in collections:
+            try:
+                data = _read_local_versions(root, collection)
+                entries = _snapshot_hashes(_current_snapshot(data))
+                versions[collection] = set(_version_numbers(data))
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue
+            for href, digest in entries.items():
+                target = Path(href).as_posix()
+                claims = owners.setdefault(target, {})
+                if claims and digest not in claims.values():
+                    raise PushConflictError(f"Conflicting local manifest checksums at {target}")
+                claims[collection] = digest
+        sources: set[Path] = set()
+        resolved_root = root.resolve()
+        for href in owners:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                resolved_source = (root / href).resolve()
+                if resolved_source.is_relative_to(resolved_root):
+                    sources.add(resolved_source)
+        return cls(collections, set(owners), sources, versions, owners)
+
+    async def read_remote(
+        self,
+        store: ObjectStore,
+        prefix: str,
+        concurrency: int,
+        destination: str,
+        *,
+        force: bool,
+        root: Path,
+        report: Report | None,
+        verify: bool = False,
+    ) -> None:
+        async with self.lock:
+            if self.discovered:
+                return
+            try:
+                ancestors = {
+                    ancestor
+                    for collection in self.selected
+                    for ancestor in intermediate_catalog_ids(collection)
+                }
+                roots = ["catalog.json", *(f"{c}/catalog.json" for c in ancestors)]
+                roots += [f"{c}/collection.json" for c in self.selected]
+                missing: set[str] = set()
+                discovered, self.complete = await _remote_collection_ids(
+                    store,
+                    prefix,
+                    destination,
+                    report,
+                    candidates=lambda: self._candidate_paths(root, roots),
+                    missing_catalogs=missing,
+                )
+                for directory in sorted(missing):
+                    path = root / directory / "catalog.json"
+                    if directory not in ancestors or not path.is_file():
+                        raise PushConflictError(
+                            f"Missing required remote organizer: {directory}/catalog.json"
+                        )
+                    _local_required_document(
+                        root,
+                        path,
+                        "Catalog",
+                        self.protected(),
+                        _get_effective_exclude_patterns(root),
+                    )
+            except ConfigError:
+                raise
+            except Exception as error:
+                raise PushConflictError(
+                    f"Could not discover remote asset owners: {safe_remote_message(destination, str(error))}"
+                ) from None
+            pending = (set(self.collections) | discovered | self.selected) - self.remote.keys()
+            semaphore = asyncio.Semaphore(concurrency)
+
+            async def fetch(collection: str) -> None:
+                async with semaphore:
+                    try:
+                        data, etag = await _fetch_remote_versions_async(store, prefix, collection)
+                        paths = _snapshot_hashes(_current_snapshot(data))
+                        for href, digest in paths.items():
+                            self.remote_owners.setdefault(Path(href).as_posix(), {})[collection] = (
+                                digest
+                            )
+                        self.remote[collection] = data, etag
+                    except ConfigError:
+                        raise
+                    except Exception as error:
+                        message = safe_remote_message(destination, str(error))
+                        raise PushConflictError(
+                            f"Could not determine remote asset ownership for '{collection}': {message}"
+                        ) from None
+
+            results = await asyncio.gather(
+                *(fetch(collection) for collection in sorted(pending)), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            self.replacing = {
+                collection
+                for collection in self.selected
+                if self.will_publish(collection, force)
+                and (
+                    force
+                    or not (
+                        set(_version_numbers(self.remote[collection][0]))
+                        - self.local_versions.get(collection, set())
+                    )
+                )
+            }
+            for href in self.local_owners.keys() | self.remote_owners.keys():
+                claims = {
+                    owner: digest
+                    for owner, digest in self.remote_owners.get(href, {}).items()
+                    if owner not in self.replacing
+                }
+                claims.update(
+                    (owner, digest)
+                    for owner, digest in self.local_owners.get(href, {}).items()
+                    if owner in self.replacing
+                )
+                if len(set(claims.values())) > 1:
+                    raise PushConflictError(
+                        f"Conflicting manifest checksums at {href}: {', '.join(sorted(claims))}"
+                    )
+                self.final_owners[href] = claims
+                self.coordinated.add(href, self.remote_owners.get(href, {}), claims, self.replacing)
+            await self.preflight_coordinated(
+                store, prefix, root, destination, concurrency, force, verify
+            )
+            self.discovered = True
+            held = [
+                href
+                for href in sorted(self.remote_owners.keys() - self.local_paths)
+                if not Path(href).is_absolute()
+                and ".." not in Path(href).parts
+                and (root / href).is_file()
+            ]
+            if held:
+                tell(
+                    report,
+                    "warn",
+                    f"Not pushed, because a remote collection owns it: {', '.join(held)}",
+                )
+
+    def validate_empty_publications(self, root: Path, collections: Iterable[str]) -> None:
+        for collection in collections:
+            if self.local_versions.get(collection) != set():
+                continue
+            try:
+                local = _read_local_versions(root, collection)
+                _parse_versions_file(local)
+            except ValueError as error:
+                raise PushConflictError(f"{collection}: {error}") from None
+
+    def _candidate_paths(self, root: Path, documents: list[str]) -> set[str]:
+        return (
+            {href for href, owners in self.local_owners.items() if owners.keys() & self.selected}
+            | published_tree(root, documents)
+            | {
+                path.relative_to(root).as_posix()
+                for collection in self.selected
+                for path in _canonical_item_files(root, collection, self.local_paths, None)
+            }
+        )
+
+    def will_publish(self, collection: str, force: bool) -> bool:
+        remote, _ = self.remote.get(collection, (None, None))
+        return (
+            remote is None
+            or force
+            or bool(self.local_versions.get(collection, set()) - set(_version_numbers(remote)))
+        )
+
+    def protected(self, released: set[str] | None = None) -> Container[str]:
+        return _ProtectedPaths(
+            self.local_paths,
+            self.local_sources,
+            self.remote_owners,
+            released or set(),
+            self.complete,
+        )
+
+    def validate_assets(self, collection: str, local_data: dict[str, Any]) -> None:
+        for href, digest in _snapshot_hashes(_current_snapshot(local_data)).items():
+            for owner, remote_digest in self.final_owners.get(Path(href).as_posix(), {}).items():
+                if owner != collection and remote_digest != digest:
+                    raise PushConflictError(
+                        f"Manifest asset {href} holds other data in remote collection '{owner}'"
+                    )
+
+    def _validate_remote_baselines(self) -> None:
+        for collection, (data, _) in self.remote.items():
+            if data is not None:
+                try:
+                    _validated_manifest_claims(data)
+                except ValueError as error:
+                    raise PushConflictError(
+                        f"Invalid remote manifest '{collection}': {error}"
+                    ) from None
+
+    async def preflight_coordinated(
+        self,
+        store: ObjectStore,
+        prefix: str,
+        root: Path,
+        destination: str,
+        concurrency: int,
+        force: bool,
+        verify: bool,
+    ) -> None:
+        """Check every participant's restoration requirements before any shared key changes."""
+        if self.coordinated.members:
+            self._validate_remote_baselines()
+            try:
+                await self.coordinated.read_documents(store, prefix, destination, self.remote)
+            except Exception as error:
+                raise PushConflictError(
+                    f"Could not establish remote document ownership: {error}"
+                ) from None
+        root = root.resolve()
+        participants = self.coordinated.members | (self.selected if not self.complete else set())
+        for collection in sorted(participants):
+            shared = collection in self.coordinated.members
+            remote, _ = self.remote[collection]
+            try:
+                local = _read_local_versions(root, collection)
+                if not force:
+                    _refuse_other_versions(local, remote)
+            except (OSError, ValueError, AttributeError, TypeError, PushConflictError) as error:
+                if shared:
+                    raise PushConflictError(f"Shared asset owner '{collection}': {error}") from None
+                continue
+            try:
+                require_partitions(
+                    root, collection, _publishable_entries(_current_snapshot(remote))
+                )
+                reupload: frozenset[str] = frozenset()
+                if verify:
+                    flagged, _, _ = await _verify_skipped_assets_async(
+                        store,
+                        prefix,
+                        local,
+                        remote,
+                        concurrency=concurrency,
+                        catalog_root=root,
+                        report=silent,
+                    )
+                    reupload = frozenset(flagged)
+                assets = (
+                    _get_assets_to_upload(root, local, remote, reupload=reupload, report=silent)
+                    if collection in self.replacing
+                    else _get_reupload_assets(root, local, reupload, report=silent)
+                )
+                if not shared:
+                    await _preflight_incomplete_asset_limits(store, root, prefix, assets)
+                    continue
+                if not self.complete:
+                    assets, _ = await _incomplete_asset_conditions(store, root, prefix, assets)
+                for path in assets:
+                    _require_conditional_asset(store, path)
+                stac, metadata, _ = await _stale_documents(
+                    store,
+                    root,
+                    prefix,
+                    collection,
+                    destination=destination,
+                    include_catalog=False,
+                    concurrency=concurrency,
+                    force=force,
+                    asset_paths=self.protected({collection}),
+                    report=silent,
+                    record_comparison=False,
+                )
+                planned = _planned_upload_keys(
+                    root,
+                    prefix,
+                    assets,
+                    stac,
+                    metadata,
+                    manifest_key=f"{prefix}/{collection}/versions.json".lstrip("/"),
+                )
+                sizes = await _existing_keys(
+                    store, planned, f"{prefix}/{collection}".lstrip("/"), concurrency
+                )
+                await _require_restorable(store, sizes)
+            except (FileNotFoundError, ValueError, PartitionFilesMissingError) as error:
+                if shared:
+                    raise PushConflictError(f"Shared asset owner '{collection}': {error}") from None
+            except PushVerifyError:
+                if shared:
+                    raise
 
 
 # A file with one of these names is uploaded by its own phase, in a fixed order
@@ -891,40 +2010,39 @@ class _ExcludeContext:
     """What _should_exclude_from_push needs to judge one file."""
 
     exclude_patterns: list[str]
-    versioned_asset_paths: set[str]
+    versioned_asset_paths: Container[str]
     collection: str | None
-    item_level: bool = True
 
 
-def _is_versioned_asset(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
-    """Report whether versions.json already names this file as an asset."""
-    if not ctx.versioned_asset_paths:
+def _is_stac_item_file(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
+    """Report whether _discover_stac_files already found this ``{item_id}/{item_id}.json``."""
+    if ctx.collection is None or path.suffix != ".json" or path.parent.name != path.stem:
         return False
-    try:
-        rel_posix = path.relative_to(base_dir).as_posix()
-    except ValueError:
-        return False
-    if rel_posix in ctx.versioned_asset_paths or path.name in ctx.versioned_asset_paths:
-        return True
-    if ctx.collection is None:
-        return False
-    return rel_posix.removeprefix(f"{ctx.collection}/") in ctx.versioned_asset_paths
+    return path.parent.parent == base_dir / ctx.collection
 
 
-def _is_stac_item_file(path: Path, ctx: _ExcludeContext) -> bool:
-    """Report whether _discover_stac_files already found this file."""
-    # A STAC item lives at collection/item_dir/item_dir.json, so the JSON
-    # filename matches its parent directory name.
-    return ctx.item_level and path.suffix == ".json" and path.parent.name == path.stem
+def _belongs_to_item_group(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
+    """Report a document of a catalog that groups the items of a collection.
+
+    No other step uploads the catalog.json and the README.md of such a catalog.
+    """
+    return (
+        ctx.collection is not None
+        and path.name in {"catalog.json", "README.md"}
+        and path.parent not in {base_dir, base_dir / ctx.collection}
+        and (path.parent / "catalog.json").is_file()
+    )
 
 
 def _should_exclude_from_push(path: Path, base_dir: Path, ctx: _ExcludeContext) -> bool:
     """Report whether the catalog-file discovery must skip this file."""
-    if path.name in _HANDLED_SEPARATELY:
+    if _security_excluded(path.relative_to(base_dir)):
         return True
-    if _is_versioned_asset(path, base_dir, ctx):
+    if path.name in _HANDLED_SEPARATELY and not _belongs_to_item_group(path, base_dir, ctx):
         return True
-    if _is_stac_item_file(path, ctx):
+    if path.relative_to(base_dir).as_posix() in ctx.versioned_asset_paths:
+        return True
+    if _is_stac_item_file(path, base_dir, ctx):
         return True
     return any(
         _matches_exclude_pattern(path, pattern, base_dir) for pattern in ctx.exclude_patterns
@@ -977,10 +2095,11 @@ def _discover_catalog_files(
     include_catalog_root: bool = False,
     additional_exclude_patterns: list[str] | None = None,
     report: Report | None = None,
+    asset_paths: Container[str] | None = None,
 ) -> list[Path]:
     """Discover the catalog files that should be synced to remote."""
-    versioned_asset_paths: set[str] = set()
-    if collection is not None:
+    versioned_asset_paths = asset_paths if asset_paths is not None else set()
+    if asset_paths is None and collection is not None:
         # _upload_assets_async already handles every asset versions.json names.
         versioned_asset_paths = _load_versioned_asset_paths(catalog_root, collection)
 
@@ -1008,7 +2127,15 @@ def _named_only(
     """Keep the files that ``documents`` or their items name, and warn about the rest."""
     named = published_tree(catalog_root, documents)
     kept = [f for f in files if f.relative_to(catalog_root).as_posix() in named]
-    strays = sorted(f.relative_to(catalog_root).as_posix() for f in files if f not in kept)
+    base = catalog_root / (posixpath.dirname(documents[0]) if documents else "")
+
+    def in_nested_collection(path: Path) -> bool:
+        """The push of a collection below this one uploads its own files."""
+        between = (folder for folder in path.parents if base in folder.parents)
+        return any((folder / "versions.json").is_file() for folder in between)
+
+    others = [f for f in files if f not in kept and not in_nested_collection(f)]
+    strays = sorted(f.relative_to(catalog_root).as_posix() for f in others)
     if strays:
         _warn_once(
             f"Not pushed, because no STAC document names it: {', '.join(strays)}", report=report
@@ -1034,21 +2161,24 @@ def _handle_push_dry_run(
     local_data: dict[str, Any],
     local_versions: list[str],
     *,
+    include_catalog: bool = True,
     verify: bool = False,
     report: Report | None = None,
+    asset_paths: Container[str] | None = None,
+    validate_assets: bool = True,
 ) -> PushResult:
     """Handle push dry-run mode: show what would be pushed without network I/O."""
     # Try to get assets, but don't fail if some are missing (dry-run should be forgiving)
     try:
         assets = _get_assets_to_upload(catalog_root, local_data, report=report)
         asset_count = len(assets)
-        asset_paths = [asset.relative_to(catalog_root) for asset in assets]
+        listed_assets = [asset.relative_to(catalog_root) for asset in assets]
         missing_assets: list[str] = []
     except FileNotFoundError as e:
         # Asset file is missing - warn but continue with dry-run
         tell(report, "warn", f"[DRY RUN] Warning: {e}")
         asset_count = 0
-        asset_paths = []
+        listed_assets = []
         missing_assets = [str(e)]
 
     tell(
@@ -1057,8 +2187,8 @@ def _handle_push_dry_run(
         f"[DRY RUN] Would push up to {len(local_versions)} version(s): {local_versions}",
     )
     tell(report, "info", f"[DRY RUN] Would upload up to {asset_count} asset file(s)")
-    for rel_path in asset_paths:
-        tell(report, "detail", f" {rel_path}")
+    for asset_path in listed_assets:
+        tell(report, "detail", f" {asset_path.as_posix()}")
 
     absent = missing_partitions(catalog_root, collection, ())
     if absent:
@@ -1070,22 +2200,42 @@ def _handle_push_dry_run(
         )
 
     # Show metadata files that would be synced
-    metadata_files = _discover_catalog_files(
+    # A push of the whole catalog lists the files above the collections once, at the end.
+    intermediate_files = (
+        _discover_intermediate_catalog_files(
+            catalog_root, [collection], report=report, asset_paths=asset_paths
+        )
+        if include_catalog
+        else []
+    )
+    found = _discover_catalog_files(
         catalog_root,
         collection,
-        include_catalog_root=True,
-        report=report,  # Dry-run shows complete picture
+        include_catalog_root=include_catalog,
+        report=report,
+        asset_paths=asset_paths,
     )
+    try:
+        stac_files = _discover_stac_files(
+            catalog_root,
+            collection,
+            include_catalog=include_catalog,
+            asset_paths=asset_paths,
+            validate_assets=validate_assets,
+        )
+    except FileNotFoundError as e:
+        tell(report, "warn", f"[DRY RUN] Warning: {e}")
+        missing_assets.append(str(e))
+        stac_files = {}
+    documents = {*found, *(path for group in stac_files.values() for path in group)}
+    listed = {*intermediate_files, *(catalog_root / path for path in listed_assets)}
+    metadata_files = sorted(documents - listed)
     if metadata_files:
         tell(report, "info", f"[DRY RUN] Would sync {len(metadata_files)} metadata file(s)")
         for f in metadata_files:
-            rel_path = f.relative_to(catalog_root)
-            tell(report, "detail", f" {rel_path}")
+            tell(report, "detail", f" {f.relative_to(catalog_root).as_posix()}")
 
     # Show intermediate catalog files for nested collections
-    intermediate_files = _discover_intermediate_catalog_files(
-        catalog_root, [collection], report=report
-    )
     if intermediate_files:
         tell(
             report,
@@ -1170,13 +2320,69 @@ async def _fetch_remote_versions_async(
         return _parse_remote_versions(bytes(await result.bytes_async()), result.meta)
     except FileNotFoundError:
         return None, None
-    except Exception as e:
-        if _is_not_found(e):
-            return None, None
-        raise
 
 
-async def _upload_assets_async(  # noqa: PLR0915 - each transport option is threaded through each layer
+def _require_conditional_asset(store: ObjectStore, path: Path) -> None:
+    try:
+        require_conditional_restoration(store, path.stat().st_size)
+    except NotImplementedError as error:
+        raise PushConflictError(f"Cannot conditionally upload {path}: {error}") from None
+
+
+async def _preflight_incomplete_asset_limits(
+    store: ObjectStore, root: Path, prefix: str, assets: list[Path]
+) -> None:
+    """Refuse oversized conditional creations before any collection starts uploading."""
+    for path in assets:
+        try:
+            _require_conditional_asset(store, path)
+        except PushConflictError as error:
+            try:
+                await stat_object_async(store, _target_key(root, prefix, path))
+            except (FileNotFoundError, PermissionDeniedError):
+                raise error from None
+
+
+async def _incomplete_asset_conditions(
+    store: ObjectStore, root: Path, prefix: str, assets: list[Path]
+) -> tuple[list[Path], dict[str, str | None]]:
+    """Only create missing assets when unknown manifests may claim the existing bytes."""
+    missing: list[Path] = []
+    conditions: dict[str, str | None] = {}
+    for path in assets:
+        key = _target_key(root, prefix, path)
+        try:
+            try:
+                stat = await stat_object_async(store, key)
+            except (FileNotFoundError, PermissionDeniedError):
+                _require_conditional_asset(store, path)
+                missing.append(path)
+                conditions[key] = None
+                continue
+            if stat.size != path.stat().st_size:
+                raise PushConflictError(f"Object size differs at {key}")
+            expected = await asyncio.to_thread(compute_checksum, path)
+            digest = stat.sha256 if stat.sha256 == expected else await _object_digest(store, key)
+        except Exception as error:
+            raise PushConflictError(
+                f"Cannot compare {key}: remote manifest ownership discovery is incomplete: {error}"
+            ) from None
+        if digest != expected:
+            raise PushConflictError(
+                f"Cannot overwrite {key}: remote manifest ownership discovery is incomplete"
+            )
+    return missing, conditions
+
+
+async def _object_digest(store: ObjectStore, key: str) -> str:
+    source = await obs.get_async(store, key)
+    checksum = hashlib.sha256()
+    async for chunk in source.stream():
+        checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport option is threaded through each layer
     store: ObjectStore,
     catalog_root: Path,
     prefix: str,
@@ -1187,11 +2393,13 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
     show_progress: bool = False,
     adaptive: bool = True,
     written: dict[str, str | None] | None = None,
+    attempted: dict[str, str | None] | None = None,
     conditions: dict[str, str | None] | None = None,
+    replaced: Collection[str] = (),
     verbose: bool = False,
     report: Report | None = None,
 ) -> tuple[int, list[str], list[str], UploadMetrics]:
-    """Upload asset files to object storage with async concurrent uploads."""
+    """Upload asset files with async concurrent uploads. ``replaced`` are the keys that exist."""
     metrics = UploadMetrics()
     written = {} if written is None else written
 
@@ -1207,11 +2415,14 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
     uploaded_keys: list[str] = []
     errors_list: list[str] = []
 
+    attempt_options = {} if attempted is None else {"attempted": attempted}
+
     def put_options(key: str) -> dict[str, Any]:
-        return {} if conditions is None else {"mode": _manifest_mode(conditions[key], force=False)}
+        mode = {} if conditions is None else {"mode": _manifest_mode(conditions[key], force=False)}
+        return {**attempt_options, **mode}
 
     def _upload_large_file_sync(
-        file_path: Path, target_key: str, max_conc: int
+        file_path: Path, target_key: str, max_conc: int, kept: Mapping[str, Any]
     ) -> tuple[str, int, float]:
         """Upload a large file in the worker thread."""
         size_bytes = file_sizes[file_path]
@@ -1220,9 +2431,14 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
             "push.upload_file", key=target_key, bytes=size_bytes, multipart=conditions is None
         ):
             put = put_object(
-                store, target_key, file_path, max_concurrency=max_conc, **put_options(target_key)
+                store,
+                target_key,
+                _source_path(catalog_root, file_path),
+                max_concurrency=max_conc,
+                kept=kept,
+                **put_options(target_key),
             )
-        written[target_key] = put.get("e_tag")
+        written[target_key] = etag_of(put)
         duration = time.perf_counter() - start
         return target_key, size_bytes, duration
 
@@ -1232,6 +2448,7 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
         target_key = _target_key(catalog_root, prefix, asset_path)
 
         size_bytes = file_sizes[asset_path]
+        kept = await _kept(store, target_key) if target_key in replaced else {}
 
         if size_bytes >= MULTIPART_THRESHOLD:
             # Large file: sync multipart put() in a thread, to respect chunk_concurrency.
@@ -1243,15 +2460,20 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
                     asset_path,
                     target_key,
                     chunk_concurrency,
+                    kept,
                 )
             )
         # Small file: use put_async (more efficient, no multipart needed)
         start = time.perf_counter()
         with span("push.upload_file", key=target_key, bytes=size_bytes, multipart=False):
             put = await put_object_async(
-                store, target_key, asset_path.read_bytes(), **put_options(target_key)
+                store,
+                target_key,
+                _source_path(catalog_root, asset_path).read_bytes(),
+                kept=kept,
+                **put_options(target_key),
             )
-        written[target_key] = put.get("e_tag")
+        written[target_key] = etag_of(put)
         duration = time.perf_counter() - start
         return target_key, size_bytes, duration
 
@@ -1325,6 +2547,352 @@ async def _upload_assets_async(  # noqa: PLR0915 - each transport option is thre
     return len(uploaded_keys), errors_list, uploaded_keys, metrics
 
 
+def _published_bytes(
+    catalog_root: Path, destination: str, path: Path, *, report: Report | None = None
+) -> bytes:
+    """Return the bytes that push writes for one catalog file."""
+    content = _source_path(catalog_root, path).read_bytes()
+    if path.name != "collection.json":
+        return content
+    content, reference = reference_published_partitions(
+        content,
+        path.parent,
+        path.parent.relative_to(catalog_root).as_posix(),
+        destination,
+        remote=configured_remote(catalog_root, path.parent),
+    )
+    # The comparison passes no report, so the lines come once, with the upload.
+    for line in reference.messages() if report else ():
+        tell(report, "info", line)
+    return content
+
+
+_REPLACED = "Replacing {} remote file(s): {}. "
+_OVERWRITTEN = _REPLACED + "Another writer changed them"
+_UNKNOWN = _REPLACED + (
+    "They differed, and this checkout has no record of the remote that tells which copy is newer"
+)
+_UNCOMPARED = _REPLACED + "Push could not compare them with the local ones"
+_DELETED = "Uploading {} file(s) again that the remote no longer has: {}"
+
+
+@dataclass
+class _Comparison:
+    """The published files of a push, compared with the remote and with the last remote state."""
+
+    record: RemoteRecord
+    #: The key of the root catalog.json, whose child links push merges.
+    root_key: str = "catalog.json"
+    force: bool = False
+    #: The one collection of this push, or None for all.
+    collection: str | None = None
+    stale: set[Path] = field(default_factory=set)
+    behind: list[str] = field(default_factory=list)
+    #: The message for each file whose upload replaces something, or brings something back.
+    notices: dict[str, str] = field(default_factory=dict)
+    conflicts: list[str] = field(default_factory=list)
+    digests: dict[str, str] = field(default_factory=dict)
+    #: The ETag of each compared key. None is an object that does not exist.
+    etags: dict[str, str | None] = field(default_factory=dict)
+    kept: dict[str, Mapping[str, Any]] = field(default_factory=dict)
+    current: set[str] = field(default_factory=set)
+    ownership_complete: bool = True
+    coordinated: bool = False
+    attempted: dict[str, str | None] = field(default_factory=dict)
+
+    def _require_known_owner(self, rel: str) -> None:
+        if not self.ownership_complete and Path(rel).name.casefold() not in STRUCTURAL_FILE_TYPES:
+            raise PushConflictError(
+                f"Cannot overwrite {rel}: remote manifest ownership discovery is incomplete"
+            )
+
+    async def is_stale(self, store: ObjectStore, rel: str, key: str, content: bytes) -> bool:
+        """Report whether push must write ``rel``, and note a side that changed it elsewhere."""
+        stat = await stat_object_async(store, key)
+        self.kept[key] = stat.kept
+        if stat.etag is not None:
+            self.etags[key] = stat.etag
+        drifted = content_type_drifted(key, content, stat.content_type)
+        if stat.sha256 == hashlib.sha256(content).hexdigest():
+            return drifted
+        if rel in _MERGED_DOCUMENTS:
+            held = await _read_object(store, key)
+            if rel == "catalog.json":
+                self._note(rel, document_digest(rel, held))
+            merged = self._merge(rel, content, held)
+            return json.loads(merged) != json.loads(held) or drifted or stat.sha256 is None
+        # The upload gives the object a SHA-256, so this download happens once.
+        remote = stat.sha256 or document_digest(rel, await _read_object(store, key))
+        stale = self._note(rel, remote) != "remote"
+        if not self.ownership_complete and remote == self.digests[rel]:
+            return drifted
+        if stale:
+            self._require_known_owner(rel)
+        return stale
+
+    def _note(self, rel: str, remote: str) -> Side:
+        side = changed_side(self.digests[rel], remote, self.record.get(rel, remote))
+        if side == "unknown":
+            self.notices[rel] = _UNKNOWN
+        elif side in {"both", "remote"} and self.force:
+            self.notices[rel] = _OVERWRITTEN
+        elif side in {"both", "remote"}:
+            (self.conflicts if side == "both" else self.behind).append(rel)
+        return "local" if self.force else side
+
+    def _merge(self, rel: str, content: bytes, held: bytes) -> bytes:
+        if rel == "versions.json":
+            return content if self.force else merge_root_index(content, held)
+        return self.merge_catalog(content, held)
+
+    def merge_catalog(self, content: bytes, held: bytes) -> bytes:
+        """Merge the root catalog.json, or raise when both sides changed more than child links."""
+        ours, theirs = (document_digest("catalog.json", side) for side in (content, held))
+        seen = None if self.force else self.record.get("catalog.json", theirs)
+        if changed_side(ours, theirs, seen) == "both" and "catalog.json" not in self.conflicts:
+            raise _other_writer(self.root_key)
+        if self.collection is not None:
+            content = without_dead_links(content, held, self.collection)
+        return merge_root_catalog(content, held, seen)
+
+    def check(self, report: Report | None) -> None:
+        """Raise when both sides changed a document, and list the ones that only the remote changed."""
+        if self.conflicts:
+            newer = (
+                f". The remote also has a newer copy of {', '.join(sorted(self.behind))}, "
+                "which --force would replace"
+                if self.behind
+                else ""
+            )
+            raise PushConflictError(
+                "These files changed here and on the remote: "
+                f"{', '.join(sorted(self.conflicts))}. Run 'portolan pull'. It keeps both copies "
+                "and prints their paths. Merge them as it says, and push again. --force uploads your copies "
+                f"without a merge, and replaces each newer remote file{newer}"
+            )
+        if self.behind:
+            tell(
+                report,
+                "warn",
+                f"The remote has a newer copy of {len(self.behind)} file(s), and push leaves them: "
+                f"{', '.join(sorted(self.behind))}. Run 'portolan pull' to get them",
+            )
+
+    def begin(self, catalog_root: Path, report: Report | None) -> None:
+        """Note the stale files, and list the replaced ones, in case the push stops midway."""
+        rels = {path.relative_to(catalog_root).as_posix() for path in self.stale}
+        for notice in sorted(set(self.notices.values())):
+            if names := sorted(rel for rel in rels if self.notices.get(rel) == notice):
+                tell(report, "info", notice.format(len(names), ", ".join(names)))
+        self.record.begin({rel: self.digests[rel] for rel in rels if rel in self.digests})
+
+    def finish(self, uploaded: set[str]) -> None:
+        """Record what the remote holds after the push."""
+        held = {rel: d for rel, d in self.digests.items() if rel in self.current or rel in uploaded}
+        self.record.save(held)
+        if self.force:
+            self.record.settle(held)
+
+
+async def _read_object(store: ObjectStore, key: str) -> bytes:
+    return bytes(await (await obs.get_async(store, key)).bytes_async())
+
+
+def _source_path(catalog_root: Path, path: Path, *, required: bool = False) -> Path:
+    """The only local source of an upload: resolved and checked before its bytes are read."""
+    root = catalog_root.resolve()
+    rel = path.relative_to(catalog_root) if path.is_relative_to(catalog_root) else path
+    target = path.resolve()
+    if _security_excluded(rel) or (
+        target.is_relative_to(root) and _security_excluded(target.relative_to(root))
+    ):
+        if required or rel.name.casefold() in {"collection.json", "catalog.json", "versions.json"}:
+            raise PushConflictError(f"Refused unpublished structural document: {rel.as_posix()}")
+        raise UnpublishedPathError(rel.as_posix())
+    if not target.is_relative_to(root):
+        raise LinkOutsideCatalogError(rel.as_posix(), str(target))
+    return target
+
+
+async def _compare_files(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    files: list[Path],
+    *,
+    destination: str,
+    concurrency: int,
+    force: bool = False,
+    collection: str | None = None,
+    required: set[Path] | None = None,
+    asset_paths: Container[str] | None = None,
+) -> _Comparison:
+    """Compare each file with its remote object by one HEAD.
+
+    An object that records no SHA-256 is read once, and one upload gives it a SHA-256.
+    """
+    semaphore = asyncio.Semaphore(concurrency)
+    found = _Comparison(
+        RemoteRecord(catalog_root, destination, server_of(store)),
+        root_key=f"{prefix}/catalog.json".lstrip("/"),
+        force=force,
+        collection=collection,
+        ownership_complete=not isinstance(asset_paths, _ProtectedPaths) or asset_paths.complete,
+    )
+
+    async def compare(path: Path) -> None:
+        rel = path.relative_to(catalog_root).as_posix()
+        key = _target_key(catalog_root, prefix, path)
+        async with semaphore:
+            try:
+                content = _published_bytes(catalog_root, destination, path)
+                found.digests[rel] = document_digest(rel, content)
+                stale = await found.is_stale(store, rel, key, content)
+            except UnpublishedPathError as error:
+                if required is not None and path in required:
+                    raise PushConflictError(
+                        f"Refused unpublished structural document: {rel}"
+                    ) from error
+                return
+            except (LinkOutsideCatalogError, PushConflictError):
+                raise
+            except Exception as error:
+                stale = True
+                missing = isinstance(error, FileNotFoundError) or _is_not_found(error)
+                known = found.record.get(rel) is not None
+                if not missing:
+                    found._require_known_owner(rel)
+                if missing:
+                    found.etags[key] = None
+                    if known:
+                        found.notices[rel] = _DELETED
+                elif force or not (known or rel == "versions.json"):
+                    found.notices[rel] = _UNCOMPARED
+                else:
+                    # The object was there, so it can hold the edit of another writer.
+                    raise PushConflictError(
+                        f"Could not compare {rel} with the remote: {error}. Push again, or use "
+                        "--force to upload your copy"
+                    ) from error
+        if stale:
+            if key not in found.etags:
+                found._require_known_owner(rel)
+            found.stale.add(path)
+        elif rel not in found.behind:
+            found.current.add(rel)
+
+    await asyncio.gather(*(compare(path) for path in files))
+    return found
+
+
+async def _stale_documents(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    collection: str,
+    *,
+    destination: str,
+    include_catalog: bool,
+    concurrency: int,
+    force: bool = False,
+    report: Report | None = None,
+    asset_paths: Container[str] | None = None,
+    record_comparison: bool = True,
+) -> tuple[dict[str, list[Path]], list[Path], _Comparison]:
+    """Return the stale STAC files, the stale metadata files, and the comparison."""
+    stac_files = _discover_stac_files(
+        catalog_root,
+        collection,
+        include_catalog=include_catalog,
+        report=report,
+        asset_paths=asset_paths,
+    )
+    metadata_files = _discover_catalog_files(
+        catalog_root,
+        collection,
+        include_catalog_root=include_catalog,
+        report=report,
+        asset_paths=asset_paths,
+    )
+    required = _required_stac_files(stac_files)
+    handled = {path for paths in stac_files.values() for path in paths}
+    metadata_files = [path for path in metadata_files if path not in handled]
+    files = [*metadata_files, *(path for group in stac_files.values() for path in group)]
+    found = await _compare_files(
+        store,
+        catalog_root,
+        prefix,
+        files,
+        destination=destination,
+        concurrency=concurrency,
+        force=force,
+        required=required,
+        collection=collection if include_catalog else None,
+        asset_paths=asset_paths,
+    )
+    found.check(report)
+    if include_catalog:
+        await _verify_catalog_children(
+            store,
+            prefix,
+            catalog_root,
+            stac_files["catalog"],
+            [collection],
+            found,
+            asset_paths or _catalog_manifest_paths(catalog_root),
+            destination,
+        )
+    if record_comparison:
+        found.begin(catalog_root, report)
+    stale = {name: [p for p in group if p in found.stale] for name, group in stac_files.items()}
+    return stale, [path for path in metadata_files if path in found.stale], found
+
+
+_DOCUMENT_GROUPS = {"Feature": "items", "Catalog": "groups"}
+
+
+async def _verify_catalog_children(
+    store: ObjectStore,
+    prefix: str,
+    root: Path,
+    parents: list[Path],
+    collections: list[str],
+    found: _Comparison,
+    versioned: Container[str],
+    destination: str,
+) -> None:
+    """Verify every required child of a catalog document that will be published."""
+    patterns = _get_effective_exclude_patterns(root)
+    planned = {*parents, *(root / c / "collection.json" for c in collections)}
+    pending = []
+    for path in parents:
+        if path.name != "catalog.json" or path not in found.stale:
+            continue
+        document = _local_required_document(root, path, "Catalog", versioned, patterns)
+        if document is None:
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == "catalog.json":
+            content = json.dumps(document).encode()
+            try:
+                held = await _read_object(store, found.root_key)
+            except FileNotFoundError:
+                if found.collection is not None:
+                    document = json.loads(without_dead_links(content, b"{}", found.collection))
+            else:
+                document = json.loads(found.merge_catalog(content, held))
+        _, below = published_files_with_types(
+            _relative_required_children(document, rel, destination), rel, catalog_children=True
+        )
+        for href, role in below.items():
+            child = root / href
+            if child in planned and child.is_file():
+                _local_required_document(root, child, role, versioned, patterns)
+            else:
+                pending.append((child, role, role == "Collection"))
+    await _verify_remote_documents(store, prefix, root, pending, versioned, patterns, destination)
+
+
 async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is threaded through each layer
     store: ObjectStore,
     catalog_root: Path,
@@ -1335,7 +2903,7 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
     concurrency: int = 50,
     show_progress: bool = False,
     written: dict[str, str | None] | None = None,
-    root_etags: dict[str, str | None] | None = None,
+    found: _Comparison | None = None,
     verbose: bool = False,
     report: Report | None = None,
 ) -> tuple[int, list[str], list[str]]:
@@ -1346,10 +2914,11 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
 
     # Get file lists by type
     item_files = stac_files.get("items", [])
+    group_files = stac_files.get("groups", [])
     collection_files = stac_files.get("collection", [])
     catalog_files = stac_files.get("catalog", [])
 
-    all_files = item_files + collection_files + catalog_files
+    all_files = item_files + group_files + collection_files + catalog_files
     if not all_files:
         return 0, [], []
 
@@ -1372,26 +2941,12 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
         """Upload a single STAC file with semaphore control."""
         async with semaphore:
             try:
-                rel_path = file_path.relative_to(catalog_root)
                 target_key = _target_key(catalog_root, prefix, file_path)
                 file_size = file_sizes[file_path]
-
-                content = file_path.read_bytes()
-
-                if file_path.name == "collection.json":
-                    content, reference = reference_published_partitions(
-                        content,
-                        file_path.parent,
-                        rel_path.parent.as_posix(),
-                        destination,
-                        remote=configured_remote(catalog_root, file_path.parent),
-                    )
-                    for line in reference.messages():
-                        tell(report, "info", line)
-
-                put = await _put_file(store, target_key, content, root_etags, report=report)
+                content = _published_bytes(catalog_root, destination, file_path, report=report)
+                put = await _put_file(store, target_key, content, found)
                 if put is not None:
-                    written[target_key] = put.get("e_tag")
+                    written[target_key] = etag_of(put)
                 return target_key, file_size
             except Exception as e:
                 error_msg = f"Failed to upload {file_path}: {e}"
@@ -1422,9 +2977,10 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
 
         async def upload_wave(files: list[Path]) -> None:
             """Upload one wave of files in parallel and record each result."""
-            if not files:
+            # A document must not go live before the documents that it names.
+            if not files or errors:
                 return
-            results = await asyncio.gather(*[upload_one(f) for f in files])
+            results = await gather_ended(upload_one(f) for f in files)
             for i, result in enumerate(results):
                 if result is None:
                     continue
@@ -1435,6 +2991,10 @@ async def _upload_stac_files_async(  # noqa: PLR0915 - each transport option is 
 
         # Wave 1: every item STAC file, in parallel.
         await upload_wave(item_files)
+        # The catalogs that group items, and the deepest one first.
+        for file_path in sorted(group_files, key=lambda path: -len(path.parts)):
+            if file_path in file_sizes:
+                await upload_wave([file_path])
         # Wave 2: collection.json, after the items complete.
         await upload_wave(collection_files)
         # Wave 3: catalog.json last, one file at a time (manifest-last pattern).
@@ -1452,115 +3012,111 @@ async def _upload_versions_json_async(
     etag: str | None,
     *,
     force: bool = False,
-) -> None:
+    attempted: dict[str, str | None] | None = None,
+) -> PutResult:
     """Upload versions.json with optimistic locking (async version)."""
     key = f"{prefix}/{collection}/versions.json".lstrip("/")
     # Use compact JSON for remote STAC files (saves bandwidth)
     content = json.dumps(versions_data, separators=(",", ":")).encode("utf-8")
-    await _put_manifest(store, key, content, etag, force=force)
+    return await _put_manifest(store, key, content, etag, force=force, attempted=attempted)
 
 
 def _manifest_mode(etag: str | None, *, force: bool) -> PutMode | None:
     """Return the put mode for a versions.json write."""
     if force:
         return None
-    return {"e_tag": etag} if etag else "create"
+    if not etag:
+        return "create"
+    version = getattr(etag, "version", None)
+    return {"e_tag": str(etag), "version": version} if version else {"e_tag": str(etag)}
+
+
+async def _kept(store: ObjectStore, key: str) -> Mapping[str, Any]:
+    """Read the attributes that the next upload of ``key`` repeats."""
+    try:
+        return (await stat_object_async(store, key)).kept
+    except (FileNotFoundError, PermissionDeniedError):
+        # S3 answers 403 for an absent key when the caller cannot list the bucket.
+        return {}
 
 
 async def _put_manifest(
-    store: ObjectStore, key: str, content: bytes, etag: str | None, *, force: bool
-) -> None:
+    store: ObjectStore,
+    key: str,
+    content: bytes,
+    etag: str | None,
+    *,
+    force: bool,
+    attempted: dict[str, str | None] | None = None,
+) -> PutResult:
     """Write a versions.json under its ETag condition."""
     try:
-        await put_object_async(store, key, content, mode=_manifest_mode(etag, force=force))
+        return await put_object_async(
+            store,
+            key,
+            content,
+            mode=_manifest_mode(etag, force=force),
+            kept=await _kept(store, key) if etag else None,
+            attempted=attempted,
+        )
     except (PreconditionError, AlreadyExistsError) as e:
         raise PushConflictError("Remote changed during push, re-run push to try again") from e
 
 
-# The documents at the catalog root that a push of any collection rewrites.
-# Two writers of different collections race on them.
-_ROOT_DOCUMENTS = ("catalog.json", "README.md", "AGENTS.md", "versions.json")
+# Push merges these two with the remote ones, collection by collection.
+_MERGED_DOCUMENTS = ("catalog.json", "versions.json")
 # The number of root catalog.json writes before the push gives up.
 _ROOT_CATALOG_ATTEMPTS = 3
 
 
-async def _root_etags(
-    store: ObjectStore, prefix: str, keys: list[str], *, report: Report | None = None
-) -> dict[str, str | None]:
-    """Read the ETag of each root document in ``keys``, before the first upload."""
-    root = {f"{prefix}/{name}".lstrip("/") for name in _ROOT_DOCUMENTS}
-    wanted = sorted(root.intersection(keys))
-    read = await asyncio.gather(
-        *(_remote_etag(store, key) for key in wanted), return_exceptions=True
+def _other_writer(key: str) -> PushConflictError:
+    return PushConflictError(
+        f"Another writer changed {key} during the push. Push again to compare the two"
     )
-    etags: dict[str, str | None] = {}
-    for key, etag in zip(wanted, read, strict=True):
-        if not isinstance(etag, BaseException):
-            etags[key] = etag
-        elif posixpath.basename(key) == "versions.json":
-            raise etag
-        else:
-            _warn_once(
-                f"Cannot read the ETag of {key}. The push writes it without a condition.",
-                report=report,
-            )
-    return etags
-
-
-def _merge_child_links(local: bytes, remote: bytes) -> bytes:
-    """Add each child link of the remote catalog.json that the local one lacks."""
-    document = json.loads(local)
-    links: list[dict[str, Any]] = document.setdefault("links", [])
-    hrefs = {
-        posixpath.normpath(str(link.get("href"))) for link in links if link.get("rel") == "child"
-    }
-    added = 0
-    for link in json.loads(remote).get("links", []):
-        href = posixpath.normpath(str(link.get("href")))
-        if link.get("rel") == "child" and href not in hrefs:
-            hrefs.add(href)
-            links.append(link)
-            added += 1
-    return json.dumps(document, indent=2).encode("utf-8") if added else local
 
 
 async def _put_file(
-    store: ObjectStore,
-    key: str,
-    content: bytes,
-    root_etags: dict[str, str | None] | None = None,
-    *,
-    report: Report | None = None,
+    store: ObjectStore, key: str, content: bytes, found: _Comparison | None
 ) -> PutResult | None:
-    """Write one catalog file. A root document takes an ETag condition."""
-    if root_etags is None or key not in root_etags:
+    """Write one catalog file, unless another writer changed it after the comparison ``found``."""
+    if found is None:
         return await put_object_async(store, key, content)
-    if posixpath.basename(key) != "catalog.json":
+    if key != found.root_key:
+        conditional = key in found.etags and (
+            found.coordinated or not found.force or not found.ownership_complete
+        )
+        mode = _manifest_mode(found.etags[key], force=False) if conditional else None
         try:
-            mode = _manifest_mode(root_etags[key], force=False)
-            return await put_object_async(store, key, content, mode=mode)
-        except (PreconditionError, AlreadyExistsError):
-            tell(
-                report,
-                "warn",
-                f"Another writer changed {key} during the push. The remote copy stays.",
+            return await put_object_async(
+                store,
+                key,
+                content,
+                mode=mode,
+                kept=found.kept.get(key),
+                attempted=found.attempted if found.coordinated else None,
             )
-            return None
+        except (PreconditionError, AlreadyExistsError) as error:
+            raise _other_writer(key) from error
     for _ in range(_ROOT_CATALOG_ATTEMPTS):
-        body, etag = content, None
+        body, etag, kept = content, None, None
         try:
             remote = await obs.get_async(store, key)
-            etag = remote.meta.get("e_tag")
-            body = _merge_child_links(content, bytes(await remote.bytes_async()))
+            etag = etag_of(remote.meta)
+            kept = kept_attributes(remote.attributes)
+            body = found.merge_catalog(content, bytes(await remote.bytes_async()))
         except Exception as e:
             if not (isinstance(e, FileNotFoundError) or _is_not_found(e)):
                 raise
+            if found.collection is not None:
+                body = without_dead_links(content, b"{}", found.collection)
         try:
-            put = await put_object_async(store, key, body, mode=_manifest_mode(etag, force=False))
+            put = await put_object_async(
+                store, key, body, mode=_manifest_mode(etag, force=False), kept=kept
+            )
             return put if body is content else None
         except (PreconditionError, AlreadyExistsError):
             continue
-    raise PushConflictError("Remote changed during push, re-run push to try again")
+    raise _other_writer(key)
 
 
 async def _upload_metadata_files_async(
@@ -1570,7 +3126,7 @@ async def _upload_metadata_files_async(
     files: list[Path],
     *,
     written: dict[str, str | None] | None = None,
-    root_etags: dict[str, str | None] | None = None,
+    found: _Comparison | None = None,
     concurrency: int = 50,
     verbose: bool = False,
     report: Report | None = None,
@@ -1588,11 +3144,11 @@ async def _upload_metadata_files_async(
         async with semaphore:
             try:
                 rel_path = file_path.relative_to(catalog_root)
-                content = file_path.read_bytes()
+                content = _source_path(catalog_root, file_path).read_bytes()
                 key = _target_key(catalog_root, prefix, file_path)
-                put = await _put_file(store, key, content, root_etags, report=report)
+                put = await _put_file(store, key, content, found)
                 if put is not None:
-                    written[key] = put.get("e_tag")
+                    written[key] = etag_of(put)
                 if verbose:
                     tell(report, "detail", f" Uploaded {rel_path} ({len(content)} bytes)")
                 return True
@@ -1603,8 +3159,7 @@ async def _upload_metadata_files_async(
                 return False
 
     # Upload all metadata files in parallel
-    tasks = [upload_one(f) for f in files]
-    results = await asyncio.gather(*tasks)
+    results = await gather_ended(upload_one(f) for f in files)
     uploaded_count = sum(1 for r in results if r)
 
     if uploaded_count > 0 and not verbose:
@@ -1613,7 +3168,197 @@ async def _upload_metadata_files_async(
     return uploaded_count, errors
 
 
-async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each transport option is threaded through each layer
+def _planned_upload_keys(
+    root: Path,
+    prefix: str,
+    assets: list[Path],
+    stac: dict[str, list[Path]],
+    metadata: list[Path],
+    *,
+    manifest_key: str | None = None,
+) -> list[str]:
+    groups: tuple[str, ...] = ("items", "groups", "collection", "catalog")
+    if manifest_key is not None:
+        groups += ("readmes",)
+    paths = [path for group in groups for path in stac[group]]
+    planned = [_target_key(root, prefix, path) for path in (*assets, *paths, *metadata)]
+    if manifest_key is not None:
+        planned.append(manifest_key)
+    return planned
+
+
+def _same_generation(left: str | None, right: str | None) -> bool:
+    return left == right and getattr(left, "version", None) == getattr(right, "version", None)
+
+
+async def _require_restorable(store: ObjectStore, sizes: dict[str, int | None]) -> None:
+    for key, size in sizes.items():
+        try:
+            require_conditional_restoration(store, size)
+            meta = await obs.head_async(store, key)
+            require_conditional_restoration(store, meta["size"])
+            if etag_of(meta) is None:
+                raise NotImplementedError("conditional restoration requires an object ETag")
+        except Exception as error:
+            raise PushConflictError(f"Cannot replace {key}: {error}") from None
+
+
+async def _prepare_upload_backups(
+    store: ObjectStore,
+    catalog_root: Path,
+    prefix: str,
+    collection: str,
+    assets: list[Path],
+    stac_files: dict[str, list[Path]],
+    metadata_files: list[Path],
+    *,
+    concurrency: int,
+    coordinated: bool,
+    report: Report | None,
+) -> tuple[str, dict[str, int | None], dict[str, str], dict[str, str | None] | None]:
+    """Back up every object that may need restoration if publication fails."""
+    manifest_key = f"{prefix}/{collection}/versions.json".lstrip("/")
+    planned = _planned_upload_keys(
+        catalog_root,
+        prefix,
+        assets,
+        stac_files,
+        metadata_files,
+        manifest_key=manifest_key if coordinated else None,
+    )
+    generations: dict[str, str | None] | None = {} if coordinated else None
+    if coordinated:
+        for path in assets:
+            _require_conditional_asset(store, path)
+        sizes: dict[str, int | None] = dict.fromkeys(planned)
+    else:
+        sizes = await _existing_keys(
+            store, planned, f"{prefix}/{collection}".lstrip("/"), concurrency, report=report
+        )
+    backups = await _back_up(
+        store, sizes, prefix, concurrency, report=report, generations=generations
+    )
+    if generations is not None:
+        if set(planned) != generations.keys():
+            await _drop_backups(store, backups, sizes, report=report)
+            raise PushConflictError(
+                f"Could not back up all objects of shared asset owner '{collection}'"
+            )
+        sizes = {
+            key: sizes[key] for key, generation in generations.items() if generation is not None
+        }
+    return manifest_key, sizes, backups, generations
+
+
+@dataclass
+class _CoordinatedBackup:
+    store: ObjectStore
+    prefix: str
+    manifest_key: str
+    backups: dict[str, str]
+    sizes: dict[str, int | None]
+    written: dict[str, str | None]
+    found: _Comparison
+    catalogs: list[Path]
+    report: Report | None
+    structural: dict[str, str]
+    generations: dict[str, str | None]
+    retained: set[str] = field(default_factory=set)
+
+    async def finish(self) -> list[str]:
+        problems = []
+        try:
+            self.found.finish(_uploaded(self.prefix, self.written, self.catalogs))
+        except Exception as error:
+            problems.append(f"Could not finish snapshot: {error}")
+        return problems + await _drop_backups(
+            self.store, self.backups, self.sizes, report=self.report
+        )
+
+    async def reconcile_attempts(self) -> list[str]:
+        """Resolve unacknowledged writes against their expected bytes and captured generation."""
+        problems = []
+        for key in self.found.attempted.keys() - self.written.keys():
+            backup = self.backups.get(key)
+            try:
+                try:
+                    source = await obs.get_async(self.store, key)
+                except FileNotFoundError:
+                    if self.generations[key] is not None:
+                        raise PushConflictError(
+                            "object disappeared after attempted write"
+                        ) from None
+                    continue
+                observed = etag_of(source.meta)
+                if observed is None:
+                    raise PushConflictError("attempted write has no observable generation")
+                if _same_generation(observed, self.generations[key]):
+                    continue
+                require_conditional_restoration(self.store, source.meta["size"])
+                digest = hashlib.sha256(bytes(await source.bytes_async())).hexdigest()
+                if digest != self.found.attempted[key]:
+                    raise PushConflictError("attempted write outcome could not be verified")
+                self.written[key] = observed
+            except Exception as error:
+                self.retained.add(key)
+                problems.append(
+                    f"Could not reconcile attempted write {key}: {error}"
+                    + (f". Backup: {backup}" if backup else "")
+                )
+        return problems
+
+    async def _restore_digest(
+        self, key: str, current_claims: Callable[[], Awaitable[dict[str, set[str | None]]]] | None
+    ) -> str | None:
+        # Ownership may change independently of the payload generation; recheck here.
+        # A publication after this scan can still race the conditional payload write.
+        protected = await current_claims() if current_claims is not None else {}
+        claims = protected.get(key, set())
+        if None in claims or len(claims) > 1:
+            raise PushConflictError("current manifest ownership conflicts or could not be verified")
+        if claims and claims == {await _object_digest(self.store, key)}:
+            raise PushConflictError("a newer manifest references this asset")
+        return next(iter(claims), None)
+
+    async def restore(
+        self,
+        keys: set[str],
+        current_claims: Callable[[], Awaitable[dict[str, set[str | None]]]] | None = None,
+    ) -> list[str]:
+        problems = []
+        for key in sorted(keys - self.retained):
+            backup = self.backups.get(key)
+            try:
+                if key in self.written:
+                    etag = self.written[key]
+                    observed = await _remote_etag(self.store, key)
+                    if etag is None or observed is None or not _same_generation(observed, etag):
+                        raise PushConflictError("another writer changed the object")
+                    if backup is not None:
+                        await copy_object_async(
+                            self.store,
+                            backup,
+                            key,
+                            self.sizes.get(key),
+                            mode=_manifest_mode(observed, force=False),
+                            check_digest=partial(self._restore_digest, key, current_claims),
+                        )
+                    elif await self._restore_digest(key, current_claims) is not None:
+                        raise PushConflictError("no backup matches the newer manifest's digest")
+                    else:
+                        await delete_object_if_match(self.store, key, observed)
+                if backup is not None:
+                    await obs.delete_async(self.store, backup)
+            except Exception as error:
+                self.retained.add(key)
+                problems.append(
+                    f"Could not roll back {key}: {error}"
+                    + (f". Backup: {backup}" if backup else "")
+                )
+        return problems
+
+
+async def _execute_push_uploads_async(  # noqa: C901, PLR0912, PLR0913, PLR0914, PLR0915 - ordered upload and rollback
     store: ObjectStore,
     catalog_root: Path,
     prefix: str,
@@ -1633,49 +3378,97 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
     reupload: frozenset[str] = frozenset(),
     verbose: bool = False,
     report: Report | None = None,
+    asset_paths: Container[str] | None = None,
+    coordinated: _CoordinatedPush | None = None,
 ) -> PushResult:
     """Execute the upload phase of push_async."""
     # Get assets to upload (only new/changed)
     assets = _get_assets_to_upload(
         catalog_root, local_data, remote_versions_data=remote_data, reupload=reupload, report=report
     )
+    if coordinated is not None:
+        assets = [
+            path
+            for path in assets
+            if coordinated.uploaders.get(path.relative_to(catalog_root).as_posix(), collection)
+            == collection
+        ]
+    conditions = None
+    if isinstance(asset_paths, _ProtectedPaths) and not asset_paths.complete:
+        assets, conditions = await _incomplete_asset_conditions(store, catalog_root, prefix, assets)
     # include_catalog is True for a standalone push, so the remote is a complete
     # clonable catalog. push_all_collections uploads the root files once at the end.
     try:
-        stac_files = _discover_stac_files(
-            catalog_root, collection, include_catalog=include_catalog, report=report
+        stac_files, metadata_files, found = await _stale_documents(
+            store,
+            catalog_root,
+            prefix,
+            collection,
+            destination=destination,
+            include_catalog=include_catalog,
+            concurrency=concurrency,
+            force=force,
+            report=report,
+            asset_paths=asset_paths,
         )
     except FileNotFoundError as e:
         tell(report, "error", str(e))
         return PushResult(success=False, files_uploaded=0, versions_pushed=0, errors=[str(e)])
 
-    # The plan names every key before the first write. Rollback deletes the keys
-    # that were absent and restores the ones that existed.
-    stac_paths = [*stac_files.get("items", []), *stac_files.get("collection", [])]
-    stac_paths += stac_files.get("catalog", [])
-    metadata_files = _discover_catalog_files(
-        catalog_root, collection, include_catalog_root=include_catalog, report=report
+    manifest_key, sizes, backups, generations = await _prepare_upload_backups(
+        store,
+        catalog_root,
+        prefix,
+        collection,
+        assets,
+        stac_files,
+        metadata_files,
+        concurrency=concurrency,
+        coordinated=coordinated is not None,
+        report=report,
     )
-    plan_paths = [*assets, *stac_paths, *metadata_files]
-    planned = [_target_key(catalog_root, prefix, p) for p in plan_paths]
-    list_prefix = f"{prefix}/{collection}".lstrip("/")
-    readmes = [_target_key(catalog_root, prefix, p) for p in stac_files["readmes"]]
-    root_etags = await _root_etags(store, prefix, [*planned, *readmes], report=report)
-    sizes = await _existing_keys(store, planned, list_prefix, concurrency, report=report)
-    backups = await _back_up(store, sizes, prefix, concurrency, report=report)
+    if generations is not None:
+        asset_keys = {_target_key(catalog_root, prefix, path) for path in assets}
+        expected = {**found.etags, manifest_key: etag, **(conditions or {})}
+        checked = (generations.keys() - asset_keys) | (conditions or {}).keys()
+        for key in checked:
+            if key not in expected or not _same_generation(generations[key], expected[key]):
+                await _drop_backups(store, backups, sizes, report=report)
+                raise _other_writer(key)
+        conditions = generations
+        found.coordinated = True
     written: dict[str, str | None] = {}
     files_uploaded, metrics = 0, UploadMetrics()
+    if coordinated is not None:
+        coordinated.prepared[collection] = _CoordinatedBackup(
+            store,
+            prefix,
+            manifest_key,
+            backups,
+            sizes,
+            written,
+            found,
+            stac_files["catalog"],
+            report,
+            {
+                _target_key(catalog_root, prefix, path): group
+                for group in ("catalog", "collection", "groups", "items")
+                for path in stac_files[group]
+            },
+            generations or {},
+        )
 
     async def failed(errors: list[str], metadata_errors: list[str] | None = None) -> PushResult:
         # The rollback reports each key that it could not put back.
         # A new list keeps the caller's list unchanged.
-        errors = [
-            *errors,
-            *await _drop_backups(store, backups, sizes, restore_over=written, report=report),
-        ]
-        errors += _cleanup_uploaded_assets(
-            store, [k for k in written if k not in sizes], report=report
-        )
+        if coordinated is None:
+            errors = [
+                *errors,
+                *await _drop_backups(store, backups, sizes, restore_over=written, report=report),
+            ]
+            errors += _cleanup_uploaded_assets(
+                store, [k for k in written if k not in sizes], report=report
+            )
         return PushResult(
             success=False,
             files_uploaded=files_uploaded,
@@ -1698,6 +3491,9 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
                 show_progress=show_progress,
                 adaptive=adaptive,
                 written=written,
+                attempted=found.attempted if coordinated is not None else None,
+                conditions=conditions,
+                replaced=sizes,
                 verbose=verbose,
                 report=report,
             )
@@ -1718,7 +3514,7 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
                 concurrency=concurrency,
                 show_progress=show_progress,
                 written=written,
-                root_etags=root_etags,
+                found=found,
                 verbose=verbose,
                 report=report,
             )
@@ -1737,29 +3533,37 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
                 prefix,
                 metadata_files,
                 written=written,
-                root_etags=root_etags,
+                found=found,
                 concurrency=concurrency,
                 verbose=verbose,
                 report=report,
             )
             files_uploaded += metadata_uploaded
 
-        # Metadata errors are warnings, not fatal (push continues)
-        # But we surface them in PushResult so callers can act on partial sync
+        # A metadata error does not stop the push, but the push reports a failure at the end.
         all_metadata_errors: list[str] = list(metadata_errors)
 
         # Upload versions.json (async, manifest-last)
         with span("push.versions_json", collection=collection):
             tell(report, "info", "Uploading versions.json...")
             try:
-                await _upload_versions_json_async(
-                    store, prefix, collection, local_data, etag, force=force
+                put = await _upload_versions_json_async(
+                    store,
+                    prefix,
+                    collection,
+                    local_data,
+                    etag,
+                    force=force and coordinated is None,
+                    attempted=found.attempted if coordinated is not None else None,
                 )
+                if coordinated is not None:
+                    written[manifest_key] = etag_of(put)
             except PushConflictError:
                 # Another writer won the race. Delete no key, because that writer can own one.
                 # Restore a backup only where the winning manifest does not name our bytes.
-                restore = await _keys_to_restore(store, prefix, collection, local_data, written)
-                await _drop_backups(store, backups, sizes, restore_over=restore, report=report)
+                if coordinated is None:
+                    restore = await _keys_to_restore(store, prefix, collection, local_data, written)
+                    await _drop_backups(store, backups, sizes, restore_over=restore, report=report)
                 raise
             except Exception as e:
                 tell(report, "error", f"Failed to upload versions.json: {e}")
@@ -1771,9 +3575,10 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
         # versions.json names the new bytes, so the push rolls back.
         await failed([])
         raise
-    # The new versions.json is live, so a backup that stays fails the push but
-    # does not roll it back. Each push uses a new backup directory.
-    backup_errors = await _drop_backups(store, backups, sizes, report=report)
+
+    backup_errors = (
+        await _drop_backups(store, backups, sizes, report=report) if coordinated is None else []
+    )
     repaired = _repaired_count(prefix, reupload, list(written))
     if diff.local_only:
         msg = f"Pushed {len(diff.local_only)} version(s): {diff.local_only}"
@@ -1790,32 +3595,96 @@ async def _execute_push_uploads_async(  # noqa: PLR0913, PLR0914, PLR0915 - each
             store,
             catalog_root,
             prefix,
-            stac_files["readmes"],
-            root_etags=root_etags,
+            _not_written(stac_files["readmes"], written, catalog_root, prefix),
+            written=written,
+            found=found,
             concurrency=concurrency,
             verbose=verbose,
             report=report,
         )
         files_uploaded += readme_uploaded
-    # README errors are also non-fatal metadata issues
+    if coordinated is None:
+        found.finish(_uploaded(prefix, written, stac_files["catalog"]))
     all_metadata_errors.extend(readme_errors)
-
-    # Log metadata warnings (after push succeeds, so user sees them)
     if all_metadata_errors:
-        tell(report, "warn", f"{len(all_metadata_errors)} metadata file(s) failed to upload:")
-        for err in all_metadata_errors:
-            tell(report, "warn", f" {err}")
+        tell(report, "warn", f"{len(all_metadata_errors)} metadata file(s) failed to upload")
 
+    # The new version is live. A document that did not upload still fails the push.
+    errors = [*backup_errors, *all_metadata_errors]
     return PushResult(
-        success=not backup_errors,
+        success=not errors,
         files_uploaded=files_uploaded,
         versions_pushed=len(diff.local_only),
         conflicts=[],
-        errors=backup_errors,
+        errors=errors,
         metadata_errors=all_metadata_errors,
         metrics=metrics,
         landed=True,
     )
+
+
+def _not_written(
+    files: list[Path], written: Iterable[str], catalog_root: Path, prefix: str
+) -> list[Path]:
+    """Return the files that this push did not upload yet. An asset can also be a README."""
+    keys = set(written)
+    return [path for path in files if _target_key(catalog_root, prefix, path) not in keys]
+
+
+def _uploaded(prefix: str, written: Iterable[str], catalogs: list[Path]) -> set[str]:
+    """Return the catalog-relative path of each written key.
+
+    A merged root catalog.json is absent from ``written``, so ``catalogs`` adds it.
+    """
+    rels = {key.removeprefix(f"{prefix}/") for key in written}
+    return rels | ({"catalog.json"} if catalogs else set())
+
+
+async def _refuse_newer_manifest(
+    store: ObjectStore, prefix: str, collection: str, etag: str | None
+) -> None:
+    """Raise when another writer changed the versions.json since this push read it."""
+    key = f"{prefix}/{collection}/versions.json".lstrip("/")
+    if await _remote_etag(store, key) != etag:
+        raise PushConflictError("Remote changed during push, re-run push to try again")
+
+
+def _version_numbers(data: dict[str, Any] | None) -> list[str]:
+    return [version.get("version") for version in (data or {}).get("versions", [])]
+
+
+def _refuse_other_versions(local_data: dict[str, Any], remote_data: dict[str, Any] | None) -> None:
+    """Raise when the remote has a version that is missing here, or other data under one number."""
+    if remote_data is None:
+        return
+    diff = diff_version_lists(_version_numbers(local_data), _version_numbers(remote_data))
+    if diff.has_conflict:
+        raise PushConflictError(
+            f"Remote has changes not present locally: {diff.remote_only}. "
+            "Pull changes first or use --force to overwrite."
+        )
+
+    def digests(data: dict[str, Any]) -> dict[Any, set[tuple[str, Any]]]:
+        return {
+            version.get("version"): {
+                (
+                    str(asset.get("href")),
+                    normalized_sha256(asset.get("sha256")) or asset.get("sha256"),
+                )
+                for asset in version.get("assets", {}).values()
+            }
+            for version in data.get("versions", [])
+        }
+
+    remote = digests(remote_data)
+    for number, ours in digests(local_data).items():
+        if hrefs := {href for href, _ in ours ^ remote.get(number, ours)}:
+            raise PushConflictError(
+                f"Version {number} on the remote holds other data for: "
+                f"{', '.join(sorted(hrefs))}. To publish the local data, push with --force. "
+                "To take the remote version, copy your changed files to another directory, "
+                "run 'portolan pull --force', and add them again"
+            )
 
 
 async def _sync_collection_metadata_only(
@@ -1824,40 +3693,83 @@ async def _sync_collection_metadata_only(
     prefix: str,
     collection: str,
     *,
+    etag: str | None,
+    destination: str,
     include_catalog_root: bool,
     concurrency: int,
     verbose: bool = False,
+    repair: Callable[[dict[str, str | None]], Awaitable[list[str]]] | None = None,
     report: Report | None = None,
+    asset_paths: Container[str] | None = None,
 ) -> PushResult:
-    """Sync a collection's non-versioned metadata when no version changed."""
-    files = _discover_catalog_files(
-        catalog_root, collection, include_catalog_root=include_catalog_root, report=report
-    )
-    if include_catalog_root:
-        files += _discover_intermediate_catalog_files(catalog_root, [collection], report=report)
-    keys = [_target_key(catalog_root, prefix, path) for path in files]
-    metadata_uploaded, metadata_errors = await _upload_metadata_files_async(
+    """Upload the stale documents of a collection when no version changed.
+
+    ``repair`` uploads the flagged assets after the comparison, and it returns the errors.
+    """
+    stac_files, metadata_files, found = await _stale_documents(
         store,
         catalog_root,
         prefix,
-        files,
-        root_etags=await _root_etags(store, prefix, keys, report=report),
+        collection,
+        destination=destination,
+        include_catalog=include_catalog_root,
         concurrency=concurrency,
+        report=report,
+        asset_paths=asset_paths,
+    )
+    written: dict[str, str | None] = {}
+    if repair is not None and (errors := await repair(written)):
+        return PushResult(success=False, files_uploaded=0, versions_pushed=0, errors=errors)
+    if metadata_files or any(stac_files.values()):
+        # This path writes no versions.json, so its condition cannot detect another writer.
+        await _refuse_newer_manifest(store, prefix, collection, etag)
+    uploaded, stac_errors, _ = await _upload_stac_files_async(
+        store,
+        catalog_root,
+        prefix,
+        stac_files,
+        destination=destination,
+        concurrency=concurrency,
+        written=written,
+        found=found,
         verbose=verbose,
         report=report,
     )
-    # Warn with a summary count, the same as the normal upload path.
+    if stac_errors:
+        found.finish(_uploaded(prefix, written, []))
+        return PushResult(
+            success=False, files_uploaded=uploaded, versions_pushed=0, errors=stac_errors
+        )
+    if uploaded and not verbose:
+        tell(report, "info", f"Synced {uploaded} STAC file(s)")
+    metadata_errors: list[str] = []
+    # The README files go last, as in a push with a new version.
+    for files in (metadata_files, stac_files["readmes"]):
+        count_uploaded, errors = await _upload_metadata_files_async(
+            store,
+            catalog_root,
+            prefix,
+            _not_written(files, written, catalog_root, prefix),
+            written=written,
+            found=found,
+            concurrency=concurrency,
+            verbose=verbose,
+            report=report,
+        )
+        uploaded += count_uploaded
+        metadata_errors += errors
+    found.finish(_uploaded(prefix, written, stac_files["catalog"]))
     if metadata_errors:
-        tell(report, "warn", f"{len(metadata_errors)} metadata file(s) failed to upload:")
-        for err in metadata_errors:
-            tell(report, "warn", f" {err}")
+        tell(report, "warn", f"{len(metadata_errors)} metadata file(s) failed to upload")
+    if uploaded:
+        await _refuse_newer_manifest(store, prefix, collection, etag)
     return PushResult(
-        success=True,
-        files_uploaded=metadata_uploaded,
+        success=not metadata_errors,
+        files_uploaded=uploaded,
         versions_pushed=0,
-        conflicts=[],
-        errors=[],
-        metadata_errors=list(metadata_errors),
+        errors=list(metadata_errors),
+        metadata_errors=metadata_errors,
+        landed=True,
     )
 
 
@@ -1869,6 +3781,8 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     local_data: dict[str, Any],
     reupload: frozenset[str],
     *,
+    etag: str | None,
+    destination: str,
     include_catalog_root: bool,
     concurrency: int,
     chunk_concurrency: int,
@@ -1877,45 +3791,54 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     verified_etags: dict[str, str | None],
     verbose: bool = False,
     report: Report | None = None,
+    asset_paths: Container[str] | None = None,
 ) -> PushResult:
     """Repair the flagged objects when no version is new and there is no force."""
     assets = _get_reupload_assets(catalog_root, local_data, reupload, report=report)
-    files_uploaded, upload_errors, uploaded_keys, metrics = await _upload_assets_async(
-        store,
-        catalog_root,
-        prefix,
-        assets,
-        concurrency=concurrency,
-        chunk_concurrency=chunk_concurrency,
-        show_progress=show_progress,
-        adaptive=adaptive,
-        conditions={f"{prefix}/{href}".lstrip("/"): etag for href, etag in verified_etags.items()},
-        verbose=verbose,
-        report=report,
-    )
-    if upload_errors:
-        tell(report, "error", "Asset repair failed. The remote versions.json stays as is")
-        return PushResult(
-            success=False,
-            files_uploaded=files_uploaded,
-            versions_pushed=0,
-            conflicts=[],
-            errors=upload_errors,
-            metrics=metrics,
+    etags = {f"{prefix}/{href}".lstrip("/"): e for href, e in verified_etags.items()}
+    if isinstance(asset_paths, _ProtectedPaths) and not asset_paths.complete:
+        assets, etags = await _incomplete_asset_conditions(store, catalog_root, prefix, assets)
+    for path in assets:
+        _require_conditional_asset(store, path)
+    files_uploaded, uploaded_keys, metrics = 0, list[str](), UploadMetrics()
+
+    async def repair(written: dict[str, str | None]) -> list[str]:
+        nonlocal files_uploaded, uploaded_keys, metrics
+        files_uploaded, errors, uploaded_keys, metrics = await _upload_assets_async(
+            store,
+            catalog_root,
+            prefix,
+            assets,
+            concurrency=concurrency,
+            chunk_concurrency=chunk_concurrency,
+            show_progress=show_progress,
+            adaptive=adaptive,
+            conditions=etags,
+            written=written,
+            replaced={key for key, e in etags.items() if e},
+            verbose=verbose,
+            report=report,
         )
+        if errors:
+            tell(report, "error", "Asset repair failed. The remote versions.json stays as is")
+        return errors
 
     result = await _sync_collection_metadata_only(
         store,
         catalog_root,
         prefix,
         collection,
+        etag=etag,
+        destination=destination,
         include_catalog_root=include_catalog_root,
         concurrency=concurrency,
         verbose=verbose,
+        repair=repair,
         report=report,
+        asset_paths=asset_paths,
     )
     repaired = _repaired_count(prefix, reupload, uploaded_keys)
-    if repaired:
+    if repaired and result.landed:
         tell(
             report,
             "success",
@@ -1926,7 +3849,8 @@ async def _repair_flagged_assets_async(  # noqa: PLR0913 - each transport option
     return result
 
 
-async def push_async(  # noqa: PLR0913 - each transport option is threaded through each layer
+@safe_remote_async("destination")
+async def push_async(  # noqa: PLR0913, PLR0914, PLR0915 - one ordered transport sequence
     catalog_root: Path,
     collection: str,
     destination: str,
@@ -1943,6 +3867,8 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
     verify: bool = False,
     verbose: bool = False,
     report: Report | None = None,
+    state: RunState | None = None,
+    ownership: _PushOwnership | None = None,
 ) -> PushResult:
     """Push local catalog changes to cloud object storage (async version)."""
     from portolan_cli.async_utils import get_default_chunk_concurrency
@@ -1955,6 +3881,15 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         raise FileNotFoundError(f"Catalog root not found: {catalog_root}")
 
     catalog_root = catalog_root.resolve()
+    collection = Path(collection).as_posix()
+    ownership = ownership or _PushOwnership.read_local(catalog_root)
+    ownership.selected.add(collection)
+    ownership.validate_empty_publications(catalog_root, [collection])
+    asset_paths = ownership.protected()
+    if report is not None:
+        report = safe_remote_report(destination, report)
+    if not force:
+        _refuse_open_conflicts(catalog_root)
 
     # Read local versions
     local_data = _read_local_versions(catalog_root, collection)
@@ -1962,53 +3897,121 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         v.get("version") for v in local_data.get("versions", []) if v.get("version") is not None
     ]
 
+    with contextlib.suppress(FileNotFoundError):
+        _discover_stac_files(
+            catalog_root,
+            collection,
+            include_catalog=include_catalog,
+            asset_paths=asset_paths,
+            validate_assets=False,
+        )
+    state = state or RunState.open(catalog_root)
+    drifted = _drifted_assets(catalog_root, collection, state)
     # Dry-run: return early without network I/O
     if dry_run:
-        return _handle_push_dry_run(
-            catalog_root, collection, local_data, local_versions, verify=verify, report=report
+        plan = _handle_push_dry_run(
+            catalog_root,
+            collection,
+            local_data,
+            local_versions,
+            include_catalog=include_catalog,
+            verify=verify,
+            report=report,
+            asset_paths=asset_paths,
+            validate_assets=not drifted,
         )
+        if not drifted:
+            return plan
+    if drifted:
+        raise PushDriftError(drifted, recording_commands(drifted, state))
 
+    with contextlib.suppress(FileNotFoundError):
+        _discover_stac_files(
+            catalog_root, collection, include_catalog=include_catalog, asset_paths=asset_paths
+        )
     if _run_notices.get() is None:
         _run_notices.set(set())
 
     # Setup store and fetch remote versions
     with span("push.fetch_remote", collection=collection):
         store, prefix = setup_store(destination, profile=profile, region=region, report=report)
-        tell(report, "info", f"Checking remote state: {destination}")
-        remote_data, etag = await _fetch_remote_versions_async(store, prefix, collection)
+        tell(report, "info", f"Checking remote state: {safe_remote_url(destination)}")
+        await ownership.read_remote(
+            store,
+            prefix,
+            concurrency,
+            destination,
+            force=force,
+            root=catalog_root,
+            report=report,
+            verify=verify,
+        )
+        remote_data, etag = ownership.remote[collection]
+        asset_paths = ownership.protected(
+            {collection} if collection in ownership.replacing else None
+        )
+        ownership.validate_assets(collection, local_data)
 
-    # Extract remote versions
+    with contextlib.suppress(FileNotFoundError):
+        _discover_stac_files(
+            catalog_root, collection, include_catalog=include_catalog, asset_paths=asset_paths
+        )
+    await _verify_missing_documents(
+        store, prefix, catalog_root, collection, asset_paths, destination
+    )
+
     if remote_data is None:
         tell(report, "info", "No remote versions.json found (first push)")
-        remote_versions: list[str] = []
     else:
-        remote_versions = [v.get("version") for v in remote_data.get("versions", [])]
         tell(report, "detail", f"Remote version: {remote_data.get('current_version')}")
+    if not force:
+        _refuse_other_versions(local_data, remote_data)
+    diff = diff_version_lists(local_versions, _version_numbers(remote_data))
 
-    # Diff versions and check for conflicts
-    diff = diff_version_lists(local_versions, remote_versions)
-    if diff.has_conflict and not force:
-        raise PushConflictError(
-            f"Remote has changes not present locally: {diff.remote_only}. "
-            "Pull changes first or use --force to overwrite."
-        )
-
-    require_partitions(catalog_root, collection, _snapshot_entries(_current_snapshot(remote_data)))
+    require_partitions(
+        catalog_root, collection, _publishable_entries(_current_snapshot(remote_data))
+    )
 
     # With --verify, check each skipped asset against the store.
     # Without the flag, push sends no request for a skipped asset.
     verified_etags: dict[str, str | None] = {}
     verify_report: VerifyReport | None = None
+    current: dict[str, ObjectStat] = {}
     if verify:
-        verified_etags, verify_report = await _verify_skipped_assets_async(
-            store, prefix, local_data, remote_data, concurrency=concurrency, report=report
+        verified_etags, verify_report, current = await _verify_skipped_assets_async(
+            store,
+            prefix,
+            local_data,
+            remote_data,
+            concurrency=concurrency,
+            catalog_root=catalog_root,
+            report=report,
         )
+
+    async def finish(result: PushResult) -> PushResult:
+        # A refused push must leave the store as it was, so the copies come last.
+        if verify_report is not None and result.success:
+            await _repair_content_types_async(
+                store,
+                catalog_root,
+                prefix,
+                current,
+                verify_report,
+                concurrency=concurrency,
+                report=report,
+            )
+        result.verify = verify_report
+        result.errors = [safe_remote_message(destination, error) for error in result.errors]
+        result.metadata_errors = [
+            safe_remote_message(destination, error) for error in result.metadata_errors
+        ]
+        result.conflicts = [safe_remote_message(destination, error) for error in result.conflicts]
+        return result
 
     reupload = frozenset(verified_etags)
 
-    # With --force and no new version, re-upload regenerated metadata. The sha256 diff
-    # still skips each asset whose bytes match the remote current snapshot.
-    if not force and not diff.local_only:
+    # With no new version, upload the stale documents only. The versions.json stays as is.
+    if remote_data is not None and not force and not diff.local_only:
         if reupload:
             # --verify found a mismatch, with no new version and no force. Upload
             # the flagged assets only, and leave the remote versions.json as is.
@@ -2019,7 +4022,10 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
                 collection,
                 local_data,
                 reupload,
+                etag=etag,
+                destination=destination,
                 include_catalog_root=include_catalog,
+                asset_paths=asset_paths,
                 concurrency=concurrency,
                 chunk_concurrency=chunk_concurrency,
                 show_progress=show_progress,
@@ -2034,13 +4040,15 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
                 catalog_root,
                 prefix,
                 collection,
+                etag=etag,
+                destination=destination,
                 include_catalog_root=include_catalog,
+                asset_paths=asset_paths,
                 concurrency=concurrency,
                 verbose=verbose,
                 report=report,
             )
-        result.verify = verify_report
-        return result
+        return await finish(result)
 
     # With a new version or --force, flagged hrefs join the normal upload set.
 
@@ -2059,14 +4067,15 @@ async def push_async(  # noqa: PLR0913 - each transport option is threaded throu
         show_progress=show_progress,
         force=force,
         include_catalog=include_catalog,
+        asset_paths=asset_paths,
         remote_data=remote_data,
         adaptive=adaptive,
         reupload=reupload,
         verbose=verbose,
         report=report,
+        coordinated=ownership.coordinated if collection in ownership.coordinated.members else None,
     )
-    result.verify = verify_report
-    return result
+    return await finish(result)
 
 
 # Catalog-Wide Push
@@ -2212,6 +4221,8 @@ def _push_all_process_result(
                 f"would push up to {v} version(s), {f} file(s)",
             )
             stats["total_would_push_files"] += f
+            if result.errors:
+                stats["errors"][coll] = result.errors
             stats["total_would_push_versions"] += v
         else:
             v = result.versions_pushed
@@ -2251,19 +4262,21 @@ def _push_all_process_result(
 
 
 def _discover_intermediate_catalog_files(
-    catalog_root: Path, collections: list[str], *, report: Report | None = None
+    catalog_root: Path,
+    collections: list[str],
+    *,
+    report: Report | None = None,
+    asset_paths: Container[str] | None = None,
 ) -> list[Path]:
     """Discover the files of each intermediate catalog for nested collections."""
     seen: set[str] = set()
     for collection in collections:
         seen.update(intermediate_catalog_ids(collection))
 
-    # A catalog level holds no items, so a file such as a/a.json is a sidecar.
     ctx = _ExcludeContext(
         exclude_patterns=_get_effective_exclude_patterns(catalog_root, None),
-        versioned_asset_paths=set(),
+        versioned_asset_paths=asset_paths or set(),
         collection=None,
-        item_level=False,
     )
 
     files: list[Path] = []
@@ -2271,9 +4284,12 @@ def _discover_intermediate_catalog_files(
         sub_dir = catalog_root / sub
         # _should_exclude_from_push skips these two names, because other phases
         # upload them at the root and collection levels. Here this phase does.
-        for name in ("catalog.json", "README.md"):
+        for name in ("catalog.json",) if sub in collections else ("catalog.json", "README.md"):
             path = sub_dir / name
-            if path.exists():
+            if path.exists() and (
+                name == "catalog.json"
+                or path.relative_to(catalog_root).as_posix() not in ctx.versioned_asset_paths
+            ):
                 files.append(path)
         if not sub_dir.is_dir() or sub_dir.is_symlink():
             continue
@@ -2284,6 +4300,12 @@ def _discover_intermediate_catalog_files(
             and item.is_file()
             and not _should_exclude_from_push(item, catalog_root, ctx)
         ]
+        if (sub_dir / "versions.json").is_file():
+            # The push of that collection uploads the files that its collection.json names.
+            own = published_tree(catalog_root, [f"{sub}/collection.json"])
+            named = published_tree(catalog_root, [f"{sub}/catalog.json"]) - own
+            files += [f for f in listed if f.relative_to(catalog_root).as_posix() in named]
+            continue
         files.extend(_named_only(catalog_root, listed, [f"{sub}/catalog.json"], report=report))
     return files
 
@@ -2310,9 +4332,12 @@ def _report_root_upload_dry_run(
     intermediate_files: list[Path],
     *,
     report: Report | None = None,
+    asset_paths: Container[str] | None = None,
 ) -> None:
     """Print the root files a real run would upload."""
-    if (catalog_root / "README.md").exists():
+    if (catalog_root / "README.md").exists() and (
+        asset_paths is None or "README.md" not in asset_paths
+    ):
         tell(report, "info", "[DRY RUN] Would upload README.md")
     if root_metadata:
         tell(report, "info", f"[DRY RUN] Would sync {len(root_metadata)} root metadata file(s)")
@@ -2331,30 +4356,173 @@ def _report_root_upload_dry_run(
         tell(report, "info", "[DRY RUN] Would upload versions.json")
 
 
-async def _upload_root_files(
-    store: ObjectStore,
-    prefix: str,
+# The files of the catalog root that the root upload writes by name.
+_ROOT_FILES = ("README.md", "catalog.json", "versions.json")
+
+
+@dataclass
+class _RootFiles:
+    """The files above the collections, compared with the remote before the first upload."""
+
+    store: ObjectStore
+    prefix: str
+    metadata: list[Path]
+    intermediate: list[Path]
+    found: _Comparison
+
+
+async def _compare_root_files(
     catalog_root: Path,
-    root_metadata: list[Path],
-    intermediate_files: list[Path],
+    destination: str,
+    profile: str | None,
+    region: str | None,
+    collections: list[str],
+    *,
+    concurrency: int | None,
+    force: bool,
+    report: Report | None,
+    asset_paths: Container[str] | None = None,
+    ownership: _PushOwnership | None = None,
+    verify: bool = False,
+) -> _RootFiles:
+    """Compare the files above the collections, and raise when any document changed on both sides."""
+    store, prefix = setup_store(destination, profile=profile, region=region, report=report)
+    if ownership is not None:
+        await ownership.read_remote(
+            store,
+            prefix,
+            concurrency or get_default_concurrency(),
+            destination,
+            force=force,
+            root=catalog_root,
+            report=report,
+            verify=verify,
+        )
+        asset_paths = ownership.protected(ownership.replacing)
+        for collection in collections:
+            await _verify_missing_documents(
+                store, prefix, catalog_root, collection, asset_paths, destination
+            )
+    elif asset_paths is None:
+        asset_paths = _catalog_manifest_paths(catalog_root)
+    metadata = _discover_catalog_files(
+        catalog_root, include_catalog_root=True, report=report, asset_paths=asset_paths
+    )
+    # These upload after the root catalog.json, before versions.json.
+    intermediate = _discover_intermediate_catalog_files(
+        catalog_root, collections, report=report, asset_paths=asset_paths
+    )
+    present = [
+        path
+        for name in _ROOT_FILES
+        if (path := catalog_root / name).exists()
+        and (name != "README.md" or name not in asset_paths)
+    ]
+
+    for path in [*present, *intermediate]:
+        rel = path.relative_to(catalog_root).as_posix()
+        if path.name.casefold() in STRUCTURAL_FILE_TYPES and rel in asset_paths:
+            raise PushConflictError(f"Manifest asset is a required structural document: {rel}")
+
+    async def compare(files: list[Path]) -> _Comparison:
+        return await _compare_files(
+            store,
+            catalog_root,
+            prefix,
+            files,
+            destination=destination,
+            concurrency=concurrency or get_default_concurrency(),
+            force=force,
+            asset_paths=asset_paths,
+        )
+
+    found = await compare([*present, *metadata, *intermediate])
+    if not force:
+        below: list[Path] = []
+        for collection in collections:
+            # A collection without a readable document fails in its own push.
+            with contextlib.suppress(OSError, ValueError):
+                below += _discover_catalog_files(
+                    catalog_root, collection, report=report, asset_paths=asset_paths
+                )
+                for group in _discover_stac_files(
+                    catalog_root, collection, asset_paths=asset_paths
+                ).values():
+                    below += group
+
+        def edited(path: Path) -> bool:
+            """A document that equals the record is no conflict, so it needs no request."""
+            rel = path.relative_to(catalog_root).as_posix()
+            try:
+                content = _published_bytes(catalog_root, destination, path)
+            except UnpublishedPathError:
+                return False
+            digest, seen = document_digest(rel, content), found.record.get(rel)
+            return seen is not None and seen != digest
+
+        first = await compare([path for path in below if edited(path)])
+        for collection in collections:
+            if any(rel.startswith(f"{collection}/") for rel in first.conflicts):
+                # A version conflict needs other advice, so it comes first.
+                remote, _ = await _fetch_remote_versions_async(store, prefix, collection)
+                _refuse_other_versions(_read_local_versions(catalog_root, collection), remote)
+        found.conflicts += first.conflicts
+        found.behind += first.behind
+    found.check(report)
+    await _verify_catalog_children(
+        store,
+        prefix,
+        catalog_root,
+        [*present, *intermediate],
+        collections,
+        found,
+        asset_paths,
+        destination,
+    )
+    return _RootFiles(store, prefix, metadata, intermediate, found)
+
+
+async def _compare_before_push(*args: Any, **options: Any) -> _RootFiles | None:
+    """Return the comparison of the root files, or None when the root upload must repeat it."""
+    try:
+        return await _compare_root_files(*args, **options)
+    except (PushConflictError, LinkOutsideCatalogError):
+        raise
+    except Exception:
+        # The root upload fails in the same way, and it reports the error.
+        return None
+
+
+async def _upload_root_files(
+    root: _RootFiles,
+    catalog_root: Path,
     stats: dict[str, Any],
-    root_etags: dict[str, str | None] | None = None,
     *,
     force: bool = False,
     report: Report | None = None,
 ) -> None:
-    """Upload the root files in manifest-last order."""
-    root_etags = root_etags or {}
+    """Upload the stale root files in manifest-last order."""
+    store, prefix, found = root.store, root.prefix, root.found
+    stale = found.stale
+    root_metadata = [path for path in root.metadata if path in stale]
+    intermediate_files = [path for path in root.intermediate if path in stale]
+    found.begin(catalog_root, report)
+    uploaded: set[str] = set()
 
     async def put(path: Path) -> None:
         # The key is the catalog-relative path, not the basename. `_assets/brand.png`
         # must land under `_assets/` for the catalog's rel="icon" href to resolve.
-        key = _target_key(catalog_root, prefix, path)
-        await _put_file(store, key, path.read_bytes(), root_etags, report=report)
+        await _put_file(
+            store,
+            _target_key(catalog_root, prefix, path),
+            _source_path(catalog_root, path).read_bytes(),
+            found,
+        )
+        uploaded.add(path.relative_to(catalog_root).as_posix())
         stats["total_files"] += 1
 
     root_readme = catalog_root / "README.md"
-    if root_readme.exists():
+    if root_readme in stale:
         await put(root_readme)
         tell(report, "success", "Uploaded README.md")
 
@@ -2364,8 +4532,10 @@ async def _upload_root_files(
     if root_metadata:
         tell(report, "info", f"Synced {len(root_metadata)} root metadata file(s)")
 
-    await put(catalog_root / "catalog.json")
-    tell(report, "success", "Uploaded catalog.json")
+    root_catalog = catalog_root / "catalog.json"
+    if root_catalog in stale:
+        await put(root_catalog)
+        tell(report, "success", "Uploaded catalog.json")
 
     for inter_file in intermediate_files:
         await put(inter_file)
@@ -2374,13 +4544,16 @@ async def _upload_root_files(
         tell(report, "info", f"Uploaded {len(intermediate_files)} intermediate catalog file(s)")
 
     root_versions = catalog_root / "versions.json"
-    if root_versions.exists():
+    if root_versions in stale:
         key = _target_key(catalog_root, prefix, root_versions)
-        await _put_manifest(
-            store, key, root_versions.read_bytes(), root_etags.get(key), force=force
-        )
+        content = _source_path(catalog_root, root_versions).read_bytes()
+        if not force:
+            with contextlib.suppress(FileNotFoundError):
+                content = merge_root_index(content, await _read_object(store, key))
+        await _put_manifest(store, key, content, found.etags.get(key), force=force)
         tell(report, "success", "Uploaded versions.json")
         stats["total_files"] += 1
+    found.finish(uploaded)
 
 
 async def _key_exists(store: ObjectStore, key: str) -> bool:
@@ -2402,7 +4575,7 @@ async def _remote_etag(store: ObjectStore, key: str) -> str | None:
         if isinstance(e, FileNotFoundError) or _is_not_found(e):
             return None
         raise
-    return meta.get("e_tag")
+    return etag_of(meta)
 
 
 async def _push_all_upload_root_files(
@@ -2413,54 +4586,124 @@ async def _push_all_upload_root_files(
     dry_run: bool,
     stats: dict[str, Any],
     collections: list[str] | None = None,
-    root_etags: dict[str, str | None] | None = None,
+    root: _RootFiles | None = None,
     *,
+    concurrency: int | None = None,
     force: bool = False,
     report: Report | None = None,
+    ownership: _PushOwnership | None = None,
 ) -> bool:
     """Upload root-level files after all collections."""
     catalog_json = catalog_root / "catalog.json"
+    asset_paths = ownership.local_paths if ownership is not None else None
 
     skip_reason = _root_upload_skip_reason(catalog_root, catalog_json, stats)
     if skip_reason is not None:
         tell(report, "warn", skip_reason)
         return True
 
-    # Discover root metadata files
-    root_metadata = _discover_catalog_files(catalog_root, include_catalog_root=True, report=report)
-
-    # Discover intermediate catalog files for nested collections. They upload
-    # after the root catalog.json, before versions.json.
-    intermediate_files = _discover_intermediate_catalog_files(
-        catalog_root, collections or [], report=report
-    )
-
     if dry_run:
-        _report_root_upload_dry_run(catalog_root, root_metadata, intermediate_files, report=report)
+        _preflight_catalog_paths(
+            catalog_root, collections or [], asset_paths or set(), validate_assets=True
+        )
+        root_metadata = _discover_catalog_files(
+            catalog_root, include_catalog_root=True, report=report, asset_paths=asset_paths
+        )
+        intermediate_files = _discover_intermediate_catalog_files(
+            catalog_root, collections or [], report=report, asset_paths=asset_paths
+        )
+        _report_root_upload_dry_run(
+            catalog_root, root_metadata, intermediate_files, report=report, asset_paths=asset_paths
+        )
         return True
 
     try:
-        store, prefix = setup_store(destination, profile=profile, region=region, report=report)
-        await _upload_root_files(
-            store,
-            prefix,
+        root = root or await _compare_root_files(
             catalog_root,
-            root_metadata,
-            intermediate_files,
-            stats,
-            root_etags,
+            destination,
+            profile,
+            region,
+            collections or [],
+            concurrency=concurrency,
             force=force,
             report=report,
+            asset_paths=asset_paths,
+            ownership=ownership,
         )
+        await _upload_root_files(root, catalog_root, stats, force=force, report=report)
         return True
     except Exception as e:
         tell(report, "error", f"Failed to upload root files: {e}")
-        stats["errors"]["root_files"] = [str(e)]
-        stats.setdefault("exceptions", {})["root_files"] = e
+        stats["errors"]["root_files"] = [safe_remote_message(destination, str(e))]
+        stats.setdefault("exceptions", {})["root_files"] = safe_remote_exception(destination, e)
         return False
 
 
-async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each transport option is threaded through each layer
+def _refuse_open_conflicts(catalog_root: Path) -> None:
+    """Raise while a pull waits for the user to merge a remote copy."""
+    if conflicts := open_conflicts(catalog_root):
+        raise PushConflictError(
+            "These files changed here and on the remote, and the remote copies are not merged: "
+            f"{list_conflicts(conflicts)}. Merge each remote copy into the local file, and delete "
+            "the remote copy. Then push again. --force uploads your files without a merge"
+        )
+
+
+def _refuse_drift(catalog_root: Path, collections: list[str], state: RunState) -> None:
+    """Raise when any collection holds a drifted asset. An unreadable one fails in its own push."""
+    drifted: list[str] = []
+    for collection in collections:
+        with contextlib.suppress(OSError, ValueError):
+            drifted += _drifted_assets(catalog_root, collection, state)
+    if drifted:
+        raise PushDriftError(drifted, recording_commands(drifted, state))
+
+
+def _preflight_catalog_paths(
+    catalog_root: Path,
+    collections: list[str],
+    asset_paths: Container[str],
+    *,
+    validate_assets: bool,
+) -> None:
+    _source_path(catalog_root, catalog_root / "versions.json", required=True)
+    if "versions.json" in asset_paths:
+        raise PushConflictError("Manifest asset is a required structural document: versions.json")
+    ancestors = {
+        "",
+        *(
+            ancestor
+            for collection in collections
+            for ancestor in intermediate_catalog_ids(collection)
+        ),
+    }
+    patterns = _get_effective_exclude_patterns(catalog_root)
+    for ancestor in ancestors:
+        path = catalog_root / ancestor / "catalog.json"
+        _local_required_document(
+            catalog_root, path, "Catalog", asset_paths, patterns, validate_assets=validate_assets
+        )
+
+
+def _preflight_required_paths(
+    catalog_root: Path,
+    collections: list[str],
+    asset_paths: Container[str],
+    *,
+    validate_assets: bool,
+) -> None:
+    _preflight_catalog_paths(
+        catalog_root, collections, asset_paths, validate_assets=validate_assets
+    )
+    for collection in collections:
+        with contextlib.suppress(FileNotFoundError):
+            _discover_stac_files(
+                catalog_root, collection, asset_paths=asset_paths, validate_assets=validate_assets
+            )
+
+
+@safe_remote_async("destination")
+async def push_all_collections_async(  # noqa: C901, PLR0912, PLR0913, PLR0914, PLR0915 - one ordered transport sequence
     catalog_root: Path,
     destination: str,
     *,
@@ -2479,6 +4722,8 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
     """Push all collections in a catalog to cloud storage asynchronously."""
     from portolan_cli.version_ops import check_backend_supports_push
 
+    if report is not None:
+        report = safe_remote_report(destination, report)
     blocked = check_backend_supports_push(catalog_root)
     if blocked is not None:
         raise NotImplementedError(blocked.message)
@@ -2501,19 +4746,37 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
     tell(report, "info", f"Found {total} collection(s) to push")
     _run_notices.set(set())
 
-    # The root document writes are conditional on the ETags read here, before
-    # any collection writes.
-    root_etags = None
+    if not force:
+        _refuse_open_conflicts(catalog_root)
+
+    ownership = _PushOwnership.read_local(catalog_root)
+    ownership.selected.update(collections)
+    ownership.validate_empty_publications(catalog_root, collections)
+    asset_paths = ownership.protected()
+    _preflight_required_paths(catalog_root, collections, asset_paths, validate_assets=False)
+    # One drifted asset refuses the whole push, before any collection uploads.
+    # A dry run reports the drift of each collection beside its plan.
+    state = RunState.open(catalog_root)
+    if not dry_run:
+        _refuse_drift(catalog_root, collections, state)
+        _preflight_required_paths(catalog_root, collections, asset_paths, validate_assets=True)
+
+    # One comparison before any upload serves the refusal and the root upload.
+    root = None
     if not dry_run and (catalog_root / "catalog.json").exists():
-        try:
-            store, prefix = setup_store(destination, profile=profile, region=region, report=report)
-        except Exception:
-            # The root upload sets up the store again and reports the error.
-            root_etags = None
-        else:
-            local = [catalog_root / name for name in _ROOT_DOCUMENTS]
-            keys = [_target_key(catalog_root, prefix, p) for p in local if p.exists()]
-            root_etags = await _root_etags(store, prefix, keys, report=report)
+        root = await _compare_before_push(
+            catalog_root,
+            destination,
+            profile,
+            region,
+            collections,
+            concurrency=file_concurrency,
+            force=force,
+            asset_paths=asset_paths,
+            ownership=ownership,
+            report=report,
+            verify=verify,
+        )
 
     # A dry run sends no HEAD, so it has no verify counts.
     stats = _new_push_stats(VerifyReport() if verify and not dry_run else None)
@@ -2527,10 +4790,13 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
 
     # Semaphore for collection-level concurrency control
     semaphore = asyncio.Semaphore(max_concurrent)
+    stopped = False
 
     async def push_one(collection: str) -> tuple[str, PushResult | None, Exception | None]:
         """Push a single collection with semaphore control."""
         async with semaphore:
+            if stopped:
+                return collection, None, PushConflictError("Push interrupted")
             try:
                 result = await push_async(
                     catalog_root=catalog_root,
@@ -2547,26 +4813,57 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
                     verify=verify,
                     verbose=verbose,
                     report=report,
+                    state=state,
+                    ownership=ownership,
                 )
                 return (collection, result, None)
             except Exception as e:
                 return (collection, None, e)
 
     # Run all collection pushes concurrently
-    tasks = [push_one(coll) for coll in collections]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    tasks = asyncio.gather(*(push_one(coll) for coll in collections), return_exceptions=True)
+    coordinated = ownership.coordinated
+    shielded = bool(coordinated.members) or (not dry_run and not ownership.discovered)
+    try:
+        results = await asyncio.shield(tasks) if shielded else await tasks
+    except BaseException:
+        if shielded:
+            stopped = True
+            results = await drain_task(tasks)
+            await drain_task(
+                asyncio.create_task(
+                    coordinated.finish(results, destination, ownership.remote, report, aborted=True)
+                )
+            )
+        raise
+    cleanup = asyncio.create_task(
+        coordinated.finish(results, destination, ownership.remote, report)
+    )
+    try:
+        cleanup_errors = await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        await drain_task(cleanup)
+        raise
 
     # Process results
     for i, result in enumerate(results):
         if isinstance(result, BaseException):
             coll = collections[i]
-            tell(report, "error", f"[{i + 1}/{total}] Failed {coll}: {result}")
+            tell(
+                report,
+                "error",
+                safe_remote_message(destination, f"[{i + 1}/{total}] Failed {coll}: {result}"),
+            )
             stats["failed"] += 1
-            stats["errors"][coll] = [str(result)]
+            stats["errors"][coll] = [safe_remote_message(destination, str(result))]
             stats["exceptions"][coll] = result
         elif isinstance(result, tuple):
             coll, push_result, err_msg = result
             _push_all_process_result(coll, push_result, err_msg, i + 1, total, stats, report=report)
+    for collection, problems in cleanup_errors.items():
+        if collection in stats["errors"]:
+            errors = stats["errors"][collection]
+            errors.extend(problem for problem in problems if problem not in errors)
 
     catalog_ok = await _push_all_upload_root_files(
         catalog_root,
@@ -2576,8 +4873,10 @@ async def push_all_collections_async(  # noqa: PLR0913, PLR0914, PLR0915 - each 
         dry_run,
         stats,
         collections,
-        root_etags,
+        root,
+        concurrency=file_concurrency,
         force=force,
+        ownership=ownership,
         report=report,
     )
 

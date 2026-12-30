@@ -327,9 +327,9 @@ def _stage_converted(report: ConversionReport, root: Path, state: RunState | Non
         r.output for r in report.results if r.status is ConversionStatus.SUCCESS and r.output
     ]
     run = state or RunState.open(root)
-    stage_rewritten(run, outputs)
+    staged = stage_rewritten(run, outputs)
     # A run that stages nothing must not commit: that commit rewrites the catalog index.
-    if state is None and run.staged():
+    if state is None and staged:
         commit_run(run)
 
 

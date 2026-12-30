@@ -520,8 +520,10 @@ def get_remote_file_size(url: str, timeout: float = 30.0) -> int | None:
     """Get file size from a remote URL via HTTP HEAD request."""
     import httpx
 
+    from portolan_cli.sync.remote_record import safe_remote_logs
+
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with safe_remote_logs(url), httpx.Client(timeout=timeout) as client:
             response = client.head(url, follow_redirects=True)
             response.raise_for_status()
             content_length = response.headers.get("content-length")
@@ -534,11 +536,14 @@ async def get_remote_file_size_async(url: str, timeout: float = 30.0) -> int | N
     """Async version of get_remote_file_size."""
     import httpx
 
+    from portolan_cli.sync.remote_record import safe_remote_logs
+
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.head(url, follow_redirects=True)
-            response.raise_for_status()
-            content_length = response.headers.get("content-length")
-            return int(content_length) if content_length else None
+        with safe_remote_logs(url):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.head(url, follow_redirects=True)
+                response.raise_for_status()
+                content_length = response.headers.get("content-length")
+                return int(content_length) if content_length else None
     except (httpx.HTTPError, ValueError):
         return None

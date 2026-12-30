@@ -31,7 +31,7 @@ from portolan_core.trace import count
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from portolan_core.run_state import RunState
     from portolan_core.versions import Version
@@ -842,14 +842,17 @@ def collection_summaries(state: RunState) -> dict[str, CollectionSummary]:
         if state.backend(directory) != "file":
             continue
         versions = state.versions(directory, include_staged=False)
-        if versions.versions:
-            summaries[collection_id] = CollectionSummary.of(versions.versions[-1])
+        if (current := versions.current_snapshot) is not None:
+            summaries[collection_id] = CollectionSummary.of(current)
     return summaries
 
 
 def update_catalog_index(
     catalog_root: Path,
-    summaries: dict[str, CollectionSummary] | Callable[[], dict[str, CollectionSummary]],
+    summaries: Mapping[str, CollectionSummary | None]
+    | Callable[[], Mapping[str, CollectionSummary | None]],
+    *,
+    write: Callable[[Path, Any], None] | None = None,
 ) -> bool:
     """Write the entries of several collections into the catalog-level versions.json."""
     versions_path = catalog_root / "versions.json"
@@ -872,6 +875,11 @@ def update_catalog_index(
             now = datetime.now(UTC).isoformat()
             changed = False
             for collection_id, summary in sorted(summaries.items()):
+                if summary is None:
+                    if collection_id in collections:
+                        del collections[collection_id]
+                        changed = True
+                    continue
                 entry = collections.get(collection_id)
                 if isinstance(entry, dict) and summary == (
                     entry.get("current_version"),
@@ -885,7 +893,7 @@ def update_catalog_index(
                 return False
             content["collections"] = collections
             content["updated"] = now
-            write_json_atomic(versions_path, content)
+            (write or write_json_atomic)(versions_path, content)
             return True
         finally:
             _unlock_file(lock_file)

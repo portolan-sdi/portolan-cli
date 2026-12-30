@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.memory_remote import record_local_bytes
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
@@ -317,6 +319,8 @@ class TestEarlyExit:
             result = MagicMock()
             result.success = False
             result.uncommitted_changes = ["data.parquet"]
+            result.remote_not_found = False
+            result.error = None
             return result
 
         with _patched_sync_steps(pull_side_effect=failing_pull) as (
@@ -754,6 +758,7 @@ class TestCloneFunction:
     @pytest.mark.unit
     def test_clone_calls_pull_with_correct_args(self, tmp_path: Path) -> None:
         """Clone should call pull with the correct arguments."""
+        from portolan_cli.sync.pull_plan import PullPlan
         from portolan_cli.sync.report import silent
         from portolan_cli.sync.transport import clone
 
@@ -784,6 +789,8 @@ class TestCloneFunction:
             dry_run=False,
             profile="my-profile",
             stac_tree=True,
+            refused=set(),
+            plan=PullPlan(target, ["demographics"], set()),
             report=silent,
             show_progress=False,
         )
@@ -802,6 +809,8 @@ class TestCloneFunction:
             mock_pull.return_value = MagicMock(
                 success=False,
                 remote_version="1.0.0",
+                remote_not_found=False,
+                error=None,
                 uncommitted_changes=[],
             )
 
@@ -828,7 +837,8 @@ class TestCloneFunction:
         ):
             mock_pull.return_value = MagicMock(
                 success=False,
-                remote_version=None,  # Remote doesn't exist
+                remote_version=None,
+                remote_not_found=True,
                 uncommitted_changes=[],
             )
 
@@ -923,6 +933,7 @@ class TestDryRunNetworkIsolation:
         }
         (catalog_dir / "catalog.json").write_text(json.dumps(catalog_json, indent=2))
 
+        record_local_bytes(catalog_dir, "test-collection")
         return catalog_dir
 
     @pytest.mark.unit

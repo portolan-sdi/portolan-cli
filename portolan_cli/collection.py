@@ -165,9 +165,12 @@ def _get_metadata_yaml_bbox(collection_dir: Path) -> list[float] | None:
     if not metadata_path.exists():
         return None
 
-    try:
-        from portolan_core.config import safe_load
+    import yaml
 
+    from portolan_core.config import safe_load
+    from portolan_core.errors import ConfigInvalidStructureError
+
+    try:
         metadata = safe_load(metadata_path.read_text(encoding="utf-8")) or {}
 
         # Check for explicit bbox in metadata.yaml
@@ -187,8 +190,10 @@ def _get_metadata_yaml_bbox(collection_dir: Path) -> list[float] | None:
             # Return 2D [west, south, east, north] for consistency
             return to_2d_bbox(bbox)
 
+    except yaml.YAMLError as e:
+        raise ConfigInvalidStructureError(str(metadata_path), f"Invalid YAML syntax: {e}") from e
     except Exception as e:
-        # Any error reading/parsing metadata.yaml - fall back to inheritance
+        # Any other error reading metadata.yaml - fall back to inheritance
         logger.debug("Error reading bbox from %s: %s", metadata_path, e)
 
     return None

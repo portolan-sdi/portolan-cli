@@ -2234,7 +2234,7 @@ class TestYamlLoader:
         }
         assert config.safe_load("[1, 2]") == [1, 2]
         expected = yaml.CSafeLoader if with_libyaml else yaml.SafeLoader
-        assert loaders == [expected, expected]
+        assert [loader.__mro__[1] for loader in loaders] == [expected, expected]
 
     @pytest.mark.unit
     def test_both_loaders_build_the_same_dates_merges_and_anchors(self) -> None:

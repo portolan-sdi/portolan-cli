@@ -10,10 +10,12 @@ import socket
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import duckdb
 import geopandas
 import numpy as np
+import obstore
 import pystac
 import pytest
 import rasterio
@@ -1254,3 +1256,51 @@ def test_the_readme_query_reads_every_partition(
         rows = connection.execute(query.replace(REMOTE, blocks.parent.as_posix())).fetchdf()
     assert len(rows) == 9
     assert rows["state_fips"].nunique() == len(STATES)
+
+
+def test_push_repairs_the_reference_that_an_older_release_published(
+    plain: Path, run_cli: RunCli
+) -> None:
+    """The remote has the glob as an asset and no SHA-256, and this checkout has no record."""
+    root, key = plain.parent, "catalog/blocks/collection.json"
+    push = ("push", REMOTE, "--catalog", str(root), "--collection", "blocks")
+    with memory_remote() as store:
+        run_cli(*push)
+        document = _load(plain / "collection.json")
+        document.pop("partition:glob", None)
+        href = f"./{tree_pattern(stored_json(store, key), plain, 'blocks')}"
+        document["assets"]["data"] = {
+            "href": href,
+            "type": "application/vnd.apache.parquet",
+            "roles": ["data"],
+        }
+        _dump(plain / "collection.json", document)
+        document["assets"]["data"]["partition:glob"] = f"{REMOTE}/blocks/{href[2:]}"
+        obstore.put(store, key, json.dumps(document).encode())
+        shutil.rmtree(root / ".portolan" / "remotes")
+
+        output = run_cli(*push).output
+        published = stored_json(store, key)
+        assert published["partition:glob"] == f"{REMOTE}/blocks/{href[2:]}"
+        assert "data" not in published["assets"]
+        assert "Replacing" in output
+        assert output.count(f"assets.data ({href})") <= 1
+
+        before = obstore.head(store, key)["last_modified"]
+        run_cli(*push)
+        assert obstore.head(store, key)["last_modified"] == before
+
+        with (
+            patch("portolan_cli.sync.pull._setup_store_and_kwargs", return_value=(store, {})),
+            memory_remote() as production,
+        ):
+            # The local file has no bucket URL, and pull compares the published form of it.
+            local = (plain / "collection.json").read_bytes()
+            output = run_cli("pull", REMOTE, "--catalog", str(root), "-c", "blocks").output
+            assert "Already up to date" in output
+            assert (plain / "collection.json").read_bytes() == local
+
+            run_cli("push", "s3://prod/cat", "--catalog", str(root), "--collection", "blocks")
+            glob = stored_json(production, key)["partition:glob"]
+            assert glob == f"s3://prod/cat/blocks/{href[2:]}"
+        assert stored_json(store, key) == published
