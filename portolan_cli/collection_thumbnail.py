@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.formats import is_geoparquet, run_scope
+from portolan_cli.input_hardening import InputValidationError
 from portolan_cli.stac_parquet import sync_file_extension
 from portolan_core import extension_registry as _reg
 from portolan_core.checksums import compute_checksum, multihash_sha256
@@ -27,7 +28,7 @@ from portolan_core.trace import span
 from portolan_core.versions import track_generated_assets
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from portolan_core.config import ConfigSource
     from portolan_core.run_state import RunState
@@ -112,6 +113,16 @@ def _thumbnail_only(asset: dict[str, Any]) -> bool:
 
 def _media_type_for(path: Path) -> str:
     return _MEDIA_TYPE_MAP.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _thumbnail_href(collection_path: Path, thumbnail_path: Path) -> str:
+    """Return a thumbnail's collection-relative href, requiring collection ownership."""
+    try:
+        return thumbnail_path.resolve().relative_to(collection_path.resolve()).as_posix()
+    except (OSError, ValueError) as error:
+        raise InputValidationError(
+            f"Thumbnail '{thumbnail_path}' is outside {collection_path}"
+        ) from error
 
 
 def _thumbnail_metadata(
@@ -305,37 +316,53 @@ def _find_item_thumbnail(
     return None
 
 
-def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list[Path]:
+def _collection_data_assets(
+    collection_path: Path, data: dict[str, Any], *, boundary: Path | None = None
+) -> list[Path]:
     paths: list[Path] = []
     for asset in _asset_objects(data):
         roles = _asset_roles(asset)
         if roles is None or (roles and "data" not in roles):
             continue
-        candidate = contained_asset_path(collection_path, collection_path, asset["href"])
+        candidate = contained_asset_path(
+            boundary or collection_path, collection_path, asset["href"]
+        )
         if candidate is not None and candidate.is_file():
             paths.append(candidate)
     return paths
 
 
 def _find_geoparquet(
-    collection_path: Path, catalog_root: Path, data: dict[str, Any], claimed: _Claims
+    collection_path: Path,
+    catalog_root: Path,
+    data: dict[str, Any],
+    claimed: _Claims,
+    *,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> Path | None:
     """The GeoParquet to draw, preferring a collection-level asset over an item."""
+    boundary = catalog_root if validate_destination is not None else collection_path
     paths = chain(
-        _collection_data_assets(collection_path, data),
+        _collection_data_assets(collection_path, data, boundary=boundary),
         (
             path
             for path, _asset in _item_assets(collection_path, catalog_root)
-            if contained_path(collection_path, path) is not None and path.is_file()
+            if contained_path(boundary, path) is not None and path.is_file()
         ),
     )
     for path in paths:
-        if (
-            path.suffix.lower() == ".parquet"
-            and _thumbnail_target(collection_path, thumbnail_path_for(path), claimed, render=True)
-            is not None
-            and is_geoparquet(path)
-        ):
+        if path.suffix.lower() != ".parquet":
+            continue
+        destination = thumbnail_path_for(path)
+        eligible = _thumbnail_target(collection_path, destination, claimed, render=True)
+        if eligible is None and validate_destination is None:
+            continue
+        if not is_geoparquet(path):
+            continue
+        if validate_destination is not None:
+            _thumbnail_href(collection_path, destination)
+            validate_destination(destination)
+        if eligible is not None:
             return path
     return None
 
@@ -357,7 +384,12 @@ def _is_geospatial(collection_path: Path, catalog_root: Path, data: dict[str, An
 
 
 def _find_source(
-    collection_path: Path, catalog_root: Path, data: dict[str, Any], *, force: bool = False
+    collection_path: Path,
+    catalog_root: Path,
+    data: dict[str, Any],
+    *,
+    force: bool = False,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> tuple[Path, str] | None:
     """Pick the thumbnail source without drawing anything."""
     claimed = _claimed_targets(collection_path, catalog_root, data)
@@ -369,7 +401,9 @@ def _find_source(
     if item_thumb is not None:
         return item_thumb, "item"
 
-    geoparquet = _find_geoparquet(collection_path, catalog_root, data, claimed)
+    geoparquet = _find_geoparquet(
+        collection_path, catalog_root, data, claimed, validate_destination=validate_destination
+    )
     if geoparquet is None:
         return None
     return geoparquet, "render"
@@ -382,17 +416,23 @@ def _resolve_for_collection(
     *,
     force: bool = False,
     state: ConfigSource | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> tuple[Path, bool] | None:
     """Return (thumbnail path, was_rendered), or None when there is nothing to do."""
-    source = _find_source(collection_path, catalog_root, data, force=force)
+    source = _find_source(
+        collection_path, catalog_root, data, force=force, validate_destination=validate_destination
+    )
     if source is None:
         return None
     path, kind = source
     if kind != "render":
+        if validate_destination is not None:
+            validate_destination(path)
         return path, False
 
     from portolan_cli.viz.pmtiles import _discover_style_for_thumbnail
 
+    destination = thumbnail_path_for(path)
     style = _discover_style_for_thumbnail(collection_path)
     rendered = generate_vector_thumbnail(
         pmtiles_path=None,
@@ -403,6 +443,8 @@ def _resolve_for_collection(
     if rendered is None:
         emit("warn", f"No thumbnail for {collection_path.name}: {path.name} did not render")
         return None
+    if validate_destination is not None and rendered != destination:
+        validate_destination(rendered)
     return rendered, True
 
 
@@ -450,6 +492,7 @@ def ensure_collection_thumbnail(
     force: bool = False,
     amend_latest: bool = False,
     state: RunState | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> Path | None:
     """Give one collection a thumbnail asset, if it needs and can have one."""
     if not _thumbnails_wanted(catalog_root, generate, state):
@@ -464,9 +507,16 @@ def ensure_collection_thumbnail(
 
     try:
         resolved = _resolve_for_collection(
-            collection_path, catalog_root, data, force=force, state=state
+            collection_path,
+            catalog_root,
+            data,
+            force=force,
+            state=state,
+            validate_destination=validate_destination,
         )
     except Exception as exc:
+        if validate_destination is not None and isinstance(exc, InputValidationError):
+            raise
         emit("warn", f"Thumbnail generation failed for {collection_path.name}: {exc}")
         return None
     if resolved is None:
@@ -505,6 +555,7 @@ def ensure_collection_thumbnails(
     force: bool = False,
     versioned_collections: set[str] | None = None,
     state: RunState | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> None:
     """Ensure every affected collection carries a thumbnail asset."""
     # Each footer read goes through the run memo.
@@ -528,6 +579,7 @@ def ensure_collection_thumbnails(
                     force=force,
                     amend_latest=collection_id in (versioned_collections or set()),
                     state=state,
+                    validate_destination=validate_destination,
                 )
 
 

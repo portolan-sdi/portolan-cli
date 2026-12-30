@@ -9,11 +9,14 @@ import logging
 import os
 import posixpath
 import stat
+from os import walk
+from os.path import abspath
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
+from urllib.request import url2pathname
 
-from portolan_core.errors import InvalidStacObjectError
+from portolan_core.errors import InvalidStacObjectError, NestedCollectionError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
@@ -364,6 +367,37 @@ def guide_stac_path(directory: Path) -> Path | None:
     return None
 
 
+def _decoded_link_path(root: Path, decoded: Path, literal: Path) -> Path:
+    """Prefer the decoded target, with an existing literal spelling as a local fallback."""
+    if decoded == literal or contained_path(root, decoded) is None or decoded.exists():
+        return decoded
+    if contained_path(root, literal) is not None and literal.exists():
+        return literal
+    return decoded
+
+
+def _absolute_local_link(root: Path, href: str) -> Path | None:
+    """Resolve an explicitly local absolute path or a file URI."""
+    if href.casefold().startswith("file:"):
+        parsed = urlparse(href)
+        if parsed.netloc.casefold() not in ("", "localhost"):
+            return None
+        decoded = Path(url2pathname(parsed.path))
+        if (
+            not decoded.is_absolute()
+            or "\x00" in str(decoded)
+            or PureWindowsPath(str(decoded)).drive.startswith("\\\\")
+        ):
+            return None
+        return Path(abspath(decoded))  # noqa: PTH100 - lexical path
+    literal = Path(href)
+    if not literal.is_absolute():
+        return None
+    decoded = Path(abspath(unquote(href)))  # noqa: PTH100 - lexical path
+    literal = Path(abspath(literal))  # noqa: PTH100 - lexical path
+    return _decoded_link_path(root, decoded, literal)
+
+
 def _local_link_path(
     catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
 ) -> Path | None:
@@ -371,19 +405,10 @@ def _local_link_path(
     from rashid_core.api import is_absolute_href, resolve_local_href
 
     href = _href_path(href)
-    if href.startswith("//"):
+    if href.startswith("//") or PureWindowsPath(href).drive.startswith("\\\\"):
         return None
-    literal = Path(href)
-    if literal.is_absolute() or is_absolute_href(href):
-        if not literal.is_absolute():
-            return None
-        decoded = Path(unquote(href))
-        # Prefer the decoded URI target; an existing native spelling can contain literal escapes.
-        if contained_path(catalog_root, decoded) is not None and decoded.exists():
-            return decoded
-        if contained_path(catalog_root, literal) is not None and literal.exists():
-            return literal
-        return decoded
+    if Path(href).is_absolute() or is_absolute_href(href) or href.casefold().startswith("file:"):
+        return _absolute_local_link(catalog_root, href)
     if logical:
         base = base_dir.absolute()
         root = catalog_root.absolute()
@@ -396,7 +421,23 @@ def _local_link_path(
         base, root = resolved, catalog_root.resolve()
     document = (base.relative_to(root) / "_").as_posix()
     target = resolve_local_href(document, href)
-    return (root if logical else catalog_root) / target if target is not None else None
+    if target is None:
+        decoded_href = unquote(href)
+        if (
+            not decoded_href
+            or decoded_href.startswith("/")
+            or "\\" in decoded_href
+            or "\x00" in decoded_href
+            or PureWindowsPath(decoded_href).drive
+        ):
+            return None
+        decoded = Path(abspath(base / decoded_href))  # noqa: PTH100 - lexical path
+    else:
+        decoded = (root if logical else catalog_root) / target
+    if "%" not in href:
+        return decoded
+    literal = Path(abspath(base / href))  # noqa: PTH100 - lexical path
+    return _decoded_link_path(catalog_root, decoded, literal)
 
 
 def contained_link_target(
@@ -571,6 +612,8 @@ class ItemFile:
     def read(cls, path: Path) -> ItemFile | None:
         """The item at ``path``, or None when the file holds no item."""
         try:
+            if not path.is_file():
+                return None
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
@@ -848,6 +891,11 @@ def _is_local_link(href: str) -> bool:
     from rashid_core.api import is_absolute_href
 
     raw = _href_path(href)
+    if raw.casefold().startswith("file:"):
+        try:
+            return urlparse(raw).netloc.casefold() in ("", "localhost")
+        except ValueError:
+            return False
     return (
         not raw.startswith("//")
         and not PureWindowsPath(raw).drive.startswith("\\\\")
@@ -1060,3 +1108,43 @@ def versioned_collections(catalog_root: Path) -> list[str]:
         if path.parent != catalog_root
     }
     return sorted(ids)
+
+
+def require_flat_collections(root: Path, collection_ids: Iterable[str]) -> None:
+    """Refuse new collection directories that overlap another collection."""
+    root = root.resolve()
+    targets = {(root / key).resolve() for key in collection_ids}
+    if any(not path.is_relative_to(root) for path in targets):
+        raise ValueError(f"Collection directories must be inside the catalog root '{root}'")
+    new = {path for path in targets if not is_collection_directory(path, boundary=root)}
+
+    def refuse(outer: Path, inner: Path) -> None:
+        outer_name, inner_name = (
+            p.relative_to(root).as_posix() if p != root and p.is_relative_to(root) else str(p)
+            for p in (outer, inner)
+        )
+        remedy = (
+            f"Put the new collection in a subdirectory outside '{outer_name}'."
+            if is_collection_directory(outer, boundary=root)
+            else f"Move the files of '{outer_name}' into their own subdirectory so that "
+            f"'{outer_name}' becomes a catalog."
+        )
+        raise NestedCollectionError(
+            f"Collection '{inner_name}' would be inside collection '{outer_name}'. {remedy}"
+        )
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    for path in sorted(new):
+        for parent in path.parents:
+            if not parent.is_relative_to(root):
+                break
+            if parent in targets or is_collection_directory(parent, boundary=root):
+                refuse(parent, path)
+        if not path.exists():
+            continue
+        for folder, dirs, files in walk(path, onerror=unreadable):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            if "collection.json" in files and is_collection_directory(Path(folder), boundary=root):
+                refuse(path, Path(folder))

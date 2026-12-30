@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -22,7 +23,6 @@ from portolan_cli.extract.common.report import (
 from portolan_core.versions import read_versions
 
 if TYPE_CHECKING:
-    from pathlib import Path
     from typing import IO
 
 
@@ -208,3 +208,189 @@ def test_phase_two_pool_continues_after_one_failed_file(
     versions = read_versions(collection / "versions.json")
     assert len(versions.versions) == 1
     assert set(versions.versions[-1].assets) == {"a.parquet", "c.parquet"}
+
+
+def _add_to_tiles(root: Path, raster: Path, child_href: str) -> None:
+    from portolan_cli.stac import create_collection
+
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["links"].append({"rel": "child", "href": child_href})
+    (root / "tiles/collection.json").write_text(json.dumps(collection))
+    added, _, failures = add_files(paths=[raster], catalog_root=root)
+    assert failures == []
+    assert [info.collection_id for info in added] == ["tiles"]
+
+
+@pytest.mark.parametrize("uri_prefix", ["file://", "file://localhost", "file:"])
+@pytest.mark.parametrize("item_name", ["old item.json", "old%20item.json"])
+@pytest.mark.parametrize("child_name", ["old child.json", "old#child.json"])
+def test_add_reads_and_saves_decoded_file_uri_child(
+    conformant_catalog: Path, valid_rgb_cog: Path, uri_prefix: str, item_name: str, child_name: str
+) -> None:
+    import pystac
+
+    from portolan_cli.stac import create_item
+    from portolan_core.stac_links import file_href, resolve_href
+
+    root = conformant_catalog
+    raster = root / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    raster.write_bytes(valid_rgb_cog.read_bytes())
+    child_dir = root / "old" / child_name
+    child_dir.mkdir(parents=True)
+
+    item = child_dir / item_name
+    item_data = create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()
+    item_data["collection"] = "tiles"
+    item_data["links"].append({"rel": "collection", "href": "../../tiles/collection.json"})
+    item.write_text(json.dumps(item_data))
+    other_item = child_dir / (
+        "old%20item.json" if item_name == "old item.json" else "old item.json"
+    )
+    other_item.write_text(json.dumps(create_item(item_id="other", bbox=[2, 2, 3, 3]).to_dict()))
+    other_original = other_item.read_bytes()
+    child = pystac.Catalog(id="old", description="Old").to_dict()
+    child["links"].append({"rel": "item", "href": file_href(item_name)})
+    decoded = child_dir / "catalog.json"
+    decoded.write_text(json.dumps(child))
+    decoy = child_dir.parent / file_href(child_name) / "catalog.json"
+    decoy.parent.mkdir()
+    decoy.write_text(json.dumps(pystac.Catalog(id="decoy", description="Decoy").to_dict()))
+    _add_to_tiles(root, raster, decoded.as_uri().replace("file://", uri_prefix))
+
+    assert json.loads(decoy.read_text())["id"] == "decoy"
+    assert other_item.read_bytes() == other_original
+    tiles = root / "tiles/collection.json"
+    _assert_relative_links(
+        item, {"root": root / "catalog.json", "parent": decoded, "collection": tiles}
+    )
+    saved = json.loads(decoded.read_text())
+    assert saved["id"] == "old"
+    assert [
+        resolve_href(child_dir, link["href"]) for link in saved["links"] if link["rel"] == "item"
+    ] == [item]
+
+
+def _assert_relative_links(document: Path, expected: dict[str, Path]) -> None:
+    from urllib.parse import urlsplit
+
+    from portolan_core.stac_links import resolve_href
+
+    links = json.loads(document.read_text(encoding="utf-8"))["links"]
+    for rel, target in expected.items():
+        hrefs = [link["href"] for link in links if link["rel"] == rel]
+        assert len(hrefs) == 1
+        href = hrefs[0]
+        parsed = urlsplit(href)
+        assert not parsed.scheme
+        assert not parsed.netloc
+        assert not parsed.query
+        assert not parsed.fragment
+        assert not Path(href).is_absolute()
+        assert resolve_href(document.parent, href) == target
+
+
+def test_add_does_not_save_unowned_file_uri_child_collection(
+    conformant_catalog: Path, valid_rgb_cog: Path
+) -> None:
+    from portolan_cli.stac import create_collection, create_item
+
+    root = conformant_catalog
+    raster = root / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    raster.write_bytes(valid_rgb_cog.read_bytes())
+    child_dir = root / "old"
+    child_dir.mkdir()
+    item = child_dir / "old item.json"
+    item.write_text(json.dumps(create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()))
+    child = create_collection(collection_id="old", description="Old").to_dict()
+    child["links"].append({"rel": "item", "href": "old%20item.json"})
+    foreign = child_dir / "child#collection.json"
+    foreign.write_text(json.dumps(child))
+    before = {path: path.read_bytes() for path in (foreign, item)}
+
+    _add_to_tiles(root, raster, foreign.as_uri())
+
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("uri_owner", [False, True])
+@pytest.mark.parametrize("kind", ["fragment", "query", "dot-segments"])
+def test_add_preserves_distinct_item_link_targets(
+    conformant_catalog: Path, valid_rgb_cog: Path, uri_owner: bool, kind: str
+) -> None:
+    import os
+
+    import pystac
+
+    from portolan_cli.stac import create_item
+    from portolan_core.stac_links import resolve_href
+
+    if kind == "query" and os.name == "nt":
+        pytest.skip("Windows does not support query delimiters in filenames")
+    root = conformant_catalog
+    raster = root / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    raster.write_bytes(valid_rgb_cog.read_bytes())
+    child_dir = root / "old"
+    child_dir.mkdir()
+    decoy = child_dir / "old.json"
+    if kind == "dot-segments":
+        external = root.parent / "external"
+        (external / "sub").mkdir(parents=True)
+        (child_dir / "jump").symlink_to(external / "sub", target_is_directory=True)
+        decoy = external / "old.json"
+        item = child_dir / "old.json"
+        href = "jump/../old.json"
+    else:
+        item = child_dir / ("old.json#copy.json" if kind == "fragment" else "old.json?copy.json")
+        href = item.name.replace("#", "%23").replace("?", "%3F")
+    item_data = create_item(item_id="old", bbox=[0, 0, 1, 1]).to_dict()
+    item_data["collection"] = "tiles"
+    item_data["links"].append({"rel": "collection", "href": "../tiles/collection.json"})
+    item.write_text(json.dumps(item_data))
+    decoy.write_text(json.dumps(create_item(item_id="other", bbox=[2, 2, 3, 3]).to_dict()))
+    original = decoy.read_bytes()
+    child = pystac.Catalog(id="old", description="Old").to_dict()
+    child["links"].append({"rel": "item", "href": href})
+    child_path = child_dir / "catalog.json"
+    child_path.write_text(json.dumps(child))
+    _add_to_tiles(root, raster, child_path.as_uri() if uri_owner else "../old/catalog.json")
+
+    assert decoy.read_bytes() == original
+    tiles = root / "tiles/collection.json"
+    _assert_relative_links(
+        item, {"root": root / "catalog.json", "parent": child_path, "collection": tiles}
+    )
+    saved = json.loads(child_path.read_text())
+    assert [
+        resolve_href(child_dir, link["href"]) for link in saved["links"] if link["rel"] == "item"
+    ] == [item]
+
+
+@pytest.mark.parametrize("extensions", [None, "", 0, {}, [None]])
+def test_add_validates_existing_stac_extensions(
+    conformant_catalog: Path, valid_rgb_cog: Path, extensions: object
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+    from portolan_cli.stac import create_collection
+
+    root = conformant_catalog
+    raster = root / "tiles/tile_0_0/tile_0_0.tif"
+    raster.parent.mkdir(parents=True)
+    raster.write_bytes(valid_rgb_cog.read_bytes())
+    path = root / "tiles/collection.json"
+    collection = create_collection(collection_id="tiles", description="Tiles").to_dict()
+    collection["stac_extensions"] = extensions
+    path.write_text(json.dumps(collection))
+    if extensions is not None:
+        with pytest.raises(InputValidationError, match="stac_extensions must be a list of strings"):
+            add_files(paths=[raster], catalog_root=root)
+        return
+
+    added, _, failures = add_files(paths=[raster], catalog_root=root)
+
+    assert failures == []
+    assert [info.collection_id for info in added] == ["tiles"]
+    assert isinstance(json.loads(path.read_text())["stac_extensions"], list)
+    assert raster.with_suffix(".json").is_file()

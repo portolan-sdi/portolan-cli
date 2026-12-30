@@ -66,10 +66,10 @@ from portolan_core.errors import (
     AssetKeyCollisionError,
     ConfigError,
     ConfigParseError,
+    ConversionError,
     InvalidLiveUrlError,
     MissingLicenseError,
     PortolanError,
-    UnknownFormatHandlerError,
 )
 from portolan_core.licensing import (
     CLI_LICENSE_REMEDIATION,
@@ -2549,10 +2549,10 @@ def add_cmd(
             _fail_on_missing_license("add", err, use_json=use_json)
         except (
             ValueError,
-            FileNotFoundError,
+            OSError,
             AssetKeyCollisionError,
             ConfigError,
-            UnknownFormatHandlerError,
+            ConversionError,
         ) as err:
             _fail_on_add_error(err, resolved_paths, use_json=use_json)
         trace.current_span().set(elapsed_seconds=progress_reporter.elapsed_seconds)
@@ -2725,7 +2725,7 @@ def add_external_cmd(
             bbox=parsed_bbox,
             force=force,
         )
-    except (ValueError, FileNotFoundError, FileExistsError, InputValidationError) as err:
+    except (ValueError, OSError, InputValidationError) as err:
         emit_error("add-external", type(err).__name__, str(err), use_json=use_json)
         raise SystemExit(1) from err
 

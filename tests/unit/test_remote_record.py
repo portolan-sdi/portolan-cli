@@ -16,6 +16,7 @@ from portolan_cli.sync.remote_record import (
     document_digest,
     merge_root_catalog,
     merge_root_index,
+    without_dead_links,
 )
 
 if TYPE_CHECKING:
@@ -104,6 +105,65 @@ def test_root_catalog_keeps_the_child_links_of_both_and_the_newer_text(
     children = [link["href"] for link in merged["links"] if link["rel"] == "child"]
     assert sorted(children) == [f"./{name}/collection.json" for name in sorted(ours | theirs)]
     assert merged["title"] == (remote if local == seen else local)
+
+
+@pytest.mark.parametrize(
+    ("collection", "selected"),
+    [
+        ("col", {"./col/collection.json"}),
+        ("col/sub", {"./col/catalog%2ejson", "./col/sub/collection.json"}),
+    ],
+)
+@pytest.mark.parametrize("remote_parent", [False, True])
+def test_single_collection_root_publishes_only_selected_children(
+    collection: str, selected: set[str], remote_parent: bool
+) -> None:
+    root = {"rel": "root", "href": "./catalog.json"}
+    children = {
+        "./col/collection.json",
+        "./col/catalog%2ejson",
+        "./col/sub/collection.json",
+        "./col/other/collection.json",
+        "./other/collection.json",
+    }
+    held = {"./other/collection.json"}
+    if remote_parent:
+        held.add("./col/collection.json")
+    local = {"links": [root, *[{"rel": "child", "href": href} for href in sorted(children)]]}
+    remote = {"links": [root, *[{"rel": "child", "href": href} for href in sorted(held)]]}
+    result = json.loads(
+        without_dead_links(json.dumps(local).encode(), json.dumps(remote).encode(), collection)
+    )
+    assert root in result["links"]
+    assert {link["href"] for link in result["links"] if link["rel"] == "child"} == selected | held
+
+
+@pytest.mark.parametrize("remote_newer", [False, True])
+def test_scoped_root_merge_keeps_one_local_child_and_its_attributes(remote_newer: bool) -> None:
+    local_child = {"rel": "child", "href": "./other/collection.json", "title": "Local item"}
+    remote_child = {"rel": "child", "href": "./other/collection%2ejson", "title": "Remote item"}
+    selected = {"rel": "child", "href": "./selected/collection.json"}
+    local = json.dumps({"title": "Local", "links": [local_child, selected]}).encode()
+    remote = json.dumps({"title": "Remote", "links": [remote_child]}).encode()
+    scoped = without_dead_links(local, remote, "selected")
+    seen = document_digest("catalog.json", local if remote_newer else remote)
+    merged = json.loads(merge_root_catalog(scoped, remote, seen))
+    expected = [remote_child, selected] if remote_newer else [local_child, selected]
+    assert merged["links"] == expected
+
+
+@pytest.mark.parametrize(
+    "prefix", ["https://example.org/", "s3://bucket/", "file:///outside/", "/outside/", "../"]
+)
+def test_root_merge_preserves_distinct_nonlocal_href_spellings(prefix: str) -> None:
+    local_child = {"rel": "child", "href": f"{prefix}other/collection.json"}
+    remote_child = {"rel": "child", "href": f"{prefix}other/collection%2ejson"}
+    local = json.dumps({"links": [local_child]}).encode()
+    remote = json.dumps({"links": [remote_child]}).encode()
+    scoped = without_dead_links(local, remote, "selected")
+    assert json.loads(scoped)["links"] == []
+    merged = json.loads(merge_root_catalog(local, remote, None))
+    assert merged["links"] == [local_child, remote_child]
 
 
 ENTRIES = st.dictionaries(

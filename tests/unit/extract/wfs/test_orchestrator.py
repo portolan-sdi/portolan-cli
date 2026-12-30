@@ -544,10 +544,16 @@ class TestTimeoutEnforcement:
         clock: _VirtualClock | None = None,
         on_progress: Callable[[ExtractionProgress], None] | None = None,
     ) -> ExtractionReport:
+        def write_fetch(source: str, layer: LayerRef, dest: Path) -> int:
+            rows = fetch(source, layer, dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"data")
+            return rows
+
         with (
             patch("portolan_cli.extract.wfs.orchestrator.discover_layers") as mock_discover,
             patch("portolan_cli.extract.wfs.orchestrator._negotiate_version", return_value="1.1.0"),
-            patch.object(WFSLayerSource, "fetch", side_effect=fetch),
+            patch.object(WFSLayerSource, "fetch", side_effect=write_fetch),
             patch.object(source_module, "time", clock or time),
         ):
             mock_discover.return_value = make_discovery_result(

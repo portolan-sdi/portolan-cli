@@ -7,8 +7,15 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from portolan_cli.input_hardening import (
+    InputValidationError,
+    relative_write_path,
+    validate_stac_path,
+    validate_write_path,
+)
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from portolan_cli.extract.common.progress import MessageCallback
     from portolan_cli.extract.common.report import ExtractionReport, LayerResult
@@ -19,6 +26,160 @@ if TYPE_CHECKING:
     from portolan_core.run_state import RunState
 
 logger = logging.getLogger(__name__)
+
+
+def validate_extraction_destinations(
+    output_dir: Path,
+    relatives: Iterable[Path],
+    *,
+    known: dict[Path, bool] | None = None,
+    reuse: Path | None = None,
+    directory: bool = False,
+    stac: bool = False,
+) -> dict[Path, bool]:
+    """Validate file and directory destinations; True in the plan denotes a directory."""
+    root = output_dir.resolve()
+    destinations: dict[Path, bool] = {}
+    for relative in relatives:
+        validate_write_path(root, relative, directory=directory)
+        if stac:
+            validate_stac_path(output_dir.absolute() / relative)
+            validate_stac_path(root / relative)
+        for path in (*relative.parents, relative):
+            is_directory = path != relative or directory
+            previous = destinations.get(path, known.get(path) if known is not None else None)
+            if previous is not None and previous != is_directory:
+                raise InputValidationError(
+                    f"Extraction destination '{path}' is both a file and directory"
+                )
+            if previous is False and (path in destinations or relative != reuse):
+                raise InputValidationError(f"Extraction destination '{relative}' aliases '{path}'")
+            destinations[path] = is_directory
+    if known is not None:
+        known.update(destinations)
+    return destinations
+
+
+def validate_extraction_state(
+    output_dir: Path, *names: str, directories: tuple[str, ...] = ()
+) -> None:
+    """Require private state to belong to its root or collection, without aliases."""
+    root = output_dir.resolve()
+    state = Path(".portolan")
+    validate_write_path(root, state, directory=True, private=True)
+    for name in names:
+        validate_write_path(root, state / name, directory=False, private=True)
+    for name in directories:
+        validate_write_path(root, state / name, directory=True, private=True)
+
+
+def validate_extraction_catalog(
+    output_dir: Path,
+    collections: Iterable[Path],
+    *,
+    known: dict[Path, bool] | None = None,
+    data_paths: Iterable[Path] = (),
+) -> None:
+    """Check catalog and collection metadata destinations before catalog extraction."""
+    from portolan_cli.viz.thumbnail import thumbnail_path_for
+    from portolan_core.stac_links import visible_stac_files
+
+    root = output_dir.resolve()
+    validate_extraction_state(output_dir, "metadata.yaml", "config.yaml", ".versions.lock")
+    paths = {Path("versions.json"), *(thumbnail_path_for(path) for path in data_paths)}
+    collection_dirs = set(collections)
+    catalogs = {parent for collection in collection_dirs for parent in collection.parents}
+    documents = {path.relative_to(root) for path in visible_stac_files(root)}
+    for collection in collection_dirs:
+        validate_extraction_state(output_dir / collection, "metadata.yaml")
+        paths.update(collection / name for name in ("versions.json", "items.parquet"))
+        documents.add(collection / "collection.json")
+        validate_extraction_json_candidates(root, collection)
+    documents.update(catalog / "catalog.json" for catalog in catalogs)
+    validate_extraction_destinations(output_dir, sorted(documents), known=known, stac=True)
+    guides = {
+        directory / name
+        for directory in {document.parent for document in documents}
+        for name in ("AGENTS.md", "README.md")
+        if not (output_dir / directory / name).exists()
+    }
+    scaffold_dirs = {path.parent for path in guides}
+    starting_docs = {collection / "collection.json" for collection in collection_dirs}
+    starting_docs.update(doc for doc in documents if doc.parent in scaffold_dirs)
+    _validate_linked_documents(output_dir, starting_docs, documents, known)
+    validate_extraction_destinations(output_dir, sorted(paths | guides), known=known)
+
+
+def validate_extraction_json_candidates(output_dir: Path, directory: Path) -> None:
+    """Check JSON candidates before item discovery can stat or read them."""
+    root = output_dir.resolve()
+    validate_write_path(root, directory, directory=True)
+    validate_extraction_destinations(
+        root, (path.relative_to(root) for path in (root / directory).glob("*.json"))
+    )
+
+
+def _validate_linked_documents(
+    output_dir: Path,
+    starting_docs: set[Path],
+    validated: set[Path],
+    known: dict[Path, bool] | None,
+) -> None:
+    """Check local documents that finalization saves or scaffolding reads."""
+    from portolan_cli.stac_io import LocalStacIO, iter_object_links
+
+    root = output_dir.resolve()
+    io = LocalStacIO(root)
+    pending = [(path, False) for path in sorted(starting_docs)]
+    active: set[Path] = set()
+    visited: set[Path] = set()
+    backlinks: set[Path] = set()
+    while pending or backlinks:
+        # Backlinks are read after the child walk, without following child edges.
+        walk_children = bool(pending)
+        relative, leaving = pending.pop() if walk_children else (backlinks.pop(), False)
+        if leaving:
+            active.remove(relative)
+            visited.add(relative)
+            continue
+        if relative in active:
+            raise InputValidationError(f"STAC child cycle through '{relative}'")
+        if relative in visited:
+            continue
+        if walk_children:
+            active.add(relative)
+            pending.append((relative, True))
+        else:
+            visited.add(relative)
+        if relative not in validated:
+            validate_extraction_destinations(output_dir, [relative], known=known, stac=True)
+            validated.add(relative)
+        node = root / relative
+        if not node.exists():
+            continue
+        try:
+            data: object = io.read_json(str(node))
+        except InputValidationError:
+            raise
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        # The reader returns validated absolute paths for local object links.
+        for link, href in iter_object_links(data):
+            path = io.local_path(href)
+            if path is None:
+                continue
+            target = path.relative_to(root)
+            if link["rel"] not in ("item", "child"):
+                backlinks.add(target)
+            elif walk_children:
+                pending.append((target, False))
+
+
+def validate_extraction_thumbnail(output_dir: Path, path: Path) -> None:
+    """Validate the actual thumbnail chosen for rendering, including its containing path."""
+    validate_extraction_destinations(output_dir, [relative_write_path(output_dir, path)])
 
 
 def collect_successful_parquet_files(
@@ -60,23 +221,32 @@ def init_extracted_catalog(
     from portolan_cli.catalog import CatalogState, detect_state, init_catalog
     from portolan_cli.extract.common.progress import emit_message
     from portolan_cli.formats import run_scope
+    from portolan_cli.stac_io import extraction_stac_io
 
+    output_dir = output_dir.resolve()
     parquet_files = collect_successful_parquet_files(output_dir, report)
     if not parquet_files:
         return None
+
+    relatives = [path.relative_to(output_dir) for path in parquet_files]
+    planned = validate_extraction_destinations(output_dir, relatives)
+    validate_extraction_catalog(
+        output_dir, (path.parent for path in relatives), known=planned, data_paths=relatives
+    )
 
     # An existing catalog gets the new collections added. It already has a license for the add gate.
     fresh = detect_state(output_dir) is not CatalogState.MANAGED
     if fresh:
         # license_id=None: a template would make the seeder's O_EXCL create a no-op.
         # Print what init_catalog had to guess, the way `init` does.
-        _, init_warnings = init_catalog(
-            output_dir,
-            catalog_id=catalog_id,
-            title=title,
-            description=description,
-            license_id=None,
-        )
+        with extraction_stac_io(output_dir):
+            _, init_warnings = init_catalog(
+                output_dir,
+                catalog_id=catalog_id,
+                title=title,
+                description=description,
+                license_id=None,
+            )
         for message in init_warnings:
             emit_message(on_message, "warn", message)
 
@@ -104,15 +274,21 @@ def init_extracted_catalog(
 
 
 def add_extracted_files(
-    paths: list[Path], catalog_root: Path, *, state: RunState | None = None
+    paths: list[Path],
+    catalog_root: Path,
+    *,
+    state: RunState | None = None,
+    skip_reasons: dict[Path, str] | None = None,
 ) -> list[ItemInfo]:
     """Run ``add_files`` and log each file that it leaves out of the catalog."""
     from portolan_cli.add import SKIPS_THAT_TRACK, add_files
+    from portolan_cli.stac_io import extraction_stac_io
 
-    reasons: dict[Path, str] = {}
-    added, _skipped, failures = add_files(
-        paths=paths, catalog_root=catalog_root, skip_reasons=reasons, state=state
-    )
+    reasons = skip_reasons if skip_reasons is not None else {}
+    with extraction_stac_io(catalog_root):
+        added, _skipped, failures = add_files(
+            paths=paths, catalog_root=catalog_root, skip_reasons=reasons, state=state
+        )
     for path, reason in reasons.items():
         if reason not in SKIPS_THAT_TRACK:
             logger.warning("Skipping %s: %s", path.name, reason)

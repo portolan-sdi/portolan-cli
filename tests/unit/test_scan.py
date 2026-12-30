@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Fixture path helper
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures" / "scan"
@@ -35,7 +38,7 @@ class TestEnums:
         assert Severity.INFO.value == "info"
 
     def test_issue_type_has_all_types(self) -> None:
-        """IssueType enum has all 20 issue types."""
+        """IssueType enum has all 22 issue types."""
         from portolan_cli.scan.core import IssueType
 
         # All expected issue type values
@@ -50,6 +53,7 @@ class TestEnums:
             "long_path",
             "duplicate_basename",
             "mixed_formats",
+            "format_handler",
             "filegdb_detected",
             "hive_partition",
             "existing_catalog",
@@ -57,13 +61,14 @@ class TestEnums:
             "windows_reserved_name",
             "path_too_long",
             "mixed_flat_multiitem",
+            "nested_collection",
             "orphan_sidecar",
             "invalid_collection_id",
             "multiple_geo_primaries",
         }
         actual_values = {t.value for t in IssueType}
         assert actual_values == expected_values, f"Missing: {expected_values - actual_values}"
-        assert len(IssueType) == 20
+        assert len(IssueType) == 22
 
     def test_format_families_have_their_json_names(self) -> None:
         """Scan JSON output writes the built-in families as "vector" and "raster"."""
@@ -1682,3 +1687,269 @@ class TestCollectionIdValidation:
             i for i in result.issues if i.issue_type == IssueType.INVALID_COLLECTION_ID
         ]
         assert len(collection_id_issues) == 0
+
+
+@pytest.mark.unit
+def test_nested_collection_scan_is_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import scan_directory
+    from portolan_core.run_state import RunState
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    for directory in ("col", "col/sub"):
+        path = tmp_path / directory / "data.geojson"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+
+    def snapshot() -> dict[Path, tuple[int, bytes | None]]:
+        return {
+            path.relative_to(tmp_path): (
+                path.stat().st_mtime_ns,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in tmp_path.rglob("*")
+        }
+
+    def refused(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Scan must not hash or convert data")
+
+    monkeypatch.setattr(RunState, "checksum", refused)
+    monkeypatch.setattr("portolan_core.checksums.compute_checksum", refused)
+    monkeypatch.setattr("portolan_cli.add.prepare_item", refused)
+    monkeypatch.setattr("portolan_cli.add.convert_tabular", refused)
+    monkeypatch.setattr("geoparquet_io.convert", refused)
+    before = snapshot()
+    result = scan_directory(tmp_path)
+    assert any(issue.issue_type.value == "nested_collection" for issue in result.issues)
+    assert snapshot() == before
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("extension", [".geojson", ".csv"])
+def test_scan_detects_nesting_through_file_symlink(tmp_path: Path, extension: str) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, ScanOptions, scan_directory
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    outer = tmp_path / "col" / "data.geojson"
+    inner = outer.parent / "sub" / f"data{extension}"
+    for path in (outer, inner):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "lat,lon\n1,2\n"
+            if path.suffix == ".csv"
+            else '{"type":"FeatureCollection","features":[]}',
+            encoding="utf-8",
+        )
+    alias = tmp_path / "alias" / inner.name
+    alias.parent.mkdir()
+    alias.symlink_to(inner)
+    result = scan_directory(tmp_path, ScanOptions(max_depth=1, follow_symlinks=True))
+    assert any(issue.issue_type == IssueType.NESTED_COLLECTION for issue in result.issues)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("metadata_path", "metadata"),
+    [
+        ("col/versions.json", "invalid JSON"),
+        ("col/versions.json", '{"spec_version":"1.0.0","current_version":null,"versions":null}'),
+        ("col/sub/.portolan/config.yaml", "tabular: ["),
+    ],
+)
+def test_scan_malformed_metadata_preserves_findings(
+    tmp_path: Path, metadata_path: str, metadata: str
+) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import scan_directory
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    table = tmp_path / "col/sub/data.csv"
+    table.parent.mkdir(parents=True)
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
+    document = tmp_path / metadata_path
+    document.parent.mkdir(parents=True, exist_ok=True)
+    document.write_text(metadata, encoding="utf-8")
+    other = tmp_path / "other/data.geojson"
+    other.parent.mkdir()
+    other.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    inner = other.parent / "sub/data.geojson"
+    inner.parent.mkdir()
+    inner.write_text(other.read_text(), encoding="utf-8")
+    result = scan_directory(tmp_path)
+    assert {file.path for file in result.ready} == {other, inner}
+    assert any(
+        str(document) in issue.message and "Cannot check collection nesting" in issue.message
+        for issue in result.issues
+    )
+    assert any(
+        "'other/sub'" in issue.message and "'other'" in issue.message for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("same_directory", [False, True])
+def test_scan_missing_csv_handler_preserves_independent_nesting(
+    tmp_path: Path, same_directory: bool
+) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "conversion.handlers.csv", "missing-handler")
+    table = tmp_path / ("other/data.csv" if same_directory else "col/sub/data.csv")
+    table.parent.mkdir(parents=True)
+    table.write_text("name,value\nA,1\n", encoding="utf-8")
+    if not same_directory:
+        (tmp_path / "col/collection.json").write_text("{}", encoding="utf-8")
+    other = tmp_path / "other/data.geojson"
+    inner = other.parent / "sub/data.geojson"
+    inner.parent.mkdir(parents=True)
+    for path in (other, inner):
+        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    result = scan_directory(tmp_path)
+    assert {file.path for file in result.ready} == {other, inner}
+    assert any(
+        "'other/sub'" in issue.message and "'other'" in issue.message for issue in result.issues
+    )
+    assert any(
+        issue.path == table
+        and issue.issue_type == IssueType.FORMAT_HANDLER
+        and "missing-handler" in issue.message
+        for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+def test_scan_flat_catalog_reports_missing_geojson_pin(tmp_path: Path) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "conversion.handlers.geojson", "missing-handler")
+    data = tmp_path / "col/data.geojson"
+    data.parent.mkdir()
+    data.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    result = scan_directory(tmp_path)
+    assert not result.ready
+    assert any(
+        issue.path == data
+        and issue.issue_type == IssueType.FORMAT_HANDLER
+        and "missing-handler" in issue.message
+        for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["", "region/"])
+def test_scan_traversal_error_preserves_independent_nesting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    from os import walk as original_walk
+
+    from portolan_cli.scan.core import scan_directory
+    from portolan_core import stac_links
+
+    for directory in ("blocked", "other", "other/sub"):
+        source = tmp_path / f"{prefix}{directory}" / "data.geojson"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+
+    def walk(path: Path, *, onerror: Callable[[OSError], None]) -> Any:
+        if path == tmp_path / f"{prefix}blocked":
+            onerror(PermissionError(f"Cannot read {path}"))
+        return original_walk(path, onerror=onerror)
+
+    monkeypatch.setattr(stac_links, "walk", walk)
+    result = scan_directory(tmp_path)
+    assert any("Cannot read" in issue.message for issue in result.issues)
+    assert any(
+        f"'{prefix}other/sub'" in issue.message and f"'{prefix}other'" in issue.message
+        for issue in result.issues
+    )
+
+
+@pytest.mark.unit
+def test_scan_below_non_object_collection_document(tmp_path: Path) -> None:
+    from portolan_cli.scan.core import IssueType, scan_directory
+
+    source = tmp_path / "col/sub/data.geojson"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"type":"FeatureCollection","features":[]}')
+    (tmp_path / "col/collection.json").write_text("[]")
+    assert any(
+        issue.issue_type == IssueType.NESTED_COLLECTION for issue in scan_directory(tmp_path).issues
+    )
+
+
+@pytest.mark.unit
+def test_scan_missing_shapefile_handler_does_not_report_orphan(tmp_path: Path) -> None:
+    from portolan_cli.catalog import init_catalog
+    from portolan_cli.scan.core import IssueType, scan_directory
+    from portolan_core.config import set_setting
+
+    init_catalog(tmp_path, license_id="CC-BY-4.0")
+    set_setting(tmp_path, "conversion.handlers.shp", "missing-handler")
+    col = tmp_path / "roads"
+    col.mkdir()
+    for suffix in ("shp", "dbf", "shx"):
+        (col / f"roads.{suffix}").write_bytes(b"data")
+    result = scan_directory(tmp_path)
+    assert [(issue.path, issue.issue_type) for issue in result.issues] == [
+        (col / "roads.shp", IssueType.FORMAT_HANDLER)
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("setting", ["disabled", "environment", "scoped", "legacy", "manifest"])
+def test_plain_parquet_nesting_skips_planning_only_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.scan import core
+
+    monkeypatch.delenv("PORTOLAN_TABULAR_ENABLED", raising=False)
+    for directory in (tmp_path / "col", tmp_path / "col/sub"):
+        directory.mkdir()
+        pq.write_table(pa.table({"id": [1]}), directory / "data.parquet")
+    if setting == "environment":
+        monkeypatch.setenv("PORTOLAN_TABULAR_ENABLED", "true")
+    elif setting in {"scoped", "legacy"}:
+        config = tmp_path / ("col/.portolan" if setting == "scoped" else ".portolan")
+        config.mkdir()
+        content = "tabular:\n  enabled: true\n"
+        if setting == "legacy":
+            content = "collections:\n  col:\n    tabular:\n      enabled: true\n"
+        (config / "config.yaml").write_text(content, encoding="utf-8")
+    elif setting == "manifest":
+        (tmp_path / "col/versions.json").write_text("invalid JSON", encoding="utf-8")
+
+    with patch.object(
+        core, "_scan_collection_targets", wraps=core._scan_collection_targets
+    ) as plan:
+        result = core.scan_directory(tmp_path)
+    assert len(result.skipped) >= 2
+    nested = [
+        issue for issue in result.issues if issue.issue_type == core.IssueType.NESTED_COLLECTION
+    ]
+    if setting == "disabled":
+        plan.assert_not_called()
+        assert not nested
+    else:
+        plan.assert_called_once()
+        assert nested
+        if setting == "manifest":
+            assert any("versions.json" in issue.message for issue in nested)
+        else:
+            assert any(
+                "'col/sub'" in issue.message and "'col'" in issue.message for issue in nested
+            )

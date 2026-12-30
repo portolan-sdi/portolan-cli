@@ -418,6 +418,8 @@ def init_catalog(
     """Initialize a new Portolan catalog with the v2 file structure."""
     import pystac
 
+    from portolan_cli.stac_io import current_extraction_io
+
     # Resolve first: pystac normalize_hrefs drops the trailing slash of a relative root.
     path = Path(path).resolve()
 
@@ -469,7 +471,9 @@ def init_catalog(
     catalog_file = path / "catalog.json"
     catalog.normalize_hrefs(href_root(path))
     try:
-        catalog.save(catalog_type=pystac.CatalogType.SELF_CONTAINED)
+        catalog.save(
+            catalog_type=pystac.CatalogType.SELF_CONTAINED, stac_io=current_extraction_io()
+        )
     except OSError as e:
         raise CatalogInitError(f"Cannot write catalog.json: {e}") from e
 
@@ -657,7 +661,7 @@ def _link_title_from_target(
 
     # Input hardening: a crafted link cannot read a file outside the catalog.
     target = contained_link_target(catalog_root, stac_file.parent, href)
-    if target is None or not target.exists():
+    if target is None or not target.is_file():
         return None
 
     try:
@@ -665,6 +669,8 @@ def _link_title_from_target(
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
+    if not isinstance(data, dict):
+        return None
     if link.get("rel") == "item":
         properties = data.get("properties", {})
         title = properties.get("title") if isinstance(properties, dict) else None

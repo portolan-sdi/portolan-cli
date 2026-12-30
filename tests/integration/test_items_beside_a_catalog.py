@@ -13,6 +13,8 @@ import rasterio
 from rasterio.transform import Affine
 from shapely.geometry import box
 
+from portolan_cli.stac import create_collection
+from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import owned_item_hrefs
 
 if TYPE_CHECKING:
@@ -32,9 +34,19 @@ def _hrefs(path: Path, rel: str) -> list[str]:
     return sorted(link["href"] for link in _json(path)["links"] if link["rel"] == rel)
 
 
+def _legacy_collection(root: Path, directory: Path) -> None:
+    """Seed a Collection that already exists in the historical nested layout."""
+    collection = create_collection(
+        collection_id=directory.relative_to(root).as_posix(),
+        description=directory.name,
+        license="CC-BY-4.0",
+    )
+    write_json_atomic(directory / "collection.json", collection.to_dict())
+
+
 @pytest.fixture
 def group(tmp_path: Path, run_cli: RunCli) -> Path:
-    """Two scenes and a nested vector collection, which ``add`` puts under a new catalog."""
+    """Two scenes and a preexisting nested vector collection from an older catalog."""
     root = tmp_path / "cat"
     run_cli("init", "--auto", str(root), "--license", "CC-BY-4.0")
     folder = root / "g"
@@ -48,6 +60,8 @@ def group(tmp_path: Path, run_cli: RunCli) -> Path:
     (folder / "v").mkdir()
     frame = geopandas.GeoDataFrame(geometry=[box(-72, 41, -71, 42)], crs="EPSG:4326")
     frame.to_parquet(folder / "v" / "v.parquet")
+    _legacy_collection(root, folder)
+    _legacy_collection(root, folder / "v")
     run_cli("add", str(folder), "--portolan-dir", str(root))
     assert (folder / "catalog.json").exists()
     assert _hrefs(folder / "collection.json", "item") == ["./a/a.json", "./b/b.json"]
@@ -175,6 +189,7 @@ def test_an_item_of_an_organizing_catalog_keeps_its_collection(
     if has_collection_below:
         (group / "b" / "w").mkdir()
         shutil.copy(group / "v" / "v.parquet", group / "b" / "w" / "w.parquet")
+        _legacy_collection(group.parent, group / "b" / "w")
         run_cli("add", str(group / "b" / "w"), "--portolan-dir", str(group.parent))
     catalog = _json(group / "catalog.json") | {"id": "b-group", "links": []}
     (group / "b" / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
