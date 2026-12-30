@@ -564,13 +564,13 @@ class TestOneAddIsOneVersion:
         from portolan_core import json_io
 
         written: list[Path] = []
-        write_text_atomic = json_io.write_text_atomic
+        write_bytes_atomic = json_io.write_bytes_atomic
 
-        def recorded(path: Path, content: str) -> None:
+        def recorded(path: Path, content: bytes) -> None:
             written.append(path)
-            write_text_atomic(path, content)
+            write_bytes_atomic(path, content)
 
-        monkeypatch.setattr(json_io, "write_text_atomic", recorded)
+        monkeypatch.setattr(json_io, "write_bytes_atomic", recorded)
 
         _add_cli(root, collection_dir)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -10,6 +11,8 @@ import pytest
 from click.testing import CliRunner
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+
+from tests.memory_remote import memory_remote, record_local_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -102,6 +105,7 @@ def catalog_with_versions(tmp_path: Path) -> Path:
     item_dir.mkdir(parents=True)
     (item_dir / "census.parquet").write_bytes(b"x" * 15360)
 
+    record_local_bytes(catalog_dir, "demographics")
     return catalog_dir
 
 
@@ -1123,13 +1127,9 @@ class TestDryRunRealCodePath:
         """
         from portolan_cli.sync.push import push
 
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
-            # Simulate remote having same versions as local (nothing to push)
-            mock_fetch.return_value = _in_sync_remote_versions()
-
-            # Call real push() with dry_run=False
+        with memory_remote():
+            # The first push puts the remote in sync, so the second has nothing to push.
+            assert push(catalog_with_versions, "demographics", "s3://mybucket/catalog").success
             result = push(
                 catalog_root=catalog_with_versions,
                 collection="demographics",
@@ -1332,6 +1332,11 @@ class TestPushAssetDiffingIntegration:
         (collection_dir / "existing2.parquet").write_bytes(b"data2")
         (collection_dir / "new_file.parquet").write_bytes(b"new data")
 
+        existing = {
+            f"existing{number}.parquet": hashlib.sha256(f"data{number}".encode()).hexdigest()
+            for number in (1, 2)
+        }
+
         # Create local versions.json with both 1.0.0 (base) and 2.0.0 (new version)
         # Each version has a complete snapshot of all assets
         local_versions = {
@@ -1343,11 +1348,11 @@ class TestPushAssetDiffingIntegration:
                     "created": "2024-01-01T00:00:00Z",
                     "assets": {
                         "existing1.parquet": {
-                            "sha256": "sha256_existing1",
+                            "sha256": existing["existing1.parquet"],
                             "href": "test/existing1.parquet",
                         },
                         "existing2.parquet": {
-                            "sha256": "sha256_existing2",
+                            "sha256": existing["existing2.parquet"],
                             "href": "test/existing2.parquet",
                         },
                     },
@@ -1357,15 +1362,15 @@ class TestPushAssetDiffingIntegration:
                     "created": "2024-02-01T00:00:00Z",
                     "assets": {
                         "existing1.parquet": {
-                            "sha256": "sha256_existing1",
+                            "sha256": existing["existing1.parquet"],
                             "href": "test/existing1.parquet",
                         },
                         "existing2.parquet": {
-                            "sha256": "sha256_existing2",
+                            "sha256": existing["existing2.parquet"],
                             "href": "test/existing2.parquet",
                         },
                         "new_file.parquet": {
-                            "sha256": "sha256_new",
+                            "sha256": hashlib.sha256(b"new data").hexdigest(),
                             "href": "test/new_file.parquet",
                         },
                     },
@@ -1384,11 +1389,11 @@ class TestPushAssetDiffingIntegration:
                     "created": "2024-01-01T00:00:00Z",
                     "assets": {
                         "existing1.parquet": {
-                            "sha256": "sha256_existing1",  # Same sha256!
+                            "sha256": existing["existing1.parquet"],  # Same sha256!
                             "href": "test/existing1.parquet",
                         },
                         "existing2.parquet": {
-                            "sha256": "sha256_existing2",  # Same sha256!
+                            "sha256": existing["existing2.parquet"],  # Same sha256!
                             "href": "test/existing2.parquet",
                         },
                     },
@@ -1765,7 +1770,9 @@ class TestPushAgainstMoto:
         assert push_all_collections(root, f"s3://{name}/cat", report=print_report).success
         keys_after_first_push = _keys(client, name)
         for coll in ("a", "b"):
-            _write_collection(root, coll, "1.0.1", {f"{coll}.parquet": b"x", "new.parquet": b"n"})
+            _write_collection(
+                root, coll, "1.0.1", {f"{coll}.parquet": coll.encode(), "new.parquet": b"n"}
+            )
         real_head_async = obstore.head_async
 
         async def head_without_list(store: Any, key: str) -> Any:

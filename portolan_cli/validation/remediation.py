@@ -502,8 +502,7 @@ PARTITION_URL_REMEDIATION = Remediation(
     "partition",
     "partition:glob is the bucket URL of the partition files. A repair never overwrites another "
     "URL, so delete one that clients cannot list. Then set PORTOLAN_REMOTE and run "
-    "`portolan check --fix`, or run `portolan push`, which writes it to the published copy. Add "
-    "--force when the collection has no new version.",
+    "`portolan check --fix`, or run `portolan push`, which writes it to the published copy.",
 )
 
 

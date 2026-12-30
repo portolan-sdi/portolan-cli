@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 from datetime import UTC, datetime
@@ -16,7 +17,7 @@ from portolan_cli.add import add_files
 from portolan_cli.backends.json_file import JsonFileBackend
 from portolan_cli.cli import cli
 from portolan_cli.hookspecs import EnrichContext, hookimpl
-from portolan_cli.sync.pull import PullResult, pull_all_collections_async
+from portolan_cli.sync.pull import PullResult, pull_all_collections_async, pull_async
 from portolan_cli.version_ops import (
     check_backend_supports_push,
     get_current_version,
@@ -315,24 +316,54 @@ def test_mixed_catalog_pull_uses_plugins_and_file_backend(
     conformant_catalog: Path,
     recording: RecordingBackend,
 ) -> None:
+    import obstore
+    from obstore.store import MemoryStore
+
+    from portolan_cli.stac import create_collection
+
     root = conformant_catalog
+    files = {"data.csv": b"id\n1\n", "metadata.csv": b"name\nScene\n"}
     for name in ("remote", "local"):
         _backend(root, name, "recording" if name == "remote" else "file")
-        (root / name / "collection.json").write_text('{"type":"Collection"}')
+        collection = create_collection(collection_id=name, description=name).to_dict()
+        if name == "local":
+            collection["assets"] = {key: {"href": key} for key in files}
+        (root / name / "collection.json").write_text(json.dumps(collection))
         (root / name / "versions.json").write_text(
             '{"spec_version":"1.0.0","current_version":null,"versions":[]}'
         )
-    file_pull = AsyncMock(
-        return_value=PullResult(
-            success=True,
-            files_downloaded=2,
-            files_skipped=0,
-            local_version=None,
-            remote_version="1.0.0",
-        )
-    )
+
+    store = MemoryStore()
+    for rel in ("catalog.json", "README.md", "AGENTS.md", "local/collection.json"):
+        obstore.put(store, f"catalog/{rel}", (root / rel).read_bytes())
+    assets = {
+        key: {
+            "href": f"local/{key}",
+            "size_bytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+        for key, content in files.items()
+    }
+    manifest = {
+        "spec_version": "1.0.0",
+        "current_version": "1.0.0",
+        "versions": [
+            {
+                "version": "1.0.0",
+                "created": "2026-01-01T00:00:00Z",
+                "breaking": False,
+                "changes": sorted(assets),
+                "assets": assets,
+            }
+        ],
+    }
+    obstore.put(store, "catalog/local/versions.json", json.dumps(manifest).encode())
+    for key, content in files.items():
+        obstore.put(store, f"catalog/local/{key}", content)
+
+    file_pull = AsyncMock(wraps=pull_async)
     with (
-        patch("portolan_cli.sync.pull._setup_store_and_kwargs", return_value=(object(), {})),
+        patch("portolan_cli.sync.pull._setup_store_and_kwargs", return_value=(store, {})),
         patch("portolan_cli.sync.pull.pull_async", file_pull),
     ):
         result = asyncio.run(pull_all_collections_async("s3://example/catalog", root))
@@ -340,6 +371,8 @@ def test_mixed_catalog_pull_uses_plugins_and_file_backend(
     assert recording.pulls == [("remote", False)]
     assert [call.kwargs["collection"] for call in file_pull.call_args_list] == ["local"]
     assert result.total_files_downloaded == 5
+    assert {key: (root / "local" / key).read_bytes() for key in files} == files
+    assert json.loads((root / "local/versions.json").read_text()) == manifest
 
 
 @pytest.mark.parametrize("command", ["current", "list"])

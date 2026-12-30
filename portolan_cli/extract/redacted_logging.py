@@ -30,12 +30,14 @@ def _credentials(url: str) -> set[str]:
     """Return each credential in ``url``, also in a URL that a parameter holds."""
     try:
         parsed = urlsplit(url)
-        login = parsed.password or parsed.username
+        logins = (parsed.password, parsed.username)
     except ValueError:
         return set()
-    found = {unquote(login)} if login else set()
-    for name, value in parse_qsl(parsed.query):
-        if name.lower() in CREDENTIAL_QUERY_PARAMS:
+    found = {unquote(login) for login in logins if login}
+    if not parsed.query and (decoded := unquote(url)) != url:
+        found |= _credentials(decoded)
+    for name, value in [*parse_qsl(parsed.query), *parse_qsl(parsed.fragment)]:
+        if name.lower() in CREDENTIAL_QUERY_PARAMS | {"user", "username"}:
             # "+" is a space in a query, but a client can also send it as "+".
             found |= {value, value.replace(" ", "+")}
         else:
@@ -46,9 +48,7 @@ def _credentials(url: str) -> set[str]:
 def _pattern(credential: str) -> str:
     """Return a pattern for ``credential``, as it is or percent-encoded one or more times."""
     pattern = "".join(
-        character
-        if character.isascii() and character.isalnum()
-        else f"(?:{re.escape(character)}|"
+        f"(?:{re.escape(character)}|"
         + "".join(f"(?i:%(?:25)*{byte:02x})" for byte in character.encode())
         + ")"
         for character in credential
@@ -119,6 +119,11 @@ def _hidden(credentials: frozenset[str]) -> Iterator[None]:
                 if logging.getLogRecordFactory() is _installed[1]:
                     logging.setLogRecordFactory(_installed[0])
                 _installed = None
+
+
+def redact_for_url(text: str, url: str, *credentials: str | None) -> str:
+    """Mask the known credentials of one URL in a diagnostic."""
+    return _mask(text, frozenset(_credentials(url) | {item for item in credentials if item}))
 
 
 @contextmanager

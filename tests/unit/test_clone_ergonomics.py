@@ -567,3 +567,36 @@ class TestCloneCLIErgonomics:
         mock_clone.assert_called_once()
         call_kwargs = mock_clone.call_args.kwargs
         assert call_kwargs["local_path"] == Path("./custom-dir")
+
+
+@pytest.mark.unit
+def test_http_inferred_directory_excludes_credentials() -> None:
+    from portolan_cli.sync.transport import infer_local_path_from_url
+
+    assert infer_local_path_from_url(
+        "https://reader:password@example.org/catalog?token=secret#fragment"
+    ) == Path("catalog")
+    assert infer_local_path_from_url("s3://bucket/catalog?token=literal") == Path(
+        "catalog?token=literal"
+    )
+
+
+@pytest.mark.unit
+def test_http_child_link_names_exclude_url_credentials(tmp_path: Path) -> None:
+    from portolan_cli.sync.transport import list_remote_collections
+
+    document = {
+        "type": "Catalog",
+        "links": [
+            {"rel": "child", "href": "roads/collection.json?token=secret"},
+            {
+                "rel": "child",
+                "href": "https://reader:password@example.org/catalog/bridges/collection.json?user=secret",
+            },
+        ],
+    }
+    with patch("portolan_cli.sync.transport._fetch_remote_catalog_json", return_value=document):
+        assert list_remote_collections("https://example.org/catalog", local_root=tmp_path) == [
+            "roads",
+            "bridges",
+        ]

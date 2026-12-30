@@ -108,16 +108,21 @@ class TestDiscoverCollections:
         assert collections == ["apple", "mango", "zebra"]
 
 
+def _setup_collections(root: Path, *names: str) -> None:
+    _setup_valid_catalog(root)
+    empty = json.dumps({"spec_version": "1.0.0", "current_version": None, "versions": []})
+    for name in names:
+        (root / name).mkdir()
+        (root / name / "versions.json").write_text(empty)
+
+
 class TestPushAllCollections:
     """Tests for push_all_collections() function."""
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_pushes_single_collection(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections pushes a single collection successfully."""
-        _setup_valid_catalog(tmp_path)
-
-        (tmp_path / "col1").mkdir()
-        (tmp_path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -159,11 +164,7 @@ class TestPushAllCollections:
         self, mock_push: MagicMock, tmp_path: Path
     ) -> None:
         """push_all_collections processes multiple collections in sequence."""
-        _setup_valid_catalog(tmp_path)
-
-        for name in ["col1", "col2", "col3"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1", "col2", "col3")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -195,11 +196,7 @@ class TestPushAllCollections:
         self, mock_push: MagicMock, tmp_path: Path
     ) -> None:
         """push_all_collections continues processing after individual failures."""
-        _setup_valid_catalog(tmp_path)
-
-        for name in ["col1", "col2", "col3"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1", "col2", "col3")
 
         def push_side_effect(**kwargs: Any) -> PushResult:
             if kwargs["collection"] == "col2":
@@ -244,10 +241,7 @@ class TestPushAllCollections:
         self, mock_push: MagicMock, tmp_path: Path
     ) -> None:
         """A landed collection is live, so the totals count it. One that did not land adds none."""
-        _setup_valid_catalog(tmp_path)
-        for name in ["ok", "landed", "lost"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "ok", "landed", "lost")
         results = {
             "ok": PushResult(success=True, files_uploaded=2, versions_pushed=1),
             "landed": PushResult(
@@ -269,11 +263,7 @@ class TestPushAllCollections:
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_reports_all_errors_at_end(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections collects and reports all errors."""
-        _setup_valid_catalog(tmp_path)
-
-        for name in ["col1", "col2"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1", "col2")
 
         def push_side_effect(**kwargs: Any) -> PushResult:
             if kwargs["collection"] == "col1":
@@ -332,10 +322,7 @@ class TestPushAllCollections:
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_dry_run_mode(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections passes dry_run flag to individual pushes."""
-        _setup_valid_catalog(tmp_path)
-
-        (tmp_path / "col1").mkdir()
-        (tmp_path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -371,10 +358,7 @@ class TestPushAllCollections:
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _setup_valid_catalog(tmp_path)
-
-        (tmp_path / "col1").mkdir()
-        (tmp_path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1")
 
         mock_push.return_value = PushResult(
             success=True,

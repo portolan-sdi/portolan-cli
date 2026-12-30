@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import obstore as obs
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from obstore.store import MemoryStore
 
 from tests.conftest import aws_files_environ, cleared_environ
 
@@ -1764,7 +1767,18 @@ class TestPutObject:
             ("col/dem.TIFF", "image/tiff; application=geotiff; profile=cloud-optimized"),
             ("col/map.pmtiles", "application/vnd.pmtiles"),
             ("col/thumbnail.png", "image/png"),
-            ("README.md", "text/markdown"),
+            ("README.md", "text/markdown; charset=utf-8"),
+            ("llms.txt", "text/plain; charset=utf-8"),
+            ("a/index.html", "text/html; charset=utf-8"),
+            ("a/table.csv", "text/csv; charset=utf-8"),
+            ("roads/styles/default.json", "application/vnd.mapbox.style+json"),
+            ("roads/style.json", "application/vnd.mapbox.style+json"),
+            ("roads/styles/sprite@2x.json", "application/json"),
+            ("styles/collection.json", "application/json"),
+            ("roads/styles/styles.json", "application/json"),
+            ("a/features.jsonl", "application/x-ndjson"),
+            ("a/features.ndjson", "application/x-ndjson"),
+            ("a/crs.projjson", "application/json"),
             ("col/photo.jpg", "image/jpeg"),
             ("col/scene/rgb.tif.aux.xml", "application/xml"),
             ("col/blob.unknownext", "application/octet-stream"),
@@ -1783,6 +1797,14 @@ class TestPutObject:
         assert _stored_content_type(store, key) == expected
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("key", ["roads/style/style.json", "roads/styles/a.json"])
+    def test_item_with_the_name_of_a_style_is_json(self, key: str) -> None:
+        from portolan_cli.sync.upload import content_type_for
+
+        assert content_type_for(key, b'{"stac_version": "1.1.0"}') == "application/json"
+        assert content_type_for(key, b'{"version": 8}') == "application/vnd.mapbox.style+json"
+
+    @pytest.mark.unit
     def test_xml_type_does_not_come_from_the_platform_registry(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1792,7 +1814,7 @@ class TestPutObject:
 
         monkeypatch.setattr(mimetypes, "guess_type", lambda key: ("text/xml", None))
 
-        assert content_type_for("col/scene/rgb.tif.aux.xml") == "application/xml"
+        assert content_type_for("col/scene/rgb.tif.aux.xml", b"") == "application/xml"
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -1838,8 +1860,81 @@ class TestPutObject:
         assert kwargs["chunk_size"] == 7 * MIB
         assert kwargs["max_concurrency"] == 3
         assert kwargs["attributes"] == {
-            "Content-Type": "image/tiff; application=geotiff; profile=cloud-optimized"
+            "Content-Type": "image/tiff; application=geotiff; profile=cloud-optimized",
+            "sha256": hashlib.sha256(b"x" * 1000).hexdigest(),
         }
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("size", [0, 3, 11 * MIB], ids=["empty", "small", "multipart"])
+    @pytest.mark.parametrize("from_file", [True, False], ids=["file", "bytes"])
+    async def test_every_put_records_the_digest_of_all_bytes(
+        self, tmp_path: Path, size: int, from_file: bool
+    ) -> None:
+        from portolan_cli.sync.upload import put_object, put_object_async, stat_object_async
+
+        content = b"x" * size
+        (tmp_path / "a.parquet").write_bytes(content)
+        data = tmp_path / "a.parquet" if from_file else content
+        store = MemoryStore()
+        put_object(store, "sync", data)
+        await put_object_async(store, "async", data)
+        for key in ("sync", "async"):
+            stat = await stat_object_async(store, key)
+            assert (stat.size, stat.sha256) == (size, hashlib.sha256(content).hexdigest())
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "recorded", [None, "", "abc", "0" * 63 + "g", "0" * 64 + "-3", "x3nMz1Yr+A0=-2"]
+    )
+    async def test_a_value_that_is_no_full_digest_is_ignored(self, recorded: str | None) -> None:
+        """A composite multipart checksum covers the part digests, so it cannot match the bytes."""
+        from portolan_cli.sync.upload import stat_object_async
+
+        store = MemoryStore()
+        attributes = {} if recorded is None else {"sha256": recorded}
+        obs.put(store, "a", b"data", attributes=attributes)
+        stat = await stat_object_async(store, "a")
+        assert (stat.size, stat.sha256, stat.content_type) == (4, None, None)
+        assert stat.etag == obs.head(store, "a")["e_tag"]
+
+    @pytest.mark.unit
+    @given(content=st.one_of(st.binary(max_size=8), st.text(max_size=8).map(str.encode)))
+    @example(content="Métropole".encode("latin-1"))
+    @example(content="é".encode()[:1])
+    def test_charset_is_stated_for_utf8_bytes_only(self, content: bytes) -> None:
+        """A wrong charset stops the browser from detecting the real one."""
+        from portolan_cli.sync.upload import content_type_for
+
+        try:
+            content.decode("utf-8")
+            expected = "text/html; charset=utf-8"
+        except UnicodeDecodeError:
+            expected = "text/html"
+        assert content_type_for("a.html", content) == expected
+
+    @pytest.mark.unit
+    def test_character_across_two_chunks_is_utf8(self, tmp_path: Path) -> None:
+        from portolan_cli.sync.upload import content_type_for
+
+        path = tmp_path / "a.csv"
+        path.write_bytes(b"x" * (MIB - 1) + "é".encode())
+        assert content_type_for("a.csv", path) == "text/csv; charset=utf-8"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("served", "drifted"),
+        [
+            (None, False),
+            ("text/markdown; charset=utf-8", False),
+            ("text/markdown;charset=UTF-8", False),
+            ("text/markdown", True),
+            ("text/plain; charset=utf-8", True),
+        ],
+    )
+    def test_content_type_drift(self, served: str | None, drifted: bool) -> None:
+        from portolan_cli.sync.upload import content_type_drifted
+
+        assert content_type_drifted("README.md", b"", served) is drifted
 
     @pytest.mark.unit
     async def test_async_put_passes_the_mode(self) -> None:
@@ -1862,3 +1957,17 @@ def _stored_bytes(store: Any, key: str) -> bytes:
     import obstore as obs
 
     return bytes(obs.get(store, key).bytes())
+
+
+@pytest.mark.unit
+def test_server_of_an_azure_store_is_its_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The URL gives the container only, and the account can come from the environment."""
+    from obstore.store import from_url
+
+    from portolan_cli.sync.upload import server_of
+
+    servers = []
+    for account in ("staging", "production"):
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", account)
+        servers.append(server_of(from_url("az://container")))
+    assert servers == ["staging", "production"]

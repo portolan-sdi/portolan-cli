@@ -15,7 +15,9 @@ from portolan_cli.scan.check import CheckReport, check_directory
 from portolan_cli.scan.core import ScanResult, scan_directory
 from portolan_cli.sync.pull import PullError, PullResult, pull
 from portolan_cli.sync.push import PushConflictError, PushResult, push_async
+from portolan_cli.sync.remote_record import safe_remote_url
 from portolan_cli.sync.report import Level, Report, silent
+from portolan_core.errors import PushDriftError
 from portolan_core.trace import span
 
 if TYPE_CHECKING:
@@ -48,6 +50,7 @@ class SyncResult:
                 "up_to_date": self.pull_result.up_to_date,
                 "local_version": self.pull_result.local_version,
                 "remote_version": self.pull_result.remote_version,
+                "conflicts": self.pull_result.conflicts,
             }
         if self.push_result is not None:
             data["push"] = {
@@ -75,7 +78,7 @@ def _step_pull(
     show_progress: bool = False,
 ) -> tuple[PullResult | None, str | None]:
     """Execute pull step. Returns (pull_result, error_msg)."""
-    report("info", f"Pulling from {destination}...")
+    report("info", f"Pulling from {safe_remote_url(destination)}...")
     try:
         pull_result = pull(
             remote_url=destination,
@@ -90,14 +93,14 @@ def _step_pull(
 
         if not pull_result.success:
             # Check if this is a "first sync" case (remote doesn't exist yet)
-            is_first_sync = (
-                pull_result.remote_version is None and not pull_result.uncommitted_changes
-            )
+            is_first_sync = pull_result.remote_not_found is True
 
             if is_first_sync:
                 report("info", "No remote catalog found (first sync)")
             else:
-                error_msg = "Pull failed"
+                error_msg = (
+                    f"Pull failed: {pull_result.error}" if pull_result.error else "Pull failed"
+                )
                 if pull_result.uncommitted_changes:
                     files = ", ".join(pull_result.uncommitted_changes)
                     error_msg += f": uncommitted changes in {files}"
@@ -105,7 +108,7 @@ def _step_pull(
 
         if pull_result.up_to_date:
             report("info", "Already up to date with remote")
-        else:
+        elif pull_result.files_downloaded or not pull_result.conflicts:
             report("success", f"Pulled {pull_result.files_downloaded} file(s)")
 
         return pull_result, None
@@ -179,24 +182,52 @@ def _step_check(
     report: Report = silent,
 ) -> tuple[CheckReport | None, str | None]:
     """Execute check step. Returns (check_result, error_msg)."""
+    from portolan_cli.convert import ConversionStatus
     from portolan_cli.report import reporting
+    from portolan_cli.validation.fixers import repair_written_items
+    from portolan_cli.version_ops import commit_run
+    from portolan_core.run_state import RunState
 
     report("info", "Checking cloud-native status...")
     try:
         # The conversion reports its notices through this scope. A library
         # caller that passes no report gets them in the log.
         with reporting(None if report is silent else _message_callback(report)):
+            # One run makes one version from a conversion and its repair.
+            state = RunState.open(catalog_root)
             check_result = check_directory(
-                catalog_root, fix=fix, dry_run=dry_run, catalog_path=catalog_root
+                catalog_root,
+                fix=fix,
+                dry_run=dry_run,
+                catalog_path=catalog_root,
+                state=state,
             )
+            # A dry run lists each planned conversion as a success.
+            conversion = None if dry_run else check_result.conversion_report
+            written = []
+            for result in conversion.results if conversion else []:
+                if result.status in {ConversionStatus.FAILED, ConversionStatus.INVALID}:
+                    report("error", f"Cannot convert {result.source}: {result.error}")
+                elif result.status is ConversionStatus.SUCCESS and result.output is not None:
+                    written.append(result.output)
+            if written:
+                # A conversion in place leaves the old size and checksum in the STAC documents.
+                repairs = repair_written_items(catalog_root, written, dry_run=False, state=state)
+                failed = [f"{r.file_path}: {r.message}" for r in repairs if not r.success]
+                if failed:
+                    # A version must not name bytes that the STAC documents do not name.
+                    return None, f"Check failed: {'; '.join(failed)}"
+                report("success", f"Converted {len(written)} file(s) to cloud-native format")
+
+            # A commit with nothing staged would rewrite the root versions.json.
+            if state.staged():
+                commit_run(state)
 
         if check_result.convertible_count > 0:
-            if fix:
-                report(
-                    "success",
-                    f"Converted {check_result.convertible_count} file(s) to cloud-native format",
-                )
-            else:
+            if fix and dry_run:
+                count = check_result.convertible_count
+                report("info", f"[DRY RUN] Would convert {count} file(s) to cloud-native format")
+            elif not fix:
                 report(
                     "warn",
                     f"{check_result.convertible_count} file(s) can be converted "
@@ -221,9 +252,13 @@ def _step_push(  # noqa: PLR0917 - each push option is an argument
     region: str | None,
     report: Report = silent,
     show_progress: bool = False,
+    to_convert: frozenset[str] = frozenset(),
 ) -> tuple[PushResult | None, str | None]:
-    """Execute push step. Returns (push_result, error_msg)."""
-    report("info", f"Pushing to {destination}...")
+    """Execute push step. Returns (push_result, error_msg).
+
+    ``to_convert`` holds the hrefs that a dry run did not convert and record.
+    """
+    report("info", f"Pushing to {safe_remote_url(destination)}...")
     try:
         push_result = asyncio.run(
             push_async(
@@ -259,6 +294,11 @@ def _step_push(  # noqa: PLR0917 - each push option is an argument
 
         return push_result, None
 
+    except PushDriftError as e:
+        if not to_convert.issuperset(e.hrefs):
+            return None, f"Push failed: {e}"
+        report("info", f"[DRY RUN] Would record the new bytes of: {', '.join(e.hrefs)}")
+        return None, None
     except PushConflictError as e:
         return None, f"Push conflict: {e}"
     except Exception as e:
@@ -359,6 +399,13 @@ def sync(
         )
 
     # Step 5: Push
+    planned = check_result.conversion_report if check_result and fix and dry_run else None
+    to_convert = frozenset(
+        result.source.relative_to(catalog_root).as_posix()
+        for result in (planned.results if planned else [])
+        # A conversion to a new file leaves the record of the source as it is.
+        if result.output == result.source
+    )
     with span("sync.push"):
         push_result, push_error = _step_push(
             catalog_root,
@@ -370,6 +417,7 @@ def sync(
             region,
             report,
             show_progress,
+            to_convert,
         )
     if push_error:
         report("error", push_error)

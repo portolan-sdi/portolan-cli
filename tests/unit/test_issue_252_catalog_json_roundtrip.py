@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.memory_remote import record_local_bytes
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -171,6 +173,7 @@ def full_catalog(tmp_path: Path) -> Path:
     # Create asset file
     (item_dir / "data.parquet").write_bytes(b"fake parquet data" * 64)
 
+    record_local_bytes(catalog_dir, "test-collection")
     return catalog_dir
 
 

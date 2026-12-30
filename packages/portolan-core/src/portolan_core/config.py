@@ -11,6 +11,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
@@ -211,7 +212,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "*~",  # Editor backup files
     ],
     "tabular.enabled": False,  # Disabled by default; opt-in per ADR scope
-    "tabular.convert": True,  # Convert CSV/TSV/Excel to Parquet by default
+    "tabular.convert": True,  # Convert CSV/TSV to Parquet by default
 }
 
 # Default glob patterns for files to exclude from asset tracking; config.yaml can replace them.
@@ -270,9 +271,59 @@ def get_config_path(catalog_path: Path) -> Path:
     return catalog_path / ".portolan" / CONFIG_FILENAME
 
 
+_MERGE_TAG = "tag:yaml.org,2002:merge"
+# A text key needs no conversion, and PyYAML has no value for the key `=`.
+_TEXT_TAGS = frozenset({"tag:yaml.org,2002:str", "tag:yaml.org,2002:value"})
+
+
+def _reject_repeated_keys(document: yaml.Node | None, value_of: Callable[[Any], Any]) -> None:
+    """Check every mapping as it is written, before a ``<<`` merge adds keys to one.
+
+    ``value_of`` gives the value of a scalar node, so ``1`` and ``01`` are one key.
+    """
+    pending, seen = [document], set[int]()
+    while pending:
+        node = pending.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        names = set[Any]()
+        for item in node.value if isinstance(node, yaml.CollectionNode) else ():
+            key, value = item if isinstance(node, yaml.MappingNode) else (None, item)
+            if not isinstance(value, yaml.ScalarNode):
+                pending.append(value)
+            if not isinstance(key, yaml.ScalarNode):
+                pending.append(key)
+                continue
+            tag = key.tag
+            name = (
+                key.value if tag in _TEXT_TAGS else (tag,) if tag == _MERGE_TAG else value_of(key)
+            )
+            if name in names:
+                raise yaml.constructor.ConstructorError(
+                    problem=f"duplicate key '{key.value}'", problem_mark=key.start_mark
+                )
+            names.add(name)
+
+
+@lru_cache
+def _unique_key_loader(base: Any) -> Any:
+    """Return a loader like ``base`` that rejects a repeated key. Plain YAML keeps the last value."""
+
+    def get_single_node(self: Any) -> yaml.Node | None:
+        document: yaml.Node | None = base.get_single_node(self)
+        _reject_repeated_keys(document, self.construct_object)
+        return document
+
+    return type("UniqueKeyLoader", (base,), {"get_single_node": get_single_node})
+
+
 def safe_load(text: str) -> Any:
-    """Parse YAML text with the safe loader, through libyaml when PyYAML has it."""
-    loader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    """Parse YAML text with the safe loader, through libyaml when PyYAML has it.
+
+    A mapping that repeats a key raises a ``yaml.YAMLError`` with the key name.
+    """
+    loader: Any = _unique_key_loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     # Count at the shared parser: callers can parse text without parse_yaml.
     count("config.yaml_parses")
     return yaml.load(text, Loader=loader)  # noqa: S506 (a safe loader, chosen above)

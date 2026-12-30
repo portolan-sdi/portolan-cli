@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -11,8 +13,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.unit.conftest import no_document_refresh
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+pytestmark = pytest.mark.usefixtures(no_document_refresh.__name__)
 
 # Test Fixtures
 
@@ -92,7 +98,7 @@ def _write_one_asset_versions(collection_dir: Path, asset: dict[str, Any]) -> No
 def _patched_pull_io(
     remote_versions_data: dict[str, Any],
     *,
-    download_result: tuple[int, int],
+    download_result: tuple[set[str], int],
     checksum: str,
 ) -> Iterator[None]:
     """Patch the remote fetch, the asset download, and the checksum with fixed results."""
@@ -710,7 +716,7 @@ class TestPullOperation:
             from portolan_core.versions import _parse_versions_file
 
             mock_fetch.return_value = _parse_versions_file(remote_versions_data)
-            mock_download.return_value = (1, 0)  # 1 downloaded, 0 failed
+            mock_download.return_value = ({"data.parquet"}, 0)
 
             result = pull(
                 remote_url="s3://bucket/catalog",
@@ -779,7 +785,9 @@ class TestPullOperation:
         """Pull should update local versions.json after successful download."""
         from portolan_cli.sync.pull import pull
 
-        with _patched_pull_io(remote_versions_data, download_result=(1, 0), checksum="abc123"):
+        with _patched_pull_io(
+            remote_versions_data, download_result=({"data.parquet"}, 0), checksum="abc123"
+        ):
             result = pull(
                 remote_url="s3://bucket/catalog",
                 local_root=catalog_with_versions,
@@ -862,7 +870,7 @@ class TestErrorHandling:
         from portolan_cli.sync.pull import pull
 
         # 0 downloaded, 1 failed
-        with _patched_pull_io(remote_versions_data, download_result=(0, 1), checksum="abc123"):
+        with _patched_pull_io(remote_versions_data, download_result=(set(), 1), checksum="abc123"):
             result = pull(
                 remote_url="s3://bucket/catalog",
                 local_root=catalog_with_versions,
@@ -903,7 +911,7 @@ class TestErrorHandling:
                 current_version="1.0.0",
                 versions=[],
             )
-            mock_download.return_value = (0, 0)
+            mock_download.return_value = (set(), 0)
 
             # Should work - creates local structure
             result = pull(
@@ -918,89 +926,65 @@ class TestErrorHandling:
 # Security Tests - Path Traversal
 
 
-class TestPathTraversalProtection:
-    """Tests for path traversal protection in pull operations."""
+def _pull_writer(path: Path) -> Any:
+    from portolan_cli.sync.pull import _PullWriter
+    from portolan_cli.sync.remote_record import RemoteRecord
 
-    @pytest.mark.unit
-    def test_download_assets_rejects_path_traversal(self, tmp_path: Path) -> None:
-        """Should reject hrefs containing path traversal sequences."""
-        from portolan_cli.sync.pull import _download_assets
+    return _PullWriter(path, "s3://bucket/catalog", RemoteRecord(path, "s3://bucket/catalog"))
 
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
 
-        # Malicious href with path traversal
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "evil.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "../../../etc/passwd",  # Path traversal attack
-            }
-        }
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("href", "message"),
+    [
+        ("../../../etc/passwd", "path traversal"),
+        ("/etc/passwd", "Absolute href"),
+    ],
+)
+def test_writer_refuses_unsafe_paths(tmp_path: Path, href: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _pull_writer(tmp_path).write(href, b"remote")
+    assert not list(tmp_path.iterdir())
 
-        with pytest.raises(ValueError, match="path traversal"):
-            _download_assets(
-                remote_url="s3://bucket/catalog",
-                local_root=local_root,
-                files_to_download=["evil.parquet"],
-                remote_assets=remote_assets,
-            )
 
-    @pytest.mark.unit
-    def test_download_assets_rejects_absolute_paths(self, tmp_path: Path) -> None:
-        """Should reject absolute hrefs that could write outside catalog."""
-        from portolan_cli.sync.pull import _download_assets
+@pytest.mark.unit
+def test_safe_path_refuses_posix_absolute_href_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import PureWindowsPath
 
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
+    from portolan_cli.sync import pull_plan
 
-        # Absolute path href
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "evil.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "/etc/passwd",  # Absolute path attack
-            }
-        }
+    monkeypatch.setattr(pull_plan, "Path", PureWindowsPath)
+    with pytest.raises(ValueError, match="Absolute href"):
+        pull_plan.safe_path(tmp_path, "/etc/passwd")
 
-        with pytest.raises(ValueError, match=r"[Aa]bsolute|escapes"):
-            _download_assets(
-                remote_url="s3://bucket/catalog",
-                local_root=local_root,
-                files_to_download=["evil.parquet"],
-                remote_assets=remote_assets,
-            )
 
-    @pytest.mark.unit
-    def test_download_assets_accepts_safe_relative_paths(self, tmp_path: Path) -> None:
-        """Should accept valid relative paths within catalog."""
-        from portolan_cli.sync.pull import _download_assets
+@pytest.mark.unit
+def test_writer_accepts_safe_nested_paths(tmp_path: Path) -> None:
+    _pull_writer(tmp_path).write("data/subdir/file.parquet", b"remote")
+    assert (tmp_path / "data/subdir/file.parquet").read_bytes() == b"remote"
 
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
 
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "data.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "data/subdir/file.parquet",  # Valid nested path
-            }
-        }
+@pytest.mark.unit
+def test_writer_refuses_same_type_structural_alias(tmp_path: Path) -> None:
+    target = tmp_path / "other" / "catalog.json"
+    target.parent.mkdir()
+    target.write_bytes(b'{"type":"Catalog","id":"other"}')
+    (tmp_path / "catalog.json").symlink_to(target)
+    with pytest.raises(ValueError, match=r"catalog\.json"):
+        _pull_writer(tmp_path).write("catalog.json", b'{"type":"Catalog","id":"root"}', "Catalog")
+    assert target.read_bytes() == b'{"type":"Catalog","id":"other"}'
 
-        with patch("portolan_cli.sync.pull.download_file") as mock_download:
-            mock_result = MagicMock()
-            mock_result.success = True
-            mock_download.return_value = mock_result
 
-            # Should not raise
-            _downloaded, failed = _download_assets(
-                remote_url="s3://bucket/catalog",
-                local_root=local_root,
-                files_to_download=["data.parquet"],
-                remote_assets=remote_assets,
-            )
-
-        assert failed == 0
+@pytest.mark.unit
+@pytest.mark.parametrize("body", [b'{"type":"Feature"}', b'{"collections":[]}'])
+def test_writer_refuses_invalid_root_index(tmp_path: Path, body: bytes) -> None:
+    target = tmp_path / "versions.json"
+    target.write_bytes(b'{"collections":{}}')
+    with pytest.raises(ValueError, match=r"versions\.json"):
+        _pull_writer(tmp_path).write("versions.json", body, "versions")
+    assert target.read_bytes() == b'{"collections":{}}'
 
 
 # Data Integrity Tests - Local Ahead Detection
@@ -1075,76 +1059,24 @@ class TestLocalAheadDetection:
 # Progress Reporting Tests
 
 
-class TestProgressReporting:
-    """Tests for progress reporting during downloads."""
+@pytest.mark.unit
+def test_download_plan_shows_progress() -> None:
+    from portolan_cli.sync.pull import _report_pull_plan
 
-    @pytest.mark.unit
-    def test_download_assets_shows_progress(self, tmp_path: Path) -> None:
-        """_download_assets should show (1/N) style progress."""
-        from portolan_cli.sync.pull import _download_assets
-
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
-
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "file1.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "file1.parquet",
-            },
-            "file2.parquet": {
-                "sha256": "def456",
-                "size_bytes": 2000,
-                "href": "file2.parquet",
-            },
-        }
-
-        with patch("portolan_cli.sync.pull.download_file") as mock_download:
-            mock_result = MagicMock()
-            mock_result.success = True
-            mock_download.return_value = mock_result
-
-            lines: list[tuple[str, str]] = []
-            _download_assets(
-                remote_url="s3://bucket/catalog",
-                local_root=local_root,
-                files_to_download=["file1.parquet", "file2.parquet"],
-                remote_assets=remote_assets,
-                report=lambda level, message: lines.append((level, message)),
-            )
-
-        assert lines == [
-            ("info", "Downloading (1/2): file1.parquet"),
-            ("info", "Downloading (2/2): file2.parquet"),
-        ]
-
-    @pytest.mark.unit
-    def test_download_assets_dry_run_shows_progress(self, tmp_path: Path) -> None:
-        """Dry-run should also show progress indicators."""
-        from portolan_cli.sync.pull import _download_assets
-
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
-
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "data.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "data.parquet",
-            },
-        }
-
-        lines: list[tuple[str, str]] = []
-        _download_assets(
-            remote_url="s3://bucket/catalog",
-            local_root=local_root,
-            files_to_download=["data.parquet"],
-            remote_assets=remote_assets,
-            dry_run=True,
-            report=lambda level, message: lines.append((level, message)),
-        )
-
-        assert lines == [("info", "[DRY RUN] Would download (1/1): data.parquet")]
+    lines: list[tuple[str, str]] = []
+    _report_pull_plan(
+        "s3://bucket/catalog",
+        ["file1.parquet"],
+        ["file2.parquet"],
+        2,
+        lambda level, message: lines.append((level, message)),
+    )
+    assert lines == [
+        ("info", "Pulling 1 updated file(s) + 1 missing file(s)"),
+        ("info", "Using concurrency: 2"),
+        ("detail", " file1.parquet"),
+        ("detail", " file2.parquet"),
+    ]
 
 
 # Error Path Tests with Malformed Data
@@ -1240,148 +1172,66 @@ class TestUncommittedConflicts:
     """Tests for _check_uncommitted_conflicts function."""
 
     @pytest.mark.unit
-    def test_check_uncommitted_returns_none_when_force(self, catalog_with_versions: Path) -> None:
-        """_check_uncommitted_conflicts should return None when force=True."""
+    @pytest.mark.parametrize(
+        ("force", "key", "conflict"),
+        [
+            (True, "data.parquet", False),
+            (False, "data.parquet", True),
+            (False, "other.parquet", False),
+        ],
+    )
+    def test_check_uncommitted_conflicts(
+        self, catalog_with_versions: Path, force: bool, key: str, conflict: bool
+    ) -> None:
         from portolan_cli.sync.pull import VersionDiff, _check_uncommitted_conflicts
 
+        (catalog_with_versions / "test-collection/data.parquet").write_bytes(b"modified content")
         diff = VersionDiff(
             local_version="1.0.0",
             remote_version="1.1.0",
             is_behind=True,
-            files_to_download=["data.parquet"],
+            files_to_download=[key],
+            remote_assets={key: {"href": f"test-collection/{key}", "sha256": "remote"}},
         )
-
-        # Modify local file
-        data_file = catalog_with_versions / "test-collection" / "data.parquet"
-        data_file.write_bytes(b"modified content")
-
         result = _check_uncommitted_conflicts(
-            catalog_with_versions, "test-collection", diff, force=True
+            catalog_with_versions, "test-collection", diff, force=force
         )
-
-        assert result is None
-
-    @pytest.mark.unit
-    def test_check_uncommitted_fails_when_conflicts(self, catalog_with_versions: Path) -> None:
-        """_check_uncommitted_conflicts should fail when files would be overwritten."""
-        from portolan_cli.sync.pull import VersionDiff, _check_uncommitted_conflicts
-
-        diff = VersionDiff(
-            local_version="1.0.0",
-            remote_version="1.1.0",
-            is_behind=True,
-            files_to_download=["data.parquet"],
-        )
-
-        # Modify local file
-        data_file = catalog_with_versions / "test-collection" / "data.parquet"
-        data_file.write_bytes(b"modified content that differs")
-
-        result = _check_uncommitted_conflicts(
-            catalog_with_versions, "test-collection", diff, force=False
-        )
-
-        assert result is not None
-        assert result.success is False
-        assert "data.parquet" in result.uncommitted_changes
-
-    @pytest.mark.unit
-    def test_check_uncommitted_succeeds_when_no_overlap(self, catalog_with_versions: Path) -> None:
-        """_check_uncommitted_conflicts should succeed when modified files won't be downloaded."""
-        from portolan_cli.sync.pull import VersionDiff, _check_uncommitted_conflicts
-
-        diff = VersionDiff(
-            local_version="1.0.0",
-            remote_version="1.1.0",
-            is_behind=True,
-            files_to_download=["other.parquet"],  # Different file
-        )
-
-        # Modify local file that's NOT in files_to_download
-        data_file = catalog_with_versions / "test-collection" / "data.parquet"
-        data_file.write_bytes(b"modified content")
-
-        with patch("portolan_cli.sync.pull.detect_uncommitted_changes") as mock_detect:
-            mock_detect.return_value = ["data.parquet"]
-
-            result = _check_uncommitted_conflicts(
-                catalog_with_versions, "test-collection", diff, force=False
-            )
-
-        # No overlap between uncommitted changes and files to download
-        assert result is None
+        if conflict:
+            assert result is not None
+            assert not result.success
+            assert result.uncommitted_changes == ["data.parquet"]
+        else:
+            assert result is None
 
 
 # Download Assets Tests
 
 
-class TestDownloadAssetsErrorHandling:
-    """Tests for error handling in _download_assets function."""
+@pytest.mark.unit
+async def test_download_assets_counts_missing_metadata_and_failed_objects(tmp_path: Path) -> None:
+    import obstore
+    from obstore.store import MemoryStore
 
-    @pytest.mark.unit
-    def test_download_assets_skips_missing_asset_metadata(self, tmp_path: Path) -> None:
-        """_download_assets should skip files without asset metadata."""
-        from portolan_cli.sync.pull import _download_assets
+    from portolan_cli.sync.pull import _download_assets_async
 
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
-
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "existing.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "existing.parquet",
-            }
-            # "missing.parquet" is not in remote_assets
-        }
-
-        with patch("portolan_cli.sync.pull.download_file") as mock_download:
-            mock_result = MagicMock()
-            mock_result.success = True
-            mock_download.return_value = mock_result
-
-            downloaded, failed = _download_assets(
-                remote_url="s3://bucket/catalog",
-                local_root=local_root,
-                files_to_download=["existing.parquet", "missing.parquet"],
-                remote_assets=remote_assets,
-            )
-
-        # Only existing.parquet should be attempted
-        assert mock_download.call_count == 1
-        assert downloaded == 1
-        assert failed == 0
-
-    @pytest.mark.unit
-    def test_download_assets_counts_failures(self, tmp_path: Path) -> None:
-        """_download_assets should count failed downloads."""
-        from portolan_cli.sync.pull import _download_assets
-
-        local_root = tmp_path / "catalog"
-        local_root.mkdir()
-
-        remote_assets: dict[str, dict[str, str | int]] = {
-            "data.parquet": {
-                "sha256": "abc123",
-                "size_bytes": 1000,
-                "href": "data.parquet",
-            }
-        }
-
-        with patch("portolan_cli.sync.pull.download_file") as mock_download:
-            mock_result = MagicMock()
-            mock_result.success = False
-            mock_download.return_value = mock_result
-
-            downloaded, failed = _download_assets(
-                remote_url="s3://bucket/catalog",
-                local_root=local_root,
-                files_to_download=["data.parquet"],
-                remote_assets=remote_assets,
-            )
-
-        assert downloaded == 0
-        assert failed == 1
+    store = MemoryStore()
+    obstore.put(store, "catalog/existing.parquet", b"data")
+    digest = hashlib.sha256(b"data").hexdigest()
+    assets: dict[str, dict[str, str | int]] = {
+        "existing.parquet": {"href": "existing.parquet", "sha256": digest, "size_bytes": 4},
+        "absent.parquet": {"href": "absent.parquet", "sha256": digest, "size_bytes": 4},
+    }
+    downloaded, failed = await _download_assets_async(
+        store,
+        "catalog",
+        _pull_writer(tmp_path),
+        ["existing.parquet", "absent.parquet", "missing-metadata.parquet"],
+        assets,
+    )
+    assert downloaded == {"existing.parquet"}
+    assert failed == 2
+    assert (tmp_path / "existing.parquet").read_bytes() == b"data"
+    assert not (tmp_path / "absent.parquet").exists()
 
 
 # Path Validation Tests (Additional)
@@ -1393,7 +1243,7 @@ class TestValidateSafePathEdgeCases:
     @pytest.mark.unit
     def test_validate_safe_path_windows_absolute_drive(self, tmp_path: Path) -> None:
         """_validate_safe_path should reject Windows absolute paths."""
-        from portolan_cli.sync.pull import _validate_safe_path
+        from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
 
         with pytest.raises(ValueError, match=r"[Aa]bsolute|escapes"):
             _validate_safe_path(tmp_path, "C:\\Windows\\System32")
@@ -1401,11 +1251,23 @@ class TestValidateSafePathEdgeCases:
     @pytest.mark.unit
     def test_validate_safe_path_normalized_traversal(self, tmp_path: Path) -> None:
         """_validate_safe_path should reject normalized traversal attempts."""
-        from portolan_cli.sync.pull import _validate_safe_path
+        from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
 
         # Try to escape using multiple traversal sequences
         with pytest.raises(ValueError, match=r"path traversal|escapes"):
             _validate_safe_path(tmp_path, "subdir/../../etc/passwd")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("href", [".env", ".ENV", "col/.Env.local", ".Portolan/x", "a/.GIT/b"])
+    def test_validate_safe_path_refuses_control_files_in_any_case(
+        self, tmp_path: Path, href: str
+    ) -> None:
+        """A disk that ignores case opens .ENV as .env."""
+        from portolan_cli.sync.pull import UnpublishedPathError
+        from portolan_cli.sync.pull_plan import safe_path as _validate_safe_path
+
+        with pytest.raises(UnpublishedPathError):
+            _validate_safe_path(tmp_path, href)
 
 
 # Fetch Remote Versions Error Handling
@@ -1644,7 +1506,7 @@ class TestDryRunNetworkIsolation:
             patch("portolan_cli.sync.pull._download_assets_async") as mock_download,
         ):
             mock_fetch.return_value = _parse_versions_file(remote_versions_data)
-            mock_download.return_value = (1, 0)
+            mock_download.return_value = ({"data.parquet"}, 0)
 
             pull(
                 remote_url="s3://bucket/catalog",
@@ -1882,3 +1744,30 @@ class TestResolveAssetUrl:
             _resolve_asset_url("data.parquet", "https://host/cat", "")
             == "https://host/cat/data.parquet"
         )
+
+
+@pytest.mark.unit
+def test_walk_of_the_documents_requests_no_glob(tmp_path: Path) -> None:
+    """The bucket has no object of that name, and Windows cannot open such a path."""
+    from portolan_cli.sync.pull import _walk_documents
+
+    document = {
+        "type": "Collection",
+        "assets": {"data": {"href": "./part=*/*.parquet"}, "map": {"href": "./map.png"}},
+    }
+    (tmp_path / "roads").mkdir()
+    (tmp_path / "roads" / "collection.json").write_text(json.dumps(document), encoding="utf-8")
+    asked: list[str] = []
+
+    async def fetch(rel: str, stac_type: str | None) -> bool:
+        asked.append(rel)
+        return True
+
+    asyncio.run(
+        _walk_documents(
+            _pull_writer(tmp_path), ["roads/collection.json"], fetch, lambda files: files
+        )
+    )
+
+    assert "roads/map.png" in asked
+    assert not [rel for rel in asked if "*" in rel]

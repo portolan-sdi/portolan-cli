@@ -1035,7 +1035,8 @@ def _output_check_json(payload: dict[str, Any], *, failed: bool) -> None:
     "--fix",
     is_flag=True,
     help="Fix issues: convert geo-assets to cloud-native, rewrite the data files that a "
-    "finding names, update stale metadata",
+    "finding names, update stale metadata, "
+    "record a replaced thumbnail or other asset file",
 )
 @click.option(
     "--dry-run",
@@ -2461,6 +2462,7 @@ def add_cmd(
     - Changed files are re-extracted with new metadata
     - Sidecar files (.dbf, .shx, .prj for shapefiles) are auto-detected
     - All files in the item directory are tracked, not just geo files
+    - Excel files are not converted. Save each sheet as CSV and add that
 
     \b
     Large file partitioning:
@@ -2980,7 +2982,7 @@ def _warn_push_footprint(
 def _report_push_error(err: Exception, *, collection: str | None, use_json: bool) -> bool:
     """Report an error that a push raised."""
     from portolan_cli.sync.push import PushConflictError
-    from portolan_core.errors import ProfileCredentialsError, SyncError
+    from portolan_core.errors import ConfigError, SyncError
 
     if isinstance(err, PushConflictError):
         if use_json:
@@ -2993,7 +2995,7 @@ def _report_push_error(err: Exception, *, collection: str | None, use_json: bool
             error(f"Push conflict: {err}")
             info_output("Use --force to overwrite, or pull remote changes first")
         return True
-    known = (ProfileCredentialsError, SyncError, FileNotFoundError, NotImplementedError)
+    known = (ConfigError, SyncError, FileNotFoundError, NotImplementedError)
     if collection is not None and not isinstance(err, known):
         if not isinstance(err, ValueError):
             return False
@@ -3139,9 +3141,10 @@ def _report_push_result(result: Any, *, dry_run: bool, use_json: bool) -> None:
     "--verify",
     is_flag=True,
     help="Send a HEAD for each asset that push skips as unchanged. Upload the asset "
-    "again when the object is missing or its size differs from the manifest. "
-    "Works with no new version. A size check cannot find a wrong object of the "
-    "same size. Without this flag, push sends no request for a skipped asset.",
+    "again when the object is missing, or its size or recorded SHA-256 differs "
+    "from the manifest. Correct a wrong Content-Type without an upload where the "
+    "store allows it. Works with no new version. Without this flag, push sends no "
+    "request for a skipped asset.",
 )
 @click.pass_context
 @click.option("--json", "json_output", is_flag=True, help="Output as JSON.")
@@ -3183,14 +3186,64 @@ def push(
     If --collection is specified, pushes that collection only.
     If --collection is omitted, pushes all collections in the catalog.
 
+    Push compares each STAC file, README, style, thumbnail, and other metadata
+    file with the store. It uploads each one that differs in its bytes or its
+    Content-Type, with or without a new version.
+
+    Push remembers what it last saw on the remote. When another writer
+    changed one of these files and you did not, push leaves it and tells you
+    to run `portolan pull`. When both of you changed the same file, push
+    uploads nothing and names it, also when it pushes all collections. Run
+    `portolan pull`, which keeps both copies and prints their paths. Merge
+    them, and push again. Push stops as long as a remote copy lies below
+    .portolan/incoming/, so delete each copy after the merge. --force
+    uploads your copy without a merge. A
+    checkout that never read the remote, such as a new CI checkout, has no
+    such memory: push uploads its files and lists the ones that it replaces.
+
+    When you keep the catalog in git, run `portolan pull` after each
+    `git pull`. Git does not carry this memory, and without the pull, push
+    can report a conflict with a change that you already have.
+
+    Push stores the SHA-256 of each uploaded file in the object metadata
+    (x-amz-meta-sha256 on S3). When push replaces an object, it keeps the
+    other user metadata and the Cache-Control, Content-Disposition, and
+    Content-Language headers. It keeps nothing else, such as the tags, the
+    ACL, the storage class, the KMS key, or the Expires header. Set those
+    with a bucket policy or a lifecycle rule, or set them again after the push.
+
+    Push stops when a tracked asset to upload is a symbolic link to a file
+    outside the catalog.
+
+    Push first compares each tracked file on disk with the size and checksum
+    that the catalog records. When one differs, push names each such file,
+    uploads nothing, and exits with an error. Run `portolan add` on changed
+    data. Run `portolan check --fix` for any other file, such as a thumbnail.
+    When only a sidecar of a shapefile changed, such as the .dbf file, run
+    `portolan add --force --reconvert` on the .shp file.
+    Then push again. Push does not read a file whose size and modification
+    time match versions.json. It hashes each other file, so the first push
+    after a clone or a pull reads all local data. A file that is not on disk
+    is not compared. With --dry-run, push reports the same files.
+
     Push skips an asset when the remote manifest records the same sha256.
     Push does not read the object for that decision. Use --verify to check
     each skipped asset in the store. Push then sends one HEAD per skipped
-    asset. It uploads the asset again when the object is missing or its size
-    differs from the manifest. This works with no new version, and it adds
-    no version. With no new version and no --force, push uploads only those
-    assets and keeps the remote versions.json as is. The check compares
-    sizes only. It cannot find a wrong object of the same size.
+    asset. It uploads the asset again when the object is missing, or when
+    its size or its recorded SHA-256 differs from the manifest. This works
+    with no new version, and it adds no version. With no new version and no
+    --force, push uploads only those assets and keeps the remote
+    versions.json as is.
+
+    An object that another tool or an older portolan uploaded can lack the
+    recorded SHA-256. Push then compares only the size, and it reports how
+    many objects that covers.
+
+    --verify also corrects a wrong Content-Type of a skipped asset. On S3 it
+    copies the object onto itself, which uploads no data. That needs the
+    `portolan-cli[aws]` extra. Push names the object and leaves it as it is
+    on another store, above 5 GiB, when the object has its own ACL, when
+    its bucket uses Object Lock, or when S3 refuses the copy.
 
     On Source Cooperative, use the repository as the bucket and put the
     account in the endpoint. With the account as the bucket, push cannot
@@ -3303,6 +3356,9 @@ def _report(level: str, message: str) -> None:
 
 def _output_pull_human(result: PullResult, *, dry_run: bool) -> None:
     """Output human-readable pull result (reduces complexity in main command)."""
+    if result.success and result.conflicts and not result.files_downloaded:
+        # The pull warned about the conflicts.
+        return
     if result.up_to_date:
         info_output("Already up to date")
     elif result.success:
@@ -3329,7 +3385,7 @@ def _single_pull_errors(result: PullResult) -> list[ErrorDetail]:
                 message=f"Uncommitted changes: {', '.join(result.uncommitted_changes)}",
             )
         ]
-    return [ErrorDetail(type="PullError", message="Pull failed")]
+    return [ErrorDetail(type="PullError", message=result.error or "Pull failed")]
 
 
 @cli.command()
@@ -3417,6 +3473,14 @@ def pull_command(
     If --collection is specified, pulls that collection only. If --collection
     is omitted, pulls all collections in the catalog.
 
+    Pull also brings the STAC files, README, AGENTS.md, and styles, with or
+    without a new version. It keeps a file that only you changed. When both
+    sides changed a file, pull takes the remote one, names it, and keeps your
+    file in a directory of this pull below .portolan/replaced/. When you have
+    a version that you did not push, pull keeps your file and puts the remote
+    one below .portolan/incoming/. Merge it into your file, and delete it.
+    Push and sync stop until then.
+
     \b
     Examples:
         # Pull a single collection
@@ -3428,6 +3492,7 @@ def pull_command(
         portolan pull s3://mybucket/catalog --workers 4
     """
     from portolan_cli.sync.pull import BackendPull, PullAllResult, pull_catalog
+    from portolan_core.errors import ConfigError
 
     use_json = should_output_json(ctx, json_output)
 
@@ -3449,7 +3514,7 @@ def pull_command(
     # A catalog-wide pull reports any error. A one-collection pull reports
     # these two and lets the others propagate.
     caught: tuple[type[Exception], ...] = (
-        (Exception,) if collection is None else (FileNotFoundError, ValueError)
+        (Exception,) if collection is None else (FileNotFoundError, ValueError, ConfigError)
     )
     try:
         result = pull_catalog(
@@ -3467,9 +3532,9 @@ def pull_command(
         )
     except caught as err:
         error_type = type(err).__name__
-        if collection is not None:
+        if collection is not None and not isinstance(err, ConfigError):
             error_type = "FileNotFoundError" if isinstance(err, FileNotFoundError) else "ValueError"
-        emit_error("pull", error_type, str(err), use_json=use_json)
+        emit_error("pull", error_type, str(err), use_json=use_json, code=getattr(err, "code", None))
         raise SystemExit(1) from err
 
     outcome = result.result if isinstance(result, BackendPull) else result
@@ -3556,7 +3621,7 @@ def sync(
         portolan sync --collection demographics  # Uses configured remote
     """
     from portolan_cli.sync.core import sync as sync_fn
-    from portolan_core.errors import ProfileCredentialsError
+    from portolan_core.errors import ConfigError
 
     use_json = should_output_json(ctx, json_output)
 
@@ -3595,7 +3660,7 @@ def sync(
             report=_report,
             show_progress=True,
         )
-    except ProfileCredentialsError as err:
+    except ConfigError as err:
         emit_error("sync", type(err).__name__, str(err), use_json=use_json, code=err.code)
         raise SystemExit(1) from err
 
@@ -3684,6 +3749,7 @@ def clone(
     """
     from portolan_cli.sync.transport import clone as clone_fn
     from portolan_cli.sync.transport import infer_local_path_from_url
+    from portolan_core.errors import ConfigError
 
     use_json = should_output_json(ctx, json_output)
 
@@ -3705,14 +3771,18 @@ def clone(
             emit_error("clone", "CloneError", str(e), use_json=use_json, code="INVALID_URL")
             raise SystemExit(1) from None
 
-    result = clone_fn(
-        remote_url=remote_url,
-        local_path=local_path,
-        collection=collection,
-        profile=resolved_profile,
-        report=_report,
-        show_progress=True,
-    )
+    try:
+        result = clone_fn(
+            remote_url=remote_url,
+            local_path=local_path,
+            collection=collection,
+            profile=resolved_profile,
+            report=_report,
+            show_progress=True,
+        )
+    except ConfigError as err:
+        emit_error("clone", type(err).__name__, str(err), use_json=use_json, code=err.code)
+        raise SystemExit(1) from err
 
     if use_json:
         if result.success:

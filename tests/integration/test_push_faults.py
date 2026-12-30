@@ -33,7 +33,7 @@ CONTENT_TYPES = {
     ".tif": "image/tiff; application=geotiff; profile=cloud-optimized",
     ".png": "image/png",
     ".jpg": "image/jpeg",
-    ".md": "text/markdown",
+    ".md": "text/markdown; charset=utf-8",
     ".pmtiles": "application/vnd.pmtiles",
     ".xml": "application/xml",
 }
@@ -553,7 +553,7 @@ def test_root_readme_keeps_the_bytes_of_another_writer(
     pushed: Path, bucket: Bucket, run_cli: RunCli, fault_store: PutFaults
 ) -> None:
     """Another writer changes the root README.md during the push.
-    The README write is conditional on the ETag. On a mismatch the remote bytes stay and push warns."""
+    The remote bytes stay, and the push fails with the name of the file."""
     readme_key = bucket.key("README.md")
     (pushed / "README.md").write_text("# Local edit\n", encoding="utf-8")
     other_bytes = b"# Other writer\n"
@@ -564,8 +564,8 @@ def test_root_readme_keeps_the_bytes_of_another_writer(
     fault_store.arm(1, when=_is_scene, action=other_push)
 
     second = _push(run_cli, pushed, bucket)
+    assert second.exit_code == 1, second.output
 
-    assert second.exit_code == 0, second.output
     remote = bucket.client.get_object(Bucket=bucket.name, Key=readme_key)["Body"].read()
     assert remote == other_bytes
     assert f"Another writer changed {readme_key} during the push" in second.output
@@ -721,3 +721,81 @@ def test_clone_skips_an_object_that_no_document_names(
         != bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
     ]
     assert differ == []
+
+
+@pytest.mark.parametrize(
+    ("competing", "missing_existing"), [(False, False), (True, False), (False, True)]
+)
+def test_shared_first_push_rolls_back_with_conditional_s3_delete(
+    tmp_path: Path,
+    bucket: Bucket,
+    fault_store: PutFaults,
+    monkeypatch: pytest.MonkeyPatch,
+    competing: bool,
+    missing_existing: bool,
+) -> None:
+    import asyncio
+
+    from portolan_cli.sync.push import push_all_collections_async
+    from tests.integration.test_writers_model import World, _newer_manifest, _record_shared_snapshot
+    from tests.unit.test_push_staleness import write_catalog
+
+    root = write_catalog(tmp_path / "catalog")
+    World.nest(root)
+    _record_shared_snapshot(root, b"first")
+    manifest_key = bucket.key("roads/versions.json")
+    manifests: dict[str, bytes] = {}
+    if missing_existing:
+        assert asyncio.run(push_all_collections_async(root, bucket.url)).success
+        manifests = {
+            key: bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
+            for key in (manifest_key, bucket.key("roads/sub/versions.json"))
+        }
+        bucket.client.delete_object(Bucket=bucket.name, Key=bucket.key("shared.txt"))
+        _record_shared_snapshot(root, b"second")
+    failed = False
+    won = False
+
+    def fail() -> None:
+        nonlocal failed
+        failed = True
+        raise OSError("injected failure")
+
+    fault_store.arm(1, when=lambda key: key == bucket.key("roads/sub/versions.json"), action=fail)
+    real_head = obs.head_async
+
+    async def head(store: Any, key: str, **kwargs: Any) -> Any:
+        nonlocal won
+        meta = await real_head(store, key, **kwargs)
+        if competing and failed and not won and key == manifest_key:
+            newer = json.loads(bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read())
+            bucket.second_writer(key, json.dumps(_newer_manifest(newer)).encode())
+            won = True
+        return meta
+
+    monkeypatch.setattr(obs, "head_async", head)
+    result = asyncio.run(push_all_collections_async(root, bucket.url, concurrency=1))
+    assert not result.success
+    if competing:
+        assert won
+        assert (
+            json.loads(
+                bucket.client.get_object(Bucket=bucket.name, Key=manifest_key)["Body"].read()
+            )["current_version"]
+            == "3.0.0"
+        )
+        assert {
+            manifest_key,
+            bucket.key("roads/collection.json"),
+            bucket.key("shared.txt"),
+        } <= bucket.keys()
+    elif missing_existing:
+        assert failed
+        present = bucket.keys()
+        assert bucket.key("shared.txt") not in present
+        assert {
+            key: bucket.client.get_object(Bucket=bucket.name, Key=key)["Body"].read()
+            for key in manifests
+        } == manifests
+    else:
+        assert not bucket.keys()

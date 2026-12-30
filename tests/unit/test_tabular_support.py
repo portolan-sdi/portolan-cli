@@ -522,30 +522,6 @@ class TestGpioRoutingForTabular:
         result_table = pq.read_table(output)
         assert result_table.num_rows == 2
 
-    def test_xlsx_converted_to_parquet_via_gpio(self, tmp_path: Path) -> None:
-        """XLSX files should be converted to Parquet when tabular.convert=true."""
-        openpyxl = pytest.importorskip("openpyxl")
-
-        from portolan_cli.add import convert_tabular
-
-        # Create a simple XLSX
-        xlsx_path = tmp_path / "data.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["id", "name", "value"])
-        ws.append([1, "foo", 100])
-        ws.append([2, "bar", 200])
-        wb.save(xlsx_path)
-
-        output = convert_tabular(xlsx_path, tmp_path)
-
-        assert output.exists()
-        assert output.suffix == ".parquet"
-
-        # Verify data integrity
-        table = pq.read_table(output)
-        assert table.num_rows == 2
-
 
 @pytest.mark.unit
 class TestAoiInheritance:
@@ -927,44 +903,6 @@ class TestTabularConversionIntegration:
             f"Collection should reference CSV file when convert=false, got {asset_hrefs}"
         )
 
-    def test_xlsx_converted_to_parquet_in_workflow(self, tmp_path: Path) -> None:
-        """XLSX file should be converted to Parquet in the add workflow."""
-        openpyxl = pytest.importorskip("openpyxl")
-
-        from portolan_cli.add import add_files
-
-        # Create catalog structure
-        catalog_root = tmp_path / "catalog"
-        catalog_root.mkdir()
-        _setup_test_catalog(catalog_root)
-
-        # Create collection dir with XLSX file
-        collection_dir = catalog_root / "data"
-        collection_dir.mkdir()
-
-        xlsx_file = collection_dir / "data.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(["id", "name"])
-        ws.append([1, "foo"])
-        wb.save(xlsx_file)
-
-        # Enable tabular support WITH conversion
-        config_file = catalog_root / ".portolan" / "config.yaml"
-        config_file.write_text("tabular:\n  enabled: true\n  convert: true\n")
-
-        # Add the XLSX
-        _added, _skipped, failures = add_files(
-            paths=[xlsx_file],
-            catalog_root=catalog_root,
-        )
-
-        assert len(failures) == 0
-
-        # A Parquet file should now exist
-        parquet_file = collection_dir / "data.parquet"
-        assert parquet_file.exists(), "XLSX should have been converted to Parquet"
-
 
 @pytest.mark.unit
 class TestPathTraversalProtection:
@@ -1337,14 +1275,15 @@ extent:
         result = _get_metadata_yaml_bbox(tmp_path)
         assert result is None
 
-    def test_malformed_yaml_returns_none(self, tmp_path: Path) -> None:
-        """Malformed YAML should return None (not crash)."""
+    def test_malformed_yaml_fails_with_the_file(self, tmp_path: Path) -> None:
+        """Malformed YAML raises an error that gives the file."""
         from portolan_cli.collection import _get_metadata_yaml_bbox
+        from portolan_core.errors import ConfigInvalidStructureError
 
         (tmp_path / "metadata.yaml").write_text("bbox: [unclosed bracket\n")
 
-        result = _get_metadata_yaml_bbox(tmp_path)
-        assert result is None
+        with pytest.raises(ConfigInvalidStructureError, match=r"metadata\.yaml"):
+            _get_metadata_yaml_bbox(tmp_path)
 
 
 @pytest.mark.unit

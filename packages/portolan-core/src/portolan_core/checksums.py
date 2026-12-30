@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,11 +14,17 @@ from rashid_core.api import SHA2_256, encode_multihash
 from portolan_core.trace import count
 
 _SHA256_HEX_LEN = 64
+_SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
 
 logger = logging.getLogger(__name__)
 
 #: Read size of :func:`compute_checksum`, the one file hasher in Portolan.
 CHUNK_SIZE = 1024 * 1024
+
+
+def normalized_sha256(value: object) -> str | None:
+    """Return a lowercase SHA-256 digest when the value contains exactly 64 hex digits."""
+    return value.lower() if isinstance(value, str) and _SHA256_HEX.fullmatch(value) else None
 
 
 def multihash_sha256(digest_hex: str) -> str:

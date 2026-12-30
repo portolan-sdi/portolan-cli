@@ -508,9 +508,9 @@ def test_a_published_json_file_stays_an_asset(tmp_path: Path, document: dict[str
         assert "example.json" in hrefs
 
 
-def _pushed(root: Path, collection: str) -> set[str]:
-    """The files of a collection in an empty bucket after a push. Each is in versions.json."""
-    store = MemoryStore()
+def _pushed(root: Path, collection: str, *, store: MemoryStore | None = None) -> set[str]:
+    """The recorded files of a collection after a push to the given or an empty bucket."""
+    store = store if store is not None else MemoryStore()
     with patch("portolan_cli.sync.upload.S3Store", return_value=store):
         assert push(root, collection, "s3://bucket/c", force=True).success
     prefix = f"c/{collection}/"
@@ -1168,13 +1168,15 @@ def test_an_item_linked_from_an_outer_collection_is_no_asset(
     else:
         document["links"] = [link for link in document["links"] if link["rel"] != "collection"]
     path.write_text(json.dumps(document), "utf-8")
+    store = MemoryStore()
+    _pushed(root, "scenes", store=store)
     vector = item / "areas.parquet"
     geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(vector)
 
     _legacy_collection(root, item)
     _add(root, vector, force=True)
 
-    assert _pushed(root, "scenes/s1") == {"areas.parquet"}
+    assert _pushed(root, "scenes/s1", store=store) == {"areas.parquet"}
     outer = root / "scenes" / "collection.json"
     inner = item / "collection.json"
     other = root / "v" / "dutch.parquet"
@@ -1972,6 +1974,137 @@ def test_rm_last_item_preserves_foreign_mirror_registrations(
         assert mirror.read_bytes() == b"publisher bytes"
     if registration == "foreign-version":
         assert latest["items.parquet"]["href"] == "scenes/publisher.parquet"
+
+
+def test_check_records_a_replaced_workbook_owned_by_the_outer_collection(tmp_path: Path) -> None:
+    from portolan_cli.add import SKIP_CHANGED_COMPANION, SKIP_COMPANION
+
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    book = item / "codebook.xlsx"
+    book.write_bytes(b"old workbook")
+    _add(root, item)
+    outer_versions = item.parent / "versions.json"
+    key = "s1/codebook.xlsx"
+    old = json.loads(outer_versions.read_text())["versions"][-1]["assets"][key]
+    assert old["href"] == "scenes/s1/codebook.xlsx"
+
+    book.unlink()
+    inner = item / "dutch.parquet"
+    _write_vector(inner)
+    _legacy_collection(root, item)
+    _add(root, inner, collection_id="scenes/s1")
+    inner_versions = item / "versions.json"
+    inner_before = inner_versions.read_bytes()
+    book.write_bytes(b"old workbook")
+    outcome = run_add([book], catalog_root=root, generate_thumbnails=False)
+    assert outcome.failures == []
+    assert outcome.skipped == [(book, SKIP_COMPANION)]
+    assert outcome.mirrors.generated == ["scenes"]
+    assert inner_versions.read_bytes() == inner_before
+
+    book.write_bytes(b"replacement workbook")
+    outcome = run_add([book], catalog_root=root, generate_thumbnails=False)
+    assert outcome.skipped == [(book, SKIP_CHANGED_COMPANION)]
+    assert (
+        json.loads(outer_versions.read_text())["versions"][-1]["assets"][key]["sha256"]
+        == old["sha256"]
+    )
+
+    checked = CliRunner().invoke(cli, ["check", "--fix", str(root)])
+    updated = json.loads(outer_versions.read_text())["versions"][-1]["assets"][key]
+    assert updated["sha256"] == sha256(book.read_bytes()).hexdigest(), checked.output
+    assert updated["size_bytes"] == book.stat().st_size
+    assert "codebook.xlsx" not in json.loads(inner_versions.read_text())["versions"][-1]["assets"]
+
+
+@pytest.mark.parametrize("owner", ["outer", "shared", "organizer"])
+def test_force_rewrite_records_every_actual_raster_owner(tmp_path: Path, owner: str) -> None:
+    from portolan_cli.convert import ConversionStatus
+
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    raster = item / "s1_nir.tif"
+    _add(root, item)
+    outer_versions = item.parent / "versions.json"
+    outer_key = "s1/s1_nir.tif"
+    outer_data = json.loads(outer_versions.read_text())
+    old_record = outer_data["versions"][-1]["assets"][outer_key]
+    before = sha256(raster.read_bytes()).hexdigest()
+    assert old_record["sha256"] == before
+
+    inner_versions = item / "versions.json"
+    if owner == "organizer":
+        (item / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "type": "Catalog",
+                    "id": "s1",
+                    "stac_version": "1.1.0",
+                    "description": "Scenes",
+                    "links": [{"rel": "item", "href": "s1.json"}],
+                }
+            )
+        )
+        # A versioned organizing Catalog can own the asset even if no Collection manifest does.
+        outer_data["versions"][-1]["assets"].pop(outer_key)
+        outer_versions.write_text(json.dumps(outer_data))
+        outer_data["versions"][-1]["assets"] = {raster.name: old_record}
+        inner_versions.write_text(json.dumps(outer_data))
+    else:
+        vector = item / "dutch.parquet"
+        _write_vector(vector)
+        _legacy_collection(root, item)
+        _add(root, vector, collection_id="scenes/s1")
+        assert (item / "collection.json").is_file()
+        inner_data = json.loads(inner_versions.read_text())
+        assert raster.name not in inner_data["versions"][-1]["assets"]
+        if owner == "shared":
+            inner_data["versions"][-1]["assets"][raster.name] = old_record
+            inner_versions.write_text(json.dumps(inner_data))
+
+    outer_before = outer_versions.read_bytes()
+    inner_before = inner_versions.read_bytes()
+    untracked = raster.with_name("untracked.tif")
+    untracked.write_bytes(raster.read_bytes())
+    (root / ".portolan" / "config.yaml").write_text(
+        "version: 1\nconversion:\n  cog:\n    compression: LZW\n"
+    )
+    result = CliRunner().invoke(
+        cli,
+        [
+            "check",
+            str(root),
+            "--fix",
+            "--geo-assets",
+            "--force",
+            "--workers",
+            "1",
+            "--json",
+        ],
+    )
+    conversion = json.loads(result.stdout)["data"]["fix"]["conversion"]["conversion"]["results"]
+    assert {(Path(record["output"]), record["status"]) for record in conversion} == {
+        (raster, ConversionStatus.SUCCESS.value),
+        (untracked, ConversionStatus.SUCCESS.value),
+    }, result.output
+    digest = sha256(raster.read_bytes()).hexdigest()
+    assert digest != before
+    assert sha256(untracked.read_bytes()).hexdigest() != before
+    for manifest, key, owns, previous in (
+        (outer_versions, outer_key, owner != "organizer", outer_before),
+        (inner_versions, raster.name, owner != "outer", inner_before),
+    ):
+        records = json.loads(manifest.read_text())["versions"][-1]["assets"]
+        if owns:
+            assert records[key]["sha256"] == digest
+            assert records[key]["size_bytes"] == raster.stat().st_size
+            assert {k: v for k, v in records.items() if k != key} == {
+                k: v for k, v in json.loads(previous)["versions"][-1]["assets"].items() if k != key
+            }
+        else:
+            assert key not in records
+            assert manifest.read_bytes() == previous
 
 
 @pytest.mark.parametrize("remote_key", ["remote", "new"])

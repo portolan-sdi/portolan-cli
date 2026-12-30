@@ -506,6 +506,15 @@ SKIP_LONE_PMTILES = (
     "PMTiles is a visualization derivative. "
     "Add the GeoParquet it renders, and keep the tiles beside it."
 )
+SKIP_EXCEL = (
+    "add cannot convert Excel files. Save each sheet as a CSV file and add that. A table with no "
+    "geometry also needs 'tabular.enabled: true' in .portolan/config.yaml. To publish the workbook "
+    "as it is, keep it beside a geospatial file and add that file, with --force if the catalog "
+    "already tracks it."
+)
+SKIP_CHANGED_COMPANION = (
+    "the catalog tracks it, and it changed. Run 'portolan check --fix' to record the new file."
+)
 SKIPS_THAT_TRACK = frozenset({SKIP_UNCHANGED, SKIP_COMPANION, SKIP_ITEM_MIRROR})
 
 
@@ -787,6 +796,8 @@ def _collect_files_for_add(  # noqa: PLR0913 - add and scan supply different opt
 
             # Skip non-geospatial files; a plugin format handler adds its extensions.
             if file_path.suffix.lower() not in geo_extensions:
+                if file_path.suffix.lower() in TABULAR_EXTENSIONS:
+                    skip(file_path, SKIP_EXCEL)
                 continue
 
             try:
@@ -1645,11 +1656,30 @@ class AddOutcome:
         }
 
 
+def _classify_tracked_workbooks(
+    skipped: list[Path], skip_reasons: dict[Path, str], state: RunState
+) -> dict[Path, set[str]]:
+    """Recognize tracked Excel companions and identify the collections that actually own them."""
+    tracked_owners: dict[Path, set[str]] = {}
+    root = state.catalog_root.resolve()
+    for path in skipped:
+        if skip_reasons.get(path) != SKIP_EXCEL:
+            continue
+        owners = state.tracked_local_owners(path)
+        if owners:
+            same = all(state.unchanged(path, asset) for _, _, asset in owners)
+            skip_reasons[path] = SKIP_COMPANION if same else SKIP_CHANGED_COMPANION
+            tracked_owners[path] = {owner.relative_to(root).as_posix() for owner, _, _ in owners}
+    return tracked_owners
+
+
 def _collections_to_refresh(
     added: list[ItemInfo],
     skips: list[tuple[Path, str]],
     catalog_root: Path,
     state: RunState | None = None,
+    *,
+    tracked_owners: dict[Path, set[str]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Warn about each file that stayed out of the catalog, and find the collections to refresh."""
     from portolan_cli.remove import _resolve_collection_dir
@@ -1659,6 +1689,9 @@ def _collections_to_refresh(
     for p, reason in skips:
         if reason not in SKIPS_THAT_TRACK:
             emit("warn", f"Skipping {p.name}: {reason}")
+            continue
+        if tracked_owners is not None and p in tracked_owners:
+            affected.update(tracked_owners[p])
             continue
         # A nested collection id spans several path segments.
         recorded = _recorded_item(p, state) if state is not None and p.parent.is_dir() else None
@@ -1722,8 +1755,11 @@ def run_add(  # noqa: PLR0913 - each add option is a keyword argument
                 state=state,
             )
         # add_files gives every skip a reason. A path without one reads as unchanged.
+        tracked_owners = _classify_tracked_workbooks(skipped, skip_reasons, state)
         skips = [(p, skip_reasons.get(p, SKIP_UNCHANGED)) for p in skipped]
-        affected, versioned = _collections_to_refresh(added, skips, catalog_root, state)
+        affected, versioned = _collections_to_refresh(
+            added, skips, catalog_root, state, tracked_owners=tracked_owners
+        )
 
         try:
             with trace.span("add.mirrors"):
@@ -2082,9 +2118,12 @@ def _plan_tabular(
         )
         return
     state.require_local_asset_key(file_path, collection_dir)
+    if not (collection_dir / "collection.json").exists():
+        # Phase 3 reads this file. Fail here, before any collection is written.
+        _get_metadata_yaml_bbox(collection_dir)
     convert = state.setting("tabular.convert", collection_dir=collection_dir)
     if convert and file_path.suffix.lower() != ".parquet":
-        # Convert CSV/TSV/XLSX to Parquet via gpio and track both files. The plan takes the
+        # Convert CSV/TSV to Parquet via gpio and track both files. The plan takes the
         # collection only after the conversion, so a failed one writes nothing.
         asset_path = convert_tabular(file_path, collection_dir, state=state)
         new = [CompanionAsset(asset_path), CompanionAsset(file_path, ROLE_SOURCE)]

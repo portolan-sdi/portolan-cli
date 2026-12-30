@@ -259,18 +259,43 @@ def test_existing_nested_collections_can_be_updated_and_removed(legacy_catalog: 
 
 
 @pytest.mark.usefixtures("_aws_env")
+@pytest.mark.parametrize("order", [("col", "col/sub"), ("col/sub", "col")])
 def test_existing_nested_collections_can_be_pushed_and_pulled(
-    legacy_catalog: Path, s3_bucket: tuple[str, str]
+    legacy_catalog: Path, s3_bucket: tuple[str, str], order: tuple[str, str]
 ) -> None:
+    import boto3
+
     from portolan_cli.sync.pull import pull
     from portolan_cli.sync.push import push
 
-    remote = f"s3://{s3_bucket[0]}/catalog"
+    bucket, endpoint = s3_bucket
+    remote = f"s3://{bucket}/catalog"
+    client = boto3.client("s3", endpoint_url=endpoint)
     target = legacy_catalog.parent / "pulled"
     init_catalog(target, license_id="CC-BY-4.0")
-    for collection in ("col", "col/sub"):
+
+    def children(key: str) -> set[str]:
+        data = json.loads(client.get_object(Bucket=bucket, Key=key)["Body"].read())
+        return {link["href"].removeprefix("./") for link in data["links"] if link["rel"] == "child"}
+
+    published: set[str] = set()
+    for collection in order:
         pushed = push(catalog_root=legacy_catalog, collection=collection, destination=remote)
         assert pushed.success, pushed.errors
+        published.add(collection)
+        expected = ({"col/collection.json"} if "col" in published else set()) | (
+            {"col/catalog.json"} if "col/sub" in published else set()
+        )
+        assert children("catalog/catalog.json") == expected
+        keys = {
+            item["Key"]
+            for item in client.list_objects_v2(Bucket=bucket, Prefix="catalog/").get("Contents", [])
+        }
+        assert ("catalog/col/collection.json" in keys) == ("col" in published)
+        assert ("catalog/col/catalog.json" in keys) == ("col/sub" in published)
+        assert ("catalog/col/sub/collection.json" in keys) == ("col/sub" in published)
+        if "col/sub" in published:
+            assert children("catalog/col/catalog.json") == {"sub/collection.json"}
         pulled = pull(remote_url=remote, local_root=target, collection=collection, stac_tree=True)
         assert pulled.success, pulled
         assert (target / collection / "collection.json").is_file()

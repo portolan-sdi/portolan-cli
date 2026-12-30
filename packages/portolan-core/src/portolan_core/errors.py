@@ -593,10 +593,12 @@ class OutputExistsError(ConversionError):
     source: str
     output: str
 
-    def __init__(self, source: str, output: str) -> None:
+    def __init__(self, source: str, output: str, second: str | None = None) -> None:
+        # `check --fix` in 0.9 could leave the second name without the record of its source.
+        stray = f" If an old Portolan version wrote {second}, delete it." if second else ""
         super().__init__(
             f"converting {source} would replace {output}, which no add of {source} wrote. "
-            "Rename one of the two files.",
+            f"Rename one of the two files.{stray}",
             source=source,
             output=output,
         )
@@ -817,6 +819,40 @@ class PartitionFilesMissingError(SyncError):
             "`portolan rm` on each partition.",
             collection=collection,
             missing=missing,
+        )
+
+
+class LinkOutsideCatalogError(SyncError):
+    """Raised when a file to upload is a link to a file outside the catalog."""
+
+    code = "PRTLN-SYN003"
+    href: str
+    target: str
+
+    def __init__(self, href: str, target: str) -> None:
+        super().__init__(
+            f"{href} links to {target}, which is outside the catalog, so push does not publish "
+            "it. Replace the link with a copy of the file, then push again.",
+            href=href,
+            target=target,
+        )
+
+
+class PushDriftError(SyncError):
+    """Raised when a tracked asset changed on disk after the catalog recorded it.
+
+    Push stops before the first upload, so the remote stays as it was.
+    """
+
+    code = "PRTLN-SYN004"
+    hrefs: list[str]
+
+    def __init__(self, hrefs: list[str], commands: list[str]) -> None:
+        super().__init__(
+            f"{len(hrefs)} tracked asset(s) differ from the recorded size or checksum: "
+            f"{', '.join(hrefs)}. In the catalog root, run "
+            f"{', then '.join(repr(command) for command in commands)}. Then push again.",
+            hrefs=hrefs,
         )
 
 

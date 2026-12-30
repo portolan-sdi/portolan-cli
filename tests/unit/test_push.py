@@ -15,7 +15,13 @@ from obstore.store import MemoryStore
 
 from portolan_cli.sync.push import UploadMetrics
 from tests.conftest import cleared_environ
-from tests.memory_remote import memory_remote, record_puts, stored_json, stored_keys
+from tests.memory_remote import (
+    memory_remote,
+    record_local_bytes,
+    record_puts,
+    stored_json,
+    stored_keys,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -115,6 +121,7 @@ def local_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
@@ -471,9 +478,12 @@ class TestPush:
         """Push should fail when remote diverged and --force not specified."""
         from portolan_cli.sync.push import PushConflictError, push
 
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
+        with (
+            patch("portolan_cli.sync.push.setup_store", return_value=(MemoryStore(), "catalog")),
+            patch(
+                "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
+            ) as mock_fetch,
+        ):
             # Remote has a version we don't have locally
             mock_fetch.return_value = (
                 {
@@ -502,15 +512,8 @@ class TestPush:
         """Push when local == remote should report nothing to push."""
         from portolan_cli.sync.push import push
 
-        # Read local versions to create matching remote
-        versions_path = local_catalog / "test" / "versions.json"
-        local_data = json.loads(versions_path.read_text())
-
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
-            mock_fetch.return_value = (local_data, "etag-123")
-
+        with memory_remote():
+            assert push(local_catalog, "test", "s3://mybucket/catalog").success
             result = push(
                 catalog_root=local_catalog,
                 collection="test",
@@ -634,6 +637,7 @@ def _add_version(catalog: Path, data: bytes, new_file: bytes) -> None:
     versions["versions"].append({"version": "1.2.0", "created": "2024-02-01", "assets": assets})
     versions["current_version"] = "1.2.0"
     (catalog / "test" / "versions.json").write_text(json.dumps(versions))
+    record_local_bytes(catalog, "test")
 
 
 def _stored_bytes(store: MemoryStore, key: str) -> bytes:
@@ -979,7 +983,7 @@ class TestStoreSetup:
             mock_fetch.return_value = (None, None)
 
             with patch("portolan_cli.sync.push.setup_store") as mock_setup:
-                mock_store = MagicMock()
+                mock_store = MemoryStore()
                 mock_setup.return_value = (mock_store, "prefix")
 
                 with patch(
@@ -1221,6 +1225,7 @@ class TestForceFlag:
         item_dir = versions_dir / "data"
         item_dir.mkdir(parents=True)
         (item_dir / "data.parquet").write_bytes(b"x" * 1024)
+        record_local_bytes(catalog_dir, "test")
         return catalog_dir
 
     @pytest.mark.unit
@@ -1256,36 +1261,27 @@ class TestForceFlag:
         assert stored_json(remote, "catalog/test/collection.json")["id"] == "test"
 
     @pytest.mark.unit
-    def test_no_force_skips_upload_when_versions_identical(self, tmp_path: Path) -> None:
+    def test_no_force_skips_upload_when_versions_identical(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from portolan_cli.sync.push import push
 
         catalog_dir = self._build_identical_version_catalog(tmp_path)
 
-        with patch(
-            "portolan_cli.sync.push._fetch_remote_versions_async", new_callable=AsyncMock
-        ) as mock_fetch:
-            mock_fetch.return_value = (
-                {
-                    "spec_version": "1.0.0",
-                    "current_version": "1.0.0",
-                    "versions": [{"version": "1.0.0", "created": "2024-01-01T00:00:00Z"}],
-                },
-                "etag-123",
+        with memory_remote():
+            assert push(catalog_dir, "test", "s3://mybucket/catalog").success
+            puts = record_puts(monkeypatch)
+            result = push(
+                catalog_root=catalog_dir,
+                collection="test",
+                destination="s3://mybucket/catalog",
+                force=False,
             )
-            with patch(
-                "portolan_cli.sync.push._upload_stac_files_async", new_callable=AsyncMock
-            ) as mock_upload_stac:
-                result = push(
-                    catalog_root=catalog_dir,
-                    collection="test",
-                    destination="s3://mybucket/catalog",
-                    force=False,
-                )
 
         assert result.success is True
         assert result.files_uploaded == 0
         # No upload phase should run when nothing changed and force is off.
-        mock_upload_stac.assert_not_called()
+        assert puts == []
 
 
 # Orphan Cleanup Tests
@@ -1872,7 +1868,7 @@ class TestDryRunNetworkIsolation:
             ) as mock_fetch,
             patch("portolan_cli.sync.push.setup_store") as mock_setup,
         ):
-            mock_setup.return_value = (MagicMock(), "prefix")
+            mock_setup.return_value = (MemoryStore(), "prefix")
 
             result = push(
                 catalog_root=local_catalog,
@@ -1956,7 +1952,7 @@ class TestDryRunNetworkIsolation:
             patch("portolan_cli.sync.push.setup_store") as mock_setup,
         ):
             mock_fetch.return_value = (None, None)
-            mock_setup.return_value = (MagicMock(), "prefix")
+            mock_setup.return_value = (MemoryStore(), "prefix")
 
             with patch(
                 "portolan_cli.sync.push._upload_assets_async", new_callable=AsyncMock
@@ -2026,7 +2022,9 @@ class TestDryRunNetworkIsolation:
         # Dry-run should succeed but record the error
         assert result.success is True
         assert result.dry_run is True
-        assert len(result.errors) == 1  # Missing asset recorded as error
+        assert (
+            len(result.errors) == 2
+        )  # The fixture has no collection.json either.  # Missing asset recorded as error
         assert "missing.parquet" in result.errors[0]
 
 
@@ -2046,7 +2044,7 @@ class TestDiscoverStacFilesReadmes:
         catalog_dir.mkdir()
         collection_dir = catalog_dir / "test"
         collection_dir.mkdir()
-        (collection_dir / "collection.json").write_text("{}")
+        (collection_dir / "collection.json").write_text('{"type":"Collection"}')
         (collection_dir / "README.md").write_text("# Test Collection")
 
         result = _discover_stac_files(catalog_dir, "test")
@@ -2063,11 +2061,11 @@ class TestDiscoverStacFilesReadmes:
         # Setup catalog with root README and collection
         catalog_dir = tmp_path / "catalog"
         catalog_dir.mkdir()
-        (catalog_dir / "catalog.json").write_text("{}")
+        (catalog_dir / "catalog.json").write_text('{"type":"Catalog"}')
         (catalog_dir / "README.md").write_text("# Catalog")
         collection_dir = catalog_dir / "test"
         collection_dir.mkdir()
-        (collection_dir / "collection.json").write_text("{}")
+        (collection_dir / "collection.json").write_text('{"type":"Collection"}')
         (collection_dir / "README.md").write_text("# Collection")
 
         result = _discover_stac_files(catalog_dir, "test", include_catalog=True)
@@ -2088,7 +2086,7 @@ class TestDiscoverStacFilesReadmes:
         catalog_dir.mkdir()
         collection_dir = catalog_dir / "test"
         collection_dir.mkdir()
-        (collection_dir / "collection.json").write_text("{}")
+        (collection_dir / "collection.json").write_text('{"type":"Collection"}')
 
         result = _discover_stac_files(catalog_dir, "test")
 

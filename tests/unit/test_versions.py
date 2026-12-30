@@ -167,6 +167,78 @@ class TestReadVersions:
         with pytest.raises(ValueError, match=r"Invalid versions.json schema"):
             read_versions(versions_path)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize(
+        ("digest", "expected", "valid"),
+        [
+            ("aB" * 32, "ab" * 32, True),
+            ("abcdef12" * 8, "abcdef12" * 8, True),
+            ("0" * 64, "0" * 64, True),
+            ("ABC123", "ABC123", False),
+            ("Z" * 64, "Z" * 64, False),
+        ],
+    )
+    def test_digest_normalization(
+        self, tmp_path: Path, strict: bool, digest: str, expected: str, valid: bool
+    ) -> None:
+        path = tmp_path / "versions.json"
+        path.write_text(json.dumps(_versions_json(asset_fields={"sha256": digest})))
+        assert Asset(sha256=digest, size_bytes=1, href="data.parquet").sha256 == expected
+        if strict and not valid:
+            with pytest.raises(ValueError, match="invalid asset entry"):
+                read_versions(path, strict_checksums=strict)
+        else:
+            parsed = read_versions(path, strict_checksums=strict)
+            assert parsed.versions[0].assets["data.parquet"].sha256 == expected
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("sha256", None),
+            ("href", ""),
+            ("size_bytes", True),
+            ("size_bytes", -1),
+            ("mtime", "123"),
+            ("source_mtime", []),
+        ],
+    )
+    def test_rejects_malformed_asset_fields(
+        self, tmp_path: Path, strict: bool, field: str, value: object
+    ) -> None:
+        path = tmp_path / "versions.json"
+        fields = {"sha256": "a" * 64, field: value}
+        path.write_text(json.dumps(_versions_json(asset_fields=fields)))
+        with pytest.raises(ValueError, match="invalid asset entry"):
+            read_versions(path, strict_checksums=strict)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("field", ["sha256", "href", "size_bytes"])
+    def test_rejects_missing_asset_fields(self, tmp_path: Path, field: str) -> None:
+        data = _versions_json()
+        del data["versions"][0]["assets"]["data.parquet"][field]
+        with pytest.raises(ValueError, match="invalid asset entry"):
+            _read_json(tmp_path, data)
+
+    @pytest.mark.unit
+    def test_preserves_optional_asset_fields(self, tmp_path: Path) -> None:
+        fields: dict[str, Any] = {
+            "source_path": "source.geojson",
+            "source_mtime": 12.25,
+            "mtime": 15,
+            "feature_count": 19,
+            "schema_fingerprint": "schema",
+            "source_fingerprint": "source",
+        }
+        data = _versions_json(asset_fields={**fields, "future_field": "ignored"})
+        parsed = _read_json(tmp_path, data)
+
+        assert parsed.versions[0].assets["data.parquet"] == Asset(
+            sha256="abc123", size_bytes=1024, href="data.parquet", **fields
+        )
+
 
 class TestWriteVersions:
     """Tests for writing versions.json to disk."""

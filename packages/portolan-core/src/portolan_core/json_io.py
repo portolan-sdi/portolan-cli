@@ -34,32 +34,32 @@ def write_json_atomic(path: Path, data: Any) -> None:
         TypeError: If ``data`` is not JSON-serializable (nothing is written).
         OSError: If the temporary file cannot be written or renamed.
     """
-    write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    counter = _COUNTED_WRITES.get(path.name)
-    if counter is not None:
-        count(counter)
+    write_bytes_atomic(path, json_bytes(data))
+
+
+def json_bytes(data: Any) -> bytes:
+    """Encode JSON in the catalog's normal on-disk format."""
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def write_text_atomic(path: Path, content: str) -> None:
-    """Write ``content`` verbatim to ``path`` atomically, UTF-8.
+    """Write UTF-8 text atomically."""
+    write_bytes_atomic(path, content.encode("utf-8"))
 
-    The non-JSON half of :func:`write_json_atomic`, for files such as ``config.yaml``.
-    """
+
+def write_bytes_atomic(path: Path, content: bytes) -> None:
+    """Write bytes through a temporary file in the destination directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
-
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
-        # newline="" stops Windows writing \r\n, so catalogs stay byte-identical.
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
-        # Atomic: POSIX renames within one filesystem are atomic.
         tmp_path.replace(path)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp_path.unlink()
         raise
+    counter = _COUNTED_WRITES.get(path.name)
+    if counter is not None:
+        count(counter)
