@@ -2607,6 +2607,50 @@ def test_spatial_csv_keeps_its_inferred_collection_in_raster_batch(tmp_path: Pat
     assert document["assets"]["points"]["href"] == "./points.parquet"
 
 
+@pytest.mark.parametrize(("suffix", "separator"), [("csv", ","), ("tsv", "\t")])
+def test_explicit_spatial_table_item_uses_raster_collection(
+    tmp_path: Path, suffix: str, separator: str
+) -> None:
+    root = _catalog(tmp_path / "c")
+    directory = _scene(root, 100)
+    _add(root, directory)
+    points = directory / f"points.{suffix}"
+    points.write_text(
+        "\n".join(
+            separator.join(row)
+            for row in (("label", "latitude", "longitude"), ("a", "52", "5"), ("b", "53", "6"))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "add",
+            str(points),
+            "--portolan-dir",
+            str(root),
+            "--item-id",
+            "points",
+            "--no-thumbnails",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    item = json.loads((directory / "points.json").read_text())
+    assert item["id"] == "points"
+    assert item["collection"] == "scenes"
+    assert (directory / "points.parquet").is_file()
+    collection = json.loads((directory.parent / "collection.json").read_text())
+    assert {
+        link["href"].removeprefix("./") for link in collection["links"] if link["rel"] == "item"
+    } == {"s1/points.json", "s1/s1.json"}
+    latest = json.loads((directory.parent / "versions.json").read_text())["versions"][-1]
+    assert latest["assets"]["s1/points.parquet"]["href"] == "scenes/s1/points.parquet"
+    assert not (directory / "collection.json").exists()
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 def test_explicit_companion_cannot_capture_nested_collection_asset(
     tmp_path: Path, explicit: bool

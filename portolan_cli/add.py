@@ -1925,15 +1925,19 @@ def _collection_targets(
     targets.update(owner for _, owner, _ in items.values())
     targets.update(owner for _, owner in collections.values())
     hosts.update(items, collections)
-    return targets | {
-        key
-        for path, directory, key in tables
-        if (
-            directory not in hosts
-            and state.setting("tabular.enabled", collection_dir=catalog_root / key)
+    assigned_ids = dict(files)
+    for path, directory, standalone_id in tables:
+        assigned_id = assigned_ids[path]
+        standalone_enabled = directory not in hosts and state.setting(
+            "tabular.enabled", collection_dir=catalog_root / standalone_id
         )
-        or _csv_has_geometry(path, reuse=reuse)
-    }
+        if assigned_id == standalone_id and standalone_enabled:
+            targets.add(standalone_id)
+        elif _csv_has_geometry(path, reuse=reuse):
+            targets.add(assigned_id)
+        elif standalone_enabled:
+            targets.add(standalone_id)
+    return targets
 
 
 def _csv_has_geometry(path: Path, *, reuse: bool = False) -> bool:
