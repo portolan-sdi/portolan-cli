@@ -572,11 +572,9 @@ def _recorded_items(
         state.catalog_root,
         lambda _: owned_asset_index(state.owned_item_paths()),
     )
-    named = (
-        [item for item in by_file.get(path.resolve(), ()) if item.keys_of(path)]
-        if not _registered_collection_data(path, state)
-        else []
-    )
+    named = [item for item in by_file.get(path.resolve(), ()) if item.keys_of(path)]
+    if named and _registered_collection_data(path, state):
+        named = []
     named.sort(
         key=lambda item: (
             item.path.parent != path.parent.resolve(),

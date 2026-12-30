@@ -1126,101 +1126,38 @@ class TestAddFilesCodePaths:
             mock_infer.assert_called_once()
             assert mock_add.call_args.kwargs["collection_id"] == "my-collection"
 
-    @pytest.mark.unit
+    @pytest.mark.integration
     def test_deferred_non_geo_processing_with_geo_file(
-        self, initialized_catalog: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, initialized_catalog: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Non-geo CSV in same dir as geo file should be processed in deferred pass."""
-        # Use a separate source directory to avoid item_dir files being scanned
+        """Non-geo CSV beside a geo file is tracked during the deferred pass."""
         source_dir = initialized_catalog / "collection" / "source"
         source_dir.mkdir(parents=True)
-
-        # Create both geo and non-geo files in same directory
         geojson = source_dir / "data.geojson"
         _write_test_point_geojson(geojson)
-
         csv_file = source_dir / "metadata.csv"
         csv_file.write_text("name,value\ntest,100\n")
 
-        # Create the item directory that add would create
-        item_dir = initialized_catalog / "collection" / "data"
-        item_dir.mkdir(parents=True)
-
-        # Create item.json
-        item_json = item_dir / "data.json"
-        item_json.write_text(json.dumps(_minimal_item("data", {})))
-
-        # Create primary data file
-        primary_file = item_dir / "data.parquet"
-        primary_file.write_bytes(b"fake parquet")
-
-        # Create versions.json
-        versions_path = initialized_catalog / "collection" / "versions.json"
-        versions_path.write_text(
-            json.dumps(
-                {
-                    "spec_version": "1.0.0",
-                    "current_version": "1.0.0",
-                    "versions": [
-                        {
-                            "version": "1.0.0",
-                            "created": "2024-01-01T00:00:00Z",
-                            "breaking": False,
-                            "changes": ["data.parquet"],
-                            "assets": {
-                                "data.parquet": {
-                                    "sha256": "abc123",
-                                    "size_bytes": 12,
-                                    "href": "collection/data/data.parquet",
-                                }
-                            },
-                        }
-                    ],
-                }
+        with caplog.at_level(logging.INFO):
+            added, skipped, failures = add_files(
+                paths=[source_dir],
+                catalog_root=initialized_catalog,
+                collection_id="collection",
             )
+
+        assert failures == []
+        assert [item.item_id for item in added] == ["source"]
+        assert skipped == [csv_file]
+        item = json.loads((source_dir / "source.json").read_text())
+        asset = item["assets"]["metadata"]
+        assert (source_dir / asset["href"]).resolve() == csv_file
+        versions = json.loads((source_dir.parent / "versions.json").read_text())
+        record = versions["versions"][-1]["assets"]["source/metadata.csv"]
+        assert record["href"] == "collection/source/metadata.csv"
+        assert any(
+            "Tracking" in record.message and csv_file.name in record.message
+            for record in caplog.records
         )
-
-        def mock_add_side_effect(  # noqa: PLR0917 - mirrors the add signature
-            path,
-            catalog_root,
-            collection_id,
-            item_id=None,
-            item_datetime=None,
-            force=False,
-            reconvert=False,
-            exclude_sibling_paths=frozenset(),
-            state=None,
-            recorded_item=None,
-        ):
-            """Simulate add: success for geojson, geometry error for csv."""
-            if path.suffix.lower() == ".geojson":
-                return MagicMock(item_id="data", collection_id="collection")
-            if path.suffix.lower() == ".csv":
-                raise errors.NoGeometryError(str(path), "No geometry columns.")
-            # Skip other files (like parquet) - they shouldn't be in source_dir
-            raise ValueError(f"Unexpected file type: {path}")
-
-        # add_files now calls prepare_item + finalize_items
-        with (
-            patch("portolan_cli.add.prepare_item") as mock_add,
-            patch("portolan_cli.add.finalize_items") as mock_finalize,
-        ):
-            mock_add.side_effect = mock_add_side_effect
-            mock_finalize.return_value = []
-
-            with caplog.at_level(logging.INFO):
-                _added, skipped, _failures = add_files(
-                    paths=[source_dir],
-                    catalog_root=initialized_catalog,
-                    collection_id="collection",
-                )
-
-            # CSV should be in skipped (tracked as asset, not converted)
-            assert csv_file in skipped
-
-            # Should log about tracking the non-geo file
-            info_msgs = " ".join(r.message for r in caplog.records if r.levelno == logging.INFO)
-            assert "non-geospatial" in info_msgs.lower() or "tracking" in info_msgs.lower()
 
     @pytest.mark.unit
     def test_non_tabular_format_geometry_error_propagates(
