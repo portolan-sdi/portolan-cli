@@ -33,6 +33,7 @@ from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
     in_link_order,
+    is_organizing_catalog,
     iter_stac_objects,
 )
 
@@ -1333,12 +1334,13 @@ POST_ITEM_WRITE_FIXERS: tuple[str, ...] = ("links", "checksum")
 
 
 def _collection_dir_of(path: Path, root: Path) -> Path | None:
-    """The nearest ancestor of ``path`` that holds a ``collection.json``."""
+    """The nearest collection ancestor, traversing organizing Catalogs."""
     resolved = contained_path(root, path)
     if resolved is None:
         return None
     for ancestor in resolved.parents:
-        if (ancestor / "collection.json").exists():
+        document = ancestor / "collection.json"
+        if document.exists() and not is_organizing_catalog(document, boundary=root):
             return ancestor
         if ancestor == root.resolve():
             break

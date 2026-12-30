@@ -384,6 +384,8 @@ def contained_asset_spellings(
     """
     from rashid_core.api import is_absolute_href
 
+    if allow_native_absolute and PureWindowsPath(href).drive.startswith("\\\\"):
+        return None, None
     native_absolute = (
         allow_native_absolute and Path(href).is_absolute() and not href.startswith("//")
     )
@@ -755,14 +757,19 @@ def iter_stac_objects(catalog_root: Path) -> Iterator[tuple[Path, dict[str, Any]
             yield path, data
 
 
+def is_organizing_catalog(path: Path, *, boundary: Path) -> bool:
+    """Whether the document explicitly identifies itself as an organizing Catalog."""
+    data = read_object(path, boundary=boundary)
+    return data is not None and data.get("type") == "Catalog"
+
+
 def catalog_collections(catalog_root: Path) -> list[str]:
     """Collection IDs below the root, retaining unreadable collection.json candidates."""
     ids = set()
     for path in _visible_files(catalog_root, "collection.json"):
         if path.name != "collection.json" or path.parent == catalog_root:
             continue
-        data = read_object(path, boundary=catalog_root)
-        if data is None or data.get("type") != "Catalog":
+        if not is_organizing_catalog(path, boundary=catalog_root):
             ids.add(path.parent.relative_to(catalog_root).as_posix())
     return sorted(ids)
 

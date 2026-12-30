@@ -364,6 +364,46 @@ def test_mirror_classifies_children_by_document_type(
 
 
 @pytest.mark.unit
+def test_repair_item_beneath_renamed_organizer_refreshes_owning_collection(
+    collection_with_organizing_catalogs: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+    from portolan_cli.validation.fixers import repair_written_items
+    from portolan_core.bbox import bbox_geometry
+
+    collection = collection_with_organizing_catalogs
+    document = collection / "collection.json"
+    organizer = collection / "2024/collection.json"
+    (organizer.parent / "catalog.json").rename(organizer)
+    data = json.loads(document.read_text())
+    for link in data["links"]:
+        if link["href"].endswith("2024/catalog.json"):
+            link["href"] = "2024/collection.json"
+    document.write_text(json.dumps(data))
+    mirror = generate_items_parquet(collection)
+    item = organizer.parent / "scene-2024/scene-2024.json"
+    item_data = json.loads(item.read_text())
+    for link in item_data["links"]:
+        if link["rel"] == "parent":
+            link["href"] = "../collection.json"
+    item_data["bbox"] = [2.0, 3.0, 3.0, 4.0]
+    item_data["geometry"] = bbox_geometry(item_data["bbox"])
+    item.write_text(json.dumps(item_data))
+
+    repair_written_items(collection.parent, [item], dry_run=False)
+
+    assert json.loads(document.read_text())["extent"]["spatial"]["bbox"] == [
+        [-122.5, 3.0, 3.0, 37.8]
+    ]
+    table = pq.read_table(mirror)
+    boxes = dict(zip(table["id"].to_pylist(), table["bbox"].to_pylist(), strict=True))
+    assert boxes["scene-2024"] == {"xmin": 2.0, "ymin": 3.0, "xmax": 3.0, "ymax": 4.0}
+    assert not (organizer.parent / "items.parquet").exists()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("reader", ["inspection", "query"])
 def test_readable_organizer_alias_uses_catalog_boundary(
     collection_with_organizing_catalogs: Path, reader: str

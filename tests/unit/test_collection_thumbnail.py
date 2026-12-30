@@ -1297,6 +1297,48 @@ def test_item_legend_claim_survives_force(tmp_path: Path, claim: str) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "href",
+    [
+        r"\\unavailable\share\legend.jpg",
+        "//unavailable/share/legend.jpg",
+        r"/\unavailable/share/legend.jpg",
+        r"\\?\UNC\unavailable\share\legend.jpg",
+    ],
+)
+def test_unc_item_claim_does_not_access_network_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, href: str
+) -> None:
+    from portolan_core import stac_links
+
+    collection = _vector_collection(tmp_path)
+    document = collection / "collection.json"
+    (collection / "scene.json").write_text(
+        json.dumps({"assets": {"legend": {"href": href, "roles": ["legend"]}}})
+    )
+    data = json.loads(document.read_text())
+    data["links"] = [{"rel": "item", "href": "scene.json"}]
+    document.write_text(json.dumps(data))
+    thumbnail = collection / "roads.thumb.jpg"
+    thumbnail.write_bytes(JPEG_BYTES)
+
+    is_absolute = Path.is_absolute
+    contained_path = stac_links.contained_path
+
+    def windows_absolute(path: Path) -> bool:
+        return str(path) == str(Path(href)) or is_absolute(path)
+
+    def guarded_contained_path(root: Path, path: Path) -> Path | None:
+        assert "unavailable" not in str(path), "network path reached filesystem resolution"
+        return contained_path(root, path)
+
+    monkeypatch.setattr(Path, "is_absolute", windows_absolute)
+    monkeypatch.setattr(stac_links, "contained_path", guarded_contained_path)
+    assert register_collection_thumbnail(collection, thumbnail, catalog_root=tmp_path)
+    assert _read_assets(collection)["thumbnail"]["href"] == "./roads.thumb.jpg"
+
+
+@pytest.mark.unit
 def test_unreadable_item_does_not_discard_sibling_claims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
