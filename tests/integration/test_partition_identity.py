@@ -854,7 +854,8 @@ def test_a_changed_companion_keeps_the_footprint(plain: Path, run_cli: RunCli) -
     item_path = partition / "state_fips=01.json"
     item = _load(item_path)
     _write_partition(partition / "labels.parquet", 70)
-    extra = {**item, "assets": {**item["assets"], "labels": {"href": "labels.parquet"}}}
+    labels = {"href": "labels.parquet", "roles": ["metadata"]}
+    extra = {**item, "assets": {**item["assets"], "labels": labels}}
     _dump(item_path, extra)
 
     update_item_metadata(item_path, partition / "labels.parquet")

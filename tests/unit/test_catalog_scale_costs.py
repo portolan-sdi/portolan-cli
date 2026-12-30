@@ -222,6 +222,7 @@ def _items_collection(root: Path, n: int) -> Path:
 @pytest.fixture
 def mirror_writes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, bytes, bytes | None]]:
     """Record staged mirror writes and the destination bytes before publication."""
+
     import stac_geoparquet.arrow
 
     writes: list[tuple[Path, bytes, bytes | None]] = []

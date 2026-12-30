@@ -481,7 +481,7 @@ class TestExtractBboxWgs84:
         ) as transform:
             result = wgs84_bbox(meta)
         assert result == [-58.06, -34.94, -57.95, -34.87]
-        transform.assert_called_once_with(meta.bbox, projjson)
+        transform.assert_called_once_with(meta.bbox, projjson, cell_size=None)
 
     def test_string_crs_transformed(self) -> None:
         meta = MagicMock()
@@ -493,7 +493,7 @@ class TestExtractBboxWgs84:
         ) as transform:
             result = wgs84_bbox(meta)
         assert result == [-1.0, -1.0, 2.0, 2.0]
-        transform.assert_called_once_with(meta.bbox, "EPSG:3857")
+        transform.assert_called_once_with(meta.bbox, "EPSG:3857", cell_size=None)
 
 
 class TestConvertVectorRetriesTransientInterrupt:

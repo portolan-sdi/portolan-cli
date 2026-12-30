@@ -26,6 +26,7 @@ from portolan_core.stac_links import (
     ItemFile,
     ItemIndex,
     catalog_collections,
+    collection_ancestor,
     data_asset_key,
     local_file,
     owned_asset_index,
@@ -83,16 +84,8 @@ def _gather_removable_files(path: Path) -> list[Path]:
 def _resolve_collection_dir(file_path: Path, catalog_root: Path) -> Path | None:
     """Find the collection directory that owns ``file_path``."""
     root = catalog_root.resolve()
-    current = _identity(file_path).parent
-    while current != root:
-        if (current / "collection.json").exists() or (current / "versions.json").exists():
-            return current
-        parent = current.parent
-        if parent == current:
-            # Reached the filesystem root without passing through catalog_root.
-            return None
-        current = parent
-    return None
+    owner = collection_ancestor(_identity(file_path).parent, boundary=root, include_versions=True)
+    return owner if owner != root else None
 
 
 @dataclass

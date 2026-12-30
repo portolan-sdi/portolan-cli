@@ -56,7 +56,7 @@ _SCAN_GLOB = "*/collection.json"
 def _load(path: Path) -> dict[str, Any] | None:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return doc if isinstance(doc, dict) else None
 
@@ -114,19 +114,21 @@ def _carries_removed_field(doc: dict[str, Any]) -> bool:
     )
 
 
-def _item_paths(collection_path: Path) -> list[Path]:
+def _item_paths(collection_path: Path, root: Path) -> list[Path]:
     """The items a collection owns, or nothing when it cannot be read."""
     from portolan_core.stac_links import owned_item_hrefs
 
-    try:
-        return [path for _href, path in owned_item_hrefs(collection_path)]
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return []
+    return [
+        path
+        for _href, path in owned_item_hrefs(
+            collection_path, catalog_root=root, tolerate_invalid=True
+        )
+    ]
 
 
-def _items_carry_removed_field(collection_path: Path) -> bool:
+def _items_carry_removed_field(collection_path: Path, root: Path) -> bool:
     """Whether an item the collection owns carries a removed field."""
-    for item_path in _item_paths(collection_path):
+    for item_path in _item_paths(collection_path, root):
         item = _load(item_path)
         if item is not None and _carries_removed_field(item):
             return True
@@ -146,7 +148,7 @@ def detect_removed_fields(root: Path) -> str | None:
             return _REMOVED_FIELDS_MESSAGE
 
     for collection_path in collection_paths:
-        if _items_carry_removed_field(collection_path):
+        if _items_carry_removed_field(collection_path, root):
             return _REMOVED_FIELDS_MESSAGE
 
     return None

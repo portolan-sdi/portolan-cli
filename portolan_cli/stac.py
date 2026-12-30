@@ -17,6 +17,7 @@ from portolan_cli.providers import derive_provenance, resolve_providers
 from portolan_cli.report import emit
 from portolan_cli.viz.pmtiles_links import PMTILES_MEDIA_TYPE, pmtiles_asset_key
 from portolan_core.bbox import (
+    bbox_geometry,
     compute_bbox_union,
     get_bbox_validation_reason,
     snap_to_wgs84_range,
@@ -27,6 +28,7 @@ from portolan_core.errors import AssetKeyCollisionError, InvalidBboxError
 from portolan_core.extension_registry import EXTENSION_REGISTRY
 from portolan_core.format_families import VECTOR_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
+from portolan_core.models.schema import nodata_to_json
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -177,7 +179,7 @@ def create_item(
     bbox = _require_wgs84(bbox)
 
     # Generate polygon geometry from bbox
-    geometry = _bbox_to_polygon(bbox)
+    geometry = bbox_geometry(bbox)
 
     # Merge any custom properties
     item_properties = dict(properties) if properties else {}
@@ -213,23 +215,6 @@ def _require_wgs84(bbox: list[float]) -> list[float]:
     if reason is not None:
         raise InvalidBboxError(reason)
     return snap_to_wgs84_range(bbox)
-
-
-def _bbox_to_polygon(bbox: list[float]) -> dict[str, object]:
-    """Convert a bounding box to a GeoJSON Polygon geometry."""
-    min_x, min_y, max_x, max_y = bbox
-    return {
-        "type": "Polygon",
-        "coordinates": [
-            [
-                [min_x, min_y],
-                [min_x, max_y],
-                [max_x, max_y],
-                [max_x, min_y],
-                [min_x, min_y],  # Close the ring
-            ]
-        ],
-    }
 
 
 def load_catalog(catalog_path: Path) -> pystac.Catalog:
@@ -493,12 +478,12 @@ def projjson_of(crs: object) -> dict[str, Any] | None:
 
 def proj_code(metadata: object) -> str | None:
     """The ``proj:code`` that the metadata of one file gives, or None for an unnamed CRS."""
+    crs = getattr(metadata, "crs", None)
+    if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs):
+        return crs.upper() if crs.upper().startswith("EPSG:") else crs
     epsg = _get_stac_properties(metadata).get("proj:epsg")
     if epsg is not None:
         return f"EPSG:{epsg}"
-    crs = getattr(metadata, "crs", None)
-    if isinstance(crs, str) and _AUTHORITY_CODE.fullmatch(crs):
-        return crs
     projjson = projjson_of(crs)
     return None if projjson is None else _projjson_code(projjson)
 
@@ -515,6 +500,8 @@ def add_collection_properties_from_metadata(
 
     # proj:epsg is the extractors' internal CRS handoff; it never lands in published STAC.
     props.pop("proj:epsg", None)
+    if "geoparquet:feature_count" in props:
+        _drop_geometry_types(collection)
     collection.extra_fields.update(props)
 
     # Migration: older catalogs carried proj:epsg on the collection top level.
@@ -882,6 +869,8 @@ def add_geoparquet_facts(
     collection: pystac.Collection, metadata_list: Sequence[GeoParquetMetadata]
 ) -> None:
     """Make the ``geoparquet:*`` fields cover every GeoParquet file of a collection."""
+    from portolan_cli.metadata.geoparquet import geometry_type_properties
+
     # The rows of a plain Parquet table are not features.
     spatial = [m for m in metadata_list if m.has_geo]
     if not spatial:
@@ -889,7 +878,14 @@ def add_geoparquet_facts(
     collection.extra_fields["geoparquet:feature_count"] = sum(m.feature_count for m in spatial)
     types = [name for m in spatial for name in geometry_type_list(m.geometry_type)]
     if types:
-        collection.extra_fields["geoparquet:geometry_type"] = list(dict.fromkeys(types))
+        _drop_geometry_types(collection)
+        collection.extra_fields.update(geometry_type_properties(types))
+
+
+def _drop_geometry_types(collection: pystac.Collection) -> None:
+    """Drop both keys, because the number of types decides which one a collection declares."""
+    collection.extra_fields.pop("geoparquet:geometry_type", None)
+    collection.extra_fields.pop("geoparquet:geometry_types", None)
 
 
 def document_tabular_table(
@@ -1096,50 +1092,47 @@ def add_projection_extension(
 
     Args:
         item: The item to add extension fields to.
-        metadata: A metadata object with crs and bbox attributes. For rasters, should also have width, height, and transform.
+        metadata: A metadata object with crs and bbox attributes. For rasters, should also have width, height, and transform in proj:transform order.
     """
-    if not hasattr(metadata, "crs") or metadata.crs is None:
+    fields = projection_properties(metadata)
+    if not fields:
         return
 
-    # Set proj:code or proj:projjson. Drop both first, so a repeat call names one CRS.
+    # Drop both CRS fields first, so a repeat call names one CRS.
     item.properties.pop("proj:code", None)
     item.properties.pop("proj:projjson", None)
-    crs_str = metadata.crs
-    if isinstance(crs_str, str):
-        # Normalize EPSG codes
-        if crs_str.upper().startswith("EPSG:"):
-            item.properties["proj:code"] = crs_str.upper()
-        else:
-            # WKT or other format - store as-is
-            item.properties["proj:code"] = crs_str
-    elif isinstance(crs_str, dict):
-        # PROJJSON format (used by some GeoParquet files). A CRS with no code
-        # to name goes in proj:projjson (projection v2.0.0), not proj:code.
-        code = _projjson_code(crs_str)
-        if code is None:
-            item.properties["proj:projjson"] = crs_str
-        else:
-            item.properties["proj:code"] = code
-
-    # Set proj:bbox (native CRS bbox)
-    if hasattr(metadata, "bbox") and metadata.bbox is not None:
-        item.properties["proj:bbox"] = list(metadata.bbox)
-
-    # proj:shape is [height, width]. Test for real ints: MagicMock invents attributes.
-    height = getattr(metadata, "height", None)
-    width = getattr(metadata, "width", None)
-    if isinstance(height, int) and isinstance(width, int):
-        item.properties["proj:shape"] = [height, width]
-
-    # proj:transform is GDAL GeoTransform array
-    transform = getattr(metadata, "transform", None)
-    if transform is not None and isinstance(transform, (list, tuple)):
-        item.properties["proj:transform"] = list(transform)
+    item.properties.update(fields)
 
     # Update stac_extensions if not already present
     ext_url = EXTENSION_URLS["projection"]
     if ext_url not in item.stac_extensions:
         item.stac_extensions.append(ext_url)
+
+
+def projection_properties(metadata: object) -> dict[str, Any]:
+    """The ``proj:`` fields that a file's metadata gives, or none without a CRS."""
+    if not hasattr(metadata, "crs") or metadata.crs is None:
+        return {}
+
+    fields: dict[str, Any] = {"proj:code": proj_code(metadata)}
+    # A CRS that no code names goes in proj:projjson (projection v2.0.0).
+    if fields["proj:code"] is None and (projjson := projjson_of(metadata.crs)) is not None:
+        fields["proj:projjson"] = projjson
+
+    # Set proj:bbox (native CRS bbox)
+    if hasattr(metadata, "bbox") and metadata.bbox is not None:
+        fields["proj:bbox"] = list(metadata.bbox)
+
+    # proj:shape is [height, width]. Test for real ints: MagicMock invents attributes.
+    height = getattr(metadata, "height", None)
+    width = getattr(metadata, "width", None)
+    if isinstance(height, int) and isinstance(width, int):
+        fields["proj:shape"] = [height, width]
+
+    transform = getattr(metadata, "transform", None)
+    if transform is not None and isinstance(transform, (list, tuple)):
+        fields["proj:transform"] = list(transform)
+    return fields
 
 
 def _projjson_code(crs: dict[str, Any]) -> str | None:
@@ -1156,10 +1149,12 @@ def _projjson_code(crs: dict[str, Any]) -> str | None:
         except CRSError:
             pass
     try:
-        epsg = CRS.from_user_input(crs).to_epsg()
+        known = CRS.from_user_input(crs)
     except CRSError:
-        epsg = None
-    return f"EPSG:{epsg}" if epsg is not None else None
+        return None
+    epsg = known.to_epsg()
+    authority = ("EPSG", str(epsg)) if epsg is not None else known.to_authority()
+    return ":".join(authority) if authority is not None else None
 
 
 def geometry_type_list(value: object) -> list[str]:
@@ -1232,7 +1227,7 @@ def _build_bands_from_metadata(metadata: object) -> list[dict[str, object]] | No
     for i in range(band_count):
         band: dict[str, object] = {"name": f"band_{i + 1}", "data_type": dtype}
         if nodata is not None:
-            band["nodata"] = nodata
+            band["nodata"] = nodata_to_json(nodata)
         bands.append(band)
     return bands
 
@@ -1304,7 +1299,14 @@ def add_raster_extension(
 
 # Grid fields describe one item; a collection summary would merge unrelated grids.
 _PER_ITEM_GRID_FIELDS = frozenset(
-    {"proj:bbox", "proj:centroid", "proj:geometry", "proj:shape", "proj:transform"}
+    {
+        "proj:bbox",
+        "proj:centroid",
+        "proj:geometry",
+        "proj:projjson",
+        "proj:shape",
+        "proj:transform",
+    }
 )
 
 # Numeric fields summarized as a range rather than a set of values.
@@ -1323,6 +1325,17 @@ def _summary_values(value: object) -> list[object]:
     return [value]
 
 
+def one_geometry_type_key(props: Mapping[str, Any]) -> dict[str, Any]:
+    """Move a list under ``geoparquet:geometry_type`` to the plural key. Published items can hold one."""
+    from portolan_cli.metadata.geoparquet import geometry_type_properties
+
+    declared = props.get("geoparquet:geometry_type")
+    if not (isinstance(declared, list) and declared and all(isinstance(t, str) for t in declared)):
+        return dict(props)
+    rest = {key: value for key, value in props.items() if key != "geoparquet:geometry_type"}
+    return rest | geometry_type_properties(declared)
+
+
 def summarize_properties(properties: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Summarize item properties the way STAC 1.1.0 describes a collection."""
     import json
@@ -1330,7 +1343,7 @@ def summarize_properties(properties: Iterable[Mapping[str, Any]]) -> dict[str, A
     distinct: dict[str, dict[str, object]] = {}
     ranges: dict[str, list[float]] = {}
     for props in properties:
-        for key, value in props.items():
+        for key, value in one_geometry_type_key(props).items():
             if value is None or not _is_summarized(key) or key in _PER_ITEM_GRID_FIELDS:
                 continue
             if key in _RANGE_FIELDS:
@@ -1354,6 +1367,8 @@ class CollectionMember:
     start: datetime | None = None
     end: datetime | None = None
     properties: Mapping[str, Any] = field(default_factory=dict)
+    #: What each asset states in place of the item properties.
+    asset_properties: Sequence[Mapping[str, Any]] = ()
     extensions: tuple[str, ...] = ()
 
 
@@ -1426,7 +1441,9 @@ def derive_collection_fields(
     return CollectionFields(
         spatial=spatial,
         temporal=_temporal_extent(members),
-        summaries=summarize_properties(m.properties for m in members if m.properties),
+        summaries=summarize_properties(
+            props for m in members for props in (m.properties, *m.asset_properties) if props
+        ),
         item_extensions=tuple(
             dict.fromkeys(url for member in members for url in member.extensions)
         ),

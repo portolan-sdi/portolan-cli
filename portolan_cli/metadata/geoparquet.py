@@ -17,7 +17,7 @@ from portolan_core.models.schema import ColumnSchema, SchemaModel
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     import pyarrow as pa
@@ -38,6 +38,16 @@ class _Memo(Protocol):
 _WRITER_OWNED_KEYS: frozenset[bytes] = frozenset(
     {b"geo", b"ARROW:schema", b"pandas", b"geo:overviews"}
 )
+
+
+def geometry_type_properties(types: Sequence[str]) -> dict[str, str | list[str]]:
+    """One geometry type as the scalar ``geoparquet:geometry_type``, several as the sorted plural."""
+    names = sorted(set(types))
+    if not names:
+        return {}
+    if len(names) == 1:
+        return {"geoparquet:geometry_type": names[0]}
+    return {"geoparquet:geometry_types": names}
 
 
 @dataclass
@@ -95,8 +105,7 @@ class GeoParquetMetadata:
         if epsg is not None:
             props["proj:epsg"] = epsg
 
-        if self.geometry_type:
-            props["geoparquet:geometry_type"] = self.geometry_type
+        props.update(geometry_type_properties(self.geometry_type or []))
 
         if self.feature_count is not None:
             props["geoparquet:feature_count"] = self.feature_count

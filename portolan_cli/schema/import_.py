@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from portolan_core.models.schema import BandSchema, ColumnSchema, SchemaModel
+from portolan_core.models.schema import (
+    BandSchema,
+    ColumnSchema,
+    SchemaModel,
+    nodata_from_json,
+)
 from portolan_core.trace import count
 
 
@@ -16,6 +21,9 @@ def _parse_nodata(nodata_str: str | None) -> float | int | None:
     if not nodata_str or not nodata_str.strip():
         return None
     nodata_str = nodata_str.strip()
+    nodata = nodata_from_json(nodata_str)
+    if isinstance(nodata, float):
+        return nodata
     try:
         # Preserve integer type if no decimal point or exponent
         if "." not in nodata_str and "e" not in nodata_str.lower():
@@ -162,7 +170,7 @@ def import_schema_parquet(
                     BandSchema(
                         name=row["name"],
                         data_type=row["data_type"],
-                        nodata=row.get("nodata"),
+                        nodata=nodata_from_json(row.get("nodata")),
                         description=row.get("description"),
                         unit=row.get("unit"),
                     )

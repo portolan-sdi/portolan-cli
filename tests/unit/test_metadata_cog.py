@@ -27,7 +27,7 @@ SYNTHETIC_PIXEL = 0.15 / 64
 # The RapidAI4EO sample sits in UTM 33N on an exact 3 m grid, which makes it the
 # fixture to assert resolution and transform against.
 RAPIDAI4EO_BOUNDS = (364800.0, 4823400.0, 365400.0, 4824000.0)
-RAPIDAI4EO_GDAL_TRANSFORM = (364800.0, 3.0, 0.0, 4824000.0, 0.0, -3.0)
+RAPIDAI4EO_TRANSFORM = (3.0, 0.0, 364800.0, 0.0, -3.0, 4824000.0)
 
 
 class TestExtractCOGMetadata:
@@ -125,10 +125,10 @@ class TestExtractCOGMetadata:
         assert y_res == pytest.approx(SYNTHETIC_PIXEL)
 
     @pytest.mark.unit
-    def test_transform_is_gdal_ordered(self, valid_rgb_cog: Path) -> None:
-        """transform uses GDAL GeoTransform order, not affine order."""
+    def test_transform_is_in_stac_order(self, valid_rgb_cog: Path) -> None:
+        """transform uses the row order of proj:transform, not GDAL GeoTransform order."""
         metadata = extract_cog_metadata(valid_rgb_cog)
-        assert metadata.transform == RAPIDAI4EO_GDAL_TRANSFORM
+        assert metadata.transform == RAPIDAI4EO_TRANSFORM
 
     @pytest.mark.unit
     def test_raises_for_nonexistent_file(self, tmp_path: Path) -> None:
@@ -165,7 +165,7 @@ class TestCOGMetadataToDict:
             "nodata": 255.0,
             "resolution": (0.5, 0.25),
             "nodatavals": (255.0, None),
-            "transform": (0.0, 0.5, 0.0, 3.0, 0.0, -0.25),
+            "transform": (0.5, 0.0, 0.0, 0.0, -0.25, 3.0),
         }
         kwargs.update(overrides)
         return COGMetadata(**kwargs)  # type: ignore[arg-type]
@@ -183,7 +183,7 @@ class TestCOGMetadataToDict:
             "nodata": 255.0,
             "resolution": [0.5, 0.25],
             "nodatavals": [255.0, None],
-            "transform": [0.0, 0.5, 0.0, 3.0, 0.0, -0.25],
+            "transform": [0.5, 0.0, 0.0, 0.0, -0.25, 3.0],
         }
 
     @pytest.mark.unit

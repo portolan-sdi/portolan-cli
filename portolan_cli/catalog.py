@@ -674,13 +674,17 @@ def _link_title_from_target(
     return title if isinstance(title, str) and title.strip() else None
 
 
-def ensure_link_titles(catalog_root: Path) -> bool:
+def ensure_link_titles(catalog_root: Path, *, repair: bool = False) -> bool:
     """Backfill ``title`` (and ``type``) on all child/item links."""
+    from rashid_core.api import is_absolute_href
+
     changed_any = False
 
     for stac_file, content in iter_stac_objects(catalog_root):
         file_changed = False
-        for link, _href, _path in iter_links(content, stac_file.parent, ("child", "item")):
+        for link, href, _path in iter_links(content, stac_file.parent, ("child", "item")):
+            if repair and is_absolute_href(href):
+                continue
             # Fill a missing media type (STAC best practice).
             if not link.get("type"):
                 link["type"] = (
@@ -688,6 +692,9 @@ def ensure_link_titles(catalog_root: Path) -> bool:
                 )
                 file_changed = True
 
+            existing_title = link.get("title")
+            if repair and isinstance(existing_title, str) and existing_title.strip():
+                continue
             title = _link_title_from_target(stac_file, link, catalog_root)
             if title and link.get("title") != title:
                 link["title"] = title

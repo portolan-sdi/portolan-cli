@@ -185,8 +185,35 @@ them, `--fix` publishes items with no structural links, no checksums, and a
 stale mirror, so the finding count goes **up**. Any new pass that writes
 an item JSON takes one of these two paths.
 
-`update_item_metadata` owns bbox, geometry and the raster `bands` array. It does
-**not** own `properties.datetime`, which records when the observation happened
+`fixers.repair_header_facts` runs on every `check --fix`, with no finding. It
+corrects facts that an older Portolan recorded wrongly and that no rashid rule
+reports: `proj:transform` in GDAL order, a cell size that ignores rotation, an
+unsorted `proj:bbox`, a null `nodata`, WKT in `proj:code`, the bbox without
+width of a whole-turn raster, and a list under `geoparquet:geometry_type`. It reads the header of the local raster and changes
+a value only when it equals what the older code wrote for that header. Leave any
+other value alone. An item value that differs from the header of the first raster
+came from a person, so no asset states that field. It also gives each raster of an
+item its own grid, and widens an item bbox that holds the first raster only. Only
+`data` assets with a CRS count for the bbox. It cuts the box of a bbox that crosses
+the antimeridian. The terminal counts the files for each kind of correction, for a
+dry run too. One warning counts the items it could not check.
+
+A directory can hold `catalog.json` and `collection.json`. rashid gives its items
+to the catalog. The fixers use `_Graph`, which gives them to the collection, so
+the item links stay. A catalog below that holds items and no collection is part of
+the collection too. rashid still reports `PTL-LNK-002` on the catalog, and
+`PTL-LNK-006` on the collection and its items, after each `--fix`. The rebuilt
+links keep the order of the old ones and each `item` or `child` link to another
+host.
+
+A dry run writes nothing. It gives `owned_run` an open state, because that block
+otherwise commits and rewrites the root `versions.json`. When
+`items.parquet` cannot be written, `FixResult.reason` says why and the terminal
+always prints it. Other skips show only with `--verbose`, or when their fixer
+changed nothing.
+
+`update_item_metadata` owns bbox, geometry, the raster `bands` array, and the
+`proj:` grid fields of a raster. It does **not** own `properties.datetime`, which records when the observation happened
 and cannot be read off the bytes. Keep whatever the item carries, including the
 `null` `add` writes without `--datetime`. Keep the href's existing spelling when
 it already resolves to the same file, or every run rewrites `./x.tif` to `x.tif`

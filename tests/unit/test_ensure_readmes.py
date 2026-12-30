@@ -76,6 +76,31 @@ class TestEnsureReadmes:
                 }
             ]
 
+    @pytest.mark.parametrize("required_files", [False, True])
+    def test_does_not_repair_readme_link_through_organizer_alias(
+        self, tmp_path: Path, *, required_files: bool
+    ) -> None:
+        from portolan_cli.validation.fixers import FIXERS
+
+        _write(tmp_path / "catalog.json", _catalog())
+        organizer = tmp_path / "roads/2024/catalog.json"
+        provider = tmp_path / "shared/provider.json"
+        _write(provider, _catalog("shared"))
+        organizer.parent.mkdir(parents=True)
+        organizer.symlink_to(provider)
+        before = provider.read_bytes()
+
+        if required_files:
+            FIXERS["required_files"](tmp_path, False)
+            assert (organizer.parent / "AGENTS.md").exists()
+        else:
+            assert ensure_readmes(tmp_path)
+
+        assert (organizer.parent / "README.md").exists()
+        assert organizer.is_symlink()
+        assert organizer.resolve() == provider
+        assert provider.read_bytes() == before
+
     def test_is_idempotent(self, tmp_path: Path) -> None:
         _write(tmp_path / "catalog.json", _catalog())
 

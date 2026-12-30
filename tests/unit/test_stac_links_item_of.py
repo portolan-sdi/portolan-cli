@@ -29,6 +29,7 @@ def _write_item(path: Path, **hrefs: str) -> None:
 
 @given(value=VALUES, name=st.sampled_from(["directory", "stem", "other"]), encoded=st.booleans())
 @example(value="a%20", name="other", encoded=False)
+@example(value="%00", name="directory", encoded=False)
 @example(value="[1]", name="other", encoded=True)
 def test_the_item_is_found_by_its_href(value: str, name: str, encoded: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
