@@ -763,6 +763,28 @@ def is_organizing_catalog(path: Path, *, boundary: Path) -> bool:
     return data is not None and data.get("type") == "Catalog"
 
 
+def is_collection_directory(directory: Path, *, boundary: Path) -> bool:
+    """Whether the named collection document is present and not an organizing Catalog."""
+    document = directory / "collection.json"
+    return document.exists() and not is_organizing_catalog(document, boundary=boundary)
+
+
+def collection_ancestor(
+    directory: Path, *, boundary: Path, include_versions: bool = False
+) -> Path | None:
+    """Find the nearest Collection, optionally recognizing versions owners below the boundary."""
+    root = boundary.resolve()
+    directory = directory.resolve()
+    for ancestor in (directory, *directory.parents):
+        if not ancestor.is_relative_to(root):
+            break
+        if include_versions and ancestor != root and (ancestor / "versions.json").exists():
+            return ancestor
+        if is_collection_directory(ancestor, boundary=root):
+            return ancestor
+    return None
+
+
 def catalog_collections(catalog_root: Path) -> list[str]:
     """Collection IDs below the root, retaining unreadable collection.json candidates."""
     ids = set()

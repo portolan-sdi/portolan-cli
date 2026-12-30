@@ -22,6 +22,7 @@ from portolan_cli.metadata.update import (
 from portolan_core.constants import LEGACY_MANAGED_FIELD, REMOVED_PORTOLAN_FIELDS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
+    collection_ancestor,
     contained_link_target,
     contained_path,
     item_of,
@@ -594,12 +595,8 @@ def _prepare_missing(
 
 
 def _resolve_collection_dir(file_path: Path, fallback: Path) -> Path:
-    """Find the nearest ancestor of `file_path` containing collection.json."""
-    if (fallback / "collection.json").exists():
-        return fallback
-    for ancestor in file_path.resolve().parents:
-        if (ancestor / "collection.json").exists():
-            return ancestor
-        if ancestor == fallback.resolve():
-            break
-    return fallback
+    """Find the nearest collection or explicit versions owner of the file."""
+    return (
+        collection_ancestor(file_path.resolve().parent, boundary=fallback, include_versions=True)
+        or fallback
+    )

@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, Any
 from portolan_cli.formats import RASTER, RASTER_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import ItemModel
-from portolan_core.stac_links import contained_asset_path, data_asset_key, href_names
+from portolan_core.stac_links import (
+    collection_ancestor,
+    contained_asset_path,
+    data_asset_key,
+    href_names,
+)
 from portolan_core.versions import (
     Asset,
     read_versions,
@@ -277,12 +282,9 @@ def _statistics_scope(file_path: Path) -> tuple[Path | None, Path | None]:
     if catalog_root is None:
         return None, None
 
-    for parent in file_path.parents:
-        if (parent / "collection.json").exists():
-            return catalog_root, parent
-        if parent == catalog_root:
-            break
-    return catalog_root, None
+    return catalog_root, collection_ancestor(
+        file_path.parent, boundary=catalog_root, include_versions=True
+    )
 
 
 def _merge_band(fresh: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:

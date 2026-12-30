@@ -48,6 +48,7 @@ from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.json_io import write_json_atomic
 from portolan_core.query import ItemInfo
 from portolan_core.stac_links import (
+    collection_ancestor,
     contained_asset_path,
     contained_link_target,
     contained_path,
@@ -967,10 +968,10 @@ def stage_rewritten(state: RunState, paths: Iterable[Path]) -> None:
     """Stage the new bytes of each tracked file that a pass rewrote, as ``add`` records them."""
     root = state.catalog_root.resolve()
     for path in paths:
-        collection_dir = next(
-            (p for p in path.resolve().parents if (p / "collection.json").is_file()), None
+        collection_dir = collection_ancestor(
+            path.resolve().parent, boundary=root, include_versions=True
         )
-        if collection_dir is None or not collection_dir.is_relative_to(root):
+        if collection_dir is None:
             continue
         key = versions_asset_key(path, collection_dir)
         previous = state.tracked_assets(collection_dir).get(key)

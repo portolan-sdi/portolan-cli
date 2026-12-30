@@ -30,10 +30,10 @@ from portolan_cli.validation.remediation import remediation_of
 from portolan_core.errors import InvalidStacObjectError
 from portolan_core.stac_links import (
     carry_link_fields,
+    collection_ancestor,
     contained_asset_path,
     contained_path,
     in_link_order,
-    is_organizing_catalog,
     iter_stac_objects,
 )
 
@@ -1338,13 +1338,7 @@ def _collection_dir_of(path: Path, root: Path) -> Path | None:
     resolved = contained_path(root, path)
     if resolved is None:
         return None
-    for ancestor in resolved.parents:
-        document = ancestor / "collection.json"
-        if document.exists() and not is_organizing_catalog(document, boundary=root):
-            return ancestor
-        if ancestor == root.resolve():
-            break
-    return None
+    return collection_ancestor(resolved.parent, boundary=root)
 
 
 def _refresh_mirrors(

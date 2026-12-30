@@ -24,7 +24,13 @@ from portolan_cli.metadata.models import (
 from portolan_cli.partitioning import unmatched_patterns
 from portolan_cli.scan.detect import is_hive_partition_dir
 from portolan_core.run_state import RunState, stat_matches
-from portolan_core.stac_links import ItemIndex, contained_asset_path, contained_path, is_glob_href
+from portolan_core.stac_links import (
+    ItemIndex,
+    contained_asset_path,
+    contained_path,
+    is_collection_directory,
+    is_glob_href,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -67,10 +73,12 @@ def scan_catalog_metadata(catalog_path: Path, *, state: RunState | None = None) 
 
 
 def _scan_node(node_dir: Path, report: MetadataReport, state: RunState) -> None:
-    if (node_dir / "collection.json").exists():
+    if is_collection_directory(node_dir, boundary=state.catalog_root) or (
+        (node_dir / "versions.json").exists() and node_dir.resolve() != state.catalog_root.resolve()
+    ):
         _scan_collection(node_dir, report, state)
         return
-    if (node_dir / "catalog.json").exists():
+    if (node_dir / "catalog.json").exists() or (node_dir / "collection.json").exists():
         # Each child of a catalog is a sub-catalog or a collection; recurse.
         for child in _iter_significant_subdirs(node_dir, report, state):
             _scan_node(child, report, state)
@@ -156,16 +164,18 @@ def _scan_collection_child(
     report: MetadataReport,
     state: RunState,
 ) -> None:
-    if (child / "catalog.json").exists():
+    has_catalog = (child / "catalog.json").exists()
+    if (child / "versions.json").exists() or (
+        not has_catalog and is_collection_directory(child, boundary=state.catalog_root)
+    ):
+        _scan_collection(child, report, state)
+        return
+
+    if has_catalog or (child / "collection.json").exists():
         # The collection stays the data-owning unit for versions.json and item assets.
         for grandchild in _iter_significant_subdirs(child, report, state):
             _scan_collection_child(grandchild, collection_dir, registered, claims, report, state)
         _emit_orphans(child, registered, report)
-        return
-
-    if (child / "collection.json").exists():
-        # A nested collection emits its own orphans.
-        _scan_collection(child, report, state)
         return
 
     items = ItemIndex(child, catalog_root=state.catalog_root)
