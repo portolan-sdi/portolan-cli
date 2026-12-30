@@ -137,6 +137,10 @@ packages = ["portolan_cli"]
 # ---------- workspace ----------
 # packages/portolan-core is the library without Click or the geospatial stack.
 
+[tool.uv]
+# Coverage can delete modules during concurrent imports: https://github.com/coveragepy/coveragepy/issues/2247
+constraint-dependencies = ["coverage<7.13.3"]
+
 [tool.uv.workspace]
 members = ["packages/portolan-core"]
 
