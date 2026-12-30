@@ -1105,7 +1105,7 @@ def record_replaced_files(
     from portolan_cli.derived_assets import source_for_add
     from portolan_cli.finalization import stage_rewritten
     from portolan_core.run_state import stat_matches
-    from portolan_core.stac_links import catalog_collections
+    from portolan_core.stac_links import catalog_collections, local_item_path
 
     root = state.catalog_root
     within = (scope or root).resolve()
@@ -1113,18 +1113,21 @@ def record_replaced_files(
     for collection in catalog_collections(root):
         directory = state.collection_dir(collection)
         try:
+            if local_item_path(root, directory / "versions.json") is None:
+                continue
             assets = state.tracked_assets(directory)
             replaced = [
                 path
-                for asset in assets.values()
+                for key, asset in assets.items()
                 if (path := root / asset.href).is_file()
                 and path.resolve().is_relative_to(within)
+                and state.tracked_local_asset(path, directory, tracked=assets) == (key, asset)
                 and not stat_matches(path.stat(), asset.mtime, asset.size_bytes)
                 and source_for_add(root, asset.href) is None
                 and state.checksum(path) != asset.sha256
             ]
             if not dry_run:
-                stage_rewritten(state, replaced)
+                replaced = stage_rewritten(state, replaced, collection_dir=directory)
         except (OSError, ValueError) as exc:
             path = directory / "versions.json"
             results.append(FixResult(path, FixAction.SKIPPED, False, f"Cannot read assets: {exc}"))

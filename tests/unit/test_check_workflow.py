@@ -233,6 +233,94 @@ class TestReplacedFiles:
         assert drifted == ["roads/a.geojson", *(["roads/thumb.png"] if dry_run else [])]
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_outer_collection_records_only_its_exact_local_replacement(
+        self, catalog: Path, dry_run: bool, shared: bool
+    ) -> None:
+        from hashlib import sha256
+
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        outer = catalog / "roads"
+        inner = outer / "nested"
+        inner.mkdir()
+        (inner / "collection.json").write_text(json.dumps({"id": "nested"}))
+        path = inner / "book.xlsx"
+        path.write_bytes(b"new book")
+        versions_path = outer / "versions.json"
+        manifest = json.loads(versions_path.read_text())
+        key = "nested/book.xlsx"
+        old_digest = sha256(b"old").hexdigest()
+        manifest["versions"][-1]["assets"][key] = {
+            "href": "roads/nested/book.xlsx",
+            "sha256": old_digest,
+            "size_bytes": 3,
+        }
+        versions_path.write_text(json.dumps(manifest))
+        owners = [(versions_path, key)]
+        inner_versions = inner / "versions.json"
+        if shared:
+            manifest["versions"][-1]["assets"] = {
+                path.name: manifest["versions"][-1]["assets"][key]
+            }
+            inner_versions.write_text(json.dumps(manifest))
+            owners.append((inner_versions, path.name))
+        before = {manifest_path: manifest_path.read_bytes() for manifest_path, _ in owners}
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=dry_run, scope=path)
+        assert [(result.file_path, result.success) for result in results] == [(path, True)] * len(
+            owners
+        )
+        for manifest_path, asset_key in owners:
+            if dry_run:
+                assert manifest_path.read_bytes() == before[manifest_path]
+            else:
+                record = json.loads(manifest_path.read_text())["versions"][-1]["assets"][asset_key]
+                assert record["sha256"] == sha256(path.read_bytes()).hexdigest()
+                assert record["size_bytes"] == path.stat().st_size
+        assert inner_versions.exists() is shared
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.parametrize("kind", ["foreign", "wrong-key", "alias"])
+    def test_non_owned_replacement_is_never_reported_as_updated(
+        self, catalog: Path, dry_run: bool, kind: str
+    ) -> None:
+        from hashlib import sha256
+
+        from portolan_cli.metadata.fix import FixAction
+        from portolan_cli.validation.fixers import record_replaced_files
+        from portolan_cli.version_ops import owned_run
+
+        outer = catalog / "roads"
+        target = outer / "book.xlsx"
+        if kind == "foreign":
+            target = catalog / "other" / "book.xlsx"
+            target.parent.mkdir()
+            (target.parent / "collection.json").write_text(json.dumps({"id": "other"}))
+        target.write_bytes(b"new book")
+        path = target
+        if kind == "alias":
+            path = outer / "alias.xlsx"
+            path.symlink_to(target)
+        key = "wrong.xlsx" if kind == "wrong-key" else path.name
+        versions_path = outer / "versions.json"
+        manifest = json.loads(versions_path.read_text())
+        manifest["versions"][-1]["assets"][key] = {
+            "href": path.relative_to(catalog).as_posix(),
+            "sha256": sha256(b"old").hexdigest(),
+            "size_bytes": 3,
+        }
+        versions_path.write_text(json.dumps(manifest))
+        before = versions_path.read_bytes()
+        with owned_run(catalog) as state:
+            results = record_replaced_files(state, dry_run=dry_run)
+        assert not any(result.action == FixAction.UPDATED for result in results)
+        assert versions_path.read_bytes() == before
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         ("scope", "recorded"),
         [("", ["other", "roads"]), ("roads", ["roads"]), ("roads/thumb.png", ["roads"])],

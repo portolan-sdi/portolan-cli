@@ -492,9 +492,9 @@ def test_a_published_json_file_stays_an_asset(tmp_path: Path, document: dict[str
         assert "example.json" in hrefs
 
 
-def _pushed(root: Path, collection: str) -> set[str]:
-    """The files of a collection in an empty bucket after a push. Each is in versions.json."""
-    store = MemoryStore()
+def _pushed(root: Path, collection: str, *, store: MemoryStore | None = None) -> set[str]:
+    """The recorded files of a collection after a push to the given or an empty bucket."""
+    store = store if store is not None else MemoryStore()
     with patch("portolan_cli.sync.upload.S3Store", return_value=store):
         assert push(root, collection, "s3://bucket/c", force=True).success
     prefix = f"c/{collection}/"
@@ -1151,12 +1151,14 @@ def test_an_item_linked_from_an_outer_collection_is_no_asset(
     else:
         document["links"] = [link for link in document["links"] if link["rel"] != "collection"]
     path.write_text(json.dumps(document), "utf-8")
+    store = MemoryStore()
+    _pushed(root, "scenes", store=store)
     vector = item / "areas.parquet"
     geopandas.GeoDataFrame(geometry=[Point(5, 52)], crs="EPSG:4326").to_parquet(vector)
 
     _add(root, vector, force=True)
 
-    assert _pushed(root, "scenes/s1") == {"areas.parquet"}
+    assert _pushed(root, "scenes/s1", store=store) == {"areas.parquet"}
     outer = root / "scenes" / "collection.json"
     inner = item / "collection.json"
     other = root / "v" / "dutch.parquet"
@@ -1952,6 +1954,47 @@ def test_rm_last_item_preserves_foreign_mirror_registrations(
         assert mirror.read_bytes() == b"publisher bytes"
     if registration == "foreign-version":
         assert latest["items.parquet"]["href"] == "scenes/publisher.parquet"
+
+
+def test_check_records_a_replaced_workbook_owned_by_the_outer_collection(tmp_path: Path) -> None:
+    from portolan_cli.add import SKIP_CHANGED_COMPANION, SKIP_COMPANION
+
+    root = _catalog(tmp_path / "c")
+    item = _scene(root, 100)
+    book = item / "codebook.xlsx"
+    book.write_bytes(b"old workbook")
+    _add(root, item)
+    outer_versions = item.parent / "versions.json"
+    key = "s1/codebook.xlsx"
+    old = json.loads(outer_versions.read_text())["versions"][-1]["assets"][key]
+    assert old["href"] == "scenes/s1/codebook.xlsx"
+
+    book.unlink()
+    inner = item / "dutch.parquet"
+    _write_vector(inner)
+    _add(root, inner, collection_id="scenes/s1")
+    inner_versions = item / "versions.json"
+    inner_before = inner_versions.read_bytes()
+    book.write_bytes(b"old workbook")
+    outcome = run_add([book], catalog_root=root, generate_thumbnails=False)
+    assert outcome.failures == []
+    assert outcome.skipped == [(book, SKIP_COMPANION)]
+    assert outcome.mirrors.generated == ["scenes"]
+    assert inner_versions.read_bytes() == inner_before
+
+    book.write_bytes(b"replacement workbook")
+    outcome = run_add([book], catalog_root=root, generate_thumbnails=False)
+    assert outcome.skipped == [(book, SKIP_CHANGED_COMPANION)]
+    assert (
+        json.loads(outer_versions.read_text())["versions"][-1]["assets"][key]["sha256"]
+        == old["sha256"]
+    )
+
+    checked = CliRunner().invoke(cli, ["check", "--fix", str(root)])
+    updated = json.loads(outer_versions.read_text())["versions"][-1]["assets"][key]
+    assert updated["sha256"] == sha256(book.read_bytes()).hexdigest(), checked.output
+    assert updated["size_bytes"] == book.stat().st_size
+    assert "codebook.xlsx" not in json.loads(inner_versions.read_text())["versions"][-1]["assets"]
 
 
 @pytest.mark.parametrize("remote_key", ["remote", "new"])

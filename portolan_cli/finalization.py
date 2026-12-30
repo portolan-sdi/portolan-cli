@@ -1042,23 +1042,26 @@ def stage_companions(state: RunState, collection_id: str, paths: list[Path]) -> 
     state.stage(collection_id, assets=records, minor=True)
 
 
-def stage_rewritten(state: RunState, paths: Iterable[Path]) -> None:
-    """Stage the new bytes of each tracked file that a pass rewrote, as ``add`` records them."""
+def stage_rewritten(
+    state: RunState, paths: Iterable[Path], *, collection_dir: Path | None = None
+) -> list[Path]:
+    """Stage rewritten tracked files in their recorded owner, and return the staged paths."""
     root = state.catalog_root.resolve()
+    staged: list[Path] = []
     for path in paths:
-        collection_dir = next(
+        directory = collection_dir or next(
             (p for p in path.resolve().parents if (p / "collection.json").is_file()), None
         )
-        if collection_dir is None or not collection_dir.is_relative_to(root):
+        if directory is None or not directory.resolve().is_relative_to(root):
             continue
-        key = versions_asset_key(path, collection_dir)
-        previous = state.tracked_assets(collection_dir).get(key)
-        if previous is None:
+        tracked = state.tracked_local_asset(path, directory)
+        if tracked is None:
             continue
+        key, previous = tracked
         state.invalidate(path)
         stat = path.stat()
         _, feature_count, fingerprint = _asset_freshness_fields(
-            path, is_collection_level=path.parent.resolve() == collection_dir, state=state
+            path, is_collection_level=path.parent.resolve() == directory.resolve(), state=state
         )
         record = replace(
             previous,
@@ -1069,7 +1072,9 @@ def stage_rewritten(state: RunState, paths: Iterable[Path]) -> None:
         )
         if fingerprint is not None:
             record = replace(record, feature_count=feature_count, schema_fingerprint=fingerprint)
-        state.stage(collection_dir.relative_to(root).as_posix(), assets={key: record})
+        state.stage(directory.resolve().relative_to(root).as_posix(), assets={key: record})
+        staged.append(path)
+    return staged
 
 
 def _emit_stale_asset_warnings(

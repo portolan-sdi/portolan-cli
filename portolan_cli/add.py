@@ -1480,16 +1480,41 @@ class AddOutcome:
         }
 
 
-def _tracked_asset(path: Path, state: RunState) -> Asset | None:
-    """Return the record of a file once this run commits, or None when the catalog lacks it."""
-    from portolan_cli.remove import _resolve_collection_dir
+def _tracked_asset_owners(path: Path, state: RunState) -> list[tuple[str, Asset]]:
+    """Every ancestor collection that records this exact local asset."""
+    from portolan_core.stac_links import local_item_path
 
-    directory = _resolve_collection_dir(path, state.catalog_root)
-    if directory is None:
-        return None
     root = state.catalog_root.resolve()
-    assets = state.tracked_assets(directory).values()
-    return next((a for a in assets if (root / a.href).resolve() == path.resolve()), None)
+    local = local_item_path(state.catalog_root, path)
+    if local is None:
+        return []
+    owners: list[tuple[str, Asset]] = []
+    for directory in local.parents:
+        if directory == root:
+            break
+        if not any((directory / name).is_file() for name in ("versions.json", "collection.json")):
+            continue
+        tracked = state.tracked_local_asset(local, directory)
+        if tracked is not None:
+            _, asset = tracked
+            owners.append((directory.relative_to(root).as_posix(), asset))
+    return owners
+
+
+def _classify_tracked_workbooks(
+    skipped: list[Path], skip_reasons: dict[Path, str], state: RunState
+) -> dict[Path, set[str]]:
+    """Recognize tracked Excel companions and identify the collections that actually own them."""
+    tracked_owners: dict[Path, set[str]] = {}
+    for path in skipped:
+        if skip_reasons.get(path) != SKIP_EXCEL:
+            continue
+        owners = _tracked_asset_owners(path, state)
+        if owners:
+            same = all(state.unchanged(path, asset) for _, asset in owners)
+            skip_reasons[path] = SKIP_COMPANION if same else SKIP_CHANGED_COMPANION
+            tracked_owners[path] = {owner for owner, _ in owners}
+    return tracked_owners
 
 
 def _collections_to_refresh(
@@ -1497,6 +1522,8 @@ def _collections_to_refresh(
     skips: list[tuple[Path, str]],
     catalog_root: Path,
     state: RunState | None = None,
+    *,
+    tracked_owners: dict[Path, set[str]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Warn about each file that stayed out of the catalog, and find the collections to refresh."""
     from portolan_cli.remove import _resolve_collection_dir
@@ -1506,6 +1533,9 @@ def _collections_to_refresh(
     for p, reason in skips:
         if reason not in SKIPS_THAT_TRACK:
             emit("warn", f"Skipping {p.name}: {reason}")
+            continue
+        if tracked_owners is not None and p in tracked_owners:
+            affected.update(tracked_owners[p])
             continue
         # A nested collection id spans several path segments.
         recorded = _recorded_item(p, state) if state is not None and p.parent.is_dir() else None
@@ -1569,12 +1599,11 @@ def run_add(  # noqa: PLR0913 - each add option is a keyword argument
                 state=state,
             )
         # add_files gives every skip a reason. A path without one reads as unchanged.
-        for path in skipped:
-            if skip_reasons.get(path) == SKIP_EXCEL and (asset := _tracked_asset(path, state)):
-                same = state.unchanged(path, asset)
-                skip_reasons[path] = SKIP_COMPANION if same else SKIP_CHANGED_COMPANION
+        tracked_owners = _classify_tracked_workbooks(skipped, skip_reasons, state)
         skips = [(p, skip_reasons.get(p, SKIP_UNCHANGED)) for p in skipped]
-        affected, versioned = _collections_to_refresh(added, skips, catalog_root, state)
+        affected, versioned = _collections_to_refresh(
+            added, skips, catalog_root, state, tracked_owners=tracked_owners
+        )
 
         try:
             with trace.span("add.mirrors"):
