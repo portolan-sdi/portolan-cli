@@ -1357,11 +1357,14 @@ def _publish_manifest(writer: _PullWriter, collection: str, versions: VersionsFi
     writer.destination("versions.json", "versions")
     rel = f"{collection}/versions.json"
     content = json_bytes(_serialize_versions_file(versions))
+    plan = writer.plan
+    if plan is not None and collection not in plan.coordinated:
+        writer.save_record(plan.retired_baselines({collection}, writer.record.get))
     writer.write(rel, content, "versions")
     writer.save_record({rel: document_digest(rel, content)})
     _update_root_index(writer, collection, versions)
-    if writer.plan is not None and collection not in writer.plan.coordinated:
-        writer.plan.installed.add(collection)
+    if plan is not None and collection not in plan.coordinated:
+        plan.installed.add(collection)
 
 
 def _update_root_index(writer: _PullWriter, collection: str, versions: VersionsFile) -> None:
@@ -1753,9 +1756,13 @@ async def _walk_documents(
             writer.report("error", f"Failed to read {document_rel}: {e}")
             failed = True
             return
+        from portolan_cli.sync.transport import _relative_document_hrefs
+
         writer.documents_seen[document_rel] = stac_type
         files, below = published_files_with_types(
-            document, document_rel, in_collection=in_collection
+            _relative_document_hrefs(document, document_rel, remote_url=writer.remote_url),
+            document_rel,
+            in_collection=in_collection,
         )
         # A glob names no object, and Windows accepts no such file name.
         named.update(rel for rel in files if "*" not in rel)
@@ -2008,6 +2015,7 @@ def _finish_coordinated_pull(
                 writer,
                 {c: read_versions(plan.root / c / "versions.json") for c in plan.coordinated},
             )
+            plan.record_updates.update(plan.retired_baselines(plan.coordinated, writer.record.get))
             writer.record.save(plan.record_updates)
             if force:
                 writer.record.settle(plan.record_updates)

@@ -297,7 +297,10 @@ def _relative_document_hrefs(
 
     def normalize(entry: Any) -> Any:
         if isinstance(entry, dict) and isinstance(entry.get("href"), str):
-            return {**entry, "href": relative(entry["href"])}
+            try:
+                return {**entry, "href": relative(entry["href"])}
+            except ValueError:
+                return entry
         return entry
 
     links, assets = document.get("links"), document.get("assets")

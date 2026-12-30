@@ -105,7 +105,7 @@ class PullPlan:
     backups: dict[Path, Path | None] = field(default_factory=dict)
     written: dict[Path, str] = field(default_factory=dict)
     retained: set[Path] = field(default_factory=set)
-    document_baseline: dict[Path, str] = field(default_factory=dict)
+    document_baseline: dict[Path, str | None] = field(default_factory=dict)
     remote_url: str = ""
     exclude_patterns: list[str] = field(init=False)
 
@@ -146,6 +146,14 @@ class PullPlan:
                     blocked.update(participants)
                 if len(participants) > 1:
                     self.coordinated.update(participants)
+        if self.coordinated and not unreadable:
+            try:
+                self._current_claims(lambda *_: None, initial=True)
+            except (OSError, ValueError, RuntimeError) as error:
+                for collection in self.coordinated:
+                    self.blocked[collection] = [f"Could not establish local ownership: {error}"]
+                self.replacing.difference_update(self.coordinated)
+                self.coordinated.clear()
         if unreadable:
             blocked.update(self.coordinated)
             for collection in blocked:
@@ -227,8 +235,10 @@ class PullPlan:
             self.retained.add(target)
             problems.append(f"Could not restore {target}: {error}. Backups: {self.backup_dir}")
 
-    def _current_claims(self, report: Report) -> dict[Path, set[str | None]]:
-        """Find claims of manifests that could not be restored or changed concurrently."""
+    def _current_claims(
+        self, report: Report, *, initial: bool = False
+    ) -> dict[Path, set[str | None]]:
+        """Collect current manifest digests and dependencies of surviving document edits."""
         protected: dict[Path, set[str | None]] = defaultdict(set)
         surviving: dict[str, bool] = {}
         try:
@@ -238,14 +248,23 @@ class PullPlan:
                 )
                 changed = current != self.local.get(collection)
                 surviving[collection] = changed
-                if changed and current.current_snapshot is not None:
-                    for asset in current.current_snapshot.assets.values():
-                        with suppress(UnpublishedPathError):
-                            protected[safe_path(self.root, asset.href)].add(
-                                normalized_sha256(asset.sha256)
-                            )
-            documents, named = self._current_documents(surviving)
+                if initial and changed:
+                    raise ValueError(f"Local manifest changed during planning: {collection}")
+                if current.current_snapshot is None:
+                    continue
+                for asset in current.current_snapshot.assets.values():
+                    try:
+                        target = safe_path(self.root, asset.href)
+                    except UnpublishedPathError:
+                        continue
+                    digest = normalized_sha256(asset.sha256)
+                    if digest is None:
+                        raise ValueError(f"Invalid manifest asset entry: {asset.href}")
+                    protected[target].add(digest)
+            documents, named = self._current_documents(surviving, initial=initial)
         except (OSError, ValueError, RuntimeError) as error:
+            if initial:
+                raise
             report(
                 "error", f"Could not recheck current manifest ownership during rollback: {error}"
             )
@@ -256,7 +275,9 @@ class PullPlan:
             protected[target].add(None)
         return protected
 
-    def _current_documents(self, collections: dict[str, bool]) -> tuple[set[Path], set[Path]]:
+    def _current_documents(
+        self, collections: dict[str, bool], *, initial: bool = False
+    ) -> tuple[set[Path], set[Path]]:
         """Walk changed documents and the dependencies their surviving links name."""
         from portolan_cli.sync.transport import _relative_document_hrefs
 
@@ -266,13 +287,19 @@ class PullPlan:
             (f"{c}/collection.json", "Collection", True, changed)
             for c, changed in collections.items()
         ]
-        if (self.root / "catalog.json").is_file():
+        root = self.root.resolve()
+        if (root / "catalog.json").is_file() or root / "catalog.json" in self.document_baseline:
             pending.append(("catalog.json", "Catalog", False, False))
         for collection, changed in collections.items():
             for parent in Path(collection).parents:
                 rel = (parent / "catalog.json").as_posix()
-                if (self.root / rel).is_file():
+                if (root / rel).is_file() or root / rel in self.document_baseline:
                     pending.append((rel, "Catalog", False, changed))
+        pending.extend(
+            (rel, kind, kind != "Catalog", True)
+            for target in self.retained
+            for rel, kind in self.structural.get(target, ())
+        )
         visited: set[tuple[Path, bool, bool]] = set()
         while pending:
             rel, kind, inside, protect = pending.pop()
@@ -284,18 +311,33 @@ class PullPlan:
             if visit in visited:
                 continue
             visited.add(visit)
-            content = target.read_bytes()
+            try:
+                content = target.read_bytes()
+            except FileNotFoundError:
+                if initial:
+                    self.document_baseline[target] = None
+                elif (
+                    protect
+                    or target not in self.document_baseline
+                    or self.document_baseline[target] is not None
+                ):
+                    raise
+                continue
             document = validate_stac_document(json.loads(content), kind)
             digest = hashlib.sha256(content).hexdigest()
-            edited = digest != self.document_baseline.get(target) and (
-                digest != self.written.get(target) or target in self.retained
+            if initial:
+                self.document_baseline[target] = digest
+            edited = (
+                not initial
+                and digest != self.document_baseline.get(target)
+                and (digest != self.written.get(target) or target in self.retained)
             )
             protect = protect or edited
             files, below = published_files_with_types(
                 _relative_document_hrefs(document, rel, root=self.root, remote_url=self.remote_url),
                 rel,
                 in_collection=inside,
-                catalog_children=edited and not inside,
+                catalog_children=(edited or target in self.retained) and not inside,
             )
             pending.extend(
                 (name, role, inside or role == "Collection", protect)
@@ -345,12 +387,11 @@ class PullPlan:
             document = validate_stac_document(document, kind)
         elif not isinstance(document, dict):
             raise ValueError(f"Invalid local STAC document: {rel}")
-        if local:
-            from portolan_cli.sync.transport import _relative_document_hrefs
+        from portolan_cli.sync.transport import _relative_document_hrefs
 
-            document = _relative_document_hrefs(
-                document, rel, root=self.root, remote_url=self.remote_url
-            )
+        document = _relative_document_hrefs(
+            document, rel, root=self.root if local else None, remote_url=self.remote_url
+        )
         named, below = published_files_with_types(document, rel, in_collection=in_collection)
         named = {name for name in named if "*" not in name}
         for name in named:
@@ -449,12 +490,13 @@ class PullPlan:
             if claim.incoming == (claim.collection in self.replacing)
         }
 
-    def _named_claims(self, target: Path) -> set[_AssetClaim]:
+    def _named_claims(self, target: Path, installed: set[str] | None = None) -> set[_AssetClaim]:
         # A named download reads remote bytes even when we retain the local snapshot.
+        installed = self.installed if installed is None else installed
         return {
             claim
             for claim in self.assets.get(target, ())
-            if claim.incoming or claim.collection not in self.installed
+            if claim.incoming or claim.collection not in installed
         }
 
     def destination(self, rel: str, kind: str | None, collection: str | None = None) -> Path:
@@ -520,17 +562,38 @@ class PullPlan:
         self.deferred_named.difference_update(ready)
         return ready
 
-    def retired_asset_digest(self, target: Path) -> str | None:
-        if self._named_claims(target):
+    def retired_asset_digest(self, target: Path, installed: set[str] | None = None) -> str | None:
+        installed = self.installed if installed is None else installed
+        if self._named_claims(target, installed):
             return None
         digests = {
             normalized_sha256(claim.digest)
             for claim in self.assets.get(target, ())
-            if not claim.incoming and claim.collection in self.installed
+            if not claim.incoming and claim.collection in installed
         }
         if len(digests) > 1 or None in digests:
             raise ValueError(f"Could not establish retired asset checksum: {target}")
         return next(iter(digests), None)
+
+    def retired_baselines(
+        self, collections: set[str], recorded: Callable[[str], str | None]
+    ) -> dict[str, str]:
+        """Record the last tracked digest of released named files."""
+        installed = self.installed | collections
+        baselines = {}
+        for collection in collections:
+            local = self.local.get(collection)
+            if not isinstance(local, VersionsFile) or local.current_snapshot is None:
+                continue
+            for asset in local.current_snapshot.assets.values():
+                with suppress(UnpublishedPathError):
+                    target = safe_path(self.root, asset.href)
+                    if target not in self.named and recorded(asset.href) is None:
+                        continue
+                    digest = self.retired_asset_digest(target, installed)
+                    if digest is not None:
+                        baselines[asset.href] = digest
+        return baselines
 
     def validate_collection(self, collection: str, roots: list[str], report: Report) -> bool:
         """Check every selected asset and structural or named destination before writes."""

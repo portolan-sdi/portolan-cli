@@ -12,6 +12,7 @@ import os
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import BytesIO
@@ -19,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import obstore as obs
+from obstore.exceptions import AlreadyExistsError, PreconditionError
 from obstore.store import (
     AzureStore,
     GCSStore,
@@ -34,7 +36,7 @@ from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsErro
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
 
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
@@ -847,6 +849,21 @@ def _put_kwargs(
     return kwargs
 
 
+@contextmanager
+def _track_put(
+    attempted: dict[str, str | None] | None, key: str, kwargs: dict[str, Any]
+) -> Iterator[None]:
+    """Record the submitted digest before a PUT and retain uncertainty on a conflict."""
+    if attempted is not None:
+        attempted[key] = kwargs["attributes"][SHA256_ATTRIBUTE]
+    try:
+        yield
+    except (PreconditionError, AlreadyExistsError):
+        if attempted is not None:
+            attempted[key] = None
+        raise
+
+
 def put_object(
     store: ObjectStore,
     key: str,
@@ -855,12 +872,15 @@ def put_object(
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
     kept: Mapping[str, Any] | None = None,
+    attempted: dict[str, str | None] | None = None,
 ) -> PutResult:
     """Write one object. Every write in portolan goes through this function.
 
     ``kept`` are attributes of the object that this one replaces (``kept_attributes``).
     """
-    return obs.put(store, key, data, **_put_kwargs(key, data, mode, max_concurrency, kept))
+    kwargs = _put_kwargs(key, data, mode, max_concurrency, kept)
+    with _track_put(attempted, key, kwargs):
+        return obs.put(store, key, data, **kwargs)
 
 
 async def put_object_async(
@@ -871,6 +891,7 @@ async def put_object_async(
     kept: Mapping[str, Any] | None = None,
     mode: PutMode | None = None,
     max_concurrency: int | None = None,
+    attempted: dict[str, str | None] | None = None,
 ) -> PutResult:
     """Write one object without blocking the event loop.
 
@@ -881,7 +902,8 @@ async def put_object_async(
         kwargs = await asyncio.to_thread(_put_kwargs, key, data, mode, max_concurrency, kept)
     else:
         kwargs = _put_kwargs(key, data, mode, max_concurrency, kept)
-    return await obs.put_async(store, key, data, **kwargs)
+    with _track_put(attempted, key, kwargs):
+        return await obs.put_async(store, key, data, **kwargs)
 
 
 # S3 CopyObject refuses a source above 5 GiB. A larger object streams through

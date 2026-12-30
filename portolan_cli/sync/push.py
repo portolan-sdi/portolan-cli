@@ -343,9 +343,9 @@ def _read_local_versions(catalog_root: Path, collection: str) -> dict[str, Any]:
 
     try:
         count("versions_json.reads")
-        data: dict[str, Any] = json.loads(
-            _source_path(catalog_root, versions_path).read_text(encoding="utf-8")
-        )
+        data = json.loads(_source_path(catalog_root, versions_path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid versions.json schema: the document is not an object")
         return data
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON in versions.json: {e}") from e
@@ -361,7 +361,9 @@ def _parse_remote_versions(content_bytes: bytes, meta: Any) -> tuple[dict[str, A
     """
     etag = etag_of(meta) if meta else None
     count("versions_json.reads")
-    versions_data: dict[str, Any] = json.loads(content_bytes)
+    versions_data = json.loads(content_bytes)
+    if not isinstance(versions_data, dict):
+        raise ValueError("Invalid versions.json schema: the document is not an object")
     return versions_data, etag
 
 
@@ -1387,7 +1389,8 @@ class _CoordinatedPush:
     members: set[str] = field(default_factory=set)
     uploaders: dict[str, str] = field(default_factory=dict)
     prepared: dict[str, _CoordinatedBackup] = field(default_factory=dict)
-    document_baseline: dict[str, str] = field(default_factory=dict)
+    document_baseline: dict[str, str | None] = field(default_factory=dict)
+    document_cache: dict[str, tuple[dict[str, Any], str, str]] = field(default_factory=dict)
 
     def add(
         self,
@@ -1421,7 +1424,9 @@ class _CoordinatedPush:
         if not keep and self.prepared:
             # Restore every manifest before deciding which payloads can be restored.
             for collection, backup in self.prepared.items():
-                errors[collection] = await backup.restore({backup.manifest_key})
+                errors[collection] = await backup.reconcile_attempts()
+            for collection, backup in self.prepared.items():
+                errors[collection] += await backup.restore({backup.manifest_key})
             claims = partial(self._current_claims, destination, original, report)
             structural = [
                 (collection, backup, key, group)
@@ -1471,7 +1476,7 @@ class _CoordinatedPush:
         original: dict[str, tuple[dict[str, Any] | None, str | None]],
         report: Report | None,
     ) -> dict[str, set[str | None]]:
-        """Find digest and document claims of surviving newer publications."""
+        """Collect current manifest digests and dependencies of surviving document edits."""
         first = next(iter(self.prepared.values()))
         store, prefix = first.store, first.prefix
         written = {key for backup in self.prepared.values() for key in backup.written}
@@ -1489,24 +1494,27 @@ class _CoordinatedPush:
                 raise PushConflictError("remote manifest ownership discovery is incomplete")
             protected: dict[str, set[str | None]] = {}
             surviving: dict[str, bool] = {}
+            absent: set[str] = set()
             for collection in sorted(discovered | original.keys()):
                 current, _ = await _fetch_remote_versions_async(store, prefix, collection)
                 if current is None:
                     if collection not in original or original[collection][0] is not None:
                         raise PushConflictError(f"Missing manifest during recovery: {collection}")
+                    surviving[collection] = False
+                    absent.add(collection)
                     continue
                 claims = _validated_manifest_claims(current)
                 changed = current != original.get(collection, (None, None))[0]
                 surviving[collection] = changed
-                if not changed:
-                    continue
                 for href, digest in claims.items():
                     path = Path(href)
                     if _security_excluded(path):
                         continue
                     key = f"{prefix}/{path.as_posix()}".lstrip("/")
                     protected.setdefault(key, set()).add(normalized_sha256(digest))
-            documents, named = await self._current_documents(store, prefix, surviving, destination)
+            documents, named = await self._current_documents(
+                store, prefix, surviving, destination, absent=absent
+            )
             for key in named:
                 protected.setdefault(key, {None})
             for key in documents:
@@ -1533,10 +1541,35 @@ class _CoordinatedPush:
         await self._current_documents(
             store,
             prefix,
-            {c: False for c, (data, _) in original.items() if data is not None},
+            dict.fromkeys(original, False),
             destination,
+            absent={c for c, (data, _) in original.items() if data is None},
             initial=True,
         )
+
+    async def _observe_document(
+        self, store: ObjectStore, key: str, kind: str
+    ) -> tuple[dict[str, Any], str, str | None] | None:
+        """Reuse only document links verified against their current object generation."""
+        cached = self.document_cache.get(key)
+        if cached is not None:
+            with contextlib.suppress(Exception):
+                generation = etag_of(await obs.head_async(store, key))
+                if generation is not None and _same_generation(generation, cached[2]):
+                    return cached
+        self.document_cache.pop(key, None)
+        try:
+            result = await obs.get_async(store, key)
+        except FileNotFoundError:
+            return None
+        content = bytes(await result.bytes_async())
+        document = validate_stac_document(json.loads(content), kind)
+        links = {name: document[name] for name in ("type", "links", "assets") if name in document}
+        digest = hashlib.sha256(content).hexdigest()
+        generation = etag_of(result.meta)
+        if generation is not None:
+            self.document_cache[key] = links, digest, generation
+        return links, digest, generation
 
     async def _current_documents(  # noqa: PLR0914 - per-scan observations and traversal state
         self,
@@ -1545,6 +1578,7 @@ class _CoordinatedPush:
         collections: dict[str, bool],
         destination: str,
         *,
+        absent: set[str],
         initial: bool = False,
     ) -> tuple[set[str], set[str]]:
         """Walk changed publications, including document edits with unchanged manifests."""
@@ -1571,8 +1605,15 @@ class _CoordinatedPush:
                     *(f"{c}/catalog.json" for c in intermediate_catalog_ids(collection)),
                 )
             )
+        optional = {f"{c}/collection.json" for c in absent}
+        retained = {key for backup in self.prepared.values() for key in backup.retained}
+        for backup in self.prepared.values():
+            for key in backup.retained & backup.structural.keys():
+                group = backup.structural[key]
+                kind = {"items": "Feature", "collection": "Collection"}.get(group, "Catalog")
+                pending.append((key.removeprefix(f"{prefix}/"), kind, group != "catalog", True))
         visited: set[tuple[str, str, bool, bool]] = set()
-        observed: dict[str, tuple[bytes, str | None] | None] = {}
+        observed: dict[str, tuple[dict[str, Any], str, str | None] | None] = {}
         while pending:
             rel, kind, inside, protect = visit = pending.pop()
             if visit in visited or _security_excluded(Path(rel)):
@@ -1583,19 +1624,17 @@ class _CoordinatedPush:
             if expected is not None and expected != kind:
                 raise PushConflictError(f"Invalid structural document role: {rel}")
             if key not in observed:
-                try:
-                    result = await obs.get_async(store, key)
-                    observed[key] = bytes(await result.bytes_async()), etag_of(result.meta)
-                except FileNotFoundError:
-                    observed[key] = None
+                observed[key] = await self._observe_document(store, key, kind)
             value = observed[key]
             if value is None:
-                if inside and not initial:
-                    raise PushConflictError(f"Missing document during recovery: {rel}")
+                required = (inside or kind == "Feature") and (rel not in optional or protect)
+                if required or self.document_baseline.get(key) is not None:
+                    raise PushConflictError(f"Missing required remote document: {rel}")
+                if initial:
+                    self.document_baseline[key] = None
                 continue
-            content, generation = value
-            document = validate_stac_document(json.loads(content), kind)
-            digest = hashlib.sha256(content).hexdigest()
+            document, digest, generation = value
+            validate_stac_document(document, kind)
             if initial:
                 self.document_baseline[key] = digest
             changed = (
@@ -1612,7 +1651,7 @@ class _CoordinatedPush:
                 _relative_document_hrefs(document, rel, remote_url=destination),
                 rel,
                 in_collection=inside,
-                catalog_children=changed and not inside,
+                catalog_children=(changed or key in retained) and not inside,
             )
             pending.extend(
                 (name, role, inside or role == "Collection", protect)
@@ -1878,15 +1917,15 @@ class _PushOwnership:
         participants = self.coordinated.members | (self.selected if not self.complete else set())
         for collection in sorted(participants):
             shared = collection in self.coordinated.members
-            local = _read_local_versions(root, collection)
             remote, _ = self.remote[collection]
-            if not force:
-                try:
+            try:
+                local = _read_local_versions(root, collection)
+                if not force:
                     _refuse_other_versions(local, remote)
-                except PushConflictError:
-                    if shared:
-                        raise
-                    continue
+            except (OSError, ValueError, AttributeError, TypeError, PushConflictError) as error:
+                if shared:
+                    raise PushConflictError(f"Shared asset owner '{collection}': {error}") from None
+                continue
             try:
                 require_partitions(
                     root, collection, _publishable_entries(_current_snapshot(remote))
@@ -2348,6 +2387,7 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
     show_progress: bool = False,
     adaptive: bool = True,
     written: dict[str, str | None] | None = None,
+    attempted: dict[str, str | None] | None = None,
     conditions: dict[str, str | None] | None = None,
     replaced: Collection[str] = (),
     verbose: bool = False,
@@ -2369,8 +2409,11 @@ async def _upload_assets_async(  # noqa: PLR0913, PLR0915 - each transport optio
     uploaded_keys: list[str] = []
     errors_list: list[str] = []
 
+    attempt_options = {} if attempted is None else {"attempted": attempted}
+
     def put_options(key: str) -> dict[str, Any]:
-        return {} if conditions is None else {"mode": _manifest_mode(conditions[key], force=False)}
+        mode = {} if conditions is None else {"mode": _manifest_mode(conditions[key], force=False)}
+        return {**attempt_options, **mode}
 
     def _upload_large_file_sync(
         file_path: Path, target_key: str, max_conc: int, kept: Mapping[str, Any]
@@ -2549,6 +2592,7 @@ class _Comparison:
     current: set[str] = field(default_factory=set)
     ownership_complete: bool = True
     coordinated: bool = False
+    attempted: dict[str, str | None] = field(default_factory=dict)
 
     def _require_known_owner(self, rel: str) -> None:
         if not self.ownership_complete and Path(rel).name.casefold() not in STRUCTURAL_FILE_TYPES:
@@ -2962,12 +3006,13 @@ async def _upload_versions_json_async(
     etag: str | None,
     *,
     force: bool = False,
+    attempted: dict[str, str | None] | None = None,
 ) -> PutResult:
     """Upload versions.json with optimistic locking (async version)."""
     key = f"{prefix}/{collection}/versions.json".lstrip("/")
     # Use compact JSON for remote STAC files (saves bandwidth)
     content = json.dumps(versions_data, separators=(",", ":")).encode("utf-8")
-    return await _put_manifest(store, key, content, etag, force=force)
+    return await _put_manifest(store, key, content, etag, force=force, attempted=attempted)
 
 
 def _manifest_mode(etag: str | None, *, force: bool) -> PutMode | None:
@@ -2990,7 +3035,13 @@ async def _kept(store: ObjectStore, key: str) -> Mapping[str, Any]:
 
 
 async def _put_manifest(
-    store: ObjectStore, key: str, content: bytes, etag: str | None, *, force: bool
+    store: ObjectStore,
+    key: str,
+    content: bytes,
+    etag: str | None,
+    *,
+    force: bool,
+    attempted: dict[str, str | None] | None = None,
 ) -> PutResult:
     """Write a versions.json under its ETag condition."""
     try:
@@ -3000,6 +3051,7 @@ async def _put_manifest(
             content,
             mode=_manifest_mode(etag, force=force),
             kept=await _kept(store, key) if etag else None,
+            attempted=attempted,
         )
     except (PreconditionError, AlreadyExistsError) as e:
         raise PushConflictError("Remote changed during push, re-run push to try again") from e
@@ -3029,7 +3081,14 @@ async def _put_file(
         )
         mode = _manifest_mode(found.etags[key], force=False) if conditional else None
         try:
-            return await put_object_async(store, key, content, mode=mode, kept=found.kept.get(key))
+            return await put_object_async(
+                store,
+                key,
+                content,
+                mode=mode,
+                kept=found.kept.get(key),
+                attempted=found.attempted if found.coordinated else None,
+            )
         except (PreconditionError, AlreadyExistsError) as error:
             raise _other_writer(key) from error
     for _ in range(_ROOT_CATALOG_ATTEMPTS):
@@ -3197,6 +3256,7 @@ class _CoordinatedBackup:
     catalogs: list[Path]
     report: Report | None
     structural: dict[str, str]
+    generations: dict[str, str | None]
     retained: set[str] = field(default_factory=set)
 
     async def finish(self) -> list[str]:
@@ -3208,6 +3268,38 @@ class _CoordinatedBackup:
         return problems + await _drop_backups(
             self.store, self.backups, self.sizes, report=self.report
         )
+
+    async def reconcile_attempts(self) -> list[str]:
+        """Resolve unacknowledged writes against their expected bytes and captured generation."""
+        problems = []
+        for key in self.found.attempted.keys() - self.written.keys():
+            backup = self.backups.get(key)
+            try:
+                try:
+                    source = await obs.get_async(self.store, key)
+                except FileNotFoundError:
+                    if self.generations[key] is not None:
+                        raise PushConflictError(
+                            "object disappeared after attempted write"
+                        ) from None
+                    continue
+                observed = etag_of(source.meta)
+                if observed is None:
+                    raise PushConflictError("attempted write has no observable generation")
+                if _same_generation(observed, self.generations[key]):
+                    continue
+                require_conditional_restoration(self.store, source.meta["size"])
+                digest = hashlib.sha256(bytes(await source.bytes_async())).hexdigest()
+                if digest != self.found.attempted[key]:
+                    raise PushConflictError("attempted write outcome could not be verified")
+                self.written[key] = observed
+            except Exception as error:
+                self.retained.add(key)
+                problems.append(
+                    f"Could not reconcile attempted write {key}: {error}"
+                    + (f". Backup: {backup}" if backup else "")
+                )
+        return problems
 
     async def _restore_digest(
         self, key: str, current_claims: Callable[[], Awaitable[dict[str, set[str | None]]]] | None
@@ -3228,7 +3320,7 @@ class _CoordinatedBackup:
         current_claims: Callable[[], Awaitable[dict[str, set[str | None]]]] | None = None,
     ) -> list[str]:
         problems = []
-        for key in sorted(keys):
+        for key in sorted(keys - self.retained):
             backup = self.backups.get(key)
             try:
                 if key in self.written:
@@ -3357,6 +3449,7 @@ async def _execute_push_uploads_async(  # noqa: C901, PLR0912, PLR0913, PLR0914,
                 for group in ("catalog", "collection", "groups", "items")
                 for path in stac_files[group]
             },
+            generations or {},
         )
 
     async def failed(errors: list[str], metadata_errors: list[str] | None = None) -> PushResult:
@@ -3392,6 +3485,7 @@ async def _execute_push_uploads_async(  # noqa: C901, PLR0912, PLR0913, PLR0914,
                 show_progress=show_progress,
                 adaptive=adaptive,
                 written=written,
+                attempted=found.attempted if coordinated is not None else None,
                 conditions=conditions,
                 replaced=sizes,
                 verbose=verbose,
@@ -3448,7 +3542,13 @@ async def _execute_push_uploads_async(  # noqa: C901, PLR0912, PLR0913, PLR0914,
             tell(report, "info", "Uploading versions.json...")
             try:
                 put = await _upload_versions_json_async(
-                    store, prefix, collection, local_data, etag, force=force and coordinated is None
+                    store,
+                    prefix,
+                    collection,
+                    local_data,
+                    etag,
+                    force=force and coordinated is None,
+                    attempted=found.attempted if coordinated is not None else None,
                 )
                 if coordinated is not None:
                     written[manifest_key] = etag_of(put)
