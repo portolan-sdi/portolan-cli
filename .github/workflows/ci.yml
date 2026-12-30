@@ -97,7 +97,8 @@ jobs:
         || matrix.os
       }}
     # Windows 3.13 takes up to 28 minutes.
-    timeout-minutes: 30
+    # macOS needs more than 30 minutes for the full suite and cleanup.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
