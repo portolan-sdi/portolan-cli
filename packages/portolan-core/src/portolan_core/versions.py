@@ -66,7 +66,10 @@ class Asset:
     source_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
-        if (digest := normalized_sha256(self.sha256)) is not None:
+        sha256 = self.sha256
+        if type(sha256) is str and sha256 == sha256.lower():
+            return
+        if (digest := normalized_sha256(sha256)) is not None:
             object.__setattr__(self, "sha256", digest)
 
 
@@ -158,7 +161,7 @@ def _parse_versions_file(data: dict[str, Any], *, strict_checksums: bool = False
             ):
                 raise ValueError("Invalid versions.json schema: invalid changes")
             assets = {
-                name: _parse_asset(asset_data, strict_checksums=strict_checksums)
+                name: _parse_asset(asset_data, strict_checksums)
                 for name, asset_data in v["assets"].items()
             }
 
@@ -196,36 +199,46 @@ def _parse_versions_file(data: dict[str, Any], *, strict_checksums: bool = False
     )
 
 
-def _parse_asset(asset_data: object, *, strict_checksums: bool) -> Asset:
+def _parse_asset(asset_data: object, strict_checksums: bool) -> Asset:
+    if not isinstance(asset_data, dict):
+        raise ValueError("Invalid versions.json schema: invalid asset entry")
+    try:
+        sha256 = asset_data["sha256"]
+        href = asset_data["href"]
+        size_bytes = asset_data["size_bytes"]
+    except KeyError:
+        raise ValueError("Invalid versions.json schema: invalid asset entry") from None
+    mtime = asset_data.get("mtime")
+    source_mtime = asset_data.get("source_mtime")
     if (
-        not isinstance(asset_data, dict)
-        or not isinstance(asset_data.get("sha256"), str)
-        or not isinstance(asset_data.get("href"), str)
-        or not asset_data["href"]
-        or type(asset_data.get("size_bytes")) is not int
+        not isinstance(sha256, str)
+        or not isinstance(href, str)
+        or not href
+        or type(size_bytes) is not int
     ):
         raise ValueError("Invalid versions.json schema: invalid asset entry")
     if (
-        asset_data["size_bytes"] < 0
-        or (strict_checksums and normalized_sha256(asset_data["sha256"]) is None)
-        or any(
-            field in asset_data
-            and asset_data[field] is not None
-            and not isinstance(asset_data[field], (int, float))
-            for field in ("mtime", "source_mtime")
-        )
+        size_bytes < 0
+        or (mtime is not None and not isinstance(mtime, (int, float)))
+        or (source_mtime is not None and not isinstance(source_mtime, (int, float)))
     ):
         raise ValueError("Invalid versions.json schema: invalid asset entry")
+    if strict_checksums:
+        digest = normalized_sha256(sha256)
+        if digest is None:
+            raise ValueError("Invalid versions.json schema: invalid asset entry")
+        sha256 = digest
+    # Positional arguments avoid per-asset keyword binding overhead.
     return Asset(
-        sha256=asset_data["sha256"],
-        size_bytes=asset_data["size_bytes"],
-        href=asset_data["href"],
-        source_path=asset_data.get("source_path"),
-        source_mtime=asset_data.get("source_mtime"),
-        mtime=asset_data.get("mtime"),
-        feature_count=asset_data.get("feature_count"),
-        schema_fingerprint=asset_data.get("schema_fingerprint"),
-        source_fingerprint=asset_data.get("source_fingerprint"),
+        sha256,
+        size_bytes,
+        href,
+        asset_data.get("source_path"),
+        source_mtime,
+        mtime,
+        asset_data.get("feature_count"),
+        asset_data.get("schema_fingerprint"),
+        asset_data.get("source_fingerprint"),
     )
 
 
