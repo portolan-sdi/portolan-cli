@@ -319,12 +319,11 @@ def _reoptimize_targets(
     from portolan_cli.conversion_config import get_cog_settings, get_vector_settings
     from portolan_cli.report import emit
     from portolan_cli.stac_parquet import PARQUET_FILENAME
-    from portolan_cli.validation.remediation import Bucket, remediation_of
+    from portolan_cli.validation.remediation import Bucket, remediations_of
     from portolan_core.stac_links import contained_asset_path, contained_path
 
     named: dict[Path, set[str]] = {}
-    for finding in findings:
-        remediation = remediation_of(finding)
+    for finding, remediation in remediations_of(findings):
         if remediation.bucket is not Bucket.AUTO or remediation.fixer != "convert":
             continue
         match (finding.json_pointer or "").split("/"):

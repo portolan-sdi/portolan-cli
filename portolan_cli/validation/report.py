@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 from rashid_core.api import Severity
 
-from portolan_cli.validation.remediation import Bucket, remediation_of
+from portolan_cli.validation.remediation import (
+    Bucket,
+    Remediation,
+    paired_checksum_keys,
+    remediations_of,
+)
 from portolan_core.constants import PORTOLAN_SPEC_VERSION
 
 if TYPE_CHECKING:
@@ -20,9 +25,8 @@ if TYPE_CHECKING:
 VALIDATOR_NAME = "rashid"
 
 
-def _enrich(finding: Any) -> dict[str, Any]:
+def _enrich(finding: Any, remediation: Remediation) -> dict[str, Any]:
     payload: dict[str, Any] = finding.to_dict()
-    remediation = remediation_of(finding)
     payload["remediation"] = remediation.bucket.value
     payload["auto_fixable"] = remediation.bucket is Bucket.AUTO
     payload["requirement"] = remediation.requirement
@@ -37,17 +41,9 @@ def count_by_remediation(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-def _checksum_omissions(findings: Iterable[dict[str, Any]]) -> set[tuple[str, str]]:
-    # AST-003 reports a present checksum only for a self-reference; AST-004 reports malformed ones.
-    return {
-        (finding["path"], finding["json_pointer"])
-        for finding in findings
-        if finding["rule_id"] == "PTL-AST-003"
-        and (finding.get("json_pointer") or "").endswith("/file:checksum")
-    }
-
-
-def _has_redundant_checksum_hint(finding: dict[str, Any], omissions: set[tuple[str, str]]) -> bool:
+def _has_redundant_checksum_hint(
+    finding: dict[str, Any], omissions: set[tuple[str | None, str | None]]
+) -> bool:
     return (
         finding["rule_id"] == "PTL-AST-004"
         and (finding["path"], finding.get("json_pointer")) in omissions
@@ -65,7 +61,9 @@ class CheckFindingView:
     def from_findings(cls, findings: list[dict[str, Any]]) -> CheckFindingView:
         actionable: list[dict[str, Any]] = []
         suggestions: list[dict[str, Any]] = []
-        omissions = _checksum_omissions(findings)
+        omissions = paired_checksum_keys(
+            (f["rule_id"], f["path"], f.get("json_pointer")) for f in findings
+        )
         for finding in findings:
             target = suggestions if finding["severity"] == Severity.INFO.value else actionable
             target.append(
@@ -89,11 +87,10 @@ def build_check_payload(
 
     report = outcome.report
     if report is not None:
-        findings = [_enrich(finding) for finding in report.findings]
-        omissions = _checksum_omissions(findings)
-        for finding in findings:
-            if _has_redundant_checksum_hint(finding, omissions):
-                finding["requirement"] = "Omit file:checksum on this self-referencing asset."
+        findings = [
+            _enrich(finding, remediation)
+            for finding, remediation in remediations_of(report.findings)
+        ]
 
         payload.update(
             passed=report.passed and not fix_failed,
@@ -145,7 +142,7 @@ def build_fix_payload(
     payload["selected"] = selected
     payload["skipped"] = skipped
     payload["auto_count"] = sum(
-        1 for finding in pre_findings if remediation_of(finding).bucket is Bucket.AUTO
+        remediation.bucket is Bucket.AUTO for _, remediation in remediations_of(pre_findings)
     )
     payload["dry_run"] = dry_run
     return payload
@@ -171,7 +168,13 @@ def finding_occurrences(
 
 def _auto_occurrences(findings: Iterable[Any]) -> list[FindingKey]:
     """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys."""
-    return [key for _, key in finding_occurrences(_enrich(f) for f in findings) if key is not None]
+    return [
+        key
+        for _, key in finding_occurrences(
+            _enrich(f, remediation) for f, remediation in remediations_of(findings)
+        )
+        if key is not None
+    ]
 
 
 def annotate_survivors(

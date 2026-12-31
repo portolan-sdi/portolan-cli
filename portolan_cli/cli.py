@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from portolan_cli.convert import ConversionResult
     from portolan_cli.metadata.fix import FixReport
     from portolan_cli.sync.pull import PullResult
-    from portolan_cli.validation.report import CheckFindingView
+    from portolan_cli.validation.report import CheckFindingView, FindingKey
     from portolan_core.query import ItemInfo
     from portolan_core.run_state import RunState
     from portolan_core.status import CollectionStatus
@@ -937,6 +937,8 @@ def _print_finding(
     hint = finding.get("fix_hint")
     if severity == RashidSeverity.INFO.value:
         if hint:
+            if finding["rule_id"] == "PTL-LIV-000":
+                hint = hint.replace("--live-base-url", "--url")
             detail(f"{indent}Suggestion: {hint}")
         return
 
@@ -951,19 +953,25 @@ def _print_finding(
     detail(f"{indent}{label}: {requirement}")
 
 
-def _print_findings(view: CheckFindingView, *, verbose: bool) -> None:
+def _print_findings(
+    findings: list[dict[str, Any]], *, survivors: set[FindingKey] | None = None
+) -> None:
     """Print findings grouped by severity, worst first."""
+    from portolan_cli.validation.report import finding_occurrences
+
+    entries = list(finding_occurrences(findings))
     groups = (
-        ("Errors", [f for f in view.actionable if f["severity"] == RashidSeverity.ERROR.value]),
-        ("Warnings", [f for f in view.actionable if f["severity"] == RashidSeverity.WARNING.value]),
-        ("Suggestions", view.suggestions if verbose else []),
+        ("Errors", RashidSeverity.ERROR.value),
+        ("Warnings", RashidSeverity.WARNING.value),
+        ("Suggestions", RashidSeverity.INFO.value),
     )
-    for heading, findings in groups:
-        if not findings:
+    for heading, severity in groups:
+        group = [(finding, key) for finding, key in entries if finding["severity"] == severity]
+        if not group:
             continue
-        info_output(f"{heading} ({len(findings)}):")
-        for finding in findings:
-            _print_finding(finding)
+        info_output(f"{heading} ({len(group)}):")
+        for finding, key in group:
+            _print_finding(finding, survivor=survivors is not None and key in survivors)
 
 
 def _print_check_summary(report: Any, *, strict: bool) -> None:
@@ -1321,7 +1329,7 @@ def _output_check_result(
         post_fix = fixed and not dry_run
         _render_check(result.outcome, view, verbose=verbose, strict=strict, post_fix=post_fix)
         if fixed:
-            _print_fix_split(payload, view, dry_run=dry_run)
+            _print_fix_split(payload, view, dry_run=dry_run, verbose=verbose)
 
     if result.failed or not payload["passed"]:
         raise SystemExit(1)
@@ -1404,7 +1412,7 @@ def _print_fix_skips(skipped: dict[str, list[str]]) -> None:
 
 
 def _print_fix_split(
-    payload: dict[str, Any], view: CheckFindingView, *, dry_run: bool = False
+    payload: dict[str, Any], view: CheckFindingView, *, dry_run: bool = False, verbose: bool = False
 ) -> None:
     """Render the post-fix verdict: what --fix handled, what still needs a person."""
     from portolan_cli.validation.report import finding_occurrences
@@ -1432,6 +1440,9 @@ def _print_fix_split(
     if not view.actionable:
         return
     info_output(f"Action required ({len(view.actionable)}):")
+    if verbose:
+        _print_findings(view.actionable, survivors=survivors)
+        return
     for finding, key in finding_occurrences(view.actionable):
         _print_finding(finding, compact=True, survivor=key in survivors)
 
@@ -1451,8 +1462,10 @@ def _render_check(
         warn(outcome.workflow_notice.message)
 
     if outcome.report is not None:
-        if verbose or not post_fix:
-            _print_findings(view, verbose=verbose)
+        if not post_fix:
+            _print_findings(view.actionable + view.suggestions if verbose else view.actionable)
+        elif verbose:
+            _print_findings(view.suggestions)
         _print_check_summary(outcome.report, strict=strict)
         if not post_fix:
             _print_remediation_split(view)

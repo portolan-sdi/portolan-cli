@@ -1075,6 +1075,36 @@ class TestChecksumFixer:
         _write_json(collection / "collection.json", data)
         return collection
 
+    def test_self_reference_requires_manual_correction(self, tmp_path: Path) -> None:
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        data = _read_json(path)
+        data["assets"]["self"] = {
+            "href": "./collection.json",
+            "file:size": 1,
+            "file:checksum": "0" * 64,
+        }
+        _write_json(path, data)
+
+        def self_findings() -> list[Finding]:
+            return [
+                finding
+                for finding in validate(tmp_path, options=ValidationOptions(data=False)).findings
+                if finding.rule_id in {"PTL-AST-003", "PTL-AST-004"}
+                and (finding.json_pointer or "").startswith("/assets/self/")
+            ]
+
+        findings = self_findings()
+        assert len(findings) == 3
+        before = _snapshot(tmp_path)
+        result = apply_fixers(tmp_path, findings, dry_run=False)
+        assert result.selected == []
+        assert _snapshot(tmp_path) == before
+
+        data["assets"]["self"] = {"href": "./collection.json"}
+        _write_json(path, data)
+        assert self_findings() == []
+
     def test_size_and_checksum_are_computed(self, tmp_path: Path) -> None:
         import hashlib
 

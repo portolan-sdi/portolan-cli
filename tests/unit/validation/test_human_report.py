@@ -100,6 +100,7 @@ def test_post_fix_action_required_excludes_info_and_keeps_details(
     output, _ = _run_check(tmp_path, _reporter_findings(), flags)
     actions = output.split("Action required (19):", 1)[1]
     assert actions.count("PTL-AST-010 land-cover/collection.json") == 19
+    assert output.count("PTL-AST-010 land-cover/collection.json") == 19
     assert "asset 0 has no description" in actions
     assert "Fix: add a description for asset 0" in actions
     assert "PTL-DAT-006" not in actions
@@ -172,12 +173,10 @@ def test_self_reference_has_consistent_checksum_guidance(tmp_path: Path) -> None
     )
     output, payload = _run_check(tmp_path, [finding], [])
     requirement = payload["findings"][0]["requirement"]
-    assert requirement == (
-        "Omit file:size and file:checksum on self-referencing assets. For other assets, "
-        "record them when available; the checksum recommendation does not apply to Zarr stores."
-    )
-    assert _matching_lines(output, "Auto-fix:") == [f"Auto-fix: {requirement}"]
+    assert requirement == "Omit file:size and file:checksum on this self-referencing asset."
+    assert _matching_lines(output, "Requires:") == [f"Requires: {requirement}"]
     assert _matching_lines(output, "Fix:") == [f"Fix: {finding.fix_hint}"]
+    assert payload["counts_by_remediation"] == {"auto": 0, "instruct": 1, "external": 0}
 
 
 def test_self_reference_with_bare_checksum_has_no_encoding_advice(tmp_path: Path) -> None:
@@ -200,13 +199,119 @@ def test_self_reference_with_bare_checksum_has_no_encoding_advice(tmp_path: Path
     )
     output, payload = _run_check(tmp_path, [removal, encoding], [])
     assert _matching_lines(output, "Fix:") == ["Fix: remove file:checksum"]
-    assert "Auto-fix: Omit file:checksum on this self-referencing asset." in output
+    assert "Requires: Omit file:checksum on this self-referencing asset." in output
     assert "Encode file:checksum" not in output
     assert payload["findings"][1]["fix_hint"] == encoding.fix_hint
     assert (
         payload["findings"][1]["requirement"]
         == "Omit file:checksum on this self-referencing asset."
     )
+    assert payload["counts_by_remediation"] == {"auto": 0, "instruct": 2, "external": 0}
+    from portolan_cli.metadata.fix import FixReport
+    from portolan_cli.validation.fixers import auto_fixer_keys
+    from portolan_cli.validation.report import build_fix_payload
+
+    assert auto_fixer_keys([removal, encoding]) == []
+    fix = build_fix_payload(
+        legacy={},
+        fixer_report=FixReport(),
+        applied=[],
+        selected=[],
+        skipped={},
+        pre_findings=[removal, encoding],
+        dry_run=True,
+    )
+    assert fix["auto_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("finding", "owner"),
+    [
+        (
+            Finding(
+                "PTL-AST-001",
+                Severity.ERROR,
+                "asset has no href",
+                "collection.json",
+                json_pointer="/assets/data/href",
+                fix_hint="set href to the file's path",
+            ),
+            "instruct",
+        ),
+        (
+            Finding(
+                "PTL-LNK-006",
+                Severity.ERROR,
+                "invalid asset IRI",
+                "collection.json",
+                json_pointer="/assets/data/href",
+                fix_hint="percent-encode spaces",
+            ),
+            "instruct",
+        ),
+        (
+            Finding(
+                "PTL-LIV-002",
+                Severity.WARNING,
+                "HEAD size differs",
+                "collection.json",
+                json_pointer="/assets/data",
+                expected=123,
+                actual=456,
+                fix_hint="regenerate file:size at publish time",
+            ),
+            "instruct",
+        ),
+        (
+            Finding(
+                "PTL-LIV-002",
+                Severity.WARNING,
+                "HEAD has no Content-Length",
+                "collection.json",
+                json_pointer="/assets/data",
+                fix_hint="return Content-Length",
+            ),
+            "external",
+        ),
+    ],
+)
+def test_finding_specific_ownership(tmp_path: Path, finding: Finding, owner: str) -> None:
+    output, payload = _run_check(tmp_path, [finding], [])
+    assert payload["findings"][0]["remediation"] == owner
+    assert payload["counts_by_remediation"][owner] == 1
+    label = "Requires:" if owner == "instruct" else "Host setting:"
+    assert len(_matching_lines(output, label)) == 1
+    assert not _matching_lines(output, "Auto-fix:")
+    if owner == "instruct":
+        assert "hosting-server setting" not in output
+        assert "1 needs a decision" in output
+
+
+def test_root_link_requirement_exempts_catalog_roots(tmp_path: Path) -> None:
+    finding = Finding(
+        "PTL-LNK-001",
+        Severity.ERROR,
+        "missing required root link",
+        "catalog.json",
+        json_pointer="/links",
+        fix_hint="add a root link",
+    )
+    output, _ = _run_check(tmp_path, [finding], [])
+    assert "roots of alternate-language trees need no parent" in output
+
+
+def test_live_suggestion_uses_cli_url_flag(tmp_path: Path) -> None:
+    finding = Finding(
+        "PTL-LIV-000",
+        Severity.INFO,
+        "hosting findings are warnings",
+        ".",
+        fix_hint="pass --live-base-url with the URL the catalog is published under",
+    )
+    output, payload = _run_check(tmp_path, [finding], ["--live", "--verbose"])
+    assert "Suggestion: pass --url with the URL the catalog is published under" in output
+    assert "--live-base-url" not in output
+    assert payload["findings"][0]["fix_hint"] == finding.fix_hint
 
 
 @pytest.mark.parametrize("flags", [[], ["--fix"], ["--fix", "--dry-run"], ["--verbose"]])
