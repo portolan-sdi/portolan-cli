@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
-from shapely.geometry import Point
+from shapely.geometry import LineString, Point, Polygon
 
 from portolan_cli.partitioning import partition_geoparquet
 from portolan_cli.preparation import convert_tabular, convert_vector
@@ -149,8 +149,16 @@ values = st.one_of(
     st.dates().map(str),
     st.sampled_from(["true", "null", "1.5", "1e5", "é"]),
 )
+#: The last value has a digit below a microsecond, so the file stays as it is.
+SUB_MICROSECOND = pa.array([1000, None, 3001], pa.timestamp("ns", "UTC"))
 columns = st.sampled_from(
     [
+        SUB_MICROSECOND,
+        *(
+            pa.array([1000, None, 3000], kind)
+            for zone in ("UTC", "Europe/Paris", "+05:30")
+            for kind in (pa.timestamp("us", zone), pa.timestamp("ns", zone))
+        ),
         pa.array(["1", None, "x"]),
         pa.array([1, None, 3], pa.int32()),
         pa.array([1, 2, 3], pa.int64()),
@@ -162,30 +170,85 @@ columns = st.sampled_from(
 )
 
 
-def _content(path: Path) -> tuple[pa.Schema, list[str]]:
-    """The schema without the geometry and the covering, and each row with its geometry bytes."""
-    table = pq.ParquetFile(path).read()
+coordinates = st.tuples(st.integers(-9, 9), st.integers(-9, 9)).map(
+    lambda xy: (xy[0] / 2, xy[1] / 2)
+)
+shapes = st.one_of(
+    st.none(),
+    coordinates.map(Point),
+    st.just(Point()),
+    st.lists(coordinates, min_size=2, max_size=5).map(LineString),
+    st.lists(coordinates, min_size=3, max_size=6).map(Polygon),
+)
+BOWTIE = Polygon([(0, 0), (1, 1), (1, 0), (0, 1), (0, 0)])
+ZERO_AREA = Polygon([(0, 0), (1, 1), (2, 2), (0, 0)])
+#: An undeclared bbox column: a struct of the field names, or text.
+boxes = st.sampled_from(
+    [
+        pa.array(["north", None, "south"]),
+        *(
+            pa.array([dict.fromkeys(names.split(), float(i)) for i in range(3)])
+            for names in ("xmin ymin xmax ymax", "xmin ymin zmin xmax ymax zmax")
+        ),
+    ]
+)
+
+
+def _content(path: Path, names: list[str]) -> tuple[pa.Schema, list[str]]:
+    """The schema of the named columns, and each row with its geometry bytes.
+
+    Two schemas are equal when they hold the same instants, in any unit and time zone.
+    """
+    table = pq.ParquetFile(path).read().select(names)
+    kinds = [
+        pa.timestamp("ns", kind.tz and "UTC") if isinstance(kind, pa.TimestampType) else kind
+        for kind in table.schema.types
+    ]
+    table = table.cast(pa.schema(list(zip(names, kinds, strict=True))))
     # geoparquet-io registers an extension type, so the same bytes read as two types.
     shapes = pa.chunked_array(table["geometry"]).cast(pa.binary())
-    table = table.drop_columns(["geometry", *({"bbox"} & set(table.schema.names))])
+    table = table.drop_columns(["geometry"])
     rows = sorted(map(str, zip(table.to_pylist(), shapes.to_pylist(), strict=True)))
     return table.schema.remove_metadata(), rows
 
 
-@given(key=keys, value=values, column=st.none() | columns)
-@example(key="fips", value="44", column=pa.array(["parcel-a", None, "parcel-b"]))
-def test_a_rewrite_keeps_the_schema_and_the_rows(
-    key: str, value: str, column: pa.Array[Any] | None
+@given(
+    key=keys,
+    value=values,
+    column=st.none() | columns,
+    bbox=st.none() | boxes,
+    geometry=st.lists(shapes, min_size=3, max_size=3),
+)
+@example("fips", "44", pa.array(["parcel-a", None, "parcel-b"]), None, [Point(1, 1)] * 3)
+@example("when", "44", SUB_MICROSECOND, None, [Point(1, 1)] * 3)
+@example("other", "44", None, None, [BOWTIE, ZERO_AREA, None])
+def test_a_rewrite_keeps_the_schema_the_rows_and_the_shapes(
+    key: str,
+    value: str,
+    column: pa.Array[Any] | None,
+    bbox: Any,
+    geometry: list[Any],
 ) -> None:
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(scratch) / f"{key}={value}" / "a.parquet"
         source.parent.mkdir()
-        _frame(row=[0, 1, 2]).to_parquet(source)
-        if column is not None:
-            pq.write_table(pq.ParquetFile(source).read().append_column(key, column), source)
-        before = _content(source)
+        frame = {"row": [0, 1, 2]}
+        geopandas.GeoDataFrame(frame, geometry=geometry, crs="EPSG:4326").to_parquet(source)
+        table = pq.ParquetFile(source).read()
+        for name, added in ((key, column), ("bbox", bbox)):
+            table = table if added is None else table.append_column(name, added)
+        pq.write_table(table, source)
+        names = table.schema.names
+        before = _content(source, names)
 
         convert_vector(source, source.parent)
 
-        assert "bbox" in pq.read_metadata(source).schema.to_arrow_schema().names
-        assert _content(source) == before
+        assert _content(source, names) == before
+        # The covering is bbox_1 beside a bbox column of text. A kept file gains no column.
+        added = set(pq.ParquetFile(source).schema_arrow.names) - set(names)
+        if column is SUB_MICROSECOND:
+            assert not added
+        elif bbox is None:
+            assert added == {"bbox"}
+        else:
+            assert added <= {"bbox_1"}

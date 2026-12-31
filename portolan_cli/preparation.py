@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 from dataclasses import dataclass, field, replace
+from glob import escape
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -2750,7 +2751,9 @@ def _rewrite_or_keep(
     except RewriteFidelityError as err:
         if strict:
             raise
-        emit("warn", f"Kept {source.name} as it is: it would lose {err.lost}")
+        covered = read_spatial_layout(source).has_bbox_covering
+        report = "" if covered else ". 'portolan check' will still report this file."
+        emit("warn", f"Kept {source.name} as it is: it would lose {err.lost}{report}")
     except Exception as err:  # a copy is better than a failed add
         if strict:
             raise
@@ -2791,6 +2794,7 @@ def _rewrite_parquet_in_place(
         finally:
             if footer is not None:
                 footer.close()
+        _assert_rows_unchanged(source, temp_path, before)
         temp_path.replace(source)
         invalidate(source)
         if footer is not None and metadata is not None:
@@ -2897,6 +2901,38 @@ def _assert_rewrite_kept_everything(
     lost = _lost_geo_fields(before, after) or _lost_field_metadata(before, after)
     if lost:
         raise RewriteFidelityError(source.name, lost)
+
+
+def _assert_rows_unchanged(source: Path, rewritten: Path, before: RewriteFidelity | None) -> None:
+    """Refuse a rewrite that changes a row. The digests do not depend on the row order."""
+    if before is None or not before.geo_columns:
+        return
+    import duckdb
+
+    # Text, because the writer changes some encodings.
+    cells = {
+        name: f'"{quoted}"' if name in before.geo_columns else f'"{quoted}"::VARCHAR'
+        for name in before.types
+        if (quoted := name.replace('"', '""'))
+    }
+    with duckdb.connect() as con:
+
+        def differs(*columns: str) -> bool:
+            digests = set()
+            for path in (source, rewritten):
+                count("parquet.opens")
+                row = con.execute(
+                    f"SELECT sum(hash({', '.join(columns)})) "  # noqa: S608 - quoted names
+                    "FROM read_parquet(?, hive_partitioning = false)",
+                    [escape(str(path))],
+                ).fetchone()
+                digests.add(row)
+            return len(digests) > 1
+
+        if differs(*cells.values()):
+            changed = [name for name, cell in cells.items() if differs(cell)]
+            lost = f"values of the columns {changed}" if changed else "the match between columns"
+            raise RewriteFidelityError(source.name, lost)
 
 
 def _lost_geo_fields(before: RewriteFidelity, after: RewriteFidelity) -> str | None:

@@ -107,7 +107,7 @@ class TestDefaultAddWritesACoveringColumn:
 class TestTheSourceFooterIsReadOnce:
     """convert_vector reads the source footer once, and closes it before the swap."""
 
-    def test_the_in_place_rewrite_opens_the_source_once(
+    def test_the_in_place_rewrite_reads_the_source_footer_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from portolan_cli import preparation
@@ -134,8 +134,9 @@ class TestTheSourceFooterIsReadOnce:
         # The replace of the source succeeded: it now carries the covering.
         assert output == source
         assert _covering(source) is not None
-        # One open of the source, one of the rewritten sibling. Both close.
-        assert opens == 2
+        # One footer of the source and one of the rewritten sibling. Both close.
+        # One more read of each compares the rows.
+        assert opens == 4
         assert len(opened) == 2
         assert all(parquet.closed for parquet in opened)
         # No handle holds the file, so it deletes on every platform.
@@ -170,7 +171,7 @@ class TestAnAddReadsEachFooterOnce:
 
         assert self._opens(root, target, monkeypatch) == 1
 
-    def test_a_rewritten_geoparquet_add_reads_two_footers(
+    def test_a_rewritten_geoparquet_add_opens_each_file_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         root = tmp_path / "catalog"
@@ -179,8 +180,8 @@ class TestAnAddReadsEachFooterOnce:
         shutil.copy(POINTS, target)
         _init(root)
 
-        # The source before the rewrite, and the rewritten file.
-        assert self._opens(root, target, monkeypatch) == 2
+        # The footer and the rows of the source, and of the rewritten file.
+        assert self._opens(root, target, monkeypatch) == 4
         assert _covering(target) is not None
 
 

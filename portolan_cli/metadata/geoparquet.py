@@ -306,7 +306,8 @@ def _rewrite_fidelity(parquet: pq.ParquetFile) -> RewriteFidelity:
         types={
             field.name: _plain_type(field.type)
             for field in parquet.schema_arrow
-            if field.name not in covering
+            # The writer makes four bounds, so it would drop a zmin or another extra field.
+            if field.name not in covering or field.type.num_fields > BBOX_2D_LEN
         },
     )
 

@@ -103,5 +103,6 @@ def test_spawned_worker_counts_delegated_footer_reads(
         ).result()
     assert actual_opens > 2  # Exercise delegated opens as well as the two core footers.
     assert actual_connections > 0
-    assert reported["parquet.opens"] == actual_opens
+    # DuckDB also reads the rows of each of the two files.
+    assert reported["parquet.opens"] == actual_opens + 2
     assert reported["duckdb.connects"] == actual_connections

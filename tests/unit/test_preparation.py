@@ -961,7 +961,9 @@ class TestTheGateRefusesAnUnfaithfulRewrite:
         from portolan_cli.preparation import convert_vector
         from portolan_core.errors import RewriteFidelityError
 
-        source = tmp_path / "a.parquet"
+        # A row check that reads id from the path would see no change of id.
+        source = tmp_path / "id=1" / "a.parquet"
+        source.parent.mkdir()
         frame = {"id": [1, 2], "geometry": [Point(0, 0), Point(1, 1)]}
         geopandas.GeoDataFrame(frame, crs=4326).to_parquet(source)
         before = source.read_bytes()
@@ -972,7 +974,7 @@ class TestTheGateRefusesAnUnfaithfulRewrite:
             patch("geoparquet_io.convert", return_value=table),
             pytest.raises(RewriteFidelityError) as caught,
         ):
-            convert_vector(source, tmp_path, strict=True)
+            convert_vector(source, source.parent, strict=True)
         return source.read_bytes() == before, caught.value.lost
 
     @pytest.mark.unit
@@ -996,6 +998,31 @@ class TestTheGateRefusesAnUnfaithfulRewrite:
             True,
             "its schema, because the rewrite added the columns ['gid']",
         )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("column", "values", "lost"),
+        [
+            ("geometry", ["POINT (0 0.5)", "POINT (1 1)"], "values of the columns ['geometry']"),
+            ("geometry", [None, "POINT (1 1)"], "values of the columns ['geometry']"),
+            ("geometry", ["POINT (1 1)", "POINT (0 0)"], "the match between columns"),
+            ("id", [1, 3], "values of the columns ['id']"),
+        ],
+        ids=["other-shape", "null-shape", "swapped-shapes", "other-value"],
+    )
+    def test_it_refuses_a_changed_row(
+        self, tmp_path: Path, column: str, values: list[Any], lost: str
+    ) -> None:
+        import pyarrow as pa
+        import shapely
+
+        def change(table: Any) -> Any:
+            cells = values if column == "id" else shapely.to_wkb(shapely.from_wkt(values)).tolist()
+            index = table.schema.get_field_index(column)
+            kind = pa.int64() if column == "id" else pa.binary()
+            return table.set_column(index, column, pa.array(cells, kind))
+
+        assert self._rewrite(tmp_path, change) == (True, lost)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -1084,7 +1111,7 @@ class TestTheRewrittenFooterIsReadOnce:
     """The rewrite gate reads the footer of the new file. The metadata read reuses it."""
 
     @pytest.mark.unit
-    def test_an_in_place_rewrite_opens_two_footers(self, tmp_path: Path) -> None:
+    def test_an_in_place_rewrite_opens_each_file_twice(self, tmp_path: Path) -> None:
         import geopandas
         from click.testing import CliRunner
         from shapely.geometry import Point
@@ -1114,8 +1141,8 @@ class TestTheRewrittenFooterIsReadOnce:
 
         assert prepared.created_output is False
         assert "bbox" in metadata.schema
-        # One footer of the source, one of the rewritten file.
-        assert opens == 2
+        # One footer of each file, and one read of each file for its rows.
+        assert opens == 4
 
 
 class TestRasterAddCountsGdalReads:
@@ -1208,7 +1235,11 @@ class TestRewriteOrKeep:
         error = RewriteFidelityError("roads.parquet", "the CRS it declared")
 
         assert self._kept(tmp_path, error) == [
-            ("warn", "Kept roads.parquet as it is: it would lose the CRS it declared")
+            (
+                "warn",
+                "Kept roads.parquet as it is: it would lose the CRS it declared. "
+                "'portolan check' will still report this file.",
+            )
         ]
 
     @pytest.mark.unit

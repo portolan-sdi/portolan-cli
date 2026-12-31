@@ -320,4 +320,5 @@ def test_delegated_footer_reads_are_counted(
         reported = counters()[PARQUET]
 
     assert len(actual) > 2  # The fixture must reach delegated readers.
-    assert reported == len(actual)
+    # DuckDB also reads the rows of each of the two files.
+    assert reported == len(actual) + 2
