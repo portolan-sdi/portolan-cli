@@ -236,7 +236,8 @@ def _reason_to_keep_vector(source: Path, output: Path) -> str | None:
         if tables != 1:
             return "the output holds only one layer of it"
         count("parquet.opens")
-        missing = columns - set(pq.read_schema(output).names)
+        # The conversion writes its own bbox column over a column of the source.
+        missing = columns - (set(pq.read_schema(output).names) - {"bbox"})
         if missing:
             return f"the output has no column {', '.join(sorted(missing))}"
     if suffix == ".shp":

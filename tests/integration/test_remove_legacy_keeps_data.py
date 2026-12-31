@@ -274,30 +274,32 @@ def test_a_text_source_stays_because_a_conversion_changes_its_values(
 
 @converts_geopackage
 @pytest.mark.parametrize(
-    ("declared", "goes"),
+    ("column", "goes"),
     [
-        ("TEXT(20)", True),
-        ("VARCHAR(20)", False),
-        ("BIGINT", False),
-        ("NUMERIC(10,2)", False),
-        ("TIMESTAMP", False),
-        ("UUID", False),
-        ("JSON", False),
+        ("extra TEXT(20)", True),
+        ("extra VARCHAR(20)", False),
+        ("extra BIGINT", False),
+        ("extra NUMERIC(10,2)", False),
+        ("extra TIMESTAMP", False),
+        ("extra UUID", False),
+        ("extra JSON", False),
+        # The covering column of the output has this name.
+        ("bbox BIGINT", False),
     ],
 )
 def test_a_geopackage_stays_when_gdal_ignores_one_of_its_columns(
-    root: Path, run_cli: RunCli, declared: str, *, goes: bool
+    root: Path, run_cli: RunCli, column: str, *, goes: bool
 ) -> None:
     source = root / "c" / "a.gpkg"
     write_source(source, [SQUARE])
     with closing(sqlite3.connect(source)) as database:
-        database.execute(f"ALTER TABLE a ADD COLUMN extra {declared}")
+        database.execute(f"ALTER TABLE a ADD COLUMN {column}")
         database.commit()
 
     result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
 
     assert source.exists() != goes
-    assert ("Kept a.gpkg: the output has no column extra" in result.output) != goes
+    assert (f"Kept a.gpkg: the output has no column {column.split()[0]}" in result.output) != goes
 
 
 @pytest.mark.parametrize("encoding_file", [True, False])
