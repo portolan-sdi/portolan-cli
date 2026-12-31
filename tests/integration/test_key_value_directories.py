@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import shutil
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -252,3 +253,22 @@ def test_a_rewrite_keeps_the_schema_the_rows_and_the_shapes(
             assert added == {"bbox"}
         else:
             assert added <= {"bbox_1"}
+
+
+@pytest.mark.realdata
+@pytest.mark.parametrize(
+    "name", ["fieldmaps-boundaries", "nwi-wetlands", "open-buildings", "road-detections"]
+)
+def test_a_rewrite_keeps_each_row_of_a_real_file(
+    tmp_path: Path, fixtures_dir: Path, name: str
+) -> None:
+    original = fixtures_dir / "realdata" / f"{name}.parquet"
+    names = pq.read_schema(original).names
+    source = tmp_path / f"{names[0]}=44" / original.name
+    source.parent.mkdir()
+    shutil.copy(original, source)
+
+    convert_vector(source, source.parent)
+
+    assert source.read_bytes() != original.read_bytes()
+    assert _content(source, names) == _content(original, names)
