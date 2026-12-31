@@ -618,11 +618,33 @@ class TestSnapshotModelAccumulation:
 # TestPushPullDivergence (implemented with moto)
 
 
+def upload_stac_documents(client: Any, bucket_name: str) -> None:
+    """Upload the two STAC documents that pull needs beside ``versions.json``."""
+    child = {"rel": "child", "href": "./test-collection/collection.json"}
+    catalog = {"type": "Catalog", "id": "remote", "description": "Remote", "links": [child]}
+    collection = {
+        "type": "Collection",
+        "id": "test-collection",
+        "description": "Test",
+        "license": "CC-BY-4.0",
+        "extent": {
+            "spatial": {"bbox": [[-180, -90, 180, 90]]},
+            "temporal": {"interval": [["2026-01-15T10:00:00Z", None]]},
+        },
+        "links": [],
+    }
+    for name, document in (("catalog", catalog), ("test-collection/collection", collection)):
+        client.put_object(
+            Bucket=bucket_name,
+            Key=f"catalog/{name}.json",
+            Body=json.dumps({"stac_version": "1.1.0", **document}),
+        )
+
+
 class TestPushPullDivergence:
     """Verify conflict detection and handling using moto S3 mock."""
 
     @pytest.mark.integration
-    @pytest.mark.network
     def test_push_to_empty_remote_succeeds(
         self,
         s3_bucket: tuple[str, str],
@@ -671,7 +693,6 @@ class TestPushPullDivergence:
             os.environ.update(env_backup)
 
     @pytest.mark.integration
-    @pytest.mark.network
     def test_remote_versions_detected_on_pull(
         self,
         s3_bucket: tuple[str, str],
@@ -713,6 +734,7 @@ class TestPushPullDivergence:
                 }
             ],
         }
+        upload_stac_documents(client, bucket_name)
         client.put_object(
             Bucket=bucket_name,
             Key="catalog/test-collection/versions.json",
@@ -759,7 +781,6 @@ class TestPushPullDivergence:
             os.environ.update(env_backup)
 
     @pytest.mark.integration
-    @pytest.mark.network
     def test_diverged_state_detected(
         self,
         s3_bucket: tuple[str, str],
@@ -819,6 +840,7 @@ class TestPushPullDivergence:
                 },
             ],
         }
+        upload_stac_documents(client, bucket_name)
         client.put_object(
             Bucket=bucket_name,
             Key="catalog/test-collection/versions.json",
