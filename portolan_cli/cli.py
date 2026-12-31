@@ -935,10 +935,10 @@ def _print_finding(
 
     indent = "    " if compact else "  "
     hint = finding.get("fix_hint")
+    if hint and finding["rule_id"] == "PTL-LIV-000":
+        hint = hint.replace("--live-base-url", "--url")
     if severity == RashidSeverity.INFO.value:
         if hint:
-            if finding["rule_id"] == "PTL-LIV-000":
-                hint = hint.replace("--live-base-url", "--url")
             detail(f"{indent}Suggestion: {hint}")
         return
 
@@ -954,7 +954,10 @@ def _print_finding(
 
 
 def _print_findings(
-    findings: list[dict[str, Any]], *, survivors: set[FindingKey] | None = None
+    findings: list[dict[str, Any]],
+    *,
+    survivors: set[FindingKey] | None = None,
+    compact: bool = False,
 ) -> None:
     """Print findings grouped by severity, worst first."""
     from portolan_cli.validation.report import finding_occurrences
@@ -971,7 +974,9 @@ def _print_findings(
             continue
         info_output(f"{heading} ({len(group)}):")
         for finding, key in group:
-            _print_finding(finding, survivor=survivors is not None and key in survivors)
+            _print_finding(
+                finding, compact=compact, survivor=survivors is not None and key in survivors
+            )
 
 
 def _print_check_summary(report: Any, *, strict: bool) -> None:
@@ -1441,7 +1446,7 @@ def _print_fix_split(
         return
     info_output(f"Action required ({len(view.actionable)}):")
     if verbose:
-        _print_findings(view.actionable, survivors=survivors)
+        _print_findings(view.actionable, survivors=survivors, compact=True)
         return
     for finding, key in finding_occurrences(view.actionable):
         _print_finding(finding, compact=True, survivor=key in survivors)

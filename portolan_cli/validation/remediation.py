@@ -519,6 +519,7 @@ SELF_REFERENCE_REMEDIATION = _instruct(
 def remediation_of(finding: Any) -> Remediation:
     """How one finding is remediated: its rule's row, except an INFO is never AUTO."""
     pointer = getattr(finding, "json_pointer", None) or ""
+    hint = getattr(finding, "fix_hint", None) or ""
     rule_id = finding.rule_id
     if finding.rule_id == "PTL-PRT-002" or (
         finding.rule_id == "PTL-PRT-001" and pointer == "/partition:glob"
@@ -526,14 +527,14 @@ def remediation_of(finding: Any) -> Remediation:
         return PARTITION_URL_REMEDIATION
     if rule_id == "PTL-AST-001" and pointer.endswith("/href"):
         return _instruct("Set the asset href to the file it refers to.")
-    if rule_id == "PTL-LNK-006" and pointer.startswith(("/assets/", "/item_assets/")):
-        return _instruct("Correct the asset href to a valid IRI reference.")
+    if rule_id == "PTL-LNK-006" and (
+        pointer.startswith(("/assets/", "/item_assets/")) or hint.startswith("percent-encode ")
+    ):
+        return _instruct("Correct the href to a valid IRI reference.")
     if rule_id == "PTL-LIV-002" and getattr(finding, "expected", None) is not None:
         return _instruct("Regenerate file:size so it matches the hosted bytes.")
     # Rashid's removal hint distinguishes self-references even when the caller overrides severity.
-    if rule_id == "PTL-AST-003" and (getattr(finding, "fix_hint", None) or "").startswith(
-        "remove "
-    ):
+    if rule_id == "PTL-AST-003" and hint.startswith("remove "):
         return SELF_REFERENCE_REMEDIATION
     remediation = remediation_for(rule_id)
     if remediation.bucket is Bucket.AUTO and finding.severity is Severity.INFO:
@@ -563,11 +564,29 @@ def remediations_of(findings: Iterable[Any]) -> Iterator[tuple[Any, Remediation]
     omissions = paired_checksum_keys(
         (f.rule_id, getattr(f, "path", None), getattr(f, "json_pointer", None)) for f in items
     )
+    missing_hrefs = {
+        (getattr(f, "path", None), pointer.rsplit("/", 1)[0])
+        for f in items
+        if f.rule_id == "PTL-AST-001"
+        and (pointer := getattr(f, "json_pointer", None) or "").endswith("/href")
+    }
     for finding in items:
         key = (getattr(finding, "path", None), getattr(finding, "json_pointer", None))
+        parent, _, field = (key[1] or "").rpartition("/")
         if key in omissions and finding.rule_id == "PTL-AST-004":
             yield finding, _instruct("Omit file:checksum on this self-referencing asset.")
         elif key in omissions and finding.rule_id == "PTL-AST-003":
             yield finding, SELF_REFERENCE_REMEDIATION
+        elif (
+            finding.rule_id == "PTL-AST-001"
+            and field in ("type", "roles")
+            and (key[0], parent) in missing_hrefs
+        ):
+            yield (
+                finding,
+                _instruct(
+                    "Set the asset href before running portolan check --fix to fill its type and roles."
+                ),
+            )
         else:
             yield finding, remediation_of(finding)

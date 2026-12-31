@@ -21,10 +21,14 @@ from portolan_cli.validation.workflow import CheckWorkflowResult, check_failed
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from click.testing import Result
+
 pytestmark = pytest.mark.unit
 
 
-def _run_check(path: Path, findings: list[Finding], flags: list[str]) -> tuple[str, dict[str, Any]]:
+def _invoke_check(
+    path: Path, findings: list[Finding], flags: list[str]
+) -> tuple[Result, dict[str, Any]]:
     outcome = CheckOutcome(Report(findings=findings, files_checked=6), None, None, None)
     payload = build_check_payload(outcome, mode="all")
     if "--fix" in flags:
@@ -38,6 +42,11 @@ def _run_check(path: Path, findings: list[Finding], flags: list[str]) -> tuple[s
     with patch("portolan_cli.validation.workflow.run_check_workflow", return_value=result):
         invocation = CliRunner().invoke(cli, ["check", str(path), *flags], catch_exceptions=False)
     assert invocation.exit_code == int(result.failed or not payload["passed"])
+    return invocation, payload
+
+
+def _run_check(path: Path, findings: list[Finding], flags: list[str]) -> tuple[str, dict[str, Any]]:
+    invocation, payload = _invoke_check(path, findings, flags)
     return invocation.output, payload
 
 
@@ -264,6 +273,18 @@ def test_self_reference_with_bare_checksum_has_no_encoding_advice(tmp_path: Path
         ),
         (
             Finding(
+                "PTL-LNK-006",
+                Severity.ERROR,
+                "invalid license link",
+                "collection.json",
+                json_pointer="/links/3/href",
+                actual="https://example.test/a b",
+                fix_hint="percent-encode characters that RFC 3987 does not permit in an IRI reference, such as spaces",
+            ),
+            "instruct",
+        ),
+        (
+            Finding(
                 "PTL-LIV-002",
                 Severity.WARNING,
                 "HEAD has no Content-Length",
@@ -300,18 +321,67 @@ def test_root_link_requirement_exempts_catalog_roots(tmp_path: Path) -> None:
     assert "roots of alternate-language trees need no parent" in output
 
 
-def test_live_suggestion_uses_cli_url_flag(tmp_path: Path) -> None:
+def test_missing_asset_href_blocks_dependent_field_repairs(tmp_path: Path) -> None:
+    findings = [
+        Finding(
+            "PTL-AST-001",
+            Severity.ERROR,
+            f"asset has no {field}",
+            "collection.json",
+            json_pointer=f"/assets/empty/{field}",
+        )
+        for field in ("href", "type", "roles")
+    ]
+    output, payload = _run_check(tmp_path, findings, ["--fix", "--dry-run"])
+    assert payload["counts_by_remediation"] == {"auto": 0, "instruct": 3, "external": 0}
+    assert len(_matching_lines(output, "Requires:")) == 3
+    assert "Would fix automatically (0)" in output
+    assert not _matching_lines(output, "Auto-fix:")
+    from portolan_cli.validation.fixers import auto_fixer_keys
+
+    assert auto_fixer_keys(findings) == []
+    other = Finding(
+        "PTL-AST-001",
+        Severity.ERROR,
+        "asset has no type",
+        "other.json",
+        json_pointer="/assets/empty/type",
+    )
+    _, mixed = _run_check(tmp_path, [*findings, other], [])
+    assert mixed["counts_by_remediation"] == {"auto": 1, "instruct": 3, "external": 0}
+
+
+@pytest.mark.parametrize("severity", [Severity.INFO, Severity.WARNING, Severity.ERROR])
+def test_live_suggestion_uses_cli_url_flag(tmp_path: Path, severity: Severity) -> None:
     finding = Finding(
         "PTL-LIV-000",
-        Severity.INFO,
+        severity,
         "hosting findings are warnings",
         ".",
         fix_hint="pass --live-base-url with the URL the catalog is published under",
     )
     output, payload = _run_check(tmp_path, [finding], ["--live", "--verbose"])
-    assert "Suggestion: pass --url with the URL the catalog is published under" in output
+    assert "pass --url with the URL the catalog is published under" in output
     assert "--live-base-url" not in output
     assert payload["findings"][0]["fix_hint"] == finding.fix_hint
+
+
+def test_verbose_post_fix_keeps_the_action_and_its_guidance_on_stdout(tmp_path: Path) -> None:
+    finding = Finding(
+        "PTL-LNK-003",
+        Severity.WARNING,
+        "Wrong link type",
+        "collection.json",
+        fix_hint="set the media type",
+    )
+    invocation, _ = _invoke_check(tmp_path, [finding], ["--fix", "--verbose"])
+    assert (
+        "PTL-LNK-003 collection.json: Wrong link type [the automatic fix did not resolve this]"
+        in invocation.stdout
+    )
+    assert "Fix: set the media type" in invocation.stdout
+    assert "Auto-fix:" in invocation.stdout
+    assert "PTL-LNK-003" not in invocation.stderr
 
 
 @pytest.mark.parametrize("flags", [[], ["--fix"], ["--fix", "--dry-run"], ["--verbose"]])
