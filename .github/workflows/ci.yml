@@ -97,14 +97,13 @@ jobs:
         || matrix.os
       }}
     # Windows 3.13 takes up to 28 minutes.
-    # macOS needs more than 30 minutes for the full suite and cleanup.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests run ubuntu 3.11 (coverage), ubuntu 3.13, and windows 3.13.
-        # Push to main and dispatch add macos 3.13.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        # Each event runs ubuntu 3.11 (coverage), ubuntu 3.13, and windows 3.13.
+        # nightly.yml runs macos 3.13.
+        os: [ubuntu-latest, windows-latest]
         python-version: ['3.13']
         include:
           - {os: ubuntu-latest, python-version: '3.11'}
@@ -136,10 +135,6 @@ jobs:
       - name: Install tippecanoe (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y tippecanoe
-
-      - name: Install tippecanoe (macOS)
-        if: matrix.os == 'macos-latest'
-        run: brew install tippecanoe
 
       - name: Install dependencies
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
@@ -358,8 +353,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pull requests run ubuntu 3.11 (coverage) and ubuntu 3.13. Push to main adds macos 3.13.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
+        # Each event runs ubuntu 3.11 (coverage) and ubuntu 3.13. nightly.yml runs macos 3.13.
+        os: [ubuntu-latest]
         python-version: ['3.13']
         include:
           - {os: ubuntu-latest, python-version: '3.11'}
