@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -30,7 +30,7 @@ from portolan_core.stac_links import (
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Mapping
 
     from portolan_core.config import ConfigSource
 
@@ -716,16 +716,34 @@ def get_partition_metadata(
     return result
 
 
+def _partition_pattern(partition_columns: Iterable[str]) -> str:
+    """The glob of the Parquet files below the directories of these columns."""
+    return "/".join([*(f"{col}=*" for col in partition_columns), "*.parquet"])
+
+
 def _count_partition_files(directory: Path, partition_columns: list[str]) -> int:
     """Count parquet files across all partition directories."""
     if not partition_columns:
         return 0
+    return len(list(directory.glob(_partition_pattern(partition_columns))))
 
-    # Build glob pattern to find all parquet files
-    pattern_parts = [f"{col}=*" for col in partition_columns]
-    pattern = "/".join(pattern_parts) + "/*.parquet"
 
-    return len(list(directory.glob(pattern)))
+def count_partitions(fields: Mapping[str, Any], collection_dir: Path) -> dict[str, Any]:
+    """The partition fields, with a count that covers each linked file that is not here."""
+    pattern = PurePosixPath(_partition_pattern(key["name"] for key in fields["partition:keys"]))
+    root = collection_dir.resolve()
+    path = root / "collection.json"
+    linked = _item_files(read_object(path) or {}, root)
+    # A partition can also be an asset of the collection itself.
+    linked |= {root / name for name in _partition_files_of(path, root) if "*" not in name}
+    absent = {
+        path
+        for path in linked
+        if not path.is_file()
+        and len(path.relative_to(root).parts) == len(pattern.parts)
+        and path.match(str(pattern))
+    }
+    return {**fields, "partition:file_count": fields["partition:file_count"] + len(absent)}
 
 
 def detect_partitioning(directory: Path) -> dict[str, Any] | None:
