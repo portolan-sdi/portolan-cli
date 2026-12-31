@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -33,7 +34,7 @@ from portolan_core.constants import GEOSPATIAL_EXTENSIONS, PARQUET_EXTENSION, SI
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
     from portolan_cli.metadata.fix import FixReport
@@ -145,6 +146,10 @@ class CheckReport:
 # Legacy File Removal Functions
 
 
+#: GDAL and DuckDB infer the type of a text value. A long id then becomes a float.
+_TEXT_EXTENSIONS = frozenset({".csv", ".tsv", ".geojson"})
+
+
 def get_legacy_files_to_remove(
     report: ConversionReport, catalog_path: Path | None = None, state: RunState | None = None
 ) -> list[Path]:
@@ -169,6 +174,8 @@ def get_legacy_files_to_remove(
             reason: str | None = "the output is missing"
         elif written[(output.stat().st_dev, output.stat().st_ino)] > 1:
             reason = "another source has the same output"
+        elif source.suffix.lower() in _TEXT_EXTENSIONS:
+            reason = "its values are text, and a conversion can change them"
         else:
             reason = _reason_to_keep(source, output, catalog_path, state)
         if reason is None:
@@ -195,12 +202,14 @@ def _reason_to_keep(
         if output.suffix.lower() == ".tif":
             import rasterio
 
+            if source.with_name(f"{source.name}.aux.xml").exists():
+                return "the output does not hold its .aux.xml file"
             count("raster.opens")
             count("raster.opens")
             with rasterio.open(source) as old, rasterio.open(output) as new:
                 same = (
                     not old.subdatasets
-                    and (old.count, old.shape) == (new.count, new.shape)
+                    and old.shape == new.shape
                     # A lossy COG keeps the size and changes the values.
                     and all(
                         np.array_equal(old.read(window=part), new.read(window=part), equal_nan=True)
@@ -214,14 +223,8 @@ def _reason_to_keep(
         layers = pyogrio.list_layers(source)
         if len(layers) != 1 or (source.suffix.lower() == ".gpkg" and _gpkg_tables(source) != 1):
             return "the output holds only one layer of it"
-        count("parquet.opens")
-        rows = pq.read_metadata(output).num_rows
-        count("vector.opens")
-        if pyogrio.read_info(source, force_feature_count=True)["features"] != rows:
-            return "the output has a different number of rows"
-        # A CSV with coordinate columns has no geometry type, and its rows are the proof.
-        if layers[0][1] is not None and _source_shapes(source) != _output_shapes(output):
-            return "the conversion changed a shape"
+        if _source_shapes(source) != _output_shapes(output):
+            return "the output has other rows or shapes"
     except Exception as err:  # an unknown content is a reason to keep the file
         logger.debug("Could not compare %s with %s", source, output, exc_info=err)
         return "Portolan cannot compare it with its output"
@@ -238,27 +241,34 @@ def _gpkg_tables(source: Path) -> int:
         return int(database.execute(query).fetchone()[0])
 
 
-def _source_shapes(source: Path) -> Counter[bytes | None]:
+def _source_shapes(source: Path) -> tuple[int, int]:
     import pyogrio
 
     count("vector.opens")
-    return _count_shapes(pyogrio.raw.read(source, columns=[])[2])
+    with pyogrio.raw.open_arrow(source, columns=[], use_pyarrow=True) as (meta, reader):
+        name = meta["geometry_name"] or "wkb_geometry"
+        return _digest_shapes(batch.column(name) for batch in reader)
 
 
-def _output_shapes(output: Path) -> Counter[bytes | None]:
+def _output_shapes(output: Path) -> tuple[int, int]:
     count("parquet.opens")
-    geo = json.loads((pq.read_metadata(output).metadata or {})[b"geo"])
-    column = geo["primary_column"]
-    count("parquet.opens")
-    table = pq.read_table(output, columns=[column], partitioning=None)
-    return _count_shapes(table.column(column).to_pylist())
+    with pq.ParquetFile(output) as file:
+        name = json.loads((file.metadata.metadata or {})[b"geo"])["primary_column"]
+        return _digest_shapes(batch.column(name) for batch in file.iter_batches(columns=[name]))
 
 
-def _count_shapes(wkb: Any) -> Counter[bytes | None]:
-    """Count equal shapes, because the conversion can sort the rows and turn a ring."""
+def _digest_shapes(batches: Iterable[Any]) -> tuple[int, int]:
+    """Count and sum the hash of each shape, because the conversion can sort the rows."""
     import shapely
 
-    return Counter(shapely.to_wkb(shapely.normalize(shapely.from_wkb(wkb))))
+    rows = total = 0
+    for batch in batches:
+        # The conversion can turn a ring, and a normal shape has one direction.
+        shapes = shapely.normalize(shapely.from_wkb(batch.to_numpy(zero_copy_only=False)))
+        for wkb in shapely.to_wkb(shapes):
+            rows += 1
+            total += int.from_bytes(hashlib.sha256(wkb or b"").digest(), "big")
+    return rows, total
 
 
 def get_sidecars_for_file(path: Path) -> list[Path]:
@@ -272,7 +282,8 @@ def get_sidecars_for_file(path: Path) -> list[Path]:
 
     for ext in patterns:
         sidecar_path = parent / f"{stem}{ext}"
-        if sidecar_path.exists():
+        # No output holds the metadata of an XML file.
+        if sidecar_path.exists() and not ext.endswith(".xml"):
             sidecars.append(sidecar_path)
 
     return sidecars

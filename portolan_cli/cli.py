@@ -1097,7 +1097,7 @@ def _output_check_json(payload: dict[str, Any], *, failed: bool) -> None:
 @click.option(
     "--remove-legacy",
     is_flag=True,
-    help="Remove each source file that its output fully replaces (use with --fix)",
+    help="Remove a source file when its output has the same shapes or pixels. Keep CSV, TSV and GeoJSON (use with --fix)",
 )
 @click.option(
     "--force",

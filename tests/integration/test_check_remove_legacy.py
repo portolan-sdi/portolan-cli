@@ -7,6 +7,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import geopandas
 import pytest
 from click.testing import CliRunner
 
@@ -74,26 +75,24 @@ class TestRemoveLegacyFlag:
 class TestRemoveLegacyConversion:
     """Tests for full conversion + removal workflow."""
 
-    def test_removes_geojson_after_conversion(
+    def test_removes_shapefile_after_conversion(
         self,
         runner: CliRunner,
         valid_points_geojson: Path,
         tmp_path: Path,
     ) -> None:
-        """Should remove GeoJSON after successful conversion to GeoParquet."""
-        # Set up directory with GeoJSON
+        """Should remove a shapefile after successful conversion to GeoParquet."""
         input_dir = tmp_path / "data"
         input_dir.mkdir()
-        geojson = input_dir / "points.geojson"
-        shutil.copy(valid_points_geojson, geojson)
+        source = input_dir / "points.shp"
+        geopandas.read_file(valid_points_geojson).to_file(source)
 
         result = runner.invoke(cli, ["check", str(input_dir), "--fix", "--remove-legacy"])
 
         assert result.exit_code == 0
         # GeoParquet should exist
         assert (input_dir / "points.parquet").exists()
-        # Original GeoJSON should be removed
-        assert not geojson.exists()
+        assert not source.exists()
 
     def test_preserves_geojson_without_flag(
         self,
@@ -305,8 +304,7 @@ class TestRemoveLegacyJsonOutput:
         """JSON output should list removed files."""
         input_dir = tmp_path / "data"
         input_dir.mkdir()
-        geojson = input_dir / "points.geojson"
-        shutil.copy(valid_points_geojson, geojson)
+        geopandas.read_file(valid_points_geojson).to_file(input_dir / "points.shp")
 
         result = runner.invoke(cli, ["check", str(input_dir), "--fix", "--remove-legacy", "--json"])
 
@@ -346,8 +344,8 @@ class TestRemoveLegacyEdgeCases:
         input_dir.mkdir()
 
         # Good file
-        good = input_dir / "good.geojson"
-        shutil.copy(valid_points_geojson, good)
+        good = input_dir / "good.shp"
+        geopandas.read_file(valid_points_geojson).to_file(good)
 
         # Bad file
         bad = input_dir / "bad.geojson"

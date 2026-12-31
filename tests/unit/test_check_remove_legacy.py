@@ -9,9 +9,13 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import geopandas
+import numpy as np
 import pytest
+import rasterio
 from hypothesis import example, given
 from hypothesis import strategies as st
+from rasterio.transform import from_origin
 
 from portolan_cli.convert import ConversionReport, ConversionResult, ConversionStatus
 from portolan_cli.scan.check import (
@@ -22,6 +26,12 @@ from portolan_cli.scan.check import (
 
 # One pair of a source and its conversion, because a fake file proves nothing.
 VALID = Path(__file__).parents[1] / "fixtures" / "vector" / "valid"
+
+
+def _write_source(source: Path) -> None:
+    """Write the rows of ``points.parquet`` in a format that keeps each value."""
+    geopandas.read_file(VALID / "points.geojson").to_file(source)
+
 
 # Fixtures
 
@@ -129,8 +139,8 @@ class TestGetLegacyFilesToRemove:
     ) -> None:
         """Should return the source file when conversion succeeded."""
         # Create source and output files
-        source = tmp_path / "data.geojson"
-        shutil.copy(VALID / "points.geojson", source)
+        source = tmp_path / "data.fgb"
+        _write_source(source)
         output = tmp_path / "data.parquet"
         shutil.copy(VALID / "points.parquet", output)
 
@@ -227,8 +237,8 @@ class TestGetLegacyFilesToRemove:
     ) -> None:
         """Should only return sources from successful conversions."""
         # Successful conversion
-        source1 = tmp_path / "good.geojson"
-        shutil.copy(VALID / "points.geojson", source1)
+        source1 = tmp_path / "good.fgb"
+        _write_source(source1)
         output1 = tmp_path / "good.parquet"
         shutil.copy(VALID / "points.parquet", output1)
 
@@ -286,8 +296,8 @@ def test_a_source_with_unreadable_layers_stays(
 @pytest.mark.unit
 def test_a_source_that_a_plugin_converts_stays(tmp_path: Path) -> None:
     """A plugin can claim a built-in extension, and its output can lack a column."""
-    source = tmp_path / "a.geojson"
-    shutil.copy(VALID / "points.geojson", source)
+    source = tmp_path / "a.fgb"
+    _write_source(source)
     result = ConversionResult(
         source=source,
         output=VALID / "points.parquet",
@@ -308,7 +318,7 @@ def test_a_source_that_a_plugin_converts_stays(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "reason"),
     [
-        ("a.csv", "the output has a different number of rows"),
+        ("a.fgb", "the output has other rows or shapes"),
         ("a.plugin", "Portolan cannot compare the output of a plugin with it"),
     ],
 )
@@ -316,11 +326,10 @@ def test_a_source_that_nothing_proves_replaced_stays(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
 ) -> None:
     source = tmp_path / name
-    # GDAL reads the GeoJSON under any name, so only the rule for plugins keeps that file.
-    source.write_text(
-        "n\n1\n2\n" if name == "a.csv" else (VALID / "points.geojson").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    points = geopandas.read_file(VALID / "points.geojson")
+    # GDAL reads a FlatGeobuf under any name, so only the rule for plugins keeps that file.
+    rows = points[1:] if name == "a.fgb" else points
+    rows.to_file(source, driver="FlatGeobuf")
     result = ConversionResult(
         source=source,
         output=VALID / "points.parquet",
@@ -333,6 +342,33 @@ def test_a_source_that_nothing_proves_replaced_stays(
 
     assert get_legacy_files_to_remove(ConversionReport(results=[result])) == []
     assert f"Kept {name}: {reason}" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("bands", "size", "goes"), [(1, 32, True), (1, 16, False), (2, 32, False)])
+def test_a_raster_goes_only_when_the_output_has_each_band_and_each_pixel(
+    tmp_path: Path, bands: int, size: int, *, goes: bool
+) -> None:
+    """The output has one band of 32 x 32 pixels, or a part of the source."""
+    source, output = tmp_path / "a.tiff", tmp_path / "a.tif"
+    grid = {"driver": "GTiff", "dtype": "uint8", "crs": "EPSG:4326"}
+    place = from_origin(0, 1, 0.01, 0.01)
+    for path, count, width in ((source, bands, 32), (output, 1, size)):
+        with rasterio.open(
+            path, "w", count=count, width=width, height=width, transform=place, **grid
+        ) as image:
+            image.write(np.ones((count, width, width), "uint8"))
+    result = ConversionResult(
+        source=source,
+        output=output,
+        format_from="GeoTIFF",
+        format_to="COG",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    assert get_legacy_files_to_remove(ConversionReport(results=[result])) == [source] * goes
 
 
 # Tests: remove_legacy_files
@@ -412,9 +448,9 @@ class TestRemoveLegacyFiles:
         # Primary file should be gone
         assert not shp.exists()
 
-        # ALL sidecars should be gone (including XML metadata)
+        # Only the XML metadata stays, because no output holds it.
         for sidecar in sidecars:
-            assert not (parent / sidecar).exists(), f"{sidecar} should be removed"
+            assert (parent / sidecar).exists() == sidecar.endswith(".xml"), sidecar
 
         # Primary file should be in removed list
         assert shp in removed
@@ -534,8 +570,8 @@ class TestCheckDirectoryRemoveLegacy:
         """Should call remove_legacy_files after successful conversions."""
         data_dir = tmp_path / "data"
         data_dir.mkdir()
-        source = data_dir / "test.geojson"
-        shutil.copy(VALID / "points.geojson", source)
+        source = data_dir / "test.fgb"
+        _write_source(source)
         output = data_dir / "test.parquet"
         shutil.copy(VALID / "points.parquet", output)
 

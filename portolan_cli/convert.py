@@ -49,6 +49,7 @@ from portolan_core.errors import (
     ConversionFailedError,
     InvalidOutputError,
     OutputExistsError,
+    RewriteFidelityError,
 )
 from portolan_core.trace import count, current_span, span
 
@@ -1023,6 +1024,7 @@ def copy_to_cog(src: Any, output: Path, options: dict[str, Any], tags: dict[str,
     from rasterio.enums import MaskFlags
     from rasterio.shutil import copy as gdal_copy
 
+    _require_one_image(src)
     _compute_band_statistics(src, approx=src.width * src.height > EXACT_STATISTICS_PIXELS)
     scratch = _cog_scratch(output)
     vrt = scratch.with_suffix(".vrt")
@@ -1117,6 +1119,7 @@ def _rio_cogeo_cog(
     if settings.quality is not None and settings.compression in QUALITY_COMPRESSIONS:
         profile[_GTIFF_QUALITY_OPTION[settings.compression]] = settings.quality
 
+    _require_one_image(src)
     _compute_band_statistics(src, approx=src.width * src.height > EXACT_STATISTICS_PIXELS)
     scratch = _cog_scratch(output)
     try:
@@ -1136,6 +1139,13 @@ def _rio_cogeo_cog(
         scratch.unlink(missing_ok=True)
         raise
     return scratch
+
+
+def _require_one_image(src: Any) -> None:
+    """Refuse a file with more images, because a COG holds one and the others would go."""
+    if src.subdatasets:
+        images = len(src.subdatasets)
+        raise RewriteFidelityError(Path(src.name).name, f"{images - 1} of its {images} images")
 
 
 def _cog_scratch(output: Path) -> Path:
@@ -1393,6 +1403,7 @@ def _claim_outputs(
     settings = get_vector_settings(catalog_path, state=claims)
     targets: _Targets = {}
     written: set[Path] = set()
+    inputs = set(files)
     for source in files:
         targets[source] = None
         try:
@@ -1410,6 +1421,11 @@ def _claim_outputs(
                     raise OutputExistsError(source.name, expected.name, second.name)
                 targets[source] = free
                 continue
+            if expected != source and expected in inputs:
+                record = claims.memo("conversion.provenance", expected, _recorded_source)
+                if record is None:
+                    # An exact copy of this source is an input too, and it keeps its own name.
+                    claims.reserve_output(expected, expected)
             targets[source] = target = claim_output(source, expected, state=claims)
             if force and claims.resolve(target) != claims.resolve(source):
                 written.add(claims.resolve(target))

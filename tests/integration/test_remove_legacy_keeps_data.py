@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import shutil
+import sqlite3
 import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from multiprocessing import get_context
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -119,6 +121,14 @@ def write_source(source: Path, shapes: list[Polygon], extras: frozenset[str] = f
     if "table" in extras:
         table = frame.drop(columns="geometry")
         pyogrio.write_dataframe(table, source, layer="a table", driver="GPKG")
+    if "view" in extras:
+        with closing(sqlite3.connect(source)) as database:
+            database.execute(f'CREATE VIEW "some rows" AS SELECT * FROM "{source.stem}"')
+            # GDAL lists no unregistered view when the file has this extension.
+            database.execute(
+                "INSERT INTO gpkg_extensions VALUES (NULL, NULL, 'gdal_aspatial', 'x', 'read-write')"
+            )
+            database.commit()
     if "raster" in extras:
         grid = {"width": 64, "height": 64, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
         place = from_origin(0, 1, 0.01, 0.01)
@@ -141,11 +151,13 @@ def test_sources_with_one_stem_get_one_output_each(
     outputs = (root / "c").glob("*.parquet")
     rows = [str(row) for path in outputs for row in pq.read_table(path)["row"].to_pylist()]
     assert sorted(rows) == [f"{name} {index}" for name in names for index in (0, 1)]
-    assert [name for name in names if (root / "c" / name).exists()] == ([] if flags else names)
+    assert [name for name in names if (root / "c" / name).exists()] == (
+        ["a.csv", "a.geojson"] if flags else names
+    )
 
 
 def test_a_source_without_a_free_output_name_fails_alone(root: Path, run_cli: RunCli) -> None:
-    for name in ("a.geojson", "b.geojson"):
+    for name in ("a.geojson", "b.shp"):
         write_source(root / "c" / name, [SQUARE])
     for name in ("a.parquet", "a-geojson.parquet"):
         geopandas.GeoDataFrame({"mine": [1]}, geometry=[SQUARE], crs="EPSG:4326").to_parquet(
@@ -156,7 +168,7 @@ def test_a_source_without_a_free_output_name_fails_alone(root: Path, run_cli: Ru
 
     assert "would replace a.parquet" in result.output
     assert (root / "c" / "a.geojson").exists()
-    assert not (root / "c" / "b.geojson").exists()
+    assert not (root / "c" / "b.shp").exists()
     assert "mine" in pq.read_schema(root / "c" / "a.parquet").names
 
 
@@ -165,7 +177,8 @@ def test_a_source_without_a_free_output_name_fails_alone(root: Path, run_cli: Ru
     ("shapes", "extras", "reason"),
     [
         ([SQUARE], {"raster"}, "the output holds only one layer of it"),
-        ([SQUARE, BOWTIE], set(), "the conversion changed a shape"),
+        ([SQUARE], {"view"}, "the output holds only one layer of it"),
+        ([SQUARE, BOWTIE], set(), "the output has other rows or shapes"),
     ],
 )
 def test_a_source_with_more_than_its_output_stays(
@@ -181,20 +194,113 @@ def test_a_source_with_more_than_its_output_stays(
     assert f"Kept a.gpkg: {reason}" in result.output
 
 
-@pytest.mark.parametrize("pages", [1, 2])
-def test_a_tiff_stays_when_it_has_a_second_image(root: Path, run_cli: RunCli, pages: int) -> None:
-    source = root / "c" / "a.tiff"
+def write_tiff(source: Path, *values: int, **options: object) -> None:
+    """Write one image for each value."""
     grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
-    for page in range(pages):
-        append = {"APPEND_SUBDATASET": "YES"} if page else {}
-        place = from_origin(0, 1, 0.001, 0.001)
-        with rasterio.open(source, "w", driver="GTiff", transform=place, **grid, **append) as image:
-            image.write(np.full((1, 600, 600), page + 1, "uint8"))
+    place = from_origin(0, 1, 0.001, 0.001)
+    for index, value in enumerate(values):
+        append = {"APPEND_SUBDATASET": "YES"} if index else {}
+        with rasterio.open(
+            source, "w", driver="GTiff", transform=place, **grid, **options, **append
+        ) as image:
+            image.write(np.full((1, 600, 600), value, "uint8"))
+
+
+def test_a_tiff_goes_when_its_output_has_each_pixel(root: Path, run_cli: RunCli) -> None:
+    source = root / "c" / "a.tiff"
+    write_tiff(source, 1)
 
     run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
 
     assert source.with_suffix(".tif").exists()
-    assert source.exists() == (pages > 1)
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("name", ["a.tif", "a.tiff"])
+@pytest.mark.parametrize("compression", ["DEFLATE", "JPEG"])
+@pytest.mark.parametrize("command", ["check", "add"])
+def test_a_tiff_with_two_images_stays_as_it_is(
+    root: Path, run_cli: RunCli, name: str, compression: str, command: str
+) -> None:
+    source = root / "c" / "item" / name
+    source.parent.mkdir()
+    write_tiff(source, 1, 2)
+    before = source.read_bytes()
+    with (root / ".portolan" / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write(f"conversion:\n  cog:\n    compression: {compression}\n")
+
+    if command == "check":
+        result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+    else:
+        result = run_cli("add", "--portolan-dir", str(root), str(source), expect=None)
+
+    assert source.read_bytes() == before
+    assert "lost 1 of its 2 images" in result.output
+
+
+def test_a_tiled_tiff_with_two_images_gets_no_statistics(root: Path, run_cli: RunCli) -> None:
+    """The file is a valid COG, so ``add`` rewrites it only to add the statistics."""
+    source = root / "c" / "item" / "a.tif"
+    source.parent.mkdir()
+    write_tiff(source, 1, 2, tiled=True, blockxsize=512, blockysize=512)
+
+    result = run_cli("add", "--portolan-dir", str(root), str(source), expect=None)
+
+    with rasterio.open(source) as image:
+        assert len(image.subdatasets) == 2
+    assert "lost 1 of its 2 images" in result.output
+
+
+def test_a_text_source_stays_because_a_conversion_changes_its_values(
+    root: Path, run_cli: RunCli
+) -> None:
+    texts = {
+        "a.csv": 'id,geometry\n12345678901234567890123,"POLYGON((5 5,6 6,6 5,5 6,5 5))"\n',
+        "b.tsv": "day\tlat\tlon\n01/02/2020\t1\t1\n",
+        "c.geojson": '{"type": "FeatureCollection", "title": "lost", "features": [{"type": "Feature", '
+        '"properties": {"n": 18446744073709551615}, '
+        '"geometry": {"type": "Point", "coordinates": [1, 1]}}]}',
+    }
+    for name, text in texts.items():
+        (root / "c" / name).write_text(text, encoding="utf-8")
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    for name, text in texts.items():
+        assert (root / "c" / name).with_suffix(".parquet").exists()
+        assert (root / "c" / name).read_text(encoding="utf-8") == text
+        assert f"Kept {name}: its values are text" in result.output
+
+
+def test_the_xml_metadata_of_a_source_stays(root: Path, run_cli: RunCli) -> None:
+    write_source(root / "c" / "a.shp", [SQUARE])
+    write_tiff(root / "c" / "b.tiff", 1)
+    for name in ("a.shp.xml", "b.tiff.aux.xml"):
+        (root / "c" / name).write_text("<PAMDataset/>", encoding="utf-8")
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert not (root / "c" / "a.shp").exists()
+    assert (root / "c" / "a.shp.xml").exists()
+    assert (root / "c" / "b.tiff").exists()
+    assert (root / "c" / "b.tiff.aux.xml").exists()
+    assert "Kept b.tiff: the output does not hold its .aux.xml file" in result.output
+
+
+@pytest.mark.parametrize("workers", ["1", "2"])
+def test_two_identical_rasters_get_one_output_each(
+    root: Path, run_cli: RunCli, workers: str
+) -> None:
+    write_tiff(root / "c" / "a.tif", 1)
+    shutil.copy(root / "c" / "a.tif", root / "c" / "a.tiff")
+
+    run_cli("check", str(root), "--fix", "--workers", workers, expect=None)
+
+    assert {path.name for path in (root / "c").glob("a*.tif*")} == {
+        "a.tif",
+        "a.tiff",
+        "a-tiff.tif",
+    }
 
 
 def test_a_raster_with_a_lossy_output_stays(root: Path, run_cli: RunCli) -> None:
@@ -247,10 +353,7 @@ def test_a_source_keeps_its_partition_directory_when_its_neighbor_goes(
 
 def test_a_forced_run_writes_a_shared_name_once(root: Path) -> None:
     source = root / "c" / "a.tiff"
-    grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
-    place = from_origin(0, 1, 0.001, 0.001)
-    with rasterio.open(source, "w", driver="GTiff", transform=place, **grid) as image:
-        image.write(np.ones((1, 600, 600), "uint8"))
+    write_tiff(source, 1)
     check_directory(root / "c", fix=True)
 
     report = check_directory(root / "c", fix=True, force=True).conversion_report
