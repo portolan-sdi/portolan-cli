@@ -6,15 +6,12 @@ import importlib
 import json
 import logging
 import math
-import os
-import posixpath
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -36,7 +33,6 @@ from portolan_core.stac_links import (
     collection_ancestor,
     contained_asset_path,
     contained_path,
-    file_href,
     in_link_order,
     is_organizing_catalog,
     is_stac_item,
@@ -315,40 +311,15 @@ def _fix_links(
     graph = _graph(root)
     graph.public_url = public_url or load_public_url(root, state=state)
     # The root self link names the published base, so every match runs before a write drops it.
-    self_references = _absolute_self_reference_assets(graph)
     plans = [
         (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
     ]
-    plans.sort(key=lambda plan: plan[0].kind != "item")
-    changed_items: set[Path] = set()
     for node, rebuilt in plans:
-        if node.abs_path.is_symlink():
-            continue
-        asset_changed = False
-        for key, asset in _assets_of(node).items():
-            if (str(node.path), key) in self_references:
-                asset["href"] = _relative_self_href(node, asset["href"])
-                asset_changed = True
-        if node.kind == "collection" and _refresh_dependent_item_fields(
-            node, root, changed_items, dry_run=dry_run
-        ):
-            asset_changed = True
-        if (
-            not asset_changed
-            and rebuilt == links_of(node)
-            and isinstance(node.data.get("links"), list)
-        ):
+        if rebuilt == links_of(node) and isinstance(node.data.get("links"), list):
             continue
         node.data["links"] = rebuilt
         _write_node(node, dry_run=dry_run)
-        if node.kind == "item":
-            changed_items.add(node.abs_path)
-        message = (
-            "Rebuilt structural links and refreshed asset metadata"
-            if asset_changed
-            else "Rebuilt the structural links from the file tree"
-        )
-        results.append(_updated(node, message))
+        results.append(_updated(node, "Rebuilt the structural links from the file tree"))
     return results
 
 
@@ -942,103 +913,6 @@ def _fix_media_types(root: Path, dry_run: bool, _state: RunState | None = None) 
 # --- checksum: PTL-AST-003/004, PTL-DAT-001/002 ---
 
 
-def _absolute_location(href: str, *, base: str | None = None) -> tuple[str, str, str, str] | None:
-    """Compare known absolute locations without treating distinct requests as one file."""
-    try:
-        parsed = urlsplit(urljoin(base, href) if base is not None else href)
-        port = parsed.port
-    except ValueError:
-        return None
-    scheme = parsed.scheme.lower()
-    authority = parsed.netloc.lower()
-    if port is not None and port == {"http": 80, "https": 443}.get(scheme):
-        authority = authority.rsplit(":", 1)[0]
-    decoded = unquote(parsed.path)
-    path = parsed.path
-    if scheme == "file":
-        path = posixpath.normpath(decoded)
-    elif not parsed.query and "%2f" not in path.lower():
-        key = decoded.lstrip("/")
-        if key and all(segment not in ("", ".", "..") for segment in key.split("/")):
-            path = key
-    return scheme, authority, path, parsed.query
-
-
-def _native_self_path(node: Node, href: str) -> bool:
-    return os.path.normcase(os.path.normpath(href)) == os.path.normcase(str(node.abs_path))
-
-
-def _absolute_self_reference_assets(graph: CatalogGraph) -> set[tuple[str, str]]:
-    """Identify absolute self-references using only the documents in the supplied graph."""
-    result: set[tuple[str, str]] = set()
-    bases = {base for base in (graph.published_base(), graph.base_url) if base}
-    for node in graph.iter("item", "collection"):
-        assets = [
-            (key, href)
-            for key, asset in _assets_of(node).items()
-            if isinstance(href := asset.get("href"), str) and is_absolute_href(href)
-        ]
-        if not assets:
-            continue
-        locations = [node.abs_path.as_uri()]
-        locations.extend(
-            href
-            for link in links_of(node)
-            if link.get("rel") == "self"
-            and isinstance(href := link.get("href"), str)
-            and is_absolute_href(href)
-        )
-        locations.extend(f"{base.rstrip('/')}/{graph.href_path(node)}" for base in bases)
-        known = [
-            (href, location)
-            for href in locations
-            if (location := _absolute_location(href)) is not None
-        ]
-        for key, href in assets:
-            if _native_self_path(node, href) or any(
-                _absolute_location(href, base=location_href) == location
-                for location_href, location in known
-            ):
-                result.add((str(node.path), key))
-    return result
-
-
-def _relative_self_href(node: Node, href: str) -> str:
-    """Keep the identity of a self-reference when a repair drops its absolute location."""
-    relative = "./" + file_href(node.path.name)
-    if _native_self_path(node, href):
-        return relative
-    parsed = urlsplit(href)
-    return urlunsplit(("", "", relative, parsed.query, parsed.fragment))
-
-
-def _refresh_dependent_item_fields(
-    node: Node, root: Path, changed_items: set[Path], *, dry_run: bool
-) -> bool:
-    """Refresh existing file fields of assets that point to an Item just rewritten."""
-    from portolan_core.checksums import file_fields
-
-    changed = False
-    if not changed_items:
-        return changed
-    for asset in _assets_of(node).values():
-        names = [name for name in ("file:size", "file:checksum") if name in asset]
-        if not names or (path := _local_asset_path(node, asset, root)) is None:
-            continue
-        target = path.resolve() if path.is_symlink() else path
-        if target not in changed_items:
-            continue
-        if dry_run:
-            changed = True
-            continue
-        fields = file_fields(path)
-        for name in names:
-            if asset[name] != fields[name] or type(asset[name]) is not type(fields[name]):
-                asset[name] = fields[name]
-                changed = True
-    return changed
-
-
 def _fix_checksums(
     root: Path,
     dry_run: bool,
@@ -1046,52 +920,25 @@ def _fix_checksums(
     *,
     owned_items: frozenset[Path] | None = None,
 ) -> list[FixResult]:
-    """Reconcile file:size and file:checksum with the local asset targets."""
+    """Recompute file:size and the file:checksum multihash from the asset bytes."""
     from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
     graph = _graph(root, owned_items)
-    self_references = _absolute_self_reference_assets(graph)
     # A collection can list an item as an asset, so each item gets its final bytes first.
     for node in (*graph.iter("item"), *graph.iter("collection")):
-        if node.abs_path.is_symlink():
-            continue
         changed = False
-        for key, asset in _assets_of(node).items():
-            href = asset.get("href")
-            self_reference = (str(node.path), key) in self_references or (
-                isinstance(href, str) and graph.local_path(node, href) == node.path
-            )
-            path = None if self_reference else _local_asset_path(node, asset, root)
-            alias = path is not None and (
-                path == node.abs_path or (path.is_symlink() and path.resolve() == node.abs_path)
-            )
-            if self_reference or alias:
-                # The links repair can drop the absolute self link that established this identity.
-                if self_reference and isinstance(href, str) and is_absolute_href(href):
-                    asset["href"] = _relative_self_href(node, href)
-                    changed = True
-                for name in ("file:size", "file:checksum"):
-                    if name in asset:
-                        del asset[name]
-                        changed = True
-                if alias:
-                    reason = f"Asset {href} points to its containing STAC document; use a direct self-reference."
-                    results.append(
-                        FixResult(node.abs_path, FixAction.SKIPPED, True, reason, reason=reason)
-                    )
-                continue
+        for asset in _assets_of(node).values():
+            path = _local_asset_path(node, asset, root)
             if path is None:
                 continue
             for name, value in file_fields(path).items():
-                if asset.get(name) != value or (
-                    name == "file:size" and type(asset.get(name)) is not int
-                ):
+                if asset.get(name) != value:
                     asset[name] = value
                     changed = True
         if changed:
             _write_node(node, dry_run=dry_run)
-            results.append(_updated(node, "Updated file:size and file:checksum for the assets"))
+            results.append(_updated(node, "Recomputed file:size and file:checksum from the bytes"))
     return results
 
 
