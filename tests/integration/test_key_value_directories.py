@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,7 +43,23 @@ def _column(path: Path, name: str) -> list[Any]:
     return sorted(pq.ParquetFile(path).read()[name].to_pylist())
 
 
-@pytest.mark.parametrize("suffix", [".parquet", ".csv", ".tsv", ".geojson", ".gpkg", ".shp"])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        ".parquet",
+        ".csv",
+        ".tsv",
+        ".geojson",
+        ".shp",
+        pytest.param(
+            ".gpkg",
+            marks=pytest.mark.skipif(
+                sys.platform == "darwin",
+                reason="geoparquet-io aborts on macOS, in read_spatial_to_arrow (upstream bug)",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("key", ["gid", "other"])
 def test_a_vector_source_keeps_its_columns(tmp_path: Path, suffix: str, key: str) -> None:
     source = tmp_path / f"{key}=44" / f"a{suffix}"
