@@ -9,8 +9,14 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
+from tests.parity.snapshot import tree
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from tests.catalog_invariants import RunCli
+    from tests.integration.conftest import Bucket
 
 # Test Fixtures
 
@@ -770,3 +776,31 @@ class TestPullCLIErrorBranches:
         assert result.exit_code == 0
         # Should mention versions
         assert "1.0.0" in result.output or "1.1.0" in result.output
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scope", [(), ("-c", "imagery")], ids=["all", "collection"])
+def test_assets_with_the_wrong_checksum_change_no_local_byte(
+    scope: tuple[str, ...],
+    fault_catalog: Path,
+    change_scenes: Callable[[Path], None],
+    bucket: Bucket,
+    run_cli: RunCli,
+    tmp_path: Path,
+) -> None:
+    """Each damaged object keeps its size, so only the checksum can show the damage."""
+    clone = tmp_path / "clone"
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    run_cli("clone", bucket.url, str(clone))
+    change_scenes(fault_catalog)
+    run_cli("push", bucket.url, "--catalog", str(fault_catalog))
+    changed = ("scene-a/rgb.tif", "scene-b/singleband.tif", "items.parquet")
+    for key in (bucket.key(f"imagery/{name}") for name in changed):
+        size = bucket.client.head_object(Bucket=bucket.name, Key=key)["ContentLength"]
+        bucket.second_writer(key, b"x" * size)
+    before = tree(clone)
+
+    result = run_cli("pull", bucket.url, "--catalog", str(clone), *scope, expect=1)
+
+    assert "Checksum mismatch for imagery/scene-a/rgb.tif" in result.output
+    assert tree(clone) == before
