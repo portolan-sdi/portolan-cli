@@ -1227,6 +1227,65 @@ class TestChecksumFixer:
 
         self._assert_relative_self_reference(tmp_path, path)
 
+    @pytest.mark.parametrize("prefix", ["", "//example.test"])
+    def test_self_reference_url_preserves_request_suffix(self, tmp_path: Path, prefix: str) -> None:
+        path = self._collection_with_self_link(tmp_path, {"file:size": 1})
+        data = _read_json(path)
+        data["links"][0]["href"] += "?rev=1"
+        data["assets"]["self"]["href"] = f"{prefix}/roads/collection.json?rev=1#section"
+        _write_json(path, data)
+
+        FIXERS["links"](tmp_path, False)
+        FIXERS["checksum"](tmp_path, False)
+
+        assert _read_json(path)["assets"]["self"] == {"href": "./collection.json?rev=1#section"}
+
+    def test_link_repair_preserves_a_symlinked_collection_link(self, tmp_path: Path) -> None:
+        directory = _tiny_catalog(tmp_path)
+        path = directory / "collection.json"
+        target = directory / "metadata.json"
+        path.rename(target)
+        path.symlink_to(target)
+        root = tmp_path / "catalog.json"
+        data = _read_json(root)
+        data["links"] = [
+            {"rel": "child", "href": "./roads/collection.json", "type": "application/json"}
+        ]
+        _write_json(root, data)
+
+        FIXERS["links"](tmp_path, False)
+
+        assert path.is_symlink()
+        assert any(link["href"] == "./roads/collection.json" for link in _read_json(root)["links"])
+
+    def test_link_repair_refreshes_asset_fields_of_rewritten_item(self, tmp_path: Path) -> None:
+        from portolan_core.checksums import file_fields
+
+        item = _organizing_catalog(tmp_path)
+        FIXERS["links"](tmp_path, False)
+        data = _read_json(item)
+        url = "https://example.test/roads/US/US_AB.json"
+        data["links"].append({"rel": "self", "href": url})
+        data["assets"]["self"] = {"href": url}
+        _write_json(item, data)
+        collection = tmp_path / "roads" / "collection.json"
+        data = _read_json(collection)
+        old_fields = file_fields(item)
+        data["assets"] = {"item-json": {"href": "./US/US_AB.json", **old_fields}}
+        _write_json(collection, data)
+
+        before = _snapshot(tmp_path)
+        FIXERS["links"](tmp_path, True)
+        assert _snapshot(tmp_path) == before
+        FIXERS["links"](tmp_path, False)
+
+        fields = file_fields(item)
+        assert fields != old_fields
+        assert _read_json(collection)["assets"]["item-json"] == {
+            "href": "./US/US_AB.json",
+            **fields,
+        }
+
     @pytest.mark.parametrize("override", [False, True])
     def test_registry_repairs_absolute_self_reference_from_precheck(
         self, tmp_path: Path, override: bool

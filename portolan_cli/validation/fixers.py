@@ -14,7 +14,7 @@ from functools import cached_property, partial
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from rashid_core.api import (
     STRUCTURAL_RELS,
@@ -163,7 +163,7 @@ def _graph(root: Path, owned_items: frozenset[Path] | None = None) -> _Graph:
         graph.nodes = {
             path: node
             for path, node in graph.nodes.items()
-            if contained_path(root, node.abs_path) == node.abs_path
+            if contained_path(root, node.abs_path) is not None
         }
         return graph
     root = root.resolve()
@@ -319,12 +319,20 @@ def _fix_links(
     plans = [
         (node, _rebuild_links(node, graph)) for node in graph.iter("catalog", "collection", "item")
     ]
+    plans.sort(key=lambda plan: plan[0].kind != "item")
+    changed_items: set[Path] = set()
     for node, rebuilt in plans:
+        if node.abs_path.is_symlink():
+            continue
         asset_changed = False
         for key, asset in _assets_of(node).items():
             if (str(node.path), key) in self_references:
                 asset["href"] = _relative_self_href(node, asset["href"])
                 asset_changed = True
+        if node.kind == "collection" and _refresh_dependent_item_fields(
+            node, root, changed_items, dry_run=dry_run
+        ):
+            asset_changed = True
         if (
             not asset_changed
             and rebuilt == links_of(node)
@@ -333,8 +341,10 @@ def _fix_links(
             continue
         node.data["links"] = rebuilt
         _write_node(node, dry_run=dry_run)
+        if node.kind == "item":
+            changed_items.add(node.abs_path)
         message = (
-            "Rebuilt structural links and made self-references relative"
+            "Rebuilt structural links and refreshed asset metadata"
             if asset_changed
             else "Rebuilt the structural links from the file tree"
         )
@@ -932,10 +942,10 @@ def _fix_media_types(root: Path, dry_run: bool, _state: RunState | None = None) 
 # --- checksum: PTL-AST-003/004, PTL-DAT-001/002 ---
 
 
-def _absolute_location(href: str) -> tuple[str, str, str, str] | None:
+def _absolute_location(href: str, *, base: str | None = None) -> tuple[str, str, str, str] | None:
     """Compare known absolute locations without treating distinct requests as one file."""
     try:
-        parsed = urlsplit(href)
+        parsed = urlsplit(urljoin(base, href) if base is not None else href)
         port = parsed.port
     except ValueError:
         return None
@@ -952,6 +962,10 @@ def _absolute_location(href: str) -> tuple[str, str, str, str] | None:
         if key and all(segment not in ("", ".", "..") for segment in key.split("/")):
             path = key
     return scheme, authority, path, parsed.query
+
+
+def _native_self_path(node: Node, href: str) -> bool:
+    return os.path.normcase(os.path.normpath(href)) == os.path.normcase(str(node.abs_path))
 
 
 def _absolute_self_reference_assets(graph: CatalogGraph) -> set[tuple[str, str]]:
@@ -975,13 +989,15 @@ def _absolute_self_reference_assets(graph: CatalogGraph) -> set[tuple[str, str]]
             and is_absolute_href(href)
         )
         locations.extend(f"{base.rstrip('/')}/{graph.href_path(node)}" for base in bases)
-        known = {
-            location for href in locations if (location := _absolute_location(href)) is not None
-        }
+        known = [
+            (href, location)
+            for href in locations
+            if (location := _absolute_location(href)) is not None
+        ]
         for key, href in assets:
-            if (
-                os.path.normcase(os.path.normpath(href)) == os.path.normcase(str(node.abs_path))
-                or _absolute_location(href) in known
+            if _native_self_path(node, href) or any(
+                _absolute_location(href, base=location_href) == location
+                for location_href, location in known
             ):
                 result.add((str(node.path), key))
     return result
@@ -990,10 +1006,37 @@ def _absolute_self_reference_assets(graph: CatalogGraph) -> set[tuple[str, str]]
 def _relative_self_href(node: Node, href: str) -> str:
     """Keep the identity of a self-reference when a repair drops its absolute location."""
     relative = "./" + file_href(node.path.name)
-    if Path(href).is_absolute():
+    if _native_self_path(node, href):
         return relative
     parsed = urlsplit(href)
     return urlunsplit(("", "", relative, parsed.query, parsed.fragment))
+
+
+def _refresh_dependent_item_fields(
+    node: Node, root: Path, changed_items: set[Path], *, dry_run: bool
+) -> bool:
+    """Refresh existing file fields of assets that point to an Item just rewritten."""
+    from portolan_core.checksums import file_fields
+
+    changed = False
+    if not changed_items:
+        return changed
+    for asset in _assets_of(node).values():
+        names = [name for name in ("file:size", "file:checksum") if name in asset]
+        if not names or (path := _local_asset_path(node, asset, root)) is None:
+            continue
+        target = path.resolve() if path.is_symlink() else path
+        if target not in changed_items:
+            continue
+        if dry_run:
+            changed = True
+            continue
+        fields = file_fields(path)
+        for name in names:
+            if asset[name] != fields[name] or type(asset[name]) is not type(fields[name]):
+                asset[name] = fields[name]
+                changed = True
+    return changed
 
 
 def _fix_checksums(
@@ -1011,6 +1054,8 @@ def _fix_checksums(
     self_references = _absolute_self_reference_assets(graph)
     # A collection can list an item as an asset, so each item gets its final bytes first.
     for node in (*graph.iter("item"), *graph.iter("collection")):
+        if node.abs_path.is_symlink():
+            continue
         changed = False
         for key, asset in _assets_of(node).items():
             href = asset.get("href")
