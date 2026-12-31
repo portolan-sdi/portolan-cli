@@ -6,10 +6,11 @@ import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from portolan_core.format_families import family_of_asset
 from portolan_core.run_state import RunState
-from portolan_core.stac_links import catalog_collections, owned_item_hrefs
+from portolan_core.stac_links import catalog_collections, encode_asset_hrefs, owned_item_hrefs
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -41,7 +42,7 @@ def _item_info(item_data: dict[str, Any], collection_id: str, fallback_id: str) 
     asset_paths: list[str] = []
     for asset in item_data.get("assets", {}).values():
         href = asset.get("href", "")
-        asset_paths.append(href)
+        asset_paths.append(href if "://" in href else unquote(href))
         family = family_of_asset(asset.get("type"), href)
         if family is not None:
             format_type = family
@@ -66,6 +67,7 @@ def _collection_items(catalog_root: Path, collection_id: str) -> list[ItemInfo]:
         if not item_path.exists():
             continue
         item_data = json.loads(item_path.read_text(encoding="utf-8"))
+        encode_asset_hrefs(item_data, item_path.parent)
         items.append(_item_info(item_data, collection_id, item_path.stem))
     return items
 

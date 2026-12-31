@@ -9,7 +9,7 @@ EXPECTED: dict[tuple[str, str], tuple[int, int]] = {
     ("add-many-collections", "collection_json.writes"): (3, 0),  # finalization:_save_collection_with_links x6
     ("add-many-collections", "path.resolves"): (369, 42),  # portolan_core.stac_links:contained_path x202, convert:claim_output x48
     ("add-many-collections-thumbs", "collection_json.writes"): (4, 0),  # finalization:_save_collection_with_links x4, collection_thumbnail:register_collection_thumbnail x4
-    ("add-many-collections-thumbs", "path.resolves"): (316, 42),  # portolan_core.stac_links:contained_path x190, portolan_core.stac_links:contained_asset_spellings x40
+    ("add-many-collections-thumbs", "path.resolves"): (312, 42),  # portolan_core.stac_links:contained_path x186, portolan_core.stac_links:contained_asset_spellings x40
     ("add-one-collection", "collection_json.writes"): (0, 1),  # finalization:_save_collection_with_links x1
     ("add-one-collection", "path.resolves"): (156, 113),  # convert:claim_output x48, portolan_core.stac_links:contained_path x47
     ("add-rasters", "collection_json.writes"): (0, 3),  # finalization:_save_collection_with_links x1, catalog:ensure_link_titles x1

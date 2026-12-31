@@ -22,6 +22,7 @@ from portolan_cli.input_hardening import (
     validate_write_path,
 )
 from portolan_cli.utils import LOCAL_STAC_LINK_RELS, get_list
+from portolan_core.stac_links import encode_asset_hrefs
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -168,6 +169,7 @@ class LocalStacIO(DefaultStacIO):
                 link["href"] = target.as_uri() if self._root is None and needs_uri else str(target)
             elif self._root is not None and link["rel"] in ("item", "child"):
                 raise InputValidationError("Cannot resolve remote STAC child during extraction")
+        encode_asset_hrefs(document, base)
         return document
 
     def _resolve_local_link(self, base: Path, href: str, parsed: ParseResult) -> Path:

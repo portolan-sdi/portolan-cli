@@ -816,12 +816,7 @@ def _validate_earlier_tile_data(root: Path, item_path: Path) -> Path | None:
     href = item.assets[item.primary].get("href")
     if not isinstance(href, str) or not href or "://" in href:
         return None
-    literal = item_path.parent / href
-    candidate = (
-        literal
-        if literal.exists() or literal.is_symlink()
-        else resolve_href(item_path.parent, href)
-    )
+    candidate = resolve_href(item_path.parent, href)
     if not candidate.exists() and not candidate.is_symlink():
         return None
     validate_extraction_destinations(root, [relative_write_path(root, candidate)])

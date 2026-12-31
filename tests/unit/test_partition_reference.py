@@ -179,6 +179,18 @@ def test_a_partition_with_an_encoded_name_counts_once(tmp_path: Path, bad_href: 
     assert "all" not in document["assets"]
 
 
+def test_a_file_with_the_encoded_name_is_not_the_absent_partition(tmp_path: Path) -> None:
+    blocks = tmp_path / "blocks"
+    _write_item(blocks / "s=1" / "s=1.json", data="./a%20b.parquet")
+    (blocks / "s=1" / "a%20b.parquet").write_bytes(b"another file")
+    document = _document(["s"], links=[{"rel": "item", "href": "./s=1/s=1.json"}])
+    (blocks / "collection.json").write_text(json.dumps(document), encoding="utf-8")
+    recorded: dict[str, Any] = {"versions": [{"assets": {"s=1/a b.parquet": {}}}]}
+    (blocks / "versions.json").write_text(json.dumps(recorded), encoding="utf-8")
+
+    assert missing_partitions(tmp_path, "blocks", ()) == ["blocks/s=1/a b.parquet"]
+
+
 def test_a_partial_checkout_keeps_a_narrow_glob(tmp_path: Path) -> None:
     """The items name a partition that is not on disk, so the glob selects only a part."""
     links = []

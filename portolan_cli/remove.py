@@ -6,7 +6,6 @@ import glob
 import json
 import logging
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.discovery import get_sidecars
@@ -39,6 +38,7 @@ from portolan_core.versions import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from pathlib import Path
 
     from portolan_cli.finalization import ParquetFacts
 
@@ -277,9 +277,10 @@ def _remove_target(
             _untrack(target, plan.collections, gone, root)
         return [path for path in gone if not _is_tree(path)], []
     if not dry_run:
-        _untrack(target, plan.collections, [*plan.gone, *plan.untracked], root)
+        # The record of a file tells what an old href names, so the assets go first.
         for path in plan.documents:
             _drop_assets(path, plan.gone)
+        _untrack(target, plan.collections, [*plan.gone, *plan.untracked], root)
         for path in [*files, *plan.generated]:
             # missing_ok handles another process that deletes the file first.
             path.unlink(missing_ok=True)
@@ -364,9 +365,9 @@ def _forget_missing_file(
         return [], [target]
     if not dry_run:
         gone = [target, *sidecars, *generated]
-        _untrack(target, plan.collections, gone if keep else [*gone, *plan.untracked], root)
         for path in documents:
             _drop_assets(path, gone)
+        _untrack(target, plan.collections, gone if keep else [*gone, *plan.untracked], root)
         for path in generated:
             path.unlink(missing_ok=True)
         if not keep:
@@ -415,8 +416,7 @@ def _is_thumbnail(asset: object) -> bool:
 
 def _assets_of(path: Path) -> dict[str, Any]:
     """The assets of the STAC document at ``path``, or nothing without a document."""
-    document = read_object(path)
-    assets = document.get("assets") if isinstance(document, dict) else None
+    assets = (read_object(path) or {}).get("assets")
     return assets if isinstance(assets, dict) else {}
 
 
@@ -426,7 +426,7 @@ def _asset_files(path: Path) -> set[Path]:
 
 
 def _local_files(base_dir: Path, assets: Iterable[Any]) -> set[Path]:
-    """The local files that ``assets`` name, as written and decoded."""
+    """The local files that ``assets`` name."""
     hrefs = [asset.get("href") for asset in assets if isinstance(asset, dict)]
     local = [href for href in hrefs if isinstance(href, str) and href and "://" not in href]
     files: set[Path] = set()
@@ -435,7 +435,7 @@ def _local_files(base_dir: Path, assets: Iterable[Any]) -> set[Path]:
             file = local_file(base_dir, href)
             if not file.is_symlink():
                 file.resolve()
-            files.update({(base_dir / href).parent.resolve() / Path(href).name, file})
+            files.add(file)
         except (OSError, ValueError, RuntimeError):
             logger.warning("Invalid asset href %r in %s", href, base_dir)
     return files

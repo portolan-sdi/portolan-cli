@@ -63,6 +63,7 @@ from portolan_core.stac_links import (
     ItemFile,
     contained_asset_path,
     contained_path,
+    encode_asset_hrefs,
     file_href,
     in_link_order,
     is_glob_href,
@@ -73,6 +74,7 @@ from portolan_core.stac_links import (
     owned_item_hrefs,
     owned_item_links,
     published_base,
+    resolve_href,
 )
 from portolan_core.versions import (
     Asset,
@@ -724,14 +726,13 @@ def _collect_parquet_metadata_from_disk(
         if "collection-mirror" in roles or "stac-items" in roles:
             continue
         if asset.href:
-            href = asset.href.removeprefix("./")
-            tracked_hrefs.add(href)
+            tracked_hrefs.add(asset.href.removeprefix("./"))
 
     metadata_list: list[GeoParquetMetadata] = []
 
     root = collection_dir.resolve()
     for href in sorted(tracked_hrefs):
-        parquet_file = collection_dir / href
+        parquet_file = resolve_href(collection_dir, href)
         if "*" in href or parquet_file.suffix.lower() != ".parquet":
             continue
         try:
@@ -763,15 +764,7 @@ def _warn_about_stale_assets(
         if not asset.href or is_glob_href(asset.href):
             continue
 
-        # Resolve href relative to collection directory
-        if asset.href.startswith("./"):
-            asset_path = collection_dir / asset.href[2:]
-        elif asset.href.startswith("/"):
-            asset_path = Path(asset.href)
-        else:
-            asset_path = collection_dir / asset.href
-
-        if not asset_path.exists():
+        if not resolve_href(collection_dir, asset.href).exists():
             warnings.append(f"Asset '{key}' references missing file: {asset.href}")
 
     return warnings
@@ -1037,7 +1030,7 @@ class CompanionAsset:
 def _companion_key(assets: dict[str, Any], path: Path) -> str:
     """The asset key of a companion: its stem, or its name when another file has the stem."""
     key = path.stem
-    if key in assets and assets[key].get("href", "") != f"./{path.name}":
+    if key in assets and assets[key].get("href", "") != f"./{file_href(path.name)}":
         return path.name
     return key
 
@@ -1057,11 +1050,12 @@ def add_companion_assets(
     from portolan_core.checksums import file_fields_from
 
     assets = collection_data.setdefault("assets", {})
+    encode_asset_hrefs(collection_data, collection_dir)
     for companion in companions:
         path = companion.path
         key = _companion_key(assets, path)
         assets[key] = {
-            "href": f"./{path.name}",
+            "href": f"./{file_href(path.name)}",
             "type": _get_media_type(path),
             "roles": [companion.role or _get_asset_role(path)],
             **file_fields_from(state.checksum(path), path.stat().st_size),

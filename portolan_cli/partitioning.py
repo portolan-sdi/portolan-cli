@@ -11,15 +11,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from portolan_core.collection_facts import read_object
 from portolan_core.config import get_setting
 from portolan_core.errors import ConversionError
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
+    contained_asset_path,
     contained_link_target,
     contained_path,
     is_glob_href,
@@ -406,12 +407,7 @@ def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
             item_paths.append(path)
         elif path.name == "catalog.json" and path.is_file():
             item_paths.extend(item for _href, item in owned_item_hrefs(path, catalog_root=root))
-    # One file for each asset: the one on disk, else the decoded name.
-    return {
-        next((root / name for name in names if (root / name).is_file()), root / names[-1])
-        for path in item_paths
-        for names in _partition_files_of(path, root)
-    }
+    return {root / name for path in item_paths for name in _partition_files_of(path, root)}
 
 
 def item_file_count(collection_dir: Path) -> int:
@@ -625,10 +621,8 @@ def missing_partitions(catalog_root: Path, collection: str, published: Iterable[
     remote = set(published)
     declared: dict[str, bool] = {}
     for _href, item_path in owned_item_hrefs(path, catalog_root=catalog_root):
-        for names in _partition_files_of(item_path, catalog_root.resolve()):
-            declared[names[0]] = any(
-                name in remote or (catalog_root / name).exists() for name in names
-            )
+        for name in _partition_files_of(item_path, catalog_root.resolve()):
+            declared[name] = name in remote or (catalog_root / name).exists()
     if declared:
         return sorted(name for name, exists in declared.items() if not exists)
     return [
@@ -638,30 +632,19 @@ def missing_partitions(catalog_root: Path, collection: str, published: Iterable[
     ]
 
 
-def _partition_files_of(item_path: Path, root: Path) -> list[list[str]]:
-    """The data files of an item in a Hive directory, by the paths its href can name below root."""
-    try:
-        item = json.loads(item_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    assets = item.get("assets") if isinstance(item, dict) else None
+def _partition_files_of(item_path: Path, root: Path) -> list[str]:
+    """The data files of an item in a Hive directory, by their paths below root."""
+    assets = (read_object(item_path) or {}).get("assets")
     files = []
     for asset in assets.values() if isinstance(assets, dict) else ():
         href = asset.get("href") if isinstance(asset, dict) else None
         if not isinstance(href, str) or "://" in href or "data" not in (asset.get("roles") or ()):
             continue
-        # A raw href can name a directory whose value holds a percent sign.
-        targets = [
-            contained_path(root, item_path.parent / href),
-            contained_link_target(root, item_path.parent, href),
-        ]
-        if "\x00" in unquote(href):
-            targets = [target for target in targets if target is not None and target.is_file()]
-        names = [
-            target.relative_to(root) for target in dict.fromkeys(targets) if target is not None
-        ]
-        if names and any(_HIVE_DIR.match(part) for part in names[0].parts):
-            files.append([name.as_posix() for name in names])
+        path = contained_asset_path(root, item_path.parent, href)
+        target = contained_path(root, path) if path is not None else None
+        name = target.relative_to(root) if target is not None else None
+        if name is not None and any(_HIVE_DIR.match(part) for part in name.parts):
+            files.append(name.as_posix())
     return files
 
 

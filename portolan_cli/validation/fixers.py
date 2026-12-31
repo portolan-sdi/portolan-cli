@@ -33,6 +33,7 @@ from portolan_core.stac_links import (
     collection_ancestor,
     contained_asset_path,
     contained_path,
+    encode_asset_hrefs,
     in_link_order,
     is_organizing_catalog,
     is_stac_item,
@@ -775,6 +776,8 @@ def repair_header_facts(
     graph = _graph(root)
     for node in graph.iter("item", "collection"):
         changes = _repair_geometry_type(node)
+        if encode_asset_hrefs(node.data, node.abs_path.parent):
+            changes.append("asset hrefs percent-encoded")
         if node.kind == "item":
             raster_changes, checked = _repair_raster_item(node, root, state)
             changes += raster_changes + _cut_geometry(node)

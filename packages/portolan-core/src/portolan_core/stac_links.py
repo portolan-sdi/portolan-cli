@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import posixpath
+import re
 import stat
+from functools import cache, lru_cache
 from os import walk
 from os.path import abspath, islink
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -27,6 +29,8 @@ logger = logging.getLogger(__name__)
 
 # Windows ERROR_CANT_RESOLVE_FILENAME, returned for a symbolic-link loop.
 _WIN_CANT_RESOLVE_FILENAME = 1921
+
+_BARE_PERCENT = re.compile("%(?![0-9A-Fa-f]{2})")
 
 #: Link order for a written catalog, collection, or item: the order the links
 #: fixer rebuilds (``validation.fixers._rebuild_links``). Other rels follow in
@@ -257,7 +261,117 @@ def resolve_href(base_dir: Path, href: str) -> Path:
 
 def file_href(path: str) -> str:
     """The href of a file path: every character that a URL path cannot hold, percent-encoded."""
-    return quote(path, safe="/!$&'()*+,;=:@")
+    href = quote(path, safe="/!$&'()*+,;=:@")
+    # A client reads a colon in the first segment as the end of a scheme.
+    first, slash, rest = href.partition("/")
+    return first.replace(":", "%3A") + slash + rest
+
+
+def href_file_name(href: str) -> str:
+    """The name of the file that an encoded href gives."""
+    return unquote(PurePosixPath(_href_path(href)).name)
+
+
+def _is_colon_name(base_dir: Path, href: str) -> bool:
+    """Whether an href that looks like a URI is the bare name of a file."""
+    try:
+        return ":" in href and "/" not in href and (base_dir / href).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+@lru_cache(maxsize=8)
+def _files_of_versions(path: Path, _stamp: tuple[int, int, int]) -> frozenset[Path]:
+    """The files that one state of a versions.json records, so many documents share one read."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        versions, name = data["versions"], data.get("current_version")
+        current = next((v for v in versions if v.get("version") == name), versions[-1])
+        return frozenset(path.parent / key for key in current["assets"])
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return frozenset()
+
+
+def _recorded_files(base_dir: Path) -> frozenset[Path]:
+    """The files that the nearest versions.json records, by their plain names."""
+    for directory in (base_dir, *base_dir.parents):
+        path = directory / "versions.json"
+        if path.is_file():
+            stat = path.stat()
+            return _files_of_versions(path, (stat.st_mtime_ns, stat.st_size, stat.st_ino))
+    return frozenset()
+
+
+@cache
+def _warn_of_two_meanings(file: Path) -> None:
+    logger.warning(
+        "The asset href of %s stays, because it can also name %s", file, unquote(file.name)
+    )
+
+
+def _is_plain_name(name: str, names: set[str], base_dir: Path) -> bool:
+    """Whether an asset href is certainly a plain file name, and not an encoded one."""
+    literal, decoded = base_dir / name, unquote(name)
+    if set("#?") & set(name) or is_glob_href(name):
+        return literal.exists() or literal in _recorded_files(base_dir)
+    # An encoded href cannot hold a space or a bare percent sign. An IRI can hold "é".
+    visible = "".join(filter(str.isascii, name))
+    if _BARE_PERCENT.search(name) or file_href(visible).replace("%25", "%") != visible:
+        return decoded == name or literal.exists() or literal in _recorded_files(base_dir)
+    if decoded == name:
+        return True
+    # Two assets do not name one file, so a file of this name belongs to the second one.
+    if decoded in names and _is_plain_name(decoded, names, base_dir):
+        return literal.exists() or literal in _recorded_files(base_dir)
+    encoded, other = base_dir / file_href(name), base_dir / decoded
+    recorded = _recorded_files(base_dir)
+    # The encoded href of another asset needs this name. That asset has no file of its own.
+    if file_href(name) in names and encoded not in recorded and not encoded.exists():
+        return False
+    if literal in recorded and other not in recorded:
+        return True
+    plain = literal.exists() and other not in recorded and not other.exists()
+    if literal.exists() and not plain and (literal in recorded or other not in recorded):
+        _warn_of_two_meanings(literal)
+    return plain
+
+
+def encode_asset_hrefs(document: dict[str, Any], base_dir: Path) -> bool:
+    """Encode each asset or tileset href that is a plain file name, and say if one changed.
+
+    This is the only place that decides between a plain and an encoded href. Readers decode.
+    """
+    assets, links = document.get("assets"), document.get("links")
+    named = [
+        entry
+        for entry in (
+            *(assets.values() if isinstance(assets, dict) else ()),
+            *(links if isinstance(links, list) else ()),
+        )
+        if isinstance(entry, dict)
+        and entry.get("rel", "pmtiles") == "pmtiles"
+        and isinstance(href := entry.get("href"), str)
+        and (is_relative_asset_href(href) or _is_colon_name(base_dir, href))
+        and "\\" not in href
+    ]
+    names = {entry["href"].removeprefix("./") for entry in named if "rel" not in entry}
+    plain_names: dict[str, bool] = {}
+    changed = False
+    for entry in named:
+        href = entry["href"]
+        name = href.removeprefix("./")
+        # A link follows the asset that has its name. Alone, a link with an escape is encoded.
+        if name not in plain_names:
+            try:
+                plain = ("rel" not in entry or unquote(name) == name) and _is_plain_name(
+                    name, names, base_dir
+                )
+            except (OSError, ValueError):
+                plain = False
+            plain_names[name] = plain
+        entry["href"] = file_href(href) if plain_names[name] else href
+        changed = changed or entry["href"] != href
+    return changed
 
 
 def _is_plain_below(root: Path, path: Path) -> bool:
@@ -384,6 +498,7 @@ def read_object(
             raise InvalidStacObjectError(str(path), str(exc)) from exc
         return None
     if isinstance(data, dict):
+        encode_asset_hrefs(data, path.parent)
         return data
     if strict:
         raise InvalidStacObjectError(str(path), "expected a JSON object")
@@ -431,7 +546,13 @@ def _absolute_local_link(root: Path, href: str) -> Path | None:
 
 
 def _local_link_path(
-    catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
+    catalog_root: Path,
+    base_dir: Path,
+    href: str,
+    *,
+    logical: bool = False,
+    asset: bool = False,
+    physical: Path | None = None,
 ) -> Path | None:
     """Resolve an href against the tree, before following any symlinks in its target."""
     from rashid_core.api import is_absolute_href, resolve_local_href
@@ -447,10 +568,10 @@ def _local_link_path(
         if not base.is_relative_to(root):
             root = Path(base.anchor)
     else:
-        resolved = contained_path(catalog_root, base_dir)
+        resolved = contained_path(catalog_root, base_dir, physical=physical)
         if resolved is None:
             return None
-        base, root = resolved, catalog_root.resolve()
+        base, root = resolved, physical or catalog_root.resolve()
     document = (base.relative_to(root) / "_").as_posix()
     target = resolve_local_href(document, href)
     if target is None:
@@ -466,7 +587,7 @@ def _local_link_path(
         decoded = Path(abspath(base / decoded_href))  # noqa: PTH100 - lexical path
     else:
         decoded = (root if logical else catalog_root) / target
-    if "%" not in href:
+    if asset or "%" not in href:
         return decoded
     literal = Path(abspath(base / href))  # noqa: PTH100 - lexical path
     return _decoded_link_path(catalog_root, decoded, literal)
@@ -506,12 +627,11 @@ def is_glob_href(href: str) -> bool:
 
 
 def local_file(base_dir: Path, href: str) -> Path:
-    """The file an asset href names: as written when that file exists, else decoded.
+    """The file an asset href names.
 
     Only the directory resolves, so a symlink keeps the name that the item gives.
     """
-    literal = base_dir / href
-    path = literal if literal.exists() else resolve_href(base_dir, href)
+    path = resolve_href(base_dir, href)
     return path.parent.resolve() / path.name
 
 
@@ -531,7 +651,7 @@ def is_relative_asset_href(href: object) -> TypeGuard[str]:
 def contained_asset_path(
     catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
 ) -> Path | None:
-    """Resolve a local asset safely, keeping its file name as written when it exists."""
+    """Resolve a local asset safely."""
     return contained_asset_spellings(catalog_root, base_dir, href, logical=logical)[1]
 
 
@@ -566,13 +686,11 @@ def contained_asset_spellings(
     physical = catalog_root.resolve()
     literal_target = contained_path(catalog_root, literal, physical=physical)
     try:
-        if literal_target is not None and literal.exists():
-            return literal_target, (
-                literal if logical else resolve_below(physical, literal.parent) / literal.name
-            )
         if "\x00" in unquote(href):
             return literal_target, None
-        path = _local_link_path(catalog_root, base_dir, href, logical=logical)
+        path = _local_link_path(
+            catalog_root, base_dir, href, logical=logical, asset=True, physical=physical
+        )
         if path is not None and contained_path(catalog_root, path, physical=physical) is not None:
             return literal_target, (
                 path if logical else resolve_below(physical, path.parent) / path.name
@@ -582,32 +700,17 @@ def contained_asset_spellings(
     return literal_target, None
 
 
-def _file_names(base_dir: Path, href: object) -> set[str]:
-    """The file names that an href can stand for, as written and decoded."""
-    if not isinstance(href, str) or not href or "\x00" in href:
-        return set()
-    names = {href.rpartition("/")[2]}
-    if "\x00" not in unquote(href):
-        names.add(resolve_href(base_dir, href).name)
-    return names
-
-
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
-    """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
-    # The name decides first, because only a match is worth a look at the disk.
-    if not isinstance(href, str) or not href or "://" in href:
+    """Whether a document in ``base_dir`` names ``file_path`` with ``href``."""
+    if not isinstance(href, str) or not href or "://" in href or "\x00" in unquote(href):
         return False
     try:
-        named = base_dir / href
-        # The same existing path needs no resolution. A symlink loop does not exist.
-        if named == file_path and named.exists():
-            return True
-        if file_path.name not in _file_names(base_dir, href):
+        named = resolve_href(base_dir, href)
+        # The name decides first, because only a match is worth a look at the disk.
+        if named.name != file_path.name:
             return False
-        target = file_path.resolve()
-        return target == named.resolve() or (
-            "\x00" not in unquote(href) and target == resolve_href(base_dir, href).resolve()
-        )
+        # The same existing path needs no resolution. A symlink loop does not exist.
+        return (named == file_path and named.exists()) or named.resolve() == file_path.resolve()
     except (OSError, ValueError, RuntimeError):
         return False
 
@@ -647,12 +750,8 @@ class ItemFile:
         self.keys: dict[str, list[str]] = {}
         for key, asset in self.assets.items():
             href = asset.get("href") if isinstance(asset, dict) else None
-            try:
-                names = _file_names(path.parent, href)
-            except (OSError, ValueError, RuntimeError):
-                continue
-            for name in names:
-                self.keys.setdefault(name, []).append(key)
+            if isinstance(href, str) and href and "\x00" not in unquote(href):
+                self.keys.setdefault(resolve_href(path.parent, href).name, []).append(key)
 
     @classmethod
     def read(cls, path: Path) -> ItemFile | None:
@@ -665,6 +764,7 @@ class ItemFile:
             return None
         if not isinstance(document, dict) or document.get("type") != "Feature":
             return None
+        encode_asset_hrefs(document, path.parent)
         return cls(path, document)
 
     @classmethod

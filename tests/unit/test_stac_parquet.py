@@ -2820,7 +2820,6 @@ class TestWriteReadme:
             pytest.param(
                 "?view=1", marks=pytest.mark.skipif(os.name == "nt", reason="Forbidden filename")
             ),
-            "%2Emd",
         ],
     )
     def test_literal_readme_filename_takes_precedence(self, tmp_path: Path, suffix: str) -> None:
@@ -2828,7 +2827,7 @@ class TestWriteReadme:
         from portolan_core.checksums import file_fields
 
         collection = _stale_collection(tmp_path)
-        literal = collection / (f"README{suffix}" if suffix == "%2Emd" else f"README.md{suffix}")
+        literal = collection / f"README.md{suffix}"
         literal.write_text("separate documentation")
         document = collection / "collection.json"
         data = json.loads(document.read_text())

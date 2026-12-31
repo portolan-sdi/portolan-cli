@@ -8,7 +8,15 @@ from urllib.parse import quote
 
 import pytest
 
-from portolan_core.stac_links import owned_item_links, published_files, published_tree, resolve_href
+from portolan_core.stac_links import (
+    contained_asset_path,
+    href_names,
+    local_file,
+    owned_item_links,
+    published_files,
+    published_tree,
+    resolve_href,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -144,3 +152,25 @@ def test_grouping_catalog_with_an_encoded_name_is_published(tmp_path: Path) -> N
 def test_null_asset_names_no_file(document: dict[str, object]) -> None:
     files, below = published_files(document, "roads/collection.json")
     assert (files, below) == ({"roads/README.md", "roads/AGENTS.md"}, set())
+
+
+@pytest.mark.parametrize(
+    ("files", "href", "named"),
+    [
+        ({"a b.csv", "a%20b.csv"}, "a%20b.csv", "a b.csv"),
+        ({"a b.csv", "a%20b.csv"}, "a%2520b.csv", "a%20b.csv"),
+        ({"a%20b.csv"}, "a%20b.csv", "a b.csv"),
+        ({"a#1.csv"}, "a%231.csv", "a#1.csv"),
+    ],
+)
+def test_an_asset_href_names_its_decoded_file_only(
+    tmp_path: Path, files: set[str], href: str, named: str
+) -> None:
+    for name in files:
+        (tmp_path / name).touch()
+
+    assert local_file(tmp_path, href) == tmp_path.resolve() / named
+    assert contained_asset_path(tmp_path, tmp_path, href) == tmp_path.resolve() / named
+    assert {name for name in files if href_names(tmp_path, href, tmp_path / name)} == files & {
+        named
+    }

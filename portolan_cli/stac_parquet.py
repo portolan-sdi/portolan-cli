@@ -21,6 +21,7 @@ from portolan_core.models.schema import nodata_from_json
 from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
+    encode_asset_hrefs,
     guide_item_hrefs,
     is_relative_asset_href,
     is_stac_item,
@@ -483,6 +484,7 @@ def _restamp_document(
         return None
     if not isinstance(data, dict):
         return None
+    encode_asset_hrefs(data, target.parent)
     assets = data.get("assets")
     selected = changed = False
     if isinstance(assets, dict):

@@ -13,6 +13,7 @@ from portolan_core import extension_registry as _reg
 from portolan_core.bbox import bbox_geometry
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.item import AssetModel, ItemModel
+from portolan_core.stac_links import file_href
 
 # Sourced from the registry so this cannot drift from what `add` writes. A COG
 # missing "profile=cloud-optimized" is invisible to rashid's COG detection gate.
@@ -47,7 +48,7 @@ def create_item(
     # Create asset
     assets = {
         "data": AssetModel(
-            href=str(data_path.name),
+            href=file_href(data_path.name),
             type=media_type,
             roles=["data"],
             title="Data file",

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, get_type_hints
 if TYPE_CHECKING:
     from collections.abc import Callable
 from portolan_core.bbox import BBOX_2D_LEN
+from portolan_core.stac_links import file_href
 
 __all__ = ["ConformanceError", "check_backend", "check_extractor", "check_format_handler"]
 
@@ -90,7 +91,9 @@ def _check_describe(
         bbox=bbox,
         datetime=datetime.now(UTC),
         properties=dict(metadata.to_stac_properties()),
-        assets={"data": pystac.Asset(href=f"./{output.name}", media_type=handler.media_type)},
+        assets={
+            "data": pystac.Asset(href=f"./{file_href(output.name)}", media_type=handler.media_type)
+        },
     )
     handler.describe_item(item, output, metadata, context)
     if item.id != "conformance" or "data" not in item.assets:

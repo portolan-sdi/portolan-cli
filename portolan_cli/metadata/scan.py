@@ -28,6 +28,7 @@ from portolan_core.stac_links import (
     ItemIndex,
     contained_asset_path,
     contained_path,
+    encode_asset_hrefs,
     is_collection_directory,
     is_glob_href,
 )
@@ -452,4 +453,7 @@ def _safe_read_json(path: Path) -> dict[str, Any] | None:
             data = json.load(f)
     except (json.JSONDecodeError, OSError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    encode_asset_hrefs(data, path.parent)
+    return data

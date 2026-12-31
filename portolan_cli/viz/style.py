@@ -19,6 +19,7 @@ from portolan_core.constants import (
     ROLE_STYLE,
 )
 from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import file_href
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -356,7 +357,7 @@ def discover_styles(collection_path: Path) -> list[StyleInfo]:
         styles.append(
             StyleInfo(
                 key=f"styles/{path.name if shared else name}",
-                href=f"./styles/{path.name}",
+                href=f"./styles/{file_href(path.name)}",
                 title=title,
                 description=description,
                 path=path,
@@ -467,7 +468,7 @@ def register_style_assets(
             "description": "The style that the source service publishes for this layer.",
             **assets.get(key, {}),
         }
-        asset |= {"href": f"./{key}", "type": SLD_MEDIA_TYPE, "roles": [ROLE_SOURCE]}
+        asset |= {"href": f"./{file_href(key)}", "type": SLD_MEDIA_TYPE, "roles": [ROLE_SOURCE]}
         stamp_file_fields(asset, collection_path)
         assets[key] = asset
 
@@ -497,7 +498,7 @@ def discover_legends(collection_path: Path) -> list[LegendInfo]:
         legends.append(
             LegendInfo(
                 key=f"legends/{name}",
-                href=f"./legends/{path.name}",
+                href=f"./legends/{file_href(path.name)}",
                 title=title,
                 media_type="image/png",
                 path=path,

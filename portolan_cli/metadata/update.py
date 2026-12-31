@@ -16,6 +16,8 @@ from portolan_core.stac_links import (
     collection_ancestor,
     contained_asset_path,
     data_asset_key,
+    encode_asset_hrefs,
+    file_href,
     href_names,
 )
 from portolan_core.versions import (
@@ -58,6 +60,7 @@ def update_item_metadata(
     # scope is dropped.
     item_data: dict[str, Any] = json.loads(item_path.read_text(encoding="utf-8"))
     before = json.dumps(item_data, sort_keys=True)
+    encode_asset_hrefs(item_data, item_path.parent)
 
     # `datetime` is the acquisition time, not the file mtime; keep the item's value, or null.
     properties = item_data["properties"] = item_data.get("properties") or {}
@@ -81,7 +84,7 @@ def update_item_metadata(
     data_asset = assets.setdefault(key, {})
     # Keep the href spelling when an asset already names this file.
     if named is None:
-        data_asset["href"] = file_path.name
+        data_asset["href"] = file_href(file_path.name)
     # Keep the registered media type; the local map lacks the COG profile suffix (PORTO-CORE-026).
     if not data_asset.get("type"):
         data_asset["type"] = _get_media_type(file_path)
