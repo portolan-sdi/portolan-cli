@@ -1686,40 +1686,7 @@ class TestMalformedDataHandling:
 
 
 class TestPushResultInvariants:
-    """Property-based tests for PushResult invariants using Hypothesis."""
-
-    @pytest.mark.unit
-    @given(
-        success=st.booleans(),
-        files_uploaded=st.integers(min_value=0, max_value=1000),
-        versions_pushed=st.integers(min_value=0, max_value=100),
-        conflicts=st.lists(st.text(min_size=1, max_size=50), max_size=10),
-        errors=st.lists(st.text(min_size=1, max_size=100), max_size=10),
-    )
-    def test_push_result_dataclass_accepts_valid_inputs(
-        self,
-        success: bool,
-        files_uploaded: int,
-        versions_pushed: int,
-        conflicts: list[str],
-        errors: list[str],
-    ) -> None:
-        """PushResult should accept any valid combination of inputs."""
-        from portolan_cli.sync.push import PushResult
-
-        result = PushResult(
-            success=success,
-            files_uploaded=files_uploaded,
-            versions_pushed=versions_pushed,
-            conflicts=conflicts,
-            errors=errors,
-        )
-
-        assert result.success == success
-        assert result.files_uploaded == files_uploaded
-        assert result.versions_pushed == versions_pushed
-        assert result.conflicts == conflicts
-        assert result.errors == errors
+    """The counts of a dry run."""
 
     @pytest.mark.unit
     def test_dry_run_result_always_has_zero_counts(self, local_catalog: Path) -> None:

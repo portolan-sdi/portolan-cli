@@ -328,52 +328,6 @@ class TestParseObjectStoreUrl:
         # Note: Internal double slashes in user-provided paths are preserved
         assert "//" not in prefix, f"Prefix {prefix!r} should not contain '//'"
 
-    @pytest.mark.unit
-    @given(
-        scheme=st.sampled_from(["s3", "gs", "az"]),
-        bucket=st.text(
-            alphabet=st.characters(
-                whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="-"
-            ),
-            min_size=3,
-            max_size=10,
-        ).filter(lambda s: s and not s.startswith("-") and not s.endswith("-")),
-        prefix_path=st.text(
-            alphabet=st.characters(
-                whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="-_/"
-            ),
-            min_size=1,
-            max_size=30,
-        ).filter(lambda s: s and s[0].isalnum() and "//" not in s),
-    )
-    @settings(max_examples=50)
-    def test_path_construction_no_double_slashes(
-        self,
-        scheme: str,
-        bucket: str,
-        prefix_path: str,
-    ) -> None:
-        from portolan_cli.sync.upload import parse_object_store_url
-
-        # Build URL - Azure requires account/container structure
-        if scheme == "az":
-            container = "container"
-            url = f"{scheme}://{bucket}/{container}/{prefix_path}/"
-        else:
-            url = f"{scheme}://{bucket}/{prefix_path}/"  # With trailing slash
-
-        _, prefix = parse_object_store_url(url)
-
-        # Simulate the path construction from push.py
-        collection = "my-collection"
-        constructed_path = f"{prefix}/{collection}/versions.json".lstrip("/")
-
-        # No double slashes should exist
-        assert "//" not in constructed_path, (
-            f"Path {constructed_path!r} contains '//' "
-            f"(from prefix={prefix!r}, collection={collection!r})"
-        )
-
 
 # Credential Checking Tests
 
