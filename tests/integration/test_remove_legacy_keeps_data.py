@@ -139,7 +139,7 @@ def test_sources_with_one_stem_get_one_output_each(
     run_cli("check", str(root), "--fix", *flags, expect=None)
 
     outputs = (root / "c").glob("*.parquet")
-    rows = [row for path in outputs for row in pq.read_table(path)["row"].to_pylist()]
+    rows = [str(row) for path in outputs for row in pq.read_table(path)["row"].to_pylist()]
     assert sorted(rows) == [f"{name} {index}" for name in names for index in (0, 1)]
     assert [name for name in names if (root / "c" / name).exists()] == ([] if flags else names)
 
