@@ -602,6 +602,11 @@ class OutputExistsError(ConversionError):
             source=source,
             output=output,
         )
+        self._second = second
+
+    def __reduce__(self) -> tuple[type[OutputExistsError], tuple[str, str, str | None]]:
+        # `check --fix` sends this error to a worker process.
+        return type(self), (self.source, self.output, self._second)
 
 
 class AmbiguousFormatError(ConversionError):

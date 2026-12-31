@@ -20,7 +20,7 @@ from shapely.geometry import Point
 
 from portolan_cli.add import add_files
 from portolan_cli.catalog import init_catalog
-from portolan_cli.convert import convert_multilayer_file
+from portolan_cli.convert import claim_output, convert_multilayer_file, distinct_output_path
 from portolan_cli.formats import list_layers
 from portolan_cli.preparation import convert_vector
 from tests.catalog_invariants import check_catalog_invariants
@@ -264,6 +264,14 @@ def test_the_name_of_the_source_wins_over_an_old_layer_file(root: Path, run_cli:
         "a.parquet": [("roads", 5)],
         "a_roads.parquet": [("roads", 2)],
     }
+
+
+def test_the_first_name_wins_when_a_source_has_both_names(root: Path) -> None:
+    source = _write(root / "c" / "a.gpkg", Layer("roads", 2))
+    output = convert_vector(source, source.parent)
+    shutil.copy(output, distinct_output_path(source, output))
+
+    assert claim_output(source, output) == output
 
 
 names = st.from_regex(r"(fd|lyr)_?[0-9][a-z0-9_]{0,6}", fullmatch=True)

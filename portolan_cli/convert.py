@@ -314,8 +314,9 @@ def convert_file(
     vector_settings: VectorSettings | None = None,
     force: bool = False,
     state: RunState | None = None,
+    target: Path | OutputExistsError | None = None,
 ) -> ConversionResult:
-    """Convert a single file to cloud-native format."""
+    """Convert a single file to cloud-native format, at ``target`` when the caller claimed it."""
     # Each footer read of the file goes through the run memo.
     with span("convert.file", file=source.name), run_scope(state):
         start_time = time.perf_counter()
@@ -364,14 +365,18 @@ def convert_file(
         out_dir = output_dir or source.parent
         with settings_override(cog=cog_settings, vector=vector_settings):
             try:
+                if isinstance(target, OutputExistsError):
+                    raise target
                 partitioned = (
                     None
                     if reoptimize
-                    else _convert_partitioned_by_index(handler, source, out_dir, catalog_path)
+                    else _convert_partitioned_by_index(
+                        handler, source, out_dir, catalog_path, (target or source).stem
+                    )
                 )
                 # Size partitioning belongs to `add` only: this path reconverts every run and would collide.
                 output_path = partitioned or convert_with_handler(
-                    handler, source, out_dir, catalog_path, reoptimize=reoptimize
+                    handler, source, out_dir, catalog_path, reoptimize=reoptimize, target=target
                 )
             except InvalidOutputError as err:
                 logger.warning("Conversion completed but validation failed: %s", err)
@@ -449,10 +454,10 @@ def convert_with_handler(
 ) -> Path:
     """Convert ``source`` with its format handler. ``add`` and ``check --fix`` both call this."""
     reoptimize_method = getattr(handler, "reoptimize", None)
-    if reoptimize and reoptimize_method is not None:
+    expected = handler.output_path(source, output_dir)
+    if reoptimize and reoptimize_method is not None and target in (None, expected):
         output: Path = reoptimize_method(source, catalog_root)
         return output
-    expected = handler.output_path(source, output_dir)
     if target is None:
         target = claim_output(source, expected, state=state)
     if target == expected:
@@ -710,9 +715,9 @@ def _convert_to(
 
 
 def _convert_partitioned_by_index(
-    handler: FormatHandler, source: Path, output_dir: Path, catalog_root: Path | None
+    handler: FormatHandler, source: Path, output_dir: Path, catalog_root: Path | None, name: str
 ) -> Path | None:
-    """Convert a vector source into Hive partitions by the configured spatial index."""
+    """Convert a vector source into Hive partitions by the configured spatial index, below ``name``."""
     from portolan_cli.plugins.formats import handler_named
     from portolan_cli.preparation import convert_vector
 
@@ -721,9 +726,7 @@ def _convert_partitioned_by_index(
     settings = get_vector_settings(catalog_root)
     if not (settings.partition and settings.spatial_index != "none"):
         return None
-    output = convert_vector(
-        source, output_dir, catalog_root, partition_dir=output_dir / source.stem
-    )
+    output = convert_vector(source, output_dir, catalog_root, partition_dir=output_dir / name)
     error = validate_geoparquet(output)
     if error is not None:
         raise InvalidOutputError(str(output), error)
@@ -1323,6 +1326,12 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
                     files.append(item)
         files.sort()
 
+    from portolan_core.run_state import RunState
+
+    files, targets = _claim_outputs(
+        files, output_dir, catalog_path, state or RunState.open(catalog_path or path), force=force
+    )
+
     # Load conversion settings once and pass them explicitly to every file, so a
     # large batch does not re-read .portolan/config.yaml per file (4,200+ tiles).
     cog_settings = get_cog_settings(catalog_path, state=state) if catalog_path else None
@@ -1333,6 +1342,7 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
     if effective_workers > 1 and len(files) > 1:
         results = _convert_files_parallel(
             files,
+            targets=targets,
             output_dir=output_dir,
             catalog_path=catalog_path,
             cog_settings=cog_settings,
@@ -1347,6 +1357,7 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
     # Serial path
     results = _convert_files_serial(
         files,
+        targets=targets,
         output_dir=output_dir,
         catalog_path=catalog_path,
         cog_settings=cog_settings,
@@ -1358,9 +1369,40 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
     return ConversionReport(results=results)
 
 
+def _claim_outputs(
+    files: list[Path],
+    output_dir: Path | None,
+    catalog_path: Path | None,
+    claims: RunState,
+    *,
+    force: bool,
+) -> tuple[list[Path], dict[Path, Path | OutputExistsError]]:
+    """Name each output before a worker starts, because the workers do not share their claims."""
+    from portolan_cli.plugins.formats import handler_for
+
+    targets: dict[Path, Path | OutputExistsError] = {}
+    written: set[Path] = set()
+    for source in files:
+        try:
+            handler = handler_for(source, catalog_path, state=claims)
+            if handler is None:
+                continue
+            expected = handler.output_path(source, output_dir or source.parent)
+            targets[source] = target = claim_output(source, expected, state=claims)
+            if target.resolve() != source.resolve():
+                written.add(target.resolve())
+        except OutputExistsError as err:
+            targets[source] = err
+        except Exception:  # the conversion reports the error of the file
+            logger.debug("Could not name the output of %s", source, exc_info=True)
+    # A new output of another source replaces the file, so a forced rewrite of the old one is a race.
+    return [path for path in files if not (force and path.resolve() in written)], targets
+
+
 def _convert_files_serial(
     files: list[Path],
     *,
+    targets: dict[Path, Path | OutputExistsError],
     output_dir: Path | None,
     catalog_path: Path | None,
     cog_settings: CogSettings | None,
@@ -1381,6 +1423,7 @@ def _convert_files_serial(
             vector_settings=vector_settings,
             force=force,
             state=state,
+            target=targets.get(file_path),
         )
         results.append(result)
         if on_progress is not None:
@@ -1442,6 +1485,7 @@ def _convert_in_worker(
 def _convert_files_parallel(
     files: list[Path],
     *,
+    targets: dict[Path, Path | OutputExistsError],
     output_dir: Path | None,
     catalog_path: Path | None,
     cog_settings: CogSettings | None,
@@ -1486,6 +1530,7 @@ def _convert_files_parallel(
                     cog_settings=cog_settings,
                     vector_settings=vector_settings,
                     force=force,
+                    target=targets.get(file_path),
                 ): file_path
                 for file_path in files
             }
@@ -1519,6 +1564,7 @@ def _convert_files_parallel(
         )
         serial_results = _convert_files_serial(
             remaining,
+            targets=targets,
             output_dir=output_dir,
             catalog_path=catalog_path,
             cog_settings=cog_settings,

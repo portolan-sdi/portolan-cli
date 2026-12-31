@@ -592,3 +592,15 @@ class TestConfigSeam:
         coll = catalog / "c"
         coll.mkdir()
         assert RunState.open(catalog).metadata(coll) == {"license": "MIT"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("platform", "free"), [("linux", True), ("darwin", False)])
+def test_names_that_differ_in_case_are_one_output_where_the_file_system_ignores_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, *, free: bool
+) -> None:
+    state = RunState.open(tmp_path)
+    monkeypatch.setattr("sys.platform", platform)
+
+    assert state.reserve_output(tmp_path / "A.csv", tmp_path / "A.parquet")
+    assert state.reserve_output(tmp_path / "a.shp", tmp_path / "a.parquet") is free

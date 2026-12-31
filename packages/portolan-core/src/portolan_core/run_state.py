@@ -6,8 +6,10 @@ Memo keys are stat keys; writers call :meth:`RunState.invalidate`, and each key 
 from __future__ import annotations
 
 import copy
+import sys
 import threading
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import yaml
@@ -31,7 +33,6 @@ from portolan_core.versions import (
 if TYPE_CHECKING:
     import os
     from collections.abc import Callable
-    from pathlib import Path
 
 T = TypeVar("T")
 
@@ -235,6 +236,9 @@ class RunState:
         Different sources must pick different names even before either worker writes.
         """
         source, output = self.resolve(source), self.resolve(output)
+        # Two names that differ only in case are one file here, and neither file exists yet.
+        if sys.platform in ("win32", "darwin"):
+            output = Path(str(output).casefold())
         with self._lock:
             owner = self._output_claims.setdefault(output, source)
             return owner == source
