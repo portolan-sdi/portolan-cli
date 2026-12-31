@@ -645,8 +645,10 @@ def _env_key(name: str) -> str | None:
 def _env_overrides() -> dict[str, Any]:
     """Collect the ``PORTOLAN_<KEY>`` variables of known settings as a nested config."""
     overrides: dict[str, Any] = {}
-    for name, text in os.environ.items():
-        key = _env_key(name) if text and name.startswith("PORTOLAN_") else None
+    # Each item reads the settings many times, so decode only the values that count.
+    for name in os.environ:
+        text = os.environ.get(name) if name.startswith("PORTOLAN_") else None
+        key = _env_key(name) if text else None
         entry = _schema_entry(key) if key is not None else None
         if key is None or entry is None:
             continue

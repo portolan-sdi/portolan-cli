@@ -10,7 +10,7 @@ import os
 import posixpath
 import stat
 from os import walk
-from os.path import abspath
+from os.path import abspath, islink
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, TypeGuard
 from urllib.parse import quote, unquote, urlparse
@@ -260,11 +260,43 @@ def file_href(path: str) -> str:
     return quote(path, safe="/!$&'()*+,;=:@")
 
 
-def contained_path(catalog_root: Path, path: Path) -> Path | None:
-    """Resolve a path, including symlinks, only if it stays inside the catalog."""
+def _is_plain_below(root: Path, path: Path) -> bool:
+    """Whether ``path`` is in the resolved ``root`` with no symlink below it, so it resolves to itself.
+
+    It keeps no result, so it also sees a path that becomes a symlink during a run.
+    """
+    text, end = str(path), len(str(root))
+    # Windows also expands short names and corrects the case, so only POSIX has the short way.
+    if (
+        os.name != "posix"
+        or not f"{text}/".startswith(f"{root}/")
+        or "/../" in f"{text}/"
+        or "\x00" in text
+    ):
+        return False
+    while end != -1:
+        end = text.find("/", end + 1)
+        if islink(text if end == -1 else text[:end]):  # noqa: PTH114 - no Path per component
+            return False
+    return True
+
+
+def resolve_below(root: Path, path: Path) -> Path:
+    """``path.resolve()``, without a second look at the resolved ``root`` above it."""
+    return path if _is_plain_below(root, path) else path.resolve()
+
+
+def contained_path(catalog_root: Path, path: Path, *, physical: Path | None = None) -> Path | None:
+    """Resolve a path, including symlinks, only if it stays inside the catalog.
+
+    ``physical`` is the resolved root, for a caller that already has it.
+    """
     try:
+        root = physical or catalog_root.resolve()
+        if _is_plain_below(root, path):
+            return path
         target = path.resolve()
-        return target if target.is_relative_to(catalog_root.resolve()) else None
+        return target if target.is_relative_to(root) else None
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -441,7 +473,12 @@ def _local_link_path(
 
 
 def contained_link_target(
-    catalog_root: Path, base_dir: Path, href: str, *, logical: bool = False
+    catalog_root: Path,
+    base_dir: Path,
+    href: str,
+    *,
+    logical: bool = False,
+    physical: Path | None = None,
 ) -> Path | None:
     """Return a contained local target, preserving the link's logical path when requested."""
     try:
@@ -450,7 +487,7 @@ def contained_link_target(
         return None
     if path is None:
         return None
-    target = contained_path(catalog_root, path)
+    target = contained_path(catalog_root, path, physical=physical)
     if not logical or target is None:
         return target
     if path.absolute().is_relative_to(catalog_root.absolute()):
@@ -526,15 +563,20 @@ def contained_asset_spellings(
     literal = base_dir / href
     if logical and not native_absolute:
         literal = Path(posixpath.normpath(literal.as_posix()))
-    literal_target = contained_path(catalog_root, literal)
+    physical = catalog_root.resolve()
+    literal_target = contained_path(catalog_root, literal, physical=physical)
     try:
         if literal_target is not None and literal.exists():
-            return literal_target, literal if logical else literal.parent.resolve() / literal.name
+            return literal_target, (
+                literal if logical else resolve_below(physical, literal.parent) / literal.name
+            )
         if "\x00" in unquote(href):
             return literal_target, None
         path = _local_link_path(catalog_root, base_dir, href, logical=logical)
-        if path is not None and contained_path(catalog_root, path) is not None:
-            return literal_target, path if logical else path.parent.resolve() / path.name
+        if path is not None and contained_path(catalog_root, path, physical=physical) is not None:
+            return literal_target, (
+                path if logical else resolve_below(physical, path.parent) / path.name
+            )
     except (OSError, RuntimeError, ValueError):
         pass
     return literal_target, None
@@ -553,13 +595,17 @@ def _file_names(base_dir: Path, href: object) -> set[str]:
 def href_names(base_dir: Path, href: object, file_path: Path) -> bool:
     """Whether a document in ``base_dir`` names ``file_path`` with ``href``, encoded or not."""
     # The name decides first, because only a match is worth a look at the disk.
-    if not isinstance(href, str) or "://" in href:
+    if not isinstance(href, str) or not href or "://" in href:
         return False
     try:
+        named = base_dir / href
+        # The same existing path needs no resolution. A symlink loop does not exist.
+        if named == file_path and named.exists():
+            return True
         if file_path.name not in _file_names(base_dir, href):
             return False
         target = file_path.resolve()
-        return target == (base_dir / href).resolve() or (
+        return target == named.resolve() or (
             "\x00" not in unquote(href) and target == resolve_href(base_dir, href).resolve()
         )
     except (OSError, ValueError, RuntimeError):
@@ -640,7 +686,8 @@ class ItemFile:
         if not isinstance(href, str) or not href or "://" in href:
             return None
         try:
-            return local_file(self.path.parent, href).resolve()
+            file = local_file(self.path.parent, href)
+            return resolve_below(file.parent, file)
         except (OSError, ValueError, RuntimeError):
             logger.warning("Invalid asset href %r in %s", href, self.path)
             return None
@@ -655,13 +702,13 @@ class ItemFile:
 
 
 def owned_asset_index(
-    paths: Iterable[Path],
+    paths: Iterable[Path], read: Callable[[Path], ItemFile | None] = ItemFile.read_stac
 ) -> tuple[dict[Path, list[ItemFile]], dict[tuple[Path, str], ItemFile]]:
     """Index the catalog's linked items by local asset path and directory/item ID."""
     by_file: dict[Path, list[ItemFile]] = {}
     by_id: dict[tuple[Path, str], ItemFile] = {}
     for path in sorted(paths):
-        item = ItemFile.read_stac(path)
+        item = read(path)
         if item is None:
             continue
         files = {file for key in item.assets if (file := item.asset_file(key)) is not None}
@@ -808,11 +855,16 @@ def iter_links(
             yield link, href, path
 
 
-def local_item_path(root: Path, path: Path) -> Path | None:
-    """Normalize a catalog-root alias without transferring ownership through other symlinks."""
+def local_item_path(root: Path, path: Path, *, physical: Path | None = None) -> Path | None:
+    """Normalize a catalog-root alias without transferring ownership through other symlinks.
+
+    ``physical`` is the resolved root, for a caller that already has it.
+    """
     absolute_root = root.absolute()
-    root = root.resolve()
+    root = physical or root.resolve()
     path = path.absolute()
+    if _is_plain_below(root, path):
+        return path
     try:
         if path.is_relative_to(absolute_root):
             path = root / path.relative_to(absolute_root)
@@ -826,7 +878,13 @@ def local_item_path(root: Path, path: Path) -> Path | None:
 
 
 def _structural_path(
-    root: Path, base_dir: Path, href: str, published_base: str | None, *, logical: bool = False
+    root: Path,
+    base_dir: Path,
+    href: str,
+    published_base: str | None,
+    *,
+    logical: bool = False,
+    physical: Path | None = None,
 ) -> Path | None:
     """Resolve a local or same-published-base structural href within the catalog."""
     if not _is_local_link(href):
@@ -834,8 +892,8 @@ def _structural_path(
             return None
         href = href[len(published_base) :]
         base_dir = root
-    path = contained_link_target(root, base_dir, href, logical=True)
-    return path if logical or path is None else local_item_path(root, path)
+    path = contained_link_target(root, base_dir, href, logical=True, physical=physical)
+    return path if logical or path is None else local_item_path(root, path, physical=physical)
 
 
 def published_base(root: Path) -> str | None:
@@ -924,16 +982,23 @@ def _structural_target(
     *,
     strict: bool,
     logical: bool,
+    physical: Path,
 ) -> Path | None:
     """Validate a local document link, retaining missing items for stale-link reporting."""
     if not _is_local_link(href) and (published_base is None or not href.startswith(published_base)):
         return None
     try:
         if "\x00" not in unquote(_href_path(href)):
-            path = _structural_path(root, base_dir, href, published_base, logical=True)
+            path = _structural_path(
+                root, base_dir, href, published_base, logical=True, physical=physical
+            )
             if path is not None:
                 # Organizers retain their logical base for their incoming item links.
-                target = path if logical or rel == "child" else local_item_path(root, path)
+                target = (
+                    path
+                    if logical or rel == "child"
+                    else local_item_path(root, path, physical=physical)
+                )
                 if target is None:
                     return None
                 if _regular_document(target, strict=True, allow_missing=rel == "item"):
@@ -960,11 +1025,12 @@ def owned_item_links(
 ) -> list[tuple[str, Path, Path]]:
     """Every (href, target, linking document) for the items below a collection."""
     root = within or node_json_path.parent
-    path = node_json_path if logical else local_item_path(root, node_json_path)
+    physical = root.resolve()
+    path = node_json_path if logical else local_item_path(root, node_json_path, physical=physical)
     if path is None:
         return []
     return _owned_item_links(
-        path, set(), root, published_base(root), strict=strict, logical=logical
+        path, set(), root, published_base(root), strict=strict, logical=logical, physical=physical
     )
 
 
@@ -976,9 +1042,10 @@ def _owned_item_links(
     *,
     strict: bool = False,
     logical: bool = False,
+    physical: Path,
 ) -> list[tuple[str, Path, Path]]:
     """Walk items with the catalogs in the current branch as the cycle guard."""
-    key = contained_path(root, node_json_path)
+    key = contained_path(root, node_json_path, physical=physical)
     data = read_object(node_json_path, strict=strict) if key is not None else None
     if data is None:
         if active and strict:
@@ -997,7 +1064,14 @@ def _owned_item_links(
     active.add(key)
     for link, href in _iter_link_hrefs(data, ("item", "child")):
         path = _structural_target(
-            root, node_json_path.parent, href, link["rel"], base, strict=strict, logical=logical
+            root,
+            node_json_path.parent,
+            href,
+            link["rel"],
+            base,
+            strict=strict,
+            logical=logical,
+            physical=physical,
         )
         if path is None:
             continue
@@ -1005,26 +1079,30 @@ def _owned_item_links(
             owned.append((href, path, node_json_path))
         else:
             owned.extend(
-                _owned_item_links(path, active, root, base, strict=strict, logical=logical)
+                _owned_item_links(
+                    path, active, root, base, strict=strict, logical=logical, physical=physical
+                )
             )
     active.discard(key)
     return owned
 
 
-def catalog_item_owners(root: Path) -> dict[Path, set[Path]]:
+def catalog_item_owners(
+    root: Path, read: Callable[[Path], ItemFile | None] = ItemFile.read_stac
+) -> dict[Path, set[Path]]:
     """Each recognizable local item and the collection directories that link to it."""
     root = root.resolve()
     owners: dict[Path, set[Path]] = {}
     base = published_base(root)
     for collection in _visible_files(root, "collection.json"):
-        if local_item_path(root, collection) is None or is_organizing_catalog(
+        if local_item_path(root, collection, physical=root) is None or is_organizing_catalog(
             collection, boundary=root
         ):
             continue
         try:
-            owned = _owned_item_links(collection, set(), root, base)
+            owned = _owned_item_links(collection, set(), root, base, physical=root)
             for _href, path, _parent in owned:
-                if path in owners or ItemFile.read_stac(path) is not None:
+                if path in owners or read(path) is not None:
                     owners.setdefault(path, set()).add(collection.parent)
         except (OSError, ValueError, RuntimeError):
             continue
@@ -1042,11 +1120,12 @@ def visible_stac_files(catalog_root: Path) -> list[Path]:
 def _visible_files(catalog_root: Path, name: str) -> list[Path]:
     """Every file called ``name`` below ``catalog_root``, outside dot-directories, sorted."""
     found: list[Path] = []
+    physical = catalog_root.resolve()
     for path in sorted(catalog_root.rglob(name), key=lambda p: p.as_posix()):
         rel_parts = path.parent.relative_to(catalog_root).parts
         if (
             any(part.startswith(".") for part in rel_parts)
-            or contained_path(catalog_root, path) is None
+            or contained_path(catalog_root, path, physical=physical) is None
         ):
             continue
         found.append(path)

@@ -26,12 +26,26 @@ COUNTER_OWNER: dict[str, str] = {
     "config.yaml_parses": "config",
     "config.merges": "config",
     "collection_json.writes": "add",
+    "path.resolves": "add",
     "parquet.opens": "parquet",
     "raster.opens": "parquet",
     "vector.opens": "parquet",
     "duckdb.connects": "parquet",
     "thumbnail.draws": "viz",
     "tiles.fetched": "viz",
+}
+
+#: The ``path.resolves`` that ``--workers 4`` may add at ``2n``. ``add`` compares each source with
+#: the outputs of its batch. Each process that ``check --fix`` starts resolves the root again.
+WORKER_RESOLVES: dict[str, int] = {
+    "add-many-collections": 18,
+    "add-many-collections-thumbs": 12,
+    "add-one-collection": 18,
+    "add-with-companions": 48,
+    "add-large-vector": 3,
+    "re-add-unchanged": 0,
+    "check-fix-geo-assets": 20,
+    "add-rasters": 18,
 }
 
 OWNER_FILES: dict[str, dict[tuple[str, str], tuple[int, int]]] = {
@@ -45,7 +59,7 @@ OWNER_FILES: dict[str, dict[tuple[str, str], tuple[int, int]]] = {
 OWNER_DOCS: dict[str, str] = {
     "versions": "versions.json reads and writes, published versions, checksums, items.parquet",
     "config": "YAML parses and merged-config builds",
-    "add": "collection.json writes",
+    "add": "collection.json writes and full path resolutions",
     "parquet": "Parquet, raster, and vector opens, DuckDB connections",
     "viz": "thumbnail draws and basemap tiles",
 }
