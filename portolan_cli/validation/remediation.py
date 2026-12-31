@@ -533,13 +533,13 @@ def remediation_of(finding: Any) -> Remediation:
         # The syntax finding does not name the relation, so keep conditional structural repair.
         return Remediation(
             Bucket.INSTRUCT,
-            "links",
+            None if finding.severity is Severity.INFO else "links",
             "Correct the href to a valid IRI reference. `portolan check --fix` can rebuild "
             "structural links; edit other links directly.",
         )
     if rule_id == "PTL-LIV-002" and getattr(finding, "expected", None) is not None:
         return _instruct("Regenerate file:size so it matches the hosted bytes.")
-    # Rashid's removal hint distinguishes self-references even when the caller overrides severity.
+    # Real Rashid diagnostics pin this removal hint under both default and overridden severities.
     if rule_id == "PTL-AST-003" and hint.startswith("remove "):
         return SELF_REFERENCE_REMEDIATION
     remediation = remediation_for(rule_id)
