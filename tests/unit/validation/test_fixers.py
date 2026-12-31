@@ -80,6 +80,32 @@ def _tiny_catalog(root: Path, *, collection: str = "roads") -> Path:
     return root / collection
 
 
+@pytest.mark.parametrize("relation", ["child", "license"])
+def test_iri_syntax_finding_keeps_structural_repair_available(
+    tmp_path: Path, relation: str
+) -> None:
+    from portolan_cli.validation.remediation import remediation_of
+
+    _tiny_catalog(tmp_path, collection="summer roads")
+    path = tmp_path / "catalog.json"
+    data = _read_json(path)
+    href = "./summer roads/collection.json"
+    data["links"] = [{"rel": relation, "href": href, "type": "application/json"}]
+    _write_json(path, data)
+
+    findings = [
+        finding
+        for finding in validate(tmp_path, options=ValidationOptions(data=False)).findings
+        if finding.rule_id == "PTL-LNK-006" and finding.actual == href
+    ]
+    assert len(findings) == 1
+    assert remediation_of(findings[0]).bucket is Bucket.INSTRUCT
+    assert auto_fixer_keys(findings) == ["links"]
+    apply_fixers(tmp_path, findings, dry_run=False)
+    repaired = next(link["href"] for link in _read_json(path)["links"] if link["rel"] == relation)
+    assert repaired == ("./summer%20roads/collection.json" if relation == "child" else href)
+
+
 def _organizing_catalog(root: Path, *, collection: str = "roads") -> Path:
     """A collection whose items sit under an organizing catalog (core.md:168-170)."""
     collection_dir = _tiny_catalog(root, collection=collection)
@@ -1104,6 +1130,28 @@ class TestChecksumFixer:
         data["assets"]["self"] = {"href": "./collection.json"}
         _write_json(path, data)
         assert self_findings() == []
+
+    @pytest.mark.parametrize("fields", [{}, {"file:checksum": "0" * 64}])
+    def test_empty_asset_does_not_select_metadata_fixers(
+        self, tmp_path: Path, fields: dict[str, Any]
+    ) -> None:
+        collection = _tiny_catalog(tmp_path)
+        path = collection / "collection.json"
+        data = _read_json(path)
+        data["assets"] = {"empty": fields}
+        _write_json(path, data)
+
+        findings = [
+            finding
+            for finding in validate(tmp_path, options=ValidationOptions(data=False)).findings
+            if finding.rule_id in {"PTL-AST-001", "PTL-AST-003", "PTL-AST-004"}
+            and (finding.json_pointer or "").startswith("/assets/empty/")
+        ]
+        assert {finding.json_pointer for finding in findings} == {
+            f"/assets/empty/{field}"
+            for field in ("href", "type", "roles", "file:size", "file:checksum")
+        }
+        assert auto_fixer_keys(findings) == []
 
     def test_size_and_checksum_are_computed(self, tmp_path: Path) -> None:
         import hashlib

@@ -332,9 +332,19 @@ def test_missing_asset_href_blocks_dependent_field_repairs(tmp_path: Path) -> No
         )
         for field in ("href", "type", "roles")
     ]
+    findings.extend(
+        Finding(
+            "PTL-AST-003",
+            Severity.WARNING,
+            f"asset has no {field}",
+            "collection.json",
+            json_pointer=f"/assets/empty/{field}",
+        )
+        for field in ("file:size", "file:checksum")
+    )
     output, payload = _run_check(tmp_path, findings, ["--fix", "--dry-run"])
-    assert payload["counts_by_remediation"] == {"auto": 0, "instruct": 3, "external": 0}
-    assert len(_matching_lines(output, "Requires:")) == 3
+    assert payload["counts_by_remediation"] == {"auto": 0, "instruct": 5, "external": 0}
+    assert len(_matching_lines(output, "Requires:")) == 5
     assert "Would fix automatically (0)" in output
     assert not _matching_lines(output, "Auto-fix:")
     from portolan_cli.validation.fixers import auto_fixer_keys
@@ -348,7 +358,7 @@ def test_missing_asset_href_blocks_dependent_field_repairs(tmp_path: Path) -> No
         json_pointer="/assets/empty/type",
     )
     _, mixed = _run_check(tmp_path, [*findings, other], [])
-    assert mixed["counts_by_remediation"] == {"auto": 1, "instruct": 3, "external": 0}
+    assert mixed["counts_by_remediation"] == {"auto": 1, "instruct": 5, "external": 0}
 
 
 @pytest.mark.parametrize("severity", [Severity.INFO, Severity.WARNING, Severity.ERROR])

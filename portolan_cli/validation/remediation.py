@@ -527,10 +527,16 @@ def remediation_of(finding: Any) -> Remediation:
         return PARTITION_URL_REMEDIATION
     if rule_id == "PTL-AST-001" and pointer.endswith("/href"):
         return _instruct("Set the asset href to the file it refers to.")
-    if rule_id == "PTL-LNK-006" and (
-        pointer.startswith(("/assets/", "/item_assets/")) or hint.startswith("percent-encode ")
-    ):
+    if rule_id == "PTL-LNK-006" and pointer.startswith(("/assets/", "/item_assets/")):
         return _instruct("Correct the href to a valid IRI reference.")
+    if rule_id == "PTL-LNK-006" and hint.startswith("percent-encode "):
+        # The syntax finding does not name the relation, so keep conditional structural repair.
+        return Remediation(
+            Bucket.INSTRUCT,
+            "links",
+            "Correct the href to a valid IRI reference. `portolan check --fix` can rebuild "
+            "structural links; edit other links directly.",
+        )
     if rule_id == "PTL-LIV-002" and getattr(finding, "expected", None) is not None:
         return _instruct("Regenerate file:size so it matches the hosted bytes.")
     # Rashid's removal hint distinguishes self-references even when the caller overrides severity.
@@ -578,14 +584,14 @@ def remediations_of(findings: Iterable[Any]) -> Iterator[tuple[Any, Remediation]
         elif key in omissions and finding.rule_id == "PTL-AST-003":
             yield finding, SELF_REFERENCE_REMEDIATION
         elif (
-            finding.rule_id == "PTL-AST-001"
-            and field in ("type", "roles")
+            finding.rule_id in {"PTL-AST-001", "PTL-AST-003", "PTL-AST-004"}
+            and field in ("type", "roles", "file:size", "file:checksum")
             and (key[0], parent) in missing_hrefs
         ):
             yield (
                 finding,
                 _instruct(
-                    "Set the asset href before running portolan check --fix to fill its type and roles."
+                    "Set the asset href before running portolan check --fix to fill its metadata."
                 ),
             )
         else:
