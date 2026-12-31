@@ -180,6 +180,35 @@ def test_self_reference_has_consistent_checksum_guidance(tmp_path: Path) -> None
     assert _matching_lines(output, "Fix:") == [f"Fix: {finding.fix_hint}"]
 
 
+def test_self_reference_with_bare_checksum_has_no_encoding_advice(tmp_path: Path) -> None:
+    pointer = "/assets/self/file:checksum"
+    removal = Finding(
+        "PTL-AST-003",
+        Severity.ERROR,
+        "self-referencing asset must omit file:checksum",
+        "collection.json",
+        json_pointer=pointer,
+        fix_hint="remove file:checksum",
+    )
+    encoding = Finding(
+        "PTL-AST-004",
+        Severity.ERROR,
+        "file:checksum is not a well-formed multihash",
+        "collection.json",
+        json_pointer=pointer,
+        fix_hint="prefix the digest with the multihash code",
+    )
+    output, payload = _run_check(tmp_path, [removal, encoding], [])
+    assert _matching_lines(output, "Fix:") == ["Fix: remove file:checksum"]
+    assert "Auto-fix: Omit file:checksum on this self-referencing asset." in output
+    assert "Encode file:checksum" not in output
+    assert payload["findings"][1]["fix_hint"] == encoding.fix_hint
+    assert (
+        payload["findings"][1]["requirement"]
+        == "Omit file:checksum on this self-referencing asset."
+    )
+
+
 @pytest.mark.parametrize("flags", [[], ["--fix"], ["--fix", "--dry-run"], ["--verbose"]])
 def test_info_only_report_has_no_action_required(tmp_path: Path, flags: list[str]) -> None:
     output, _ = _run_check(tmp_path, _reporter_findings()[-2:], flags)

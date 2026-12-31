@@ -37,6 +37,23 @@ def count_by_remediation(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+def _checksum_omissions(findings: Iterable[dict[str, Any]]) -> set[tuple[str, str]]:
+    # AST-003 reports a present checksum only for a self-reference; AST-004 reports malformed ones.
+    return {
+        (finding["path"], finding["json_pointer"])
+        for finding in findings
+        if finding["rule_id"] == "PTL-AST-003"
+        and (finding.get("json_pointer") or "").endswith("/file:checksum")
+    }
+
+
+def _has_redundant_checksum_hint(finding: dict[str, Any], omissions: set[tuple[str, str]]) -> bool:
+    return (
+        finding["rule_id"] == "PTL-AST-004"
+        and (finding["path"], finding.get("json_pointer")) in omissions
+    )
+
+
 @dataclass(frozen=True)
 class CheckFindingView:
     """Findings that need action and informational suggestions for terminal output."""
@@ -45,12 +62,17 @@ class CheckFindingView:
     suggestions: list[dict[str, Any]]
 
     @classmethod
-    def from_findings(cls, findings: Iterable[dict[str, Any]]) -> CheckFindingView:
+    def from_findings(cls, findings: list[dict[str, Any]]) -> CheckFindingView:
         actionable: list[dict[str, Any]] = []
         suggestions: list[dict[str, Any]] = []
+        omissions = _checksum_omissions(findings)
         for finding in findings:
             target = suggestions if finding["severity"] == Severity.INFO.value else actionable
-            target.append(finding)
+            target.append(
+                {**finding, "fix_hint": None}
+                if _has_redundant_checksum_hint(finding, omissions)
+                else finding
+            )
         return cls(actionable, suggestions)
 
 
@@ -68,6 +90,10 @@ def build_check_payload(
     report = outcome.report
     if report is not None:
         findings = [_enrich(finding) for finding in report.findings]
+        omissions = _checksum_omissions(findings)
+        for finding in findings:
+            if _has_redundant_checksum_hint(finding, omissions):
+                finding["requirement"] = "Omit file:checksum on this self-referencing asset."
 
         payload.update(
             passed=report.passed and not fix_failed,

@@ -1144,6 +1144,7 @@ class TestChecksumFixer:
         self, tmp_path: Path, href: str, fields: dict[str, Any]
     ) -> None:
         collection = self._collection_with_file(tmp_path, {})
+        (collection / "%63ollection.json").write_text("separate literal file")
         path = collection / "collection.json"
         data = _read_json(path)
         data["assets"]["self"] = {"href": href, **fields}
@@ -1159,6 +1160,99 @@ class TestChecksumFixer:
         assert assets["self"] == {"href": href}
         assert assets["data"]["file:size"] == len(b"hello portolan")
         assert FIXERS["checksum"](tmp_path, False) == []
+
+    @pytest.mark.parametrize("href_kind", ["native", "file-uri", "published", "self-link"])
+    def test_absolute_self_reference_is_repaired(self, tmp_path: Path, href_kind: str) -> None:
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        data = _read_json(path)
+        hrefs = {
+            "native": str(path),
+            "file-uri": path.as_uri(),
+            "published": "https://example.test/roads/collection.json",
+            "self-link": "https://example.test:443/roads/collection.json",
+        }
+        if href_kind == "published":
+            root_doc = _read_json(tmp_path / "catalog.json")
+            root_doc["links"] = [{"rel": "self", "href": "https://example.test/catalog.json"}]
+            _write_json(tmp_path / "catalog.json", root_doc)
+        if href_kind == "self-link":
+            data["links"] = [{"rel": "self", "href": "https://example.test/roads/collection.json"}]
+        href = hrefs[href_kind]
+        data["assets"]["self"] = {"href": href, "file:size": 1, "file:checksum": "1220" + "0" * 64}
+        _write_json(path, data)
+
+        FIXERS["checksum"](tmp_path, False)
+
+        assert _read_json(path)["assets"]["self"] == {"href": href}
+
+    def test_remote_asset_with_a_different_query_keeps_its_fields(self, tmp_path: Path) -> None:
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        data = _read_json(path)
+        url = "https://example.test/roads/collection.json"
+        data["links"] = [{"rel": "self", "href": url}]
+        remote = {"href": f"{url}?rev=1", "file:size": 1, "file:checksum": "1220" + "0" * 64}
+        data["assets"]["remote"] = remote
+        _write_json(path, data)
+
+        FIXERS["checksum"](tmp_path, False)
+
+        assert _read_json(path)["assets"]["remote"] == remote
+
+    @pytest.mark.parametrize("override", [False, True])
+    def test_registry_repairs_absolute_self_reference_from_precheck(
+        self, tmp_path: Path, override: bool
+    ) -> None:
+        from portolan_cli.validation.config import load_rules_config
+
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        data = _read_json(path)
+        url = "https://example.test/roads/collection.json"
+        data["links"] = [{"rel": "self", "href": url}]
+        data["assets"]["self"] = {"href": url, "file:size": 1}
+        _write_json(path, data)
+        if override:
+            config = tmp_path / ".portolan" / "config.yaml"
+            config.parent.mkdir()
+            config.write_text("check:\n  severity:\n    PTL-AST-003: warning\n")
+        findings = validate(
+            tmp_path,
+            options=ValidationOptions(data=False, config=load_rules_config(tmp_path)),
+        ).findings
+        selected = [finding for finding in findings if finding.rule_id == "PTL-AST-003"]
+        assert any(finding.json_pointer == "/assets/self/file:size" for finding in selected)
+
+        result = apply_fixers(tmp_path, [*selected, _finding("PTL-LNK-001")], dry_run=False)
+
+        assert "checksum" in result.applied
+        assert _read_json(path)["assets"]["self"] == {"href": url}
+
+    def test_symlink_to_containing_document_is_not_hashed(self, tmp_path: Path) -> None:
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        (collection / "alias.json").symlink_to(path)
+        data = _read_json(path)
+        data["assets"]["alias"] = {"href": "./alias.json", "file:size": 1}
+        _write_json(path, data)
+
+        results = FIXERS["checksum"](tmp_path, False)
+
+        assert _read_json(path)["assets"]["alias"] == {"href": "./alias.json"}
+        assert any(result.reason and "alias.json" in result.reason for result in results)
+        before = _snapshot(tmp_path)
+        FIXERS["checksum"](tmp_path, False)
+        assert _snapshot(tmp_path) == before
+
+    @pytest.mark.parametrize("size", [True, 1.0])
+    def test_file_size_must_be_an_integer(self, tmp_path: Path, size: Any) -> None:
+        collection = self._collection_with_file(tmp_path, {"file:size": size})
+        (collection / "roads.parquet").write_bytes(b"a")
+        FIXERS["checksum"](tmp_path, False)
+        repaired = _read_json(collection / "collection.json")["assets"]["data"]["file:size"]
+        assert repaired == 1
+        assert type(repaired) is int
 
     def test_dry_run_writes_nothing(self, tmp_path: Path) -> None:
         self._collection_with_file(tmp_path, {})

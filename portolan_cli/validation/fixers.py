@@ -17,6 +17,7 @@ from rashid_core.api import (
     STRUCTURAL_RELS,
     CatalogGraph,
     Node,
+    Severity,
     expected_links,
     has_cog,
     is_absolute_href,
@@ -913,33 +914,88 @@ def _fix_media_types(root: Path, dry_run: bool, _state: RunState | None = None) 
 # --- checksum: PTL-AST-003/004, PTL-DAT-001/002 ---
 
 
+def _self_reference_assets(findings: Iterable[Any]) -> set[tuple[str, str]]:
+    """Find self-reference assets from the unmodified severity of PTL-AST-003."""
+    result: set[tuple[str, str]] = set()
+    for finding in findings:
+        if finding.rule_id != "PTL-AST-003" or finding.severity is not Severity.ERROR:
+            continue
+        match (finding.json_pointer or "").split("/"):
+            case ["", "assets", key, "file:size" | "file:checksum"]:
+                result.add((finding.path, key.replace("~1", "/").replace("~0", "~")))
+            case _:
+                continue
+    return result
+
+
+def _check_self_reference_assets(root: Path) -> set[tuple[str, str]]:
+    """Use rashid's file-field rule when a repair has no original findings to reuse."""
+    from rashid_core.api import CHECKS, RulesConfig, ValidationOptions, validate
+
+    report = validate(
+        root,
+        options=ValidationOptions(
+            config=RulesConfig(disabled=frozenset(CHECKS) - {"PTL-AST-003"}),
+            structural=False,
+            extensions=False,
+            data=False,
+            live=False,
+        ),
+    )
+    return _self_reference_assets(report.findings)
+
+
 def _fix_checksums(
     root: Path,
     dry_run: bool,
     _state: RunState | None = None,
     *,
     owned_items: frozenset[Path] | None = None,
+    self_references: set[tuple[str, str]] | None = None,
 ) -> list[FixResult]:
     """Reconcile file:size and file:checksum with the local asset targets."""
     from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
     graph = _graph(root, owned_items)
+    if self_references is None:
+        absolute_fields = any(
+            isinstance(href := asset.get("href"), str)
+            and is_absolute_href(href)
+            and ("file:size" in asset or "file:checksum" in asset)
+            for node in graph.iter("item", "collection")
+            for asset in _assets_of(node).values()
+        )
+        self_references = _check_self_reference_assets(root) if absolute_fields else set()
     # A collection can list an item as an asset, so each item gets its final bytes first.
     for node in (*graph.iter("item"), *graph.iter("collection")):
         changed = False
-        for asset in _assets_of(node).values():
-            path = _local_asset_path(node, asset, root)
-            if path is None:
-                continue
-            if path == node.abs_path:
+        for key, asset in _assets_of(node).items():
+            href = asset.get("href")
+            self_reference = (str(node.path), key) in self_references or (
+                isinstance(href, str) and graph.local_path(node, href) == node.path
+            )
+            path = None if self_reference else _local_asset_path(node, asset, root)
+            alias = path is not None and (
+                path == node.abs_path or (path.is_symlink() and path.resolve() == node.abs_path)
+            )
+            if self_reference or alias:
                 for name in ("file:size", "file:checksum"):
                     if name in asset:
                         del asset[name]
                         changed = True
+                if alias:
+                    reason = f"Asset {href} points to its containing STAC document; use a direct self-reference."
+                    results.append(
+                        FixResult(node.abs_path, FixAction.SKIPPED, True, reason, reason=reason)
+                    )
+                continue
+            if path is None:
                 continue
             for name, value in file_fields(path).items():
-                if asset.get(name) != value:
+                if asset.get(name) != value or (
+                    name == "file:size" and type(asset.get(name)) is not int
+                ):
                     asset[name] = value
                     changed = True
         if changed:
@@ -1658,17 +1714,27 @@ def apply_fixers(
     public_url: str | None = None,
 ) -> FixerRun:
     """Run every fixer the AUTO findings call for, once each, over ``root``."""
+    findings = list(findings)
     selected = [key for key in auto_fixer_keys(findings) if key not in skip]
+    self_references: set[tuple[str, str]] = set()
+    if "checksum" in selected:
+        from portolan_cli.validation.config import load_rules_config
+
+        if "PTL-AST-003" in load_rules_config(root, state=state).severity_overrides:
+            self_references = _check_self_reference_assets(root)
+        else:
+            self_references = _self_reference_assets(findings)
     results: list[FixResult] = []
     applied: list[str] = []
     skip_reasons: dict[str, list[str]] = {}
     for key in selected:
         try:
-            outcome = (
-                _fix_links(root, dry_run, state, public_url=public_url)
-                if key == "links" and public_url
-                else FIXERS[key](root, dry_run, state)
-            )
+            if key == "links" and public_url:
+                outcome = _fix_links(root, dry_run, state, public_url=public_url)
+            elif key == "checksum":
+                outcome = _fix_checksums(root, dry_run, state, self_references=self_references)
+            else:
+                outcome = FIXERS[key](root, dry_run, state)
         except Exception as exc:  # one bad fixer must not strand the rest
             outcome = [FixResult(root, FixAction.SKIPPED, False, f"Fixer '{key}' failed: {exc}")]
         results.extend(outcome)
