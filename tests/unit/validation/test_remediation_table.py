@@ -75,14 +75,7 @@ class TestBucketInvariants:
         assert live_buckets == {Bucket.EXTERNAL}
 
     def test_expose_headers_requirement_names_no_header_list(self) -> None:
-        """The exposed-header list belongs to rashid and the spec, not to this table.
-
-        rashid 0.2 and 0.3 require five exposed headers. Spec v0.3.0 requires
-        three, and two of them differ from the old list. A list copied here
-        drifts from both. ``check --fix`` prints this sentence in place of
-        rashid's hint, so a wrong list is the only text the user sees. rashid's
-        finding message names the headers that the host omits.
-        """
+        """rashid names the missing headers, so a list copied here goes stale."""
         requirement = RULE_REMEDIATION["PTL-LIV-004"].requirement
         named = [
             header
