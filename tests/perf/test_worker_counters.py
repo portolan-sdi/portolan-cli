@@ -30,9 +30,12 @@ def test_check_fix_counts_spawned_conversion_work(tmp_path: Path) -> None:
         assert (
             serial["counters"][name] <= parallel["counters"][name] <= serial["counters"][name] + 2
         )
-    assert {
-        name: parallel["counters"][name] for name in COUNTER_OWNER if name not in process_config
-    } == {name: serial["counters"][name] for name in COUNTER_OWNER if name not in process_config}
+    extra = parallel["counters"]["path.resolves"] - serial["counters"]["path.resolves"]
+    assert 0 <= extra <= 5 * 2  # Each of the two processes resolves the root for itself.
+    same = COUNTER_OWNER.keys() - process_config - {"path.resolves"}
+    assert {name: parallel["counters"][name] for name in same} == {
+        name: serial["counters"][name] for name in same
+    }
 
 
 def test_check_fix_has_a_worker_comparison() -> None:

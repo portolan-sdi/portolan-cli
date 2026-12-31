@@ -258,10 +258,20 @@ def _apply_long_comment(root: Path, faulty: bool) -> None:
 def _apply_versions_read_per_file(root: Path, faulty: bool) -> None:
     if faulty:
         _replace_once(
-            root / "packages/portolan-core/src/portolan_core/query.py",
-            "    versions_file = state.versions(collection_dir)\n",
-            "    RunState.open(collection_dir.parent).versions(collection_dir)\n"
-            "    versions_file = state.versions(collection_dir)\n",
+            root / "portolan_cli/add.py",
+            "        record = state.tracked_asset(collection_dir, key)\n",
+            "        from portolan_core.versions import read_versions\n\n"
+            "        read_versions(collection_dir / 'versions.json')\n"
+            "        record = state.tracked_asset(collection_dir, key)\n",
+        )
+
+
+def _apply_full_path_resolution(root: Path, faulty: bool) -> None:
+    if faulty:
+        _replace_once(
+            root / "packages/portolan-core/src/portolan_core/stac_links.py",
+            "    return path if _is_plain_below(root, path) else path.resolve()\n",
+            "    return path.resolve()\n",
         )
 
 
@@ -463,6 +473,11 @@ FAULTS = (
     Fault(
         "versions-read-per-file",
         _apply_versions_read_per_file,
+        (_perf_gate(f"{SCALE}[re-add-unchanged]"),),
+    ),
+    Fault(
+        "full-path-resolution",
+        _apply_full_path_resolution,
         (_perf_gate(f"{SCALE}[re-add-unchanged]"),),
     ),
     Fault(

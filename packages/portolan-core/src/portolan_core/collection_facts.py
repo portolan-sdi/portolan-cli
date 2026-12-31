@@ -162,8 +162,9 @@ def _guide_asset_href(href: str, directory: str, base: Path, root: Path) -> str:
     """Keep local asset names, canonicalizing references to generated README files."""
     target = contained_asset_path(root, base / directory, href, logical=True)
     if target is not None:
-        physical = contained_path(root, target)
-        readme = contained_path(root, base / "README.md")
+        top = root.resolve()
+        physical = contained_path(root, target, physical=top)
+        readme = contained_path(root, base / "README.md", physical=top)
         if physical is not None and physical == readme:
             return "README.md"
         if physical is not None and physical.name == "README.md" and target.name != "README.md":

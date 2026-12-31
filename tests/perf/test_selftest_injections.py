@@ -5,12 +5,17 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 
 from scripts import gate_selftest as selftest
+from tests.perf.gates import COUNTER_OWNER
 from tests.source_roots import SOURCE_ROOTS
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 pytestmark = pytest.mark.integration
 REPO = Path(__file__).resolve().parents[2]
@@ -49,6 +54,50 @@ def test_reopen_injections_compile_and_fail_the_open_gate(tmp_path: Path, name: 
         ),
     }
     assert uncounted_sites(*roots) == [expected[name]]
+
+
+def _copy_working_tree(repo: Path, dest: Path) -> Path:
+    """Copy the files that git would commit, so an edit takes part before its commit."""
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout
+    for name in filter(None, listed.split("\0")):
+        if (repo / name).is_file():
+            (dest / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / name, dest / name)
+    return dest
+
+
+@pytest.mark.parametrize(
+    ("name", "counter"),
+    [("versions-read-per-file", "versions_json.reads"), ("full-path-resolution", "path.resolves")],
+)
+def test_the_scale_gate_catches_the_fault_of_a_second_add(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, counter: str
+) -> None:
+    """The fault must sit on the path that ``add`` takes for a recorded item."""
+    outputs: list[str] = []
+    run = selftest.run
+
+    def recorded_run(root: Path, command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        proc = run(root, [*command, "-vv"])
+        outputs.append(proc.stdout)
+        return proc
+
+    monkeypatch.setattr(selftest, "copy_head", _copy_working_tree)
+    monkeypatch.setattr(selftest, "run", recorded_run)
+    result = selftest.run_fault(selftest.FAULTS_BY_NAME[name], REPO, tmp_path)
+
+    assert (result.status, result.detail) == ("CAUGHT", "")
+    clean, faulty = outputs
+    assert "1 passed" in clean
+    changed = {name for name in COUNTER_OWNER if f"'{name}': {{" in faulty}
+    assert changed == {counter}
 
 
 @pytest.mark.parametrize("faulty", [True, False], ids=["fault", "control"])

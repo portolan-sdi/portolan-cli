@@ -99,6 +99,18 @@ class World:
         shutil.copytree(self.roots["a"], self.roots["b"])
         self.server = self.servers["staging"]
 
+    def copy(self, published: World) -> None:
+        """Take the checkouts and the objects of a world that has started."""
+        self.writer.name = "a"
+        for name, root in published.roots.items():
+            shutil.copytree(root, self.roots[name])
+        for name, server in published.servers.items():
+            for page in REAL["list"](server):
+                for meta in page:
+                    found = REAL["get"](server, meta["path"])
+                    body, attributes = bytes(found.bytes()), found.attributes
+                    REAL["put"](self.servers[name], meta["path"], body, attributes=attributes)
+
     @staticmethod
     def nest(root: Path) -> None:
         """Put a second collection below the first one."""
@@ -326,9 +338,9 @@ REAL = {name: getattr(obstore, name) for name in ("put", "get", "list", "delete"
 
 
 @pytest.fixture(scope="module")
-def requests() -> Iterator[list[World]]:
-    """Send each request of push and pull through the current world."""
-    current: list[World] = []
+def requests(tmp_path_factory: pytest.TempPathFactory) -> Iterator[list[World]]:
+    """Send each request of push and pull through the last world. The first one is the start state."""
+    current = [World(tmp_path_factory.mktemp("published"))]
     real = {
         name: getattr(obstore, name)
         for name in ("put_async", "get_async", "head_async", "copy_async", "delete_async")
@@ -363,6 +375,7 @@ def requests() -> Iterator[list[World]]:
         patch("portolan_cli.sync.push.setup_store", server_and_prefix),
         patch("portolan_cli.sync.pull._setup_store_and_kwargs", server),
     ):
+        current[0].start()
         yield current
 
 
@@ -460,9 +473,42 @@ def test_no_document_is_replaced_without_a_message(
 
 
 def start(requests: list[World], root: Path) -> World:
-    requests[:] = [world := World(root)]
-    world.start()
+    """Give a new world the published catalog, without the two pushes that made it."""
+    requests[1:] = [world := World(root)]
+    world.copy(requests[0])
     return world
+
+
+def _state(world: World) -> object:
+    """Each file, and each object with its attributes."""
+    return [
+        {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file()
+        }
+        for root in world.roots.values()
+    ], [
+        {
+            meta["path"]: (bytes(found.bytes()), found.attributes)
+            for page in REAL["list"](server)
+            for meta in page
+            for found in [REAL["get"](server, meta["path"])]
+        }
+        for server in world.servers.values()
+    ]
+
+
+def test_a_copied_world_equals_the_published_one(requests: list[World], tmp_path: Path) -> None:
+    """The examples share one start state, and no example changes it."""
+    published = _state(requests[0])
+    world = start(requests, tmp_path)
+    assert _state(world) == published
+
+    world.edit("a", COLLECTION)
+    world.push("a")
+    assert _state(world) != published
+    assert _state(requests[0]) == published
 
 
 @pytest.mark.parametrize("nth", range(1, 7))

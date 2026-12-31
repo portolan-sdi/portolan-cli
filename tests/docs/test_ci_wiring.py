@@ -8,6 +8,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -618,17 +619,12 @@ def _cell_set(job: str, event: str) -> set[tuple[str, str]]:
         (
             "test",
             {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13"), ("windows-latest", "3.13")},
-            {
-                ("ubuntu-latest", "3.11"),
-                ("ubuntu-latest", "3.13"),
-                ("windows-latest", "3.13"),
-                ("macos-latest", "3.13"),
-            },
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13"), ("windows-latest", "3.13")},
         ),
         (
             "iceberg-test",
             {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13")},
-            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13"), ("macos-latest", "3.13")},
+            {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.13")},
         ),
         (
             "iceberg-e2e",
@@ -674,7 +670,6 @@ def test_each_matrix_cell_runs_its_own_python(job: str) -> None:
 
 def test_the_interpreter_check_fails_on_another_version(tmp_path: Path) -> None:
     """The check exits non-zero when the venv holds another minor version."""
-    import shlex
     import subprocess
 
     step = next(
@@ -754,10 +749,41 @@ def test_a_hung_test_fails_after_five_minutes() -> None:
     assert options["timeout_method"] == "thread"
 
 
-def test_macos_test_job_has_time_to_finish() -> None:
-    assert _jobs("ci.yml")["test"]["timeout-minutes"] == (
-        "${{ matrix.os == 'macos-latest' && 45 || 30 }}"
-    )
+def _interpreter_check(job: dict[str, Any]) -> dict[str, Any]:
+    return _pytest_step(job, "Check the interpreter matches the cell")
+
+
+def _selection(job: dict[str, Any], suite: str) -> list[str]:
+    """The files and markers that the pytest command of ``suite`` selects in ``job``."""
+    (run,) = [
+        str(step["run"])
+        for step in job["steps"]
+        if f"uv run pytest {suite} " in str(step.get("run"))
+    ]
+    words = shlex.split(run[run.index("uv run pytest ") :])
+    paths = [word for word in words if word.startswith(("tests/", "--ignore="))]
+    return [*paths, words[words.index("-m") + 1]]
+
+
+def test_macos_runs_nightly_and_never_on_a_push() -> None:
+    """One macOS job runs both suites. No push or pull request waits for a macOS runner."""
+    ci = _jobs("ci.yml")
+    nightly = _jobs("nightly.yml")
+    job = nightly["macos-tests"]
+
+    assert [name for name, spec in ci.items() if "macos" in json.dumps(spec)] == []
+    assert [name for name, spec in nightly.items() if spec["runs-on"] == "macos-latest"] == [
+        "macos-tests"
+    ]
+    assert _selection(job, "tests/") == _selection(ci["test"], "tests/")
+    assert _selection(job, "tests/iceberg/") == _selection(ci["iceberg-test"], "tests/iceberg/")
+    assert _interpreter_check(job)["run"] == _interpreter_check(ci["test"])["run"]
+    assert _interpreter_check(job)["env"]["EXPECTED"] == job["env"]["UV_PYTHON"] == "3.13"
+    assert "brew install tippecanoe" in _run_text(job)
+    assert job["timeout-minutes"] >= 45  # The suite takes 30 minutes on macOS.
+    # YAML 1.1 reads the key ``on`` as True.
+    triggers = yaml.safe_load((WORKFLOWS / "nightly.yml").read_text(encoding="utf-8"))[True]
+    assert {"schedule", "workflow_dispatch"} == set(triggers)
 
 
 # The nightly jobs bound to the commit, and the freshness output that gates each one.
@@ -766,6 +792,7 @@ COMMIT_BOUND = {
     "slow-tests": "slow",
     "gate-selftest": "gate",
     "iceberg-e2e-full": "e2e",
+    "macos-tests": "macos",
 }
 
 
