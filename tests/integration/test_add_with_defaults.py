@@ -1,8 +1,4 @@
-"""Integration tests for metadata.yaml defaults in the add workflow.
-
-These tests verify that defaults from metadata.yaml are applied during
-`portolan add` when source files lack certain metadata.
-"""
+"""Integration tests for metadata.yaml defaults in the add workflow."""
 
 from __future__ import annotations
 
@@ -20,10 +16,7 @@ if TYPE_CHECKING:
 
 
 def _data_asset_bands(item: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return the unified bands array from the item's data asset.
-
-    STAC v1.1.0 places ``bands`` on the data asset, not item.properties (#437).
-    """
+    """Return the unified bands array from the item's data asset."""
     bands: list[dict[str, Any]] = item["assets"]["data"].get("bands", [])
     return bands
 
@@ -146,7 +139,7 @@ class TestAddWithTemporalDefaults:
         item_json = item_dir / "test-item.json"
         assert item_json.exists(), f"Expected {item_json}"
 
-        with open(item_json) as f:
+        with open(item_json, encoding="utf-8") as f:
             item = json.load(f)
 
         # Should have datetime from year: 2025 default
@@ -186,7 +179,7 @@ class TestAddWithTemporalDefaults:
         assert result.exit_code == 0, result.output
 
         item_json = item_dir / "test-item2.json"
-        with open(item_json) as f:
+        with open(item_json, encoding="utf-8") as f:
             item = json.load(f)
 
         # Should have explicitly provided datetime, not default
@@ -227,10 +220,10 @@ class TestAddWithRasterNodataDefaults:
         assert result.exit_code == 0, result.output
 
         item_json = item_dir / "test-nodata.json"
-        with open(item_json) as f:
+        with open(item_json, encoding="utf-8") as f:
             item = json.load(f)
 
-        # Check bands have nodata from defaults (bands live on the data asset, #437)
+        # Check bands have nodata from defaults (bands live on the data asset)
         bands = _data_asset_bands(item)
         assert "bands" not in item["properties"], "bands must not be on item.properties"
         assert len(bands) == 3, f"Expected 3 bands, got {len(bands)}"
@@ -304,7 +297,7 @@ class TestSourceNodataPreserved:
         assert result.exit_code == 0, result.output
 
         item_json = item_dir / "test-preserve-nodata.json"
-        with open(item_json) as f:
+        with open(item_json, encoding="utf-8") as f:
             item = json.load(f)
 
         bands = _data_asset_bands(item)
@@ -508,7 +501,7 @@ class TestHierarchyOverride:
         assert result.exit_code == 0, result.output
 
         item_json = item_dir / "test-item.json"
-        with open(item_json) as f:
+        with open(item_json, encoding="utf-8") as f:
             item = json.load(f)
 
         # Should use collection year (2025), not catalog year (2024)

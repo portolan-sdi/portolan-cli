@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 from datetime import UTC, datetime
@@ -15,10 +16,8 @@ from click.testing import CliRunner
 from portolan_cli.add import add_files
 from portolan_cli.backends.json_file import JsonFileBackend
 from portolan_cli.cli import cli
-from portolan_cli.config import set_setting
 from portolan_cli.hookspecs import EnrichContext, hookimpl
-from portolan_cli.run_state import RunState
-from portolan_cli.sync.pull import PullResult, pull_all_collections_async
+from portolan_cli.sync.pull import PullResult, pull_all_collections_async, pull_async
 from portolan_cli.version_ops import (
     check_backend_supports_push,
     get_current_version,
@@ -26,7 +25,9 @@ from portolan_cli.version_ops import (
     publish_version,
     try_backend_pull,
 )
-from portolan_cli.versions import Version
+from portolan_core.config import set_setting
+from portolan_core.run_state import RunState
+from portolan_core.versions import Version
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -52,11 +53,7 @@ class RecordingBackend(JsonFileBackend):
     def publish(
         self, collection: str, assets: dict[str, str], *args: Any, **kwargs: Any
     ) -> Version:
-        """Record a publication without writing file-backend history.
-
-        The arguments after ``assets`` are ``schema, breaking, message`` and the
-        keywords ``removed`` and ``version``.
-        """
+        """Record a publication without writing file-backend history."""
         _schema, breaking, message = args[:3]
         version: str | None = kwargs.get("version")
         self.publishes.append((collection, dict(assets)))
@@ -169,6 +166,78 @@ def test_plugin_add_publishes_once_with_item_companions(
     assert json.loads((item / "scene.json").read_text())["properties"]["test:enriched"] is True
 
 
+@pytest.mark.parametrize(
+    ("parent_backend", "nested_backend", "include_direct"),
+    [
+        ("recording", "recording", False),
+        ("recording", "recording", True),
+        ("file", "recording", True),
+        ("recording", "file", False),
+    ],
+)
+def test_finalize_hooks_follow_the_versions_owners(
+    conformant_catalog: Path,
+    recording: RecordingBackend,
+    parent_backend: str,
+    nested_backend: str,
+    include_direct: bool,
+) -> None:
+    from portolan_cli.finalization import _publish_collection_version
+    from portolan_cli.preparation import PreparedItem
+    from portolan_cli.stac import create_collection
+    from portolan_cli.version_ops import commit_run
+    from portolan_core.versions import read_versions
+
+    root = conformant_catalog
+    collection_id = "imagery"
+    nested_id = "imagery/2024"
+    _backend(root, collection_id, parent_backend)
+    _backend(root, nested_id, nested_backend)
+    collection = create_collection(collection_id=collection_id, description="Imagery")
+    items: list[PreparedItem] = []
+    owners = {nested_id: nested_backend}
+    if include_direct:
+        owners[collection_id] = parent_backend
+    expected_plugins: dict[str, dict[str, str]] = {}
+    for owner, backend in owners.items():
+        asset = root / owner / ("scene" if owner == nested_id else "other") / "data.parquet"
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_bytes(b"data")
+        key = asset.relative_to(root / owner).as_posix()
+        if backend == "recording":
+            expected_plugins[owner] = {key: str(asset)}
+        items.append(
+            PreparedItem(
+                item_id=asset.parent.name,
+                collection_id=collection_id,
+                version_owner_id=owner if owner != collection_id else None,
+                format_type="vector",
+                bbox=[0, 0, 1, 1],
+                asset_files={asset.name: (asset, "hash", 4)},
+                item_json_path=asset.parent / "item.json",
+            )
+        )
+
+    state = RunState.open(root)
+    _publish_collection_version(root, collection_id, root / collection_id, collection, items, state)
+    commit_run(state)
+
+    assert recording.publishes == sorted(expected_plugins.items())
+    assert recording.events == ["publish", "post-add"] * len(expected_plugins)
+    assert len(recording.hooks) == len(expected_plugins)
+    for context, (_, assets) in zip(recording.hooks, sorted(expected_plugins.items()), strict=True):
+        assert context["collection"] is collection
+        assert context["collection_id"] == collection_id
+        assert context["collection_dir"] == root / collection_id
+        assert {
+            str(file[0]) for item in context["items"] for file in item["asset_files"].values()
+        } == set(assets.values())
+    for owner, backend in owners.items():
+        if backend == "file":
+            latest = read_versions(root / owner / "versions.json").versions[-1]
+            assert len(latest.assets) == 1
+
+
 def test_plugin_add_exception_commits_nothing(
     conformant_catalog: Path,
     fixtures_dir: Path,
@@ -247,33 +316,63 @@ def test_mixed_catalog_pull_uses_plugins_and_file_backend(
     conformant_catalog: Path,
     recording: RecordingBackend,
 ) -> None:
+    import obstore
+    from obstore.store import MemoryStore
+
+    from portolan_cli.stac import create_collection
+
     root = conformant_catalog
+    files = {"data.csv": b"id\n1\n", "metadata.csv": b"name\nScene\n"}
     for name in ("remote", "local"):
         _backend(root, name, "recording" if name == "remote" else "file")
-        (root / name / "collection.json").write_text('{"type":"Collection"}')
+        collection = create_collection(collection_id=name, description=name).to_dict()
+        if name == "local":
+            collection["assets"] = {key: {"href": key} for key in files}
+        (root / name / "collection.json").write_text(json.dumps(collection))
         (root / name / "versions.json").write_text(
             '{"spec_version":"1.0.0","current_version":null,"versions":[]}'
         )
-    file_pull = AsyncMock(
-        return_value=PullResult(
-            success=True,
-            files_downloaded=2,
-            files_skipped=0,
-            local_version=None,
-            remote_version="1.0.0",
-        )
-    )
+
+    store = MemoryStore()
+    for rel in ("catalog.json", "README.md", "AGENTS.md", "local/collection.json"):
+        obstore.put(store, f"catalog/{rel}", (root / rel).read_bytes())
+    assets = {
+        key: {
+            "href": f"local/{key}",
+            "size_bytes": len(content),
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+        for key, content in files.items()
+    }
+    manifest = {
+        "spec_version": "1.0.0",
+        "current_version": "1.0.0",
+        "versions": [
+            {
+                "version": "1.0.0",
+                "created": "2026-01-01T00:00:00Z",
+                "breaking": False,
+                "changes": sorted(assets),
+                "assets": assets,
+            }
+        ],
+    }
+    obstore.put(store, "catalog/local/versions.json", json.dumps(manifest).encode())
+    for key, content in files.items():
+        obstore.put(store, f"catalog/local/{key}", content)
+
+    file_pull = AsyncMock(wraps=pull_async)
     with (
-        patch("portolan_cli.sync.pull._setup_store_and_kwargs", return_value=(object(), {})),
+        patch("portolan_cli.sync.pull._setup_store_and_kwargs", return_value=(store, {})),
         patch("portolan_cli.sync.pull.pull_async", file_pull),
     ):
-        result = asyncio.run(
-            pull_all_collections_async("s3://example/catalog", root, json_mode=True)
-        )
+        result = asyncio.run(pull_all_collections_async("s3://example/catalog", root))
     assert result.success is True
     assert recording.pulls == [("remote", False)]
     assert [call.kwargs["collection"] for call in file_pull.call_args_list] == ["local"]
     assert result.total_files_downloaded == 5
+    assert {key: (root / "local" / key).read_bytes() for key in files} == files
+    assert json.loads((root / "local/versions.json").read_text()) == manifest
 
 
 @pytest.mark.parametrize("command", ["current", "list"])
@@ -353,15 +452,20 @@ def test_plugin_owned_run_exception_commits_nothing(
     root = conformant_catalog
     _backend(root, "imagery", "recording")
     item = _raster(root, fixtures_dir)
-    with pytest.raises(RuntimeError, match="after add"), owned_run(root) as state:
-        add_files(paths=[item], catalog_root=root, state=state)
-        raise RuntimeError("after add")
+
+    def fail_after_add() -> None:
+        with owned_run(root) as state:
+            add_files(paths=[item], catalog_root=root, state=state)
+            raise RuntimeError("after add")
+
+    with pytest.raises(RuntimeError, match="after add"):
+        fail_after_add()
     assert recording.publishes == []
     assert recording.hooks == []
 
 
 def test_catalog_push_shares_config_reads(conformant_catalog: Path) -> None:
-    from portolan_cli import trace
+    from portolan_core import trace
 
     root = conformant_catalog
     for name in ("a", "b", "c"):
@@ -378,14 +482,14 @@ def test_item_companion_scan_reuses_run_checksums(
     fixtures_dir: Path,
     recording: RecordingBackend,
 ) -> None:
-    from portolan_cli.sync.checksums import compute_checksum
+    from portolan_core.checksums import compute_checksum
 
     root = conformant_catalog
     _backend(root, "imagery", "recording")
     item = _raster(root, fixtures_dir)
     with (
         patch("portolan_cli.preparation.compute_checksum", wraps=compute_checksum) as direct,
-        patch("portolan_cli.run_state.compute_checksum", wraps=compute_checksum) as memoized,
+        patch("portolan_core.run_state.compute_checksum", wraps=compute_checksum) as memoized,
     ):
         _, _, failures = add_files(paths=[item], catalog_root=root)
     assert failures == []

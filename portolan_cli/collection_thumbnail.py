@@ -1,52 +1,43 @@
-"""Collection-level thumbnail assets (Issue #683).
-
-rashid's ``PTL-VIZ-001`` (spec ``PORTO-CORE-067`` / ``PORTO-FMT-033``) requires
-every geospatial collection to carry an asset with the ``thumbnail`` role. Until
-this module existed, ``portolan init`` followed by ``portolan add`` produced a
-catalog that failed its own ``portolan check``: vector rendering ran only inside
-the PMTiles side-step, which is gated on ``--pmtiles``, and rasters got an
-item-level sidecar that no collection asset ever pointed at.
-
-This is the orchestrator, not a renderer. It decides *whether* a collection
-needs a thumbnail and *where* one comes from, then delegates the drawing to
-``viz.thumbnail``. It lives at the package root rather than under ``viz/``
-because it reads STAC metadata and writes versions.json, and ``viz`` is a leaf
-that may not reach the sync layer (see the ``viz-is-a-leaf`` import contract).
-
-The ladder, cheapest rung first:
-
-1. Opt-out, via ``thumbnails.enabled`` or ``--no-thumbnails``.
-2. A ``thumbnail``-role asset is already registered.
-3. The collection is not geospatial, so the rule does not apply.
-4. A conventionally named image is on disk; adopt it.
-5. A raster item already carries a sidecar; point at it.
-6. Render from the collection's GeoParquet.
-"""
+"""Collection-level thumbnail assets."""
 
 from __future__ import annotations
 
-import json
 import logging
-from pathlib import Path, PurePath
+import stat
+from itertools import chain
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli import extension_registry as _reg
-from portolan_cli.constants import ROLE_THUMBNAIL
 from portolan_cli.formats import is_geoparquet, run_scope
-from portolan_cli.json_io import write_json_atomic
-from portolan_cli.output import detail, warn
+from portolan_cli.input_hardening import InputValidationError
 from portolan_cli.stac_parquet import sync_file_extension
-from portolan_cli.sync.checksums import compute_checksum, multihash_sha256
-from portolan_cli.trace import span
-from portolan_cli.versions import track_generated_assets
+from portolan_core import extension_registry as _reg
+from portolan_core.checksums import compute_checksum, multihash_sha256
+from portolan_core.constants import ROLE_THUMBNAIL
+from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import (
+    contained_asset_path,
+    contained_asset_spellings,
+    contained_path,
+    file_href,
+    owned_item_hrefs,
+    read_object,
+    writable_document_target,
+)
+from portolan_core.trace import span
+from portolan_core.versions import track_generated_assets
 
 if TYPE_CHECKING:
-    from portolan_cli.config import ConfigSource
-    from portolan_cli.run_state import RunState
+    from collections.abc import Callable, Iterator
+
+    from portolan_core.config import ConfigSource
+    from portolan_core.run_state import RunState
+from portolan_cli.report import emit
 from portolan_cli.viz.thumbnail import (
     generate_vector_thumbnail,
     get_thumbnail_config,
     is_generated_thumbnail,
+    thumbnail_path_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,10 +47,10 @@ logger = logging.getLogger(__name__)
 #: convention in ``preparation._ROLE_KEYS``.
 THUMBNAIL_ASSET_KEY = ROLE_THUMBNAIL
 
-#: Extensions that may serve as a thumbnail, per rashid's ``_THUMBNAIL_TYPES``.
+#: Media types that may serve as a thumbnail, per rashid's ``_THUMBNAIL_TYPES``.
 #: Sourced from the extension registry so media types stay single-sourced.
 _MEDIA_TYPE_MAP: dict[str, str] = _reg.field_map("media_type")
-_THUMBNAIL_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+_THUMBNAIL_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 #: Filenames we are willing to adopt. Deliberately a short list of conventions
 #: rather than "any image": a legend or a logo dropped in a collection directory
@@ -71,22 +62,86 @@ _ADOPTABLE_STEMS = ("thumbnail", "preview")
 #: ``PTL-VIZ-001`` skips it.
 _SPATIAL_SUFFIXES = (".pmtiles", ".fgb", ".gpkg", ".shp", ".gdb", ".tif", ".tiff", ".copc.laz")
 
+_Claims = set[Path | tuple[int, int]]
 
-def _load_collection(collection_path: Path) -> dict[str, Any] | None:
-    """Read collection.json, or None when it is absent or unreadable."""
-    collection_json = collection_path / "collection.json"
-    if not collection_json.exists():
+
+def _asset_roles(asset: dict[str, Any]) -> list[str] | None:
+    """Return roles, with None for a malformed role list."""
+    roles = asset.get("roles", [])
+    if isinstance(roles, list) and all(isinstance(role, str) for role in roles):
+        return roles
+    return None
+
+
+def _load_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any] | None:
+    """Read a collection document only when it is directly writable."""
+    target = writable_document_target(catalog_root, collection_path / "collection.json")
+    data = read_object(target) if target is not None else None
+    if data is None:
         return None
-    try:
-        data: dict[str, Any] = json.loads(collection_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.debug("Cannot read %s: %s", collection_json, exc)
+    assets = data.get("assets")
+    if assets is None:
+        assets = data["assets"] = {}
+    if not isinstance(assets, dict):
         return None
+    if THUMBNAIL_ASSET_KEY in assets:
+        existing = assets[THUMBNAIL_ASSET_KEY]
+        if (
+            not isinstance(existing, dict)
+            or not isinstance(existing.get("href"), str)
+            or not existing["href"]
+            or not _thumbnail_only(existing)
+        ):
+            return None
     return data
+
+
+def _asset_objects(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield asset objects with usable hrefs, leaving malformed entries intact."""
+    for asset in data["assets"].values():
+        if isinstance(asset, dict) and isinstance(asset.get("href"), str) and asset["href"]:
+            yield asset
+
+
+def _is_thumbnail_asset(asset: dict[str, Any]) -> bool:
+    return ROLE_THUMBNAIL in (_asset_roles(asset) or [])
+
+
+def _thumbnail_only(asset: dict[str, Any]) -> bool:
+    return set(_asset_roles(asset) or []) == {ROLE_THUMBNAIL}
 
 
 def _media_type_for(path: Path) -> str:
     return _MEDIA_TYPE_MAP.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _thumbnail_href(collection_path: Path, thumbnail_path: Path) -> str:
+    """Return a thumbnail's collection-relative href, requiring collection ownership."""
+    try:
+        return thumbnail_path.resolve().relative_to(collection_path.resolve()).as_posix()
+    except (OSError, ValueError) as error:
+        raise InputValidationError(
+            f"Thumbnail '{thumbnail_path}' is outside {collection_path}"
+        ) from error
+
+
+def _thumbnail_metadata(
+    collection_path: Path, root: Path, target: Path, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep authored fields when the canonical asset still names the same physical file."""
+    existing = data["assets"].get(THUMBNAIL_ASSET_KEY)
+    if existing is not None:
+        previous = contained_asset_path(root, collection_path, existing["href"])
+        try:
+            if previous is not None and target.samefile(previous):
+                return {
+                    key: value
+                    for key, value in existing.items()
+                    if key not in {"file:size", "file:checksum"}
+                }
+        except OSError:
+            pass
+    return {}
 
 
 def register_collection_thumbnail(
@@ -94,89 +149,99 @@ def register_collection_thumbnail(
     thumbnail_path: Path,
     *,
     title: str | None = None,
+    catalog_root: Path | None = None,
     state: RunState | None = None,
 ) -> bool:
-    """Register ``thumbnail_path`` as the collection's thumbnail asset.
-
-    The single writer of this asset. Emits ``file:size`` and ``file:checksum``
-    so the result does not trip ``PTL-AST-003``; the checksum is a hex multihash,
-    not a bare digest (Issue #654).
-
-    Args:
-        collection_path: Path to the collection directory.
-        thumbnail_path: Path to the image, inside the collection directory or one
-            of its item directories.
-        title: Optional human-facing title.
-        state: The run state, so STAC and version tracking share one checksum.
-
-    Returns:
-        True when collection.json was rewritten, False when nothing was written.
-    """
+    """Register ``thumbnail_path`` as the collection's thumbnail asset."""
     collection_json = collection_path / "collection.json"
-    data = _load_collection(collection_path)
+    root = catalog_root or (state.catalog_root if state is not None else collection_path)
+    data = _load_collection(collection_path, root)
     if data is None:
         return False
 
-    # Resolve BOTH sides. `_item_paths` resolves its candidates, so comparing one
-    # resolved path against an unresolved collection directory raised ValueError
-    # for every catalog reached through a symlink — macOS `/var` -> `/private/var`
-    # among them — and silently dropped the raster branch. Resolving both keeps
-    # the containment check that rejects an href escaping the collection.
-    try:
-        href = PurePath(thumbnail_path.resolve().relative_to(collection_path.resolve())).as_posix()
-    except (OSError, ValueError):
-        logger.debug("%s is outside %s; not registering", thumbnail_path, collection_path)
+    target = _thumbnail_target(
+        collection_path, thumbnail_path, _claimed_targets(collection_path, root, data)
+    )
+    if target is None:
         return False
+    href = file_href(target.relative_to(collection_path.resolve()).as_posix())
 
-    asset: dict[str, Any] = {
-        "href": f"./{href}",
-        "type": _media_type_for(thumbnail_path),
-        "roles": [ROLE_THUMBNAIL],
-    }
-    if title:
+    asset = _thumbnail_metadata(collection_path, root, target, data)
+    asset.update(href=f"./{href}", type=_media_type_for(target))
+    asset.setdefault("roles", [ROLE_THUMBNAIL])
+    if title is not None:
         asset["title"] = title
     try:
-        asset["file:size"] = thumbnail_path.stat().st_size
-        checksum = state.checksum(thumbnail_path) if state else compute_checksum(thumbnail_path)
+        asset["file:size"] = target.stat().st_size
+        checksum = state.checksum(target) if state else compute_checksum(target)
         asset["file:checksum"] = multihash_sha256(checksum)
     except (OSError, ValueError) as exc:
         # Size and checksum are a PTL-AST-003 warning, not an error. Registering
         # the asset without them beats registering nothing.
         logger.debug("Cannot stat or checksum %s: %s", thumbnail_path, exc)
 
-    assets = data.setdefault("assets", {})
+    assets = data["assets"]
     assets[THUMBNAIL_ASSET_KEY] = asset
-    # Declaring the file extension is a conditional MUST once an asset carries
-    # `file:` fields. The other two writers that sync it — stac.py's
-    # `declare_file_extension` and stac_parquet's mirror path — both run
-    # before this side-step, so a collection whose only `file:`-bearing asset
-    # is the thumbnail would otherwise ship the fields undeclared (Issue #654).
     sync_file_extension(data, assets, collection_json)
     write_json_atomic(collection_json, data)
     return True
 
 
 def _has_thumbnail_asset(data: dict[str, Any]) -> bool:
-    return any(
-        ROLE_THUMBNAIL in asset.get("roles", []) for asset in data.get("assets", {}).values()
+    return any(_is_thumbnail_asset(asset) for asset in _asset_objects(data))
+
+
+def _claimed_targets(collection_path: Path, catalog_root: Path, data: dict[str, Any]) -> _Claims:
+    """Reserve literal and selected paths and identities for non-thumbnail claims."""
+    claimed: _Claims = set()
+    collection_assets = ((collection_path, asset, False) for asset in _asset_objects(data))
+    item_assets = (
+        (base, asset, True) for base, asset in _item_asset_objects(collection_path, catalog_root)
     )
-
-
-def _claimed_hrefs(data: dict[str, Any]) -> set[str]:
-    """Every href spoken for by a non-thumbnail asset, collection-relative.
-
-    A thumbnail-role asset is excluded on purpose. It points at the very file
-    this module is deciding about, so counting it as claimed would make a forced
-    refresh refuse to re-adopt the image the user chose and render over it.
-    """
-    claimed: set[str] = set()
-    for asset in data.get("assets", {}).values():
-        if ROLE_THUMBNAIL in asset.get("roles", []):
+    for base, asset, logical in chain(collection_assets, item_assets):
+        if _thumbnail_only(asset):
             continue
-        href = asset.get("href", "")
-        if href:
-            claimed.add(PurePath(href.removeprefix("./")).as_posix())
+        literal, path = contained_asset_spellings(
+            catalog_root, base, asset["href"], logical=logical, allow_native_absolute=True
+        )
+        selected = contained_path(catalog_root, path) if path is not None else None
+        for target in {literal, selected}:
+            if target is None:
+                continue
+            claimed.add(target)
+            try:
+                info = target.stat()
+            except OSError:
+                continue
+            claimed.add((info.st_dev, info.st_ino))
     return claimed
+
+
+def _thumbnail_target(
+    collection_path: Path, path: Path, claimed: _Claims, *, render: bool = False
+) -> Path | None:
+    """A supported, unclaimed physical file or safe future render target."""
+    target = contained_path(collection_path, path)
+    if target is None or target in claimed or _media_type_for(target) not in _THUMBNAIL_MEDIA_TYPES:
+        return None
+    if render and path.is_symlink():
+        return None
+    try:
+        info = target.stat()
+    except FileNotFoundError:
+        if not render:
+            return None
+    except OSError:
+        return None
+    else:
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) in claimed:
+            return None
+    # A literal filename containing escapes can shadow the encoded href.
+    href = file_href(target.relative_to(collection_path.resolve()).as_posix())
+    named = contained_asset_path(collection_path, collection_path, f"./{href}")
+    return (
+        target if named is not None and contained_path(collection_path, named) == target else None
+    )
 
 
 def _is_generated(path: Path) -> bool:
@@ -186,113 +251,124 @@ def _is_generated(path: Path) -> bool:
 
 def _is_adoptable(path: Path) -> bool:
     """True for the filenames the CLI, a human, or the MapLibre skill produce."""
-    if path.suffix.lower() not in _THUMBNAIL_SUFFIXES:
-        return False
     if _is_generated(path):
         return True
     return path.stem.lower() in _ADOPTABLE_STEMS
 
 
 def _find_adoptable_image(
-    collection_path: Path, data: dict[str, Any], *, skip_generated: bool = False
+    collection_path: Path, claimed: _Claims, *, skip_generated: bool = False
 ) -> Path | None:
-    """The conventionally named image to adopt, if the collection holds one.
-
-    Args:
-        collection_path: Path to the collection directory.
-        data: Parsed collection.json.
-        skip_generated: Ignore our own ``*.thumb.*`` output. A forced refresh
-            passes True so it re-renders instead of re-adopting the stale render
-            it wrote last time. A human's ``thumbnail.png`` still wins, because
-            a force must not overwrite a picture somebody chose.
-    """
-    claimed = _claimed_hrefs(data)
-    candidates = sorted(
-        p
-        for p in collection_path.iterdir()
-        if p.is_file()
-        and _is_adoptable(p)
-        and not (skip_generated and _is_generated(p))
-        and PurePath(p.relative_to(collection_path)).as_posix() not in claimed
-    )
-    return candidates[0] if candidates else None
-
-
-def _item_paths(collection_path: Path, data: dict[str, Any]) -> list[Path]:
-    """Resolve the collection's item links to paths on disk."""
-    items: list[Path] = []
-    for link in data.get("links", []):
-        if link.get("rel") != "item":
+    """The conventionally named image to adopt, if the collection holds one."""
+    for path in sorted(collection_path.iterdir()):
+        if not _is_adoptable(path) or (skip_generated and _is_generated(path)):
             continue
-        href = link.get("href", "")
-        if not href:
-            continue
-        candidate = (collection_path / href.removeprefix("./")).resolve()
-        if candidate.exists():
-            items.append(candidate)
-    return items
-
-
-def _find_item_thumbnail(collection_path: Path, data: dict[str, Any]) -> Path | None:
-    """The sidecar `add` already writes beside a converted COG (Issue #657)."""
-    for item_json in _item_paths(collection_path, data):
-        try:
-            item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        for asset in item.get("assets", {}).values():
-            if ROLE_THUMBNAIL not in asset.get("roles", []):
-                continue
-            href = str(asset.get("href", "")).removeprefix("./")
-            candidate = item_json.parent / href
-            if candidate.exists():
-                return candidate
+        target = _thumbnail_target(collection_path, path, claimed)
+        if target is not None:
+            return target
     return None
 
 
-def _collection_data_assets(collection_path: Path, data: dict[str, Any]) -> list[Path]:
+def _item_paths(collection_path: Path, catalog_root: Path) -> list[Path]:
+    """The local item documents of a collection."""
+    return [
+        path
+        for _href, path in owned_item_hrefs(
+            collection_path / "collection.json",
+            catalog_root=catalog_root,
+            logical=True,
+            tolerate_invalid=True,
+        )
+    ]
+
+
+def _item_asset_objects(
+    collection_path: Path, catalog_root: Path
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Asset objects of the collection's owned items, with their logical base directories."""
+    for item_json in _item_paths(collection_path, catalog_root):
+        item = read_object(item_json, boundary=catalog_root)
+        if item is None or not isinstance(item.get("assets"), dict):
+            continue
+        for asset in _asset_objects(item):
+            yield item_json.parent, asset
+
+
+def _item_assets(
+    collection_path: Path, catalog_root: Path
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Each local asset target of the collection's owned items."""
+    for base, asset in _item_asset_objects(collection_path, catalog_root):
+        candidate = contained_asset_path(catalog_root, base, asset["href"], logical=True)
+        if candidate is not None:
+            yield candidate, asset
+
+
+def _find_item_thumbnail(
+    collection_path: Path, catalog_root: Path, claimed: _Claims
+) -> Path | None:
+    """The sidecar `add` already writes beside a converted COG."""
+    for candidate, asset in _item_assets(collection_path, catalog_root):
+        if _is_thumbnail_asset(asset):
+            target = _thumbnail_target(collection_path, candidate, claimed)
+            if target is not None:
+                return target
+    return None
+
+
+def _collection_data_assets(
+    collection_path: Path, data: dict[str, Any], *, boundary: Path | None = None
+) -> list[Path]:
     paths: list[Path] = []
-    for asset in data.get("assets", {}).values():
-        roles = asset.get("roles", [])
-        if roles and "data" not in roles:
+    for asset in _asset_objects(data):
+        roles = _asset_roles(asset)
+        if roles is None or (roles and "data" not in roles):
             continue
-        href = asset.get("href", "").removeprefix("./")
-        if not href:
-            continue
-        candidate = collection_path / href
-        if candidate.exists():
+        candidate = contained_asset_path(
+            boundary or collection_path, collection_path, asset["href"]
+        )
+        if candidate is not None and candidate.is_file():
             paths.append(candidate)
     return paths
 
 
-def _find_geoparquet(collection_path: Path, data: dict[str, Any]) -> Path | None:
+def _find_geoparquet(
+    collection_path: Path,
+    catalog_root: Path,
+    data: dict[str, Any],
+    claimed: _Claims,
+    *,
+    validate_destination: Callable[[Path], None] | None = None,
+) -> Path | None:
     """The GeoParquet to draw, preferring a collection-level asset over an item."""
-    for path in _collection_data_assets(collection_path, data):
-        if path.suffix.lower() == ".parquet" and is_geoparquet(path):
-            return path
-    for item_json in _item_paths(collection_path, data):
-        try:
-            item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+    boundary = catalog_root if validate_destination is not None else collection_path
+    paths = chain(
+        _collection_data_assets(collection_path, data, boundary=boundary),
+        (
+            path
+            for path, _asset in _item_assets(collection_path, catalog_root)
+            if contained_path(boundary, path) is not None and path.is_file()
+        ),
+    )
+    for path in paths:
+        if path.suffix.lower() != ".parquet":
             continue
-        for asset in item.get("assets", {}).values():
-            href = str(asset.get("href", "")).removeprefix("./")
-            candidate = item_json.parent / href
-            if (
-                candidate.suffix.lower() == ".parquet"
-                and candidate.exists()
-                and is_geoparquet(candidate)
-            ):
-                return candidate
+        destination = thumbnail_path_for(path)
+        eligible = _thumbnail_target(collection_path, destination, claimed, render=True)
+        if eligible is None and validate_destination is None:
+            continue
+        if not is_geoparquet(path):
+            continue
+        if validate_destination is not None:
+            _thumbnail_href(collection_path, destination)
+            validate_destination(destination)
+        if eligible is not None:
+            return path
     return None
 
 
-def _is_geospatial(collection_path: Path, data: dict[str, Any]) -> bool:
-    """Mirror rashid's positive-signal test, cheaply and from disk.
-
-    A tabular collection — Parquet with no ``geo`` schema metadata — is not
-    geospatial, and ``PTL-VIZ-001`` skips it. Derive that status, never flag it.
-    """
+def _is_geospatial(collection_path: Path, catalog_root: Path, data: dict[str, Any]) -> bool:
+    """Mirror rashid's positive-signal test, cheaply and from disk."""
     for path in _collection_data_assets(collection_path, data):
         suffix = path.suffix.lower()
         if suffix == ".parquet":
@@ -300,39 +376,34 @@ def _is_geospatial(collection_path: Path, data: dict[str, Any]) -> bool:
                 return True
         elif suffix in _SPATIAL_SUFFIXES:
             return True
-    for item_json in _item_paths(collection_path, data):
-        try:
-            item: dict[str, Any] = json.loads(item_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if item.get("geometry") is not None:
+    for item_json in _item_paths(collection_path, catalog_root):
+        item = read_object(item_json, boundary=catalog_root)
+        if item is not None and item.get("geometry") is not None:
             return True
     return False
 
 
 def _find_source(
-    collection_path: Path, data: dict[str, Any], *, force: bool = False
+    collection_path: Path,
+    catalog_root: Path,
+    data: dict[str, Any],
+    *,
+    force: bool = False,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> tuple[Path, str] | None:
-    """Pick the thumbnail source without drawing anything.
-
-    Split out of ``_resolve_for_collection`` so ``check --fix --dry-run`` can
-    answer "would this collection get a thumbnail?" using the same gates the
-    real run uses. Before the split, dry-run skipped straight to a "would
-    generate" line and promised work the real run then declined to do.
-
-    Returns:
-        (path, kind) where kind is ``adopt``, ``item``, or ``render``, or None
-        when the collection offers no source at all.
-    """
-    adopted = _find_adoptable_image(collection_path, data, skip_generated=force)
+    """Pick the thumbnail source without drawing anything."""
+    claimed = _claimed_targets(collection_path, catalog_root, data)
+    adopted = _find_adoptable_image(collection_path, claimed, skip_generated=force)
     if adopted is not None:
         return adopted, "adopt"
 
-    item_thumb = _find_item_thumbnail(collection_path, data)
+    item_thumb = _find_item_thumbnail(collection_path, catalog_root, claimed)
     if item_thumb is not None:
         return item_thumb, "item"
 
-    geoparquet = _find_geoparquet(collection_path, data)
+    geoparquet = _find_geoparquet(
+        collection_path, catalog_root, data, claimed, validate_destination=validate_destination
+    )
     if geoparquet is None:
         return None
     return geoparquet, "render"
@@ -345,28 +416,35 @@ def _resolve_for_collection(
     *,
     force: bool = False,
     state: ConfigSource | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> tuple[Path, bool] | None:
     """Return (thumbnail path, was_rendered), or None when there is nothing to do."""
-    source = _find_source(collection_path, data, force=force)
+    source = _find_source(
+        collection_path, catalog_root, data, force=force, validate_destination=validate_destination
+    )
     if source is None:
         return None
     path, kind = source
     if kind != "render":
+        if validate_destination is not None:
+            validate_destination(path)
         return path, False
 
     from portolan_cli.viz.pmtiles import _discover_style_for_thumbnail
 
+    destination = thumbnail_path_for(path)
+    style = _discover_style_for_thumbnail(collection_path)
     rendered = generate_vector_thumbnail(
         pmtiles_path=None,
         geoparquet_path=path,
         config=get_thumbnail_config(catalog_root, state=state),
-        style_path=_discover_style_for_thumbnail(collection_path),
+        style_path=contained_path(catalog_root, style) if style is not None else None,
     )
     if rendered is None:
-        # A silent failure left partitioned collections without a thumbnail
-        # and gave no hint why (issue #1038).
-        warn(f"No thumbnail for {collection_path.name}: {path.name} did not render")
+        emit("warn", f"No thumbnail for {collection_path.name}: {path.name} did not render")
         return None
+    if validate_destination is not None and rendered != destination:
+        validate_destination(rendered)
     return rendered, True
 
 
@@ -377,6 +455,12 @@ def _thumbnails_wanted(
     if generate is not None:
         return generate
     return get_thumbnail_config(catalog_root, state=state).enabled
+
+
+def _repairable_collection(collection_path: Path, catalog_root: Path) -> dict[str, Any] | None:
+    if contained_path(catalog_root, collection_path / "versions.json") is None:
+        return None
+    return _load_collection(collection_path, catalog_root)
 
 
 def would_generate_thumbnail(
@@ -392,12 +476,12 @@ def would_generate_thumbnail(
     """
     if not _thumbnails_wanted(catalog_root, generate, state):
         return False
-    data = _load_collection(collection_path)
+    data = _repairable_collection(collection_path, catalog_root)
     if data is None or _has_thumbnail_asset(data):
         return False
-    if not _is_geospatial(collection_path, data):
+    if not _is_geospatial(collection_path, catalog_root, data):
         return False
-    return _find_source(collection_path, data) is not None
+    return _find_source(collection_path, catalog_root, data) is not None
 
 
 def ensure_collection_thumbnail(
@@ -407,60 +491,43 @@ def ensure_collection_thumbnail(
     generate: bool | None = None,
     force: bool = False,
     amend_latest: bool = False,
-    verbose: bool = False,
     state: RunState | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> Path | None:
-    """Give one collection a thumbnail asset, if it needs and can have one.
-
-    Never raises: a thumbnail is worth a warning, never a failed ``add``.
-
-    Args:
-        collection_path: Path to the collection directory.
-        catalog_root: Path to the catalog root.
-        generate: ``--thumbnails/--no-thumbnails``. None defers to the
-            ``thumbnails.enabled`` catalog setting. Checked here, not only in
-            the plural wrapper, so ``check --fix`` cannot generate a thumbnail
-            for a catalog that set ``enabled: false``.
-        force: Re-resolve and re-render even when a thumbnail asset is already
-            registered. Refreshes ``file:size`` and ``file:checksum`` too.
-        amend_latest: Fold the thumbnail into the version the caller just wrote
-            instead of bumping. ``add`` sets this for collections it versioned
-            this run, so one add stays one version.
-        verbose: Emit a line per collection touched.
-        state: The run state. It parses the config once per run and holds
-            the staged version that the thumbnail joins.
-
-    Returns:
-        The registered thumbnail path, or None when nothing was registered.
-    """
+    """Give one collection a thumbnail asset, if it needs and can have one."""
     if not _thumbnails_wanted(catalog_root, generate, state):
         return None
-    data = _load_collection(collection_path)
+    data = _repairable_collection(collection_path, catalog_root)
     if data is None:
         return None
     if _has_thumbnail_asset(data) and not force:
         return None
-    if not _is_geospatial(collection_path, data):
+    if not _is_geospatial(collection_path, catalog_root, data):
         return None
 
     try:
         resolved = _resolve_for_collection(
-            collection_path, catalog_root, data, force=force, state=state
+            collection_path,
+            catalog_root,
+            data,
+            force=force,
+            state=state,
+            validate_destination=validate_destination,
         )
     except Exception as exc:
-        warn(f"Thumbnail generation failed for {collection_path.name}: {exc}")
+        if validate_destination is not None and isinstance(exc, InputValidationError):
+            raise
+        emit("warn", f"Thumbnail generation failed for {collection_path.name}: {exc}")
         return None
     if resolved is None:
         return None
 
     thumbnail, was_rendered = resolved
-    if not register_collection_thumbnail(collection_path, thumbnail, state=state):
+    if not register_collection_thumbnail(
+        collection_path, thumbnail, catalog_root=catalog_root, state=state
+    ):
         return None
 
-    # Track every thumbnail we register, not only the ones we drew. An adopted
-    # image is a STAC asset the moment we point at it, and versions.json is the
-    # source of truth that push, drift, and integrity all read (ADR-0005). A
-    # forced refresh rewrites the record, so `only_if_missing` goes off.
     try:
         track_generated_assets(
             collection_path,
@@ -472,11 +539,11 @@ def ensure_collection_thumbnail(
             state=state,
         )
     except Exception as exc:
-        warn(f"Failed to track {thumbnail.name} in versions.json: {exc}")
+        emit("warn", f"Failed to track {thumbnail.name} in versions.json: {exc}")
 
-    if verbose:
-        verb = "Rendered" if was_rendered else "Registered existing"
-        detail(f"{verb} thumbnail for {collection_path.name}: {thumbnail.name}")
+    # A detail line. The CLI shows it with --verbose only.
+    verb = "Rendered" if was_rendered else "Registered existing"
+    emit("detail", f"{verb} thumbnail for {collection_path.name}: {thumbnail.name}")
     return thumbnail
 
 
@@ -487,28 +554,10 @@ def ensure_collection_thumbnails(
     generate: bool | None = None,
     force: bool = False,
     versioned_collections: set[str] | None = None,
-    verbose: bool = False,
     state: RunState | None = None,
+    validate_destination: Callable[[Path], None] | None = None,
 ) -> None:
-    """Ensure every affected collection carries a thumbnail asset.
-
-    Runs after the PMTiles side-step, so a higher-fidelity thumbnail rendered
-    from tiles is adopted rather than replaced.
-
-    Args:
-        catalog_root: Path to the catalog root.
-        affected_collections: Collection IDs touched by the command.
-        generate: ``--thumbnails/--no-thumbnails``. None defers to the
-            ``thumbnails.enabled`` catalog setting.
-        force: ``--force-thumbnails``. Redraw even when one is registered.
-        versioned_collections: Collections whose versions.json this ``add`` just
-            wrote. Their thumbnail is folded into that snapshot rather than
-            bumping a second version. A collection that was skipped is absent,
-            so its backfilled thumbnail gets its own version instead of editing
-            a snapshot that may already be published.
-        verbose: Emit a line per collection touched.
-        state: The run state, which parses the config once per run.
-    """
+    """Ensure every affected collection carries a thumbnail asset."""
     # Each footer read goes through the run memo.
     with span("add.thumbnails", collections=len(affected_collections)), run_scope(state):
         if not affected_collections:
@@ -529,8 +578,8 @@ def ensure_collection_thumbnails(
                     generate=True,
                     force=force,
                     amend_latest=collection_id in (versioned_collections or set()),
-                    verbose=verbose,
                     state=state,
+                    validate_destination=validate_destination,
                 )
 
 

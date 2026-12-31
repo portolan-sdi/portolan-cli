@@ -1,13 +1,4 @@
-"""Tests for `portolan push --verify` (Issue #966).
-
-Push decides to skip an asset from versions.json alone. A store that an older
-bug damaged keeps the wrong bytes forever, because the remote current snapshot
-records the local sha256. With ``--verify``, push sends a HEAD for each asset
-it would skip. It uploads the asset when the object is missing or its size
-differs from the ``size_bytes`` that the local current snapshot records.
-
-The tests use an in-memory obstore store, so they do no network I/O.
-"""
+"""Tests for `portolan push --verify`."""
 
 from __future__ import annotations
 
@@ -15,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -22,15 +14,20 @@ from unittest.mock import MagicMock, patch
 import obstore as obs
 import pytest
 from click.testing import CliRunner
+from hypothesis import example, given
+from hypothesis import strategies as st
 from obstore.store import MemoryStore
 
 from portolan_cli.cli import cli
 from portolan_cli.sync.push import PushAllResult, PushResult, VerifyReport
+from portolan_cli.sync.upload import ObjectStat, stat_object_async
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from click.testing import Result
+
+    from portolan_cli.sync.report import Report
 
 PREFIX = "catalog"
 REMOTE = "s3://bucket/catalog"
@@ -89,8 +86,8 @@ def _write_catalog(root: Path, versions: dict[str, Any], files: dict[str, bytes]
 def _counting_head(
     calls: list[str],
 ) -> Callable[[Any, str], Awaitable[Any]]:
-    """Wrap obs.head_async so a test can count the HEAD requests."""
-    real_head = obs.head_async
+    """Wrap stat_object_async so a test can count the HEAD requests."""
+    real_head = stat_object_async
 
     async def head(store: Any, key: str) -> Any:
         calls.append(key)
@@ -107,9 +104,7 @@ def _assert_one_repair(result: PushResult, store: MemoryStore, expected: bytes) 
     assert bytes(obs.get(store, f"{PREFIX}/test/a.parquet").bytes()) == expected
 
 
-# =============================================================================
 # The verify decision
-# =============================================================================
 
 
 class TestVerifySkippedAssets:
@@ -121,9 +116,10 @@ class TestVerifySkippedAssets:
     ) -> tuple[dict[str, str | None], VerifyReport]:
         from portolan_cli.sync.push import _verify_skipped_assets_async
 
-        return asyncio.run(
+        reupload, report, _current = asyncio.run(
             _verify_skipped_assets_async(store, PREFIX, local, remote, concurrency=4)
         )
+        return reupload, report
 
     @pytest.mark.unit
     def test_size_match_keeps_the_skip(self) -> None:
@@ -136,7 +132,25 @@ class TestVerifySkippedAssets:
         reupload, report = self._run(store, data, data)
 
         assert reupload == {}
-        assert report == VerifyReport(checked=1, mismatched=0)
+        assert report == VerifyReport(checked=1, mismatched=0, size_only=1)
+
+    @pytest.mark.unit
+    @given(good=st.binary(max_size=3), held=st.binary(max_size=3), recorded=st.booleans())
+    @example(good=b"ab", held=b"ba", recorded=True)
+    @example(good=b"ab", held=b"ba", recorded=False)
+    def test_digest_decides_and_the_size_is_the_fallback(
+        self, good: bytes, held: bytes, recorded: bool
+    ) -> None:
+        data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": good}))
+        store = MemoryStore()
+        attributes = {"sha256": hashlib.sha256(held).hexdigest()} if recorded else {}
+        obs.put(store, f"{PREFIX}/test/a.parquet", held, attributes=attributes)
+
+        reupload, report = self._run(store, data, data)
+
+        differs = held != good if recorded else len(held) != len(good)
+        assert set(reupload) == ({"test/a.parquet"} if differs else set())
+        assert report.size_only == int(not recorded and not differs)
 
     @pytest.mark.unit
     def test_size_mismatch_uploads(self) -> None:
@@ -161,7 +175,7 @@ class TestVerifySkippedAssets:
         reupload, report = self._run(store, data, data)
 
         assert reupload == {"test/b.parquet": None}
-        assert report == VerifyReport(checked=2, mismatched=1)
+        assert report == VerifyReport(checked=2, mismatched=1, size_only=1)
 
     @pytest.mark.unit
     def test_only_skipped_assets_get_a_head(self) -> None:
@@ -172,12 +186,12 @@ class TestVerifySkippedAssets:
         obs.put(store, f"{PREFIX}/test/a.parquet", b"x")
         calls: list[str] = []
 
-        with patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)):
+        with patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)):
             reupload, report = self._run(store, local, remote)
 
         assert calls == [f"{PREFIX}/test/a.parquet"]
         assert reupload == {}
-        assert report == VerifyReport(checked=1, mismatched=0)
+        assert report == VerifyReport(checked=1, mismatched=0, size_only=1)
 
     @pytest.mark.unit
     def test_first_push_sends_no_head(self) -> None:
@@ -185,7 +199,7 @@ class TestVerifySkippedAssets:
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"x"}))
         calls: list[str] = []
 
-        with patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)):
+        with patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)):
             reupload, report = self._run(MemoryStore(), data, None)
 
         assert calls == []
@@ -204,7 +218,7 @@ class TestVerifySkippedAssets:
         reupload, report = self._run(store, data, data)
 
         assert reupload == {"test/b.parquet": None}
-        assert report == VerifyReport(checked=2, mismatched=1)
+        assert report == VerifyReport(checked=2, mismatched=1, size_only=1)
 
     @pytest.mark.unit
     def test_heads_run_with_bounded_concurrency(self) -> None:
@@ -216,35 +230,35 @@ class TestVerifySkippedAssets:
         in_flight = 0
         peak = 0
 
-        async def slow_head(store: Any, key: str) -> dict[str, Any]:
+        async def slow_head(store: Any, key: str) -> ObjectStat:
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
             await asyncio.sleep(0.01)
             in_flight -= 1
-            return {"size": 1}
+            return ObjectStat(size=1, etag="e", content_type=None, sha256=None)
 
-        with patch("portolan_cli.sync.push.obs.head_async", slow_head):
-            reupload, report = asyncio.run(
+        with patch("portolan_cli.sync.push.stat_object_async", slow_head):
+            reupload, report, _current = asyncio.run(
                 _verify_skipped_assets_async(MemoryStore(), PREFIX, data, data, concurrency=3)
             )
 
         assert peak == 3
         assert reupload == {}
-        assert report == VerifyReport(checked=20, mismatched=0)
+        assert report == VerifyReport(checked=20, mismatched=0, size_only=20)
 
     @pytest.mark.unit
     def test_mismatched_object_without_etag_fails_closed(self) -> None:
         """An existing object without an ETag cannot be safely repaired."""
-        from portolan_cli.errors import PushVerifyError
+        from portolan_core.errors import PushVerifyError
 
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"good"}))
 
-        async def no_etag(store: Any, key: str) -> dict[str, Any]:
-            return {"size": 0, "e_tag": None}
+        async def no_etag(store: Any, key: str) -> ObjectStat:
+            return ObjectStat(size=0, etag=None, content_type=None, sha256=None)
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", no_etag),
+            patch("portolan_cli.sync.push.stat_object_async", no_etag),
             pytest.raises(PushVerifyError, match="without an ETag"),
         ):
             self._run(MemoryStore(), data, data)
@@ -252,7 +266,7 @@ class TestVerifySkippedAssets:
     @pytest.mark.unit
     def test_head_error_other_than_not_found_fails_the_verify(self) -> None:
         """A HEAD that fails for another reason raises, and it does not pass as a match."""
-        from portolan_cli.errors import PushVerifyError
+        from portolan_core.errors import PushVerifyError
 
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"x"}))
 
@@ -260,8 +274,8 @@ class TestVerifySkippedAssets:
             raise PermissionError("403 Forbidden")
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", denied_head),
-            pytest.raises(PushVerifyError, match="test/a.parquet"),
+            patch("portolan_cli.sync.push.stat_object_async", denied_head),
+            pytest.raises(PushVerifyError, match=r"test/a.parquet"),
         ):
             self._run(MemoryStore(), data, data)
 
@@ -285,9 +299,7 @@ class TestReuploadOverridesSkip:
         assert assets == [a_file.resolve()]
 
 
-# =============================================================================
 # push_async with --verify
-# =============================================================================
 
 
 class TestPushAsyncVerify:
@@ -327,7 +339,7 @@ class TestPushAsyncVerify:
     @pytest.mark.unit
     def test_verify_with_matching_store_uploads_no_asset(self, tmp_path: Path) -> None:
         """When every object matches, the no-version path stays metadata only."""
-        root, store, good, _ = self._seeded(tmp_path, b"good bytes of version 1.0.5")
+        root, store, _good, _ = self._seeded(tmp_path, b"good bytes of version 1.0.5")
         puts: list[str] = []
         real_put = obs.put_async
 
@@ -343,7 +355,7 @@ class TestPushAsyncVerify:
 
         checksum.assert_not_called()
         assert result.success is True, result.errors
-        assert result.verify == VerifyReport(checked=1, mismatched=0)
+        assert result.verify == VerifyReport(checked=1, mismatched=0, size_only=1)
         assert f"{PREFIX}/test/a.parquet" not in puts
         assert f"{PREFIX}/test/versions.json" not in puts
 
@@ -353,7 +365,7 @@ class TestPushAsyncVerify:
         self, tmp_path: Path, failure: str | None
     ) -> None:
         """Repair uses the normal transaction and restores overwritten bytes on failure."""
-        from portolan_cli.sync.push import put_object_async
+        from portolan_cli.sync.upload import put_object_async
 
         a = b"unchanged bytes of a"
         b_old, b_new = b"old b", b"new bytes of b"
@@ -404,7 +416,7 @@ class TestPushAsyncVerify:
         root, store, _, _ = self._seeded(tmp_path, b"stale bytes of 1.0.4")
         calls: list[str] = []
 
-        with patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)):
+        with patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)):
             result = self._push(root, store, force=force)
 
         assert f"{PREFIX}/test/a.parquet" not in calls
@@ -418,7 +430,7 @@ class TestPushAsyncVerify:
         """A conflict stops the push before any HEAD request."""
         from portolan_cli.sync.push import PushConflictError
 
-        root, store, good, data = self._seeded(tmp_path, b"stale")
+        root, store, _good, data = self._seeded(tmp_path, b"stale")
         remote = dict(data)
         remote["versions"] = [*data["versions"], _snapshot("1.0.6", {"a.parquet": b"z"})]
         remote["current_version"] = "1.0.6"
@@ -426,7 +438,7 @@ class TestPushAsyncVerify:
         calls: list[str] = []
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", _counting_head(calls)),
+            patch("portolan_cli.sync.push.stat_object_async", _counting_head(calls)),
             pytest.raises(PushConflictError),
         ):
             self._push(root, store, verify=True)
@@ -435,12 +447,7 @@ class TestPushAsyncVerify:
 
 
 class TestRepairOnlyPath:
-    """A repair without a new version uploads the flagged assets only.
-
-    Push then keeps the remote versions.json as is. The local manifest can
-    differ from the remote manifest with the same version list. A plain push
-    publishes none of that difference, so a repair must not publish it either.
-    """
+    """A repair without a new version uploads the flagged assets only."""
 
     @staticmethod
     def _push(root: Path, store: MemoryStore, **kwargs: Any) -> PushResult:
@@ -450,13 +457,6 @@ class TestRepairOnlyPath:
     def test_repair_keeps_the_remote_manifest_and_skips_unflagged_assets(
         self, tmp_path: Path
     ) -> None:
-        """Reviewer probe. Local current is 1.0.0, remote current is 1.0.1.
-
-        Both sides list the same versions. The store has no a.parquet. The
-        local b.parquet differs from the remote current b.parquet, but verify
-        does not flag it. Push must upload a.parquet only, and it must not
-        write versions.json.
-        """
         a = b"a bytes"
         b_one, b_two = b"b-one", b"b-two-longer"
         entries = (
@@ -521,7 +521,7 @@ class TestRepairOnlyPath:
     @pytest.mark.unit
     @pytest.mark.parametrize("force", [False, True], ids=["repair-only", "force"])
     def test_repaired_count_excludes_a_skipped_optional_derivative(
-        self, tmp_path: Path, force: bool, capsys: pytest.CaptureFixture[str]
+        self, print_report: Report, tmp_path: Path, force: bool, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """A flagged optional derivative that is missing on disk does not count as repaired."""
         a = b"a bytes"
@@ -532,7 +532,7 @@ class TestRepairOnlyPath:
         store = MemoryStore()
         obs.put(store, f"{PREFIX}/test/versions.json", json.dumps(data).encode())
 
-        result = self._push(root, store, verify=True, force=force)
+        result = self._push(root, store, verify=True, force=force, report=print_report)
 
         assert result.success is True, result.errors
         assert result.verify == VerifyReport(checked=2, mismatched=2)
@@ -554,35 +554,27 @@ class TestSkipRuleHasOneSource:
         return _versions("1.0.0", snap)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("order", ["remote-first", "remote-last"])
-    def test_duplicate_href_is_either_verified_or_uploaded(
-        self, tmp_path: Path, order: str
-    ) -> None:
-        """An href is in the verify set exactly when the upload rule skips it."""
-        from portolan_cli.sync.push import _get_assets_to_upload, _skipped_asset_sizes
-
-        aaa, bbb = b"AAA", b"BBB-longer"
-        local = (
-            self._duplicate_href(aaa, bbb)
-            if order == "remote-first"
-            else self._duplicate_href(bbb, aaa)
+    @pytest.mark.parametrize("same", [False, True])
+    def test_duplicate_href_requires_equal_checksums(self, tmp_path: Path, same: bool) -> None:
+        from portolan_cli.sync.push import (
+            PushConflictError,
+            _get_assets_to_upload,
+            _skipped_entries,
         )
-        remote = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": aaa}))
+
+        content = b"AAA"
+        local = self._duplicate_href(content, content if same else b"BBB-longer")
+        remote = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": content}))
         (tmp_path / "test").mkdir()
-        a_file = tmp_path / "test" / "a.parquet"
-        a_file.write_bytes(bbb)
-
-        verify_set = _skipped_asset_sizes(local, remote)
-        uploads = _get_assets_to_upload(tmp_path, local, remote)
-
-        if order == "remote-first":
-            # The last entry (y, BBB) wins. It differs, so it uploads and gets no HEAD.
-            assert verify_set == {}
-            assert uploads == [a_file.resolve()]
+        (tmp_path / "test" / "a.parquet").write_bytes(content)
+        if same:
+            assert set(_skipped_entries(local, remote)) == {"test/a.parquet"}
+            assert _get_assets_to_upload(tmp_path, local, remote) == []
         else:
-            # The last entry (y, AAA) wins. It matches, so it skips and gets a HEAD.
-            assert verify_set == {"test/a.parquet": len(aaa)}
-            assert uploads == []
+            with pytest.raises(PushConflictError, match="Conflicting manifest checksums"):
+                _skipped_entries(local, remote)
+            with pytest.raises(PushConflictError, match="Conflicting manifest checksums"):
+                _get_assets_to_upload(tmp_path, local, remote)
 
 
 class TestPushAllVerifyCounts:
@@ -593,7 +585,7 @@ class TestPushAllVerifyCounts:
         """A collection that verified and then failed its upload still adds its counts."""
         from portolan_cli.sync.push import _push_all_process_result
 
-        stats: dict[str, Any] = {"failed": 0, "errors": {}, "verify": VerifyReport()}
+        stats: dict[str, Any] = {"failed": 0, "landed": 0, "errors": {}, "verify": VerifyReport()}
         failed = PushResult(
             success=False,
             files_uploaded=0,
@@ -625,7 +617,7 @@ class TestDryRunVerifyNetworkIsolation:
         with (
             patch("portolan_cli.sync.push.setup_store") as mock_setup,
             patch("portolan_cli.sync.push._fetch_remote_versions_async") as mock_fetch,
-            patch("portolan_cli.sync.push.obs.head_async") as mock_head,
+            patch("portolan_cli.sync.push.stat_object_async") as mock_head,
         ):
             result = push(root, "test", REMOTE, dry_run=True, verify=True)
 
@@ -636,9 +628,7 @@ class TestDryRunVerifyNetworkIsolation:
         assert result.verify is None
 
 
-# =============================================================================
 # CLI
-# =============================================================================
 
 
 def _invoke_push(tmp_path: Path, args: list[str]) -> Result:
@@ -649,7 +639,9 @@ def _invoke_push(tmp_path: Path, args: list[str]) -> Result:
         (path / ".portolan").mkdir(parents=True, exist_ok=True)
         (path / ".portolan" / "config.yaml").write_text("version: '1.0'\n")
         (path / "col1").mkdir()
-        (path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        (path / "col1" / "versions.json").write_text(
+            json.dumps({"spec_version": "1.0.0", "current_version": None, "versions": []})
+        )
         with patch.dict(os.environ, {"PORTOLAN_REMOTE": "s3://test/catalog"}):
             return runner.invoke(cli, ["push", "--catalog", ".", "--json", *args])
 
@@ -682,7 +674,7 @@ class TestCliVerifyFlag:
         assert mock_push.call_args.kwargs["verify"] is bool(flag)
         envelope = json.loads(result.output)
         if flag:
-            assert envelope["data"]["verify"] == {"checked": 3, "mismatched": 1}
+            assert envelope["data"]["verify"] == asdict(VerifyReport(checked=3, mismatched=1))
         else:
             assert "verify" not in envelope["data"]
 
@@ -709,7 +701,7 @@ class TestCliVerifyFlag:
         assert mock_push_all.call_args.kwargs["verify"] is True
         envelope = json.loads(result.output)
         assert envelope["success"] is succeeded
-        assert envelope["data"]["verify"] == {"checked": 5, "mismatched": 2}
+        assert envelope["data"]["verify"] == asdict(VerifyReport(checked=5, mismatched=2))
         assert envelope.get("errors", []) == (
             [] if succeeded else [{"type": "PushError", "message": "col1: injected upload failure"}]
         )
@@ -717,7 +709,7 @@ class TestCliVerifyFlag:
     @pytest.mark.unit
     def test_catalog_verification_error_keeps_type_and_code(self, tmp_path: Path) -> None:
         """An exception from a collection retains its identity through aggregation."""
-        from portolan_cli.errors import PushVerifyError
+        from portolan_core.errors import PushVerifyError
 
         failure = PushVerifyError(["test/a.parquet: HEAD denied"])
         with patch("portolan_cli.sync.push.push_async", side_effect=failure):
@@ -741,7 +733,7 @@ class TestRepairSafety:
     @pytest.mark.unit
     def test_edited_local_file_aborts_before_any_upload(self, tmp_path: Path) -> None:
         """Preflight checks every flagged file, including a same-size local edit."""
-        from portolan_cli.errors import PushVerifyError
+        from portolan_core.errors import PushDriftError
 
         data = _versions("1.0.0", _snapshot("1.0.0", {"a.parquet": b"one", "b.parquet": b"two"}))
         root = tmp_path / "catalog"
@@ -752,7 +744,7 @@ class TestRepairSafety:
 
         with (
             patch("portolan_cli.sync.push.put_object_async") as upload,
-            pytest.raises(PushVerifyError, match="b.parquet.*checksum"),
+            pytest.raises(PushDriftError, match=r"b.parquet"),
         ):
             TestPushAsyncVerify._push(root, store, verify=True)
 
@@ -779,7 +771,7 @@ class TestRepairSafety:
         if stored is not None:
             obs.put(store, key, stored)
         winner = json.dumps(_versions("1.0.1", _snapshot("1.0.1", {"a.parquet": newer}))).encode()
-        real_head = obs.head_async
+        real_head = stat_object_async
 
         async def racing_head(s: Any, target: str) -> Any:
             if target != key:
@@ -795,7 +787,7 @@ class TestRepairSafety:
             return meta
 
         with (
-            patch("portolan_cli.sync.push.obs.head_async", racing_head),
+            patch("portolan_cli.sync.push.stat_object_async", racing_head),
             patch("portolan_cli.sync.push.MULTIPART_THRESHOLD", 1 if multipart else 5 * 1024**2),
         ):
             result = TestPushAsyncVerify._push(root, store, verify=True)

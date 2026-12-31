@@ -6,13 +6,9 @@ import pytest
 
 
 def _lerc_missing() -> str | None:
-    """Return why the LERC decoder cannot load here, or None when it loads.
-
-    The ``lerc`` wheel ships no aarch64 build of ``libLerc.so``, so the import
-    fails on that platform. CI runs on x86, where the tests run.
-    """
+    """Return why the LERC decoder cannot load here, or None when it loads."""
     try:
-        import lerc  # type: ignore[import-untyped]  # noqa: F401
+        import lerc
     except (ImportError, OSError) as err:
         return f"the LERC decoder does not load on this platform: {err}"
     return None

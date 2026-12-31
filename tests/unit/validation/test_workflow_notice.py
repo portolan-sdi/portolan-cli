@@ -1,17 +1,11 @@
-"""The workflow notice: files on disk the catalog does not account for.
-
-An unregistered data file is not a conformance defect — rashid validates the
-catalog it is given, and a file nothing points at is outside that catalog. It is
-still worth saying out loud, so `run_check` carries it on a separate channel
-that never becomes a ``PTL-*`` finding.
-"""
+"""The workflow notice: files on disk the catalog does not account for."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from rashid.model import Report
+from rashid_core.api import Report
 
 from portolan_cli.metadata.models import MetadataCheckResult, MetadataReport, MetadataStatus
 from portolan_cli.validation.runner import run_check
@@ -19,7 +13,7 @@ from portolan_cli.validation.runner import run_check
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from portolan_cli.run_state import RunState
+    from portolan_core.run_state import RunState
 
 pytestmark = pytest.mark.unit
 

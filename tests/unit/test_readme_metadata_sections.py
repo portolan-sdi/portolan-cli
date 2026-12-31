@@ -1,15 +1,14 @@
-"""Tests for README metadata.yaml section rendering.
-
-Tests that source_url, processing_notes, keywords, and attribution
-fields from metadata.yaml are properly rendered in the README.
-"""
+"""Tests for README metadata.yaml section rendering."""
 
 from __future__ import annotations
+
+import re
+from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from portolan_cli.readme import (
-    MAX_KEYWORD_BADGES,
     _add_attribution_section,
     _add_keywords_section,
     _add_processing_section,
@@ -38,7 +37,7 @@ class TestSourceSection:
     def test_skips_when_no_source_url(self) -> None:
         """No section added when source_url is missing."""
         sections: list[str] = []
-        metadata = {}
+        metadata: dict[str, Any] = {}
 
         _add_source_section(sections, metadata)
 
@@ -67,14 +66,14 @@ class TestProcessingSection:
         _add_processing_section(sections, metadata)
 
         output = "\n".join(sections)
-        assert "## Processing Notes" in output
+        assert "## Processing notes" in output
         assert "Reprojected to EPSG:4326" in output
 
     @pytest.mark.unit
     def test_skips_when_no_processing_notes(self) -> None:
         """No section added when processing_notes is missing."""
         sections: list[str] = []
-        metadata = {}
+        metadata: dict[str, Any] = {}
 
         _add_processing_section(sections, metadata)
 
@@ -107,13 +106,15 @@ class TestKeywordsSection:
         output = "\n".join(sections)
         # Should have badge-style images
         assert "![census]" in output
-        assert "shields.io" in output
+        badge = re.search(r"\]\((https?://[^)\s]+)\)", output)
+        assert badge is not None
+        assert urlsplit(badge[1]).hostname == "img.shields.io"
 
     @pytest.mark.unit
     def test_skips_when_no_keywords(self) -> None:
         """No section added when keywords is missing."""
         sections: list[str] = []
-        metadata = {}
+        metadata: dict[str, Any] = {}
 
         _add_keywords_section(sections, metadata)
 
@@ -123,7 +124,7 @@ class TestKeywordsSection:
     def test_skips_when_keywords_empty_list(self) -> None:
         """No section added when keywords is empty list."""
         sections: list[str] = []
-        metadata = {"keywords": []}
+        metadata: dict[str, Any] = {"keywords": []}
 
         _add_keywords_section(sections, metadata)
 
@@ -141,24 +142,18 @@ class TestKeywordsSection:
         assert "land" in sections[0].lower()
 
     @pytest.mark.unit
-    def test_truncates_long_curated_list(self) -> None:
-        """A long but clean list is truncated, not omitted (#515).
-
-        Regression guard: the dump signal is the technical ratio, not the
-        length, so a genuinely curated long list still renders (capped).
-        """
+    def test_renders_every_keyword_of_a_long_curated_list(self) -> None:
         sections: list[str] = []
-        # 20 clean, meaningful keywords (ratio 0.0).
-        metadata = {"keywords": [f"Theme{chr(65 + i)}" for i in range(20)]}
+        names = ("roads", "rivers", "parcels", "trees", "schools", "parks", "zones", "wells")
+        keywords = [*names, *(f"{name} survey" for name in names)]
 
-        _add_keywords_section(sections, metadata)
+        _add_keywords_section(sections, {"keywords": keywords})
 
-        output = "\n".join(sections)
-        assert output.count("shields.io") == MAX_KEYWORD_BADGES
+        assert "\n".join(sections).count("shields.io") == 16
 
     @pytest.mark.unit
     def test_omits_when_mostly_technical(self) -> None:
-        """A junk-dominated list (>60% technical) is omitted entirely (#515)."""
+        """A junk-dominated list (>60% technical) is omitted entirely."""
         sections: list[str] = []
         # 4 of 5 are technical (ratio 0.8).
         metadata = {"keywords": ["census", "AP010", "orden:30", "vial_nacional", "DB120"]}
@@ -169,7 +164,7 @@ class TestKeywordsSection:
 
     @pytest.mark.unit
     def test_drops_junk_keeps_meaningful(self) -> None:
-        """In a clean-majority list, technical keywords are dropped (#515)."""
+        """In a clean-majority list, technical keywords are dropped."""
         sections: list[str] = []
         # ratio 0.33 technical - not a dump, so render the meaningful ones.
         metadata = {"keywords": ["census", "demographics", "AP010"]}
@@ -182,20 +177,8 @@ class TestKeywordsSection:
         assert "AP010" not in output
 
     @pytest.mark.unit
-    def test_caps_badge_count(self) -> None:
-        """No more than MAX_KEYWORD_BADGES badges are rendered (#515)."""
-        sections: list[str] = []
-        # 14 distinct meaningful keywords: under the dump threshold, over the cap.
-        metadata = {"keywords": [f"Theme{chr(65 + i)}" for i in range(14)]}
-
-        _add_keywords_section(sections, metadata)
-
-        output = "\n".join(sections)
-        assert output.count("shields.io") == MAX_KEYWORD_BADGES
-
-    @pytest.mark.unit
     def test_omits_when_all_junk(self) -> None:
-        """A list of only technical slugs renders nothing (the IGN case) (#515)."""
+        """A list of only technical slugs renders nothing (the IGN case)."""
         sections: list[str] = []
         metadata = {"keywords": ["AP010", "orden:30", "vial_nacional"]}
 
@@ -205,7 +188,7 @@ class TestKeywordsSection:
 
 
 class TestIsMeaningfulKeyword:
-    """Tests for _is_meaningful_keyword (the keyword-quality predicate, #515)."""
+    """Tests for _is_meaningful_keyword (the keyword-quality predicate)."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -257,7 +240,7 @@ class TestAttributionSection:
     def test_skips_when_no_attribution(self) -> None:
         """No section added when attribution is missing."""
         sections: list[str] = []
-        metadata = {}
+        metadata: dict[str, Any] = {}
 
         _add_attribution_section(sections, metadata)
 
@@ -288,7 +271,7 @@ class TestGenerateReadmeWithMetadataFields:
 
         assert "## Source" in readme
         assert "https://example.com/data" in readme
-        assert "## Processing Notes" in readme
+        assert "## Processing notes" in readme
         assert "Cleaned and validated" in readme
         assert "![test]" in readme  # keyword badge
         assert "## Attribution" in readme

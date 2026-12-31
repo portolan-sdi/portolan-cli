@@ -2,6 +2,30 @@
 format, so the docs Vale check skips heading case in this file. -->
 <!-- vale Portolan-Mechanics.Headings = NO -->
 
+## v0.10.0 (2026-12-04)
+
+### BREAKING CHANGE
+
+- The reader modules have new import paths. Import
+portolan_core.<name> in place of portolan_cli.<name> for agents_md,
+bbox, catalog_list, config, constants, errors, extension_registry,
+format_families, json_io, licensing, models, query, run_state,
+stac_links, status, trace, and versions. Import portolan_core.checksums
+in place of portolan_cli.sync.checksums. Import load_dotenv_from_catalog
+from portolan_cli.cli.
+- create_item raises InvalidBboxError on a non-WGS84 bbox.
+- add fails on a CRS that Portolan cannot read or
+transform. Before, it published an untransformed bbox.
+
+### Feat
+
+- split the repo into portolan-core and portolan-cli (#1205)
+- **check**: allow rashid 0.5 (#1142)
+
+### Fix
+
+- restore the nightly RSS budget and replace the JRC ArcGIS root (#1132)
+
 ## v0.9.0 (2026-10-30)
 
 Some entries come from pull requests whose title type hides a user-facing

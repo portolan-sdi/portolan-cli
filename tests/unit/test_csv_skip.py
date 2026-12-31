@@ -1,13 +1,4 @@
-"""Unit tests for non-geospatial CSV/TSV handling (Issue #140).
-
-Tests that `portolan add` gracefully handles CSV/TSV files without geometry:
-- Track non-geo files as assets when in same dir as geo file
-- Skip non-geo files that have no companion geo file (can't create STAC item)
-- Emit appropriate log messages
-- Support both CSV and TSV file formats
-
-See: https://github.com/portolan-sdi/portolan-cli/issues/140
-"""
+"""Unit tests for non-geospatial CSV/TSV handling."""
 
 from __future__ import annotations
 
@@ -23,15 +14,14 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from portolan_cli import errors
 from portolan_cli.add import (
-    _copy_non_geo_to_item_dir,
     _update_item_with_asset,
     add_files,
-    iter_files_with_sidecars,
 )
-from portolan_cli.constants import GEOSPATIAL_EXTENSIONS, TABULAR_EXTENSIONS
-from portolan_cli.run_state import RunState
+from portolan_cli.discovery import iter_files_with_sidecars
+from portolan_core import errors
+from portolan_core.constants import GEOSPATIAL_EXTENSIONS, TABULAR_EXTENSIONS
+from portolan_core.run_state import RunState
 from tests.unit.add_stubs import add_mixed_directory_without_raising, write_point_geojson
 
 
@@ -49,7 +39,8 @@ def _write_test_point_geojson(path: Path) -> None:
                     }
                 ],
             }
-        )
+        ),
+        encoding="utf-8",
     )
 
 
@@ -145,7 +136,7 @@ def geojson_file(tmp_path: Path) -> Path:
 
 
 class TestNonGeospatialCsvSkip:
-    """Tests for skipping non-geospatial CSV files (Issue #140)."""
+    """Tests for skipping non-geospatial CSV files."""
 
     @pytest.mark.unit
     def test_add_files_skips_non_geo_csv_with_warning(
@@ -153,7 +144,7 @@ class TestNonGeospatialCsvSkip:
     ) -> None:
         """add_files should skip CSVs without geometry and emit a warning."""
         with caplog.at_level(logging.WARNING):
-            added, skipped, failures = add_files(
+            added, _skipped, _failures = add_files(
                 paths=[non_geo_csv],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -176,7 +167,7 @@ class TestNonGeospatialCsvSkip:
     ) -> None:
         """add_files should continue processing other files after skipping non-geo CSV."""
         # Mock prepare_item and finalize_items to avoid actual conversion
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_prepare,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -186,7 +177,7 @@ class TestNonGeospatialCsvSkip:
 
             # Add directory containing both non-geo CSV and valid GeoJSON
             directory = non_geo_csv.parent
-            added, skipped, failures = add_files(
+            _added, _skipped, failures = add_files(
                 paths=[directory],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -225,7 +216,7 @@ class TestNonGeospatialCsvSkip:
         """add_files should NOT raise an exception for non-geospatial CSV."""
         # This should NOT raise - it should handle gracefully
         try:
-            added, skipped, failures = add_files(
+            added, _skipped, failures = add_files(
                 paths=[non_geo_csv],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -244,7 +235,7 @@ class TestMixedDirectoryProcessing:
         self, initialized_catalog: Path, tmp_path: Path
     ) -> None:
         """Directory with mixed files should process geo files and skip non-geo."""
-        collection_dir = tmp_path / "catalog" / "collection"
+        collection_dir = initialized_catalog / "collection"
         collection_dir.mkdir(parents=True, exist_ok=True)
 
         # Create a non-geo CSV (metadata)
@@ -256,7 +247,7 @@ class TestMixedDirectoryProcessing:
         _write_test_point_geojson(geojson)
 
         # Mock prepare_item and finalize_items to track calls
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -264,7 +255,7 @@ class TestMixedDirectoryProcessing:
             mock_add.return_value = MagicMock(item_id="data", collection_id="collection")
             mock_finalize.return_value = []
 
-            added, skipped, failures = add_files(
+            _added, _skipped, _failures = add_files(
                 paths=[collection_dir],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -281,7 +272,7 @@ class TestMixedDirectoryProcessing:
         self, initialized_catalog: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """Directory with only non-geo files should return empty without error."""
-        # Create collection/item structure inside initialized_catalog (Issue #163)
+        # Create collection/item structure inside initialized_catalog
         collection_dir = initialized_catalog / "collection"
         item_dir = collection_dir / "data"
         item_dir.mkdir(parents=True, exist_ok=True)
@@ -291,7 +282,7 @@ class TestMixedDirectoryProcessing:
         (item_dir / "config.csv").write_text("key,value\nsetting1,true\n")
 
         with caplog.at_level(logging.WARNING):
-            added, skipped, failures = add_files(
+            added, _skipped, _failures = add_files(
                 paths=[item_dir],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -324,9 +315,6 @@ class TestCsvGeometryDetection:
     @pytest.mark.unit
     def test_csv_with_lat_lon_is_processed(self, initialized_catalog: Path, geo_csv: Path) -> None:
         """CSV with lat/lon columns should be attempted for processing."""
-        # This test verifies CSVs with geometry are NOT skipped
-        # The actual processing depends on geoparquet-io
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -334,7 +322,7 @@ class TestCsvGeometryDetection:
             mock_add.return_value = MagicMock(item_id="points", collection_id="collection")
             mock_finalize.return_value = []
 
-            added, skipped, failures = add_files(
+            _added, skipped, failures = add_files(
                 paths=[geo_csv],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -343,10 +331,6 @@ class TestCsvGeometryDetection:
         mock_add.assert_called_once()
         assert mock_add.call_args.kwargs["path"] == geo_csv
         assert (skipped, failures) == ([], [])
-
-        # Should attempt to add the CSV (whether it succeeds depends on geoparquet-io)
-        # The key is it's not preemptively skipped
-        # mock_add.called would be True if CSV was attempted
 
     @pytest.mark.unit
     def test_empty_csv_is_skipped(
@@ -387,7 +371,7 @@ class TestCsvGeometryDetection:
             "name,geometry,value\nPoint A,POINT(-122.4 37.8),100\nPoint B,POINT(-118.2 34.0),200\n"
         )
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -395,7 +379,7 @@ class TestCsvGeometryDetection:
             mock_add.return_value = MagicMock(item_id="wkt_data", collection_id="collection")
             mock_finalize.return_value = []
 
-            added, skipped, failures = add_files(
+            _added, skipped, failures = add_files(
                 paths=[wkt_csv],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -448,9 +432,7 @@ class TestWarningMessages:
         ), f"Warning should explain reason: {all_messages}"
 
 
-# =============================================================================
 # Hypothesis Property-Based Tests
-# =============================================================================
 
 
 # Strategy for generating non-geometry column names
@@ -513,14 +495,11 @@ class TestCsvSkipHypothesis:
             csv_file.write_text(csv_content)
 
             # This should NOT raise - ever
-            try:
-                added, skipped, failures = add_files(
-                    paths=[csv_file],
-                    catalog_root=tmp_path,
-                    collection_id="collection",
-                )
-            except Exception as e:
-                pytest.fail(f"add_files raised for non-geo CSV: {e}")
+            added, _skipped, failures = add_files(
+                paths=[csv_file],
+                catalog_root=tmp_path,
+                collection_id="collection",
+            )
             # A lone non-geo CSV is a failure that names the file, never an item
             assert added == []
             assert [f.path for f in failures] == [csv_file]
@@ -596,23 +575,18 @@ class TestCsvSkipHypothesis:
             csv_file.write_text(csv_content)
 
             # Should not raise
-            try:
-                added, skipped, failures = add_files(
-                    paths=[csv_file],
-                    catalog_root=tmp_path,
-                    collection_id="collection",
-                )
-            except Exception as e:
-                pytest.fail(f"add_files raised for CSV content: {e}")
+            added, _skipped, failures = add_files(
+                paths=[csv_file],
+                catalog_root=tmp_path,
+                collection_id="collection",
+            )
             assert added == []
             assert [f.path for f in failures] == [csv_file]
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-# =============================================================================
-# TSV Support Tests (Issue #140 extension)
-# =============================================================================
+# TSV Support Tests
 
 
 class TestTsvSupport:
@@ -643,7 +617,7 @@ class TestTsvSupport:
 
         with caplog.at_level(logging.WARNING):
             try:
-                added, skipped, failures = add_files(
+                added, _skipped, _failures = add_files(
                     paths=[tsv_file],
                     catalog_root=initialized_catalog,
                     collection_id="collection",
@@ -669,7 +643,7 @@ class TestTsvSupport:
             "Point B\t34.0522\t-118.2437\t200\n"
         )
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -677,7 +651,7 @@ class TestTsvSupport:
             mock_add.return_value = MagicMock(item_id="points", collection_id="collection")
             mock_finalize.return_value = []
 
-            added, skipped, failures = add_files(
+            _added, skipped, failures = add_files(
                 paths=[geo_tsv],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -703,13 +677,11 @@ class TestTsvSupport:
         assert ".tsv" in extensions
 
 
-# =============================================================================
 # Exception Handling Tests (Adversarial Review - Narrow Exception Catch)
-# =============================================================================
 
 
 class TestExceptionHandlingNarrowness:
-    """Tests for narrow exception handling (adversarial review issue #1)."""
+    """Tests for narrow exception handling."""
 
     @pytest.mark.unit
     def test_non_geometry_click_exception_propagates(
@@ -723,11 +695,11 @@ class TestExceptionHandlingNarrowness:
         csv_file.write_text("name,value\ntest,100\n")
 
         # Mock add to raise a non-geometry ClickException
-        # Per Issue #175: errors are now collected instead of raised
+        # errors are now collected instead of raised
         with patch("portolan_cli.add.prepare_item") as mock_add:
             mock_add.side_effect = click.ClickException("Permission denied: /some/path")
 
-            added, skipped, failures = add_files(
+            _added, _skipped, failures = add_files(
                 paths=[csv_file],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -738,9 +710,7 @@ class TestExceptionHandlingNarrowness:
             assert "Permission denied" in failures[0].error
 
 
-# =============================================================================
 # Asset Tracking Tests
-# =============================================================================
 
 
 class TestAdr0028AssetTracking:
@@ -763,7 +733,7 @@ class TestAdr0028AssetTracking:
         _write_test_point_geojson(geojson)
 
         # Mock prepare_item and finalize_items to simulate successful geo file processing
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -772,7 +742,7 @@ class TestAdr0028AssetTracking:
             mock_finalize.return_value = []
 
             with caplog.at_level(logging.INFO):
-                added, skipped, failures = add_files(
+                _added, _skipped, failures = add_files(
                     paths=[collection_dir],
                     catalog_root=initialized_catalog,
                     collection_id="collection",
@@ -796,7 +766,7 @@ class TestAdr0028AssetTracking:
         (collection_dir / "config.csv").write_text("key,value\nsetting1,true\n")
 
         with caplog.at_level(logging.WARNING):
-            added, skipped, failures = add_files(
+            added, _skipped, _failures = add_files(
                 paths=[collection_dir],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -840,86 +810,16 @@ class TestAdr0028AssetTracking:
         )
 
 
-# =============================================================================
 # Helper Function Unit Tests (Coverage for lines 1104-1109, 1281-1333)
-# =============================================================================
-
-
-class TestCopyNonGeoToItemDir:
-    """Unit tests for _copy_non_geo_to_item_dir helper function."""
-
-    @pytest.mark.unit
-    def test_copies_file_to_item_dir(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should copy source file to item directory."""
-        # Create source file
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        source_file = source_dir / "metadata.csv"
-        source_file.write_text("name,value\ntest,100\n")
-
-        # Create item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-
-        # Copy
-        result = _copy_non_geo_to_item_dir(source_file, item_dir)
-
-        # Should return path to copied file
-        assert result == item_dir / "metadata.csv"
-        assert result.exists()
-        assert result.read_text() == "name,value\ntest,100\n"
-
-    @pytest.mark.unit
-    def test_returns_existing_file_if_already_in_place(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should return existing file if source == dest."""
-        # File already in item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-        existing_file = item_dir / "metadata.csv"
-        existing_file.write_text("name,value\ntest,100\n")
-
-        # "Copy" file that's already in place
-        result = _copy_non_geo_to_item_dir(existing_file, item_dir)
-
-        # Should return the same file without error
-        assert result == existing_file
-        assert result.exists()
-
-    @pytest.mark.unit
-    def test_preserves_file_metadata(self, tmp_path: Path) -> None:
-        """_copy_non_geo_to_item_dir should preserve file metadata (uses copy2)."""
-        import time
-
-        # Create source file with specific content
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        source_file = source_dir / "metadata.csv"
-        source_file.write_text("name,value\ntest,100\n")
-
-        # Get original mtime
-        original_mtime = Path(source_file).stat().st_mtime
-
-        # Wait a bit to ensure time difference
-        time.sleep(0.1)
-
-        # Create item directory
-        item_dir = tmp_path / "item"
-        item_dir.mkdir()
-
-        # Copy
-        result = _copy_non_geo_to_item_dir(source_file, item_dir)
-
-        # mtime should be preserved (within tolerance)
-        copied_mtime = Path(result).stat().st_mtime
-        assert abs(copied_mtime - original_mtime) < 1.0, "File metadata not preserved"
 
 
 class TestUpdateItemWithAsset:
     """Unit tests for _update_item_with_asset helper function."""
 
     @pytest.mark.unit
-    def test_updates_item_json_with_new_asset(self, tmp_path: Path) -> None:
-        """_update_item_with_asset should add new asset to existing item.json."""
+    @pytest.mark.parametrize("owner", ["collection", "other", None])
+    def test_updates_item_json_with_new_asset(self, tmp_path: Path, owner: str | None) -> None:
+        """Only an owned item may be updated with a new asset."""
         # Create catalog structure
         catalog_root = tmp_path
         collection_id = "collection"
@@ -946,6 +846,24 @@ class TestUpdateItemWithAsset:
             },
         )
         item_json_path.write_text(json.dumps(initial_item, indent=2))
+        before = item_json_path.read_bytes()
+        if owner is not None:
+            owner_dir = catalog_root / owner
+            owner_dir.mkdir(exist_ok=True)
+            href = (
+                f"./{item_id}/{item_id}.json"
+                if owner == collection_id
+                else f"../{collection_id}/{item_id}/{item_id}.json"
+            )
+            (owner_dir / "collection.json").write_text(
+                json.dumps(
+                    {
+                        "type": "Collection",
+                        "id": owner,
+                        "links": [{"rel": "item", "href": href}],
+                    }
+                )
+            )
 
         # Create versions.json with correct schema (dict-based assets, not list)
         versions_path = collection_dir / "versions.json"
@@ -980,8 +898,12 @@ class TestUpdateItemWithAsset:
             collection_id=collection_id,
             item_id=item_id,
             state=RunState.open(catalog_root),
+            companion_path=new_asset,
         )
 
+        if owner != collection_id:
+            assert item_json_path.read_bytes() == before
+            return
         # Verify item.json was updated
         updated_item = json.loads(item_json_path.read_text())
         assert "metadata" in updated_item["assets"] or "metadata.csv" in str(
@@ -1030,6 +952,15 @@ class TestUpdateItemWithAsset:
         # Create item.json but no data files
         item_json_path = item_dir / f"{item_id}.json"
         item_json_path.write_text(json.dumps(_minimal_item(item_id, {})))
+        (item_dir.parent / "collection.json").write_text(
+            json.dumps(
+                {
+                    "type": "Collection",
+                    "id": collection_id,
+                    "links": [{"rel": "item", "href": f"./{item_id}/{item_id}.json"}],
+                }
+            )
+        )
 
         with caplog.at_level(logging.WARNING):
             _update_item_with_asset(
@@ -1044,9 +975,7 @@ class TestUpdateItemWithAsset:
         assert any("primary" in msg or "not found" in msg for msg in warning_msgs)
 
 
-# =============================================================================
 # add_files Code Path Coverage Tests
-# =============================================================================
 
 
 class TestAddFilesCodePaths:
@@ -1067,7 +996,7 @@ class TestAddFilesCodePaths:
         symlink = link_dir / "link.geojson"
         symlink.symlink_to(real_file)
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -1075,7 +1004,7 @@ class TestAddFilesCodePaths:
             mock_add.return_value = MagicMock(item_id="data", collection_id="collection")
             mock_finalize.return_value = []
 
-            added, skipped, failures = add_files(
+            _added, _skipped, _failures = add_files(
                 paths=[symlink],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1094,7 +1023,7 @@ class TestAddFilesCodePaths:
         geojson = collection_dir / "data.geojson"
         _write_test_point_geojson(geojson)
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -1103,7 +1032,7 @@ class TestAddFilesCodePaths:
             mock_finalize.return_value = []
 
             # Pass the same file twice
-            added, skipped, failures = add_files(
+            _added, _skipped, _failures = add_files(
                 paths=[geojson, geojson],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1124,14 +1053,14 @@ class TestAddFilesCodePaths:
         txt_file = collection_dir / "readme.txt"
         txt_file.write_text("This is a readme file")
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
         ):
             mock_finalize.return_value = []
 
-            added, skipped, failures = add_files(
+            added, _skipped, _failures = add_files(
                 paths=[txt_file],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1154,7 +1083,7 @@ class TestAddFilesCodePaths:
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.is_current", return_value=True),
         ):
-            added, skipped, failures = add_files(
+            _added, skipped, _failures = add_files(
                 paths=[geojson],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1174,7 +1103,7 @@ class TestAddFilesCodePaths:
         geojson = collection_dir / "data.geojson"
         _write_test_point_geojson(geojson)
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -1187,7 +1116,7 @@ class TestAddFilesCodePaths:
             mock_finalize.return_value = []
 
             # Don't pass collection_id - should be inferred
-            added, skipped, failures = add_files(
+            _added, _skipped, _failures = add_files(
                 paths=[geojson],
                 catalog_root=initialized_catalog,
                 collection_id=None,
@@ -1197,100 +1126,38 @@ class TestAddFilesCodePaths:
             mock_infer.assert_called_once()
             assert mock_add.call_args.kwargs["collection_id"] == "my-collection"
 
-    @pytest.mark.unit
+    @pytest.mark.integration
     def test_deferred_non_geo_processing_with_geo_file(
-        self, initialized_catalog: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, initialized_catalog: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Non-geo CSV in same dir as geo file should be processed in deferred pass."""
-        # Use a separate source directory to avoid item_dir files being scanned
-        source_dir = tmp_path / "source" / "collection"
+        """Non-geo CSV beside a geo file is tracked during the deferred pass."""
+        source_dir = initialized_catalog / "collection" / "source"
         source_dir.mkdir(parents=True)
-
-        # Create both geo and non-geo files in same directory
         geojson = source_dir / "data.geojson"
         _write_test_point_geojson(geojson)
-
         csv_file = source_dir / "metadata.csv"
         csv_file.write_text("name,value\ntest,100\n")
 
-        # Create the item directory that add would create
-        item_dir = initialized_catalog / "collection" / "data"
-        item_dir.mkdir(parents=True)
-
-        # Create item.json
-        item_json = item_dir / "data.json"
-        item_json.write_text(json.dumps(_minimal_item("data", {})))
-
-        # Create primary data file
-        primary_file = item_dir / "data.parquet"
-        primary_file.write_bytes(b"fake parquet")
-
-        # Create versions.json
-        versions_path = initialized_catalog / "collection" / "versions.json"
-        versions_path.write_text(
-            json.dumps(
-                {
-                    "spec_version": "1.0.0",
-                    "current_version": "1.0.0",
-                    "versions": [
-                        {
-                            "version": "1.0.0",
-                            "created": "2024-01-01T00:00:00Z",
-                            "breaking": False,
-                            "changes": ["data.parquet"],
-                            "assets": {
-                                "data.parquet": {
-                                    "sha256": "abc123",
-                                    "size_bytes": 12,
-                                    "href": "collection/data/data.parquet",
-                                }
-                            },
-                        }
-                    ],
-                }
+        with caplog.at_level(logging.INFO):
+            added, skipped, failures = add_files(
+                paths=[source_dir],
+                catalog_root=initialized_catalog,
+                collection_id="collection",
             )
+
+        assert failures == []
+        assert [item.item_id for item in added] == ["source"]
+        assert skipped == [csv_file]
+        item = json.loads((source_dir / "source.json").read_text())
+        asset = item["assets"]["metadata"]
+        assert (source_dir / asset["href"]).resolve() == csv_file
+        versions = json.loads((source_dir.parent / "versions.json").read_text())
+        record = versions["versions"][-1]["assets"]["source/metadata.csv"]
+        assert record["href"] == "collection/source/metadata.csv"
+        assert any(
+            "Tracking" in record.message and csv_file.name in record.message
+            for record in caplog.records
         )
-
-        def mock_add_side_effect(
-            path,
-            catalog_root,
-            collection_id,
-            item_id=None,
-            item_datetime=None,
-            force=False,
-            reconvert=False,
-            exclude_sibling_names=frozenset(),
-            state=None,
-        ):
-            """Simulate add: success for geojson, geometry error for csv."""
-            if path.suffix.lower() == ".geojson":
-                return MagicMock(item_id="data", collection_id="collection")
-            if path.suffix.lower() == ".csv":
-                raise errors.NoGeometryError(str(path), "No geometry columns.")
-            # Skip other files (like parquet) - they shouldn't be in source_dir
-            raise ValueError(f"Unexpected file type: {path}")
-
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
-        with (
-            patch("portolan_cli.add.prepare_item") as mock_add,
-            patch("portolan_cli.add.finalize_items") as mock_finalize,
-        ):
-            mock_add.side_effect = mock_add_side_effect
-            mock_finalize.return_value = []
-
-            with caplog.at_level(logging.INFO):
-                added, skipped, failures = add_files(
-                    paths=[source_dir],
-                    catalog_root=initialized_catalog,
-                    collection_id="collection",
-                )
-
-            # CSV should be in skipped (tracked as asset, not converted)
-            assert csv_file in skipped
-
-            # Should log about tracking the non-geo file
-            info_msgs = " ".join(r.message for r in caplog.records if r.levelno == logging.INFO)
-            assert "non-geospatial" in info_msgs.lower() or "tracking" in info_msgs.lower()
 
     @pytest.mark.unit
     def test_non_tabular_format_geometry_error_propagates(
@@ -1309,8 +1176,8 @@ class TestAddFilesCodePaths:
             # Simulate geometry detection error for a non-tabular format
             mock_add.side_effect = errors.NoGeometryError(str(geojson), "No geometry columns.")
 
-            # Per Issue #175: errors are now collected instead of raised
-            added, skipped, failures = add_files(
+            # errors are now collected instead of raised
+            _added, _skipped, failures = add_files(
                 paths=[geojson],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1324,7 +1191,6 @@ class TestAddFilesCodePaths:
     def test_value_error_reraise_with_context(
         self, initialized_catalog: Path, tmp_path: Path
     ) -> None:
-        """add_files should collect ValueError with file context (Issue #175)."""
         collection_dir = tmp_path / "collection"
         collection_dir.mkdir(parents=True)
 
@@ -1334,8 +1200,8 @@ class TestAddFilesCodePaths:
         with patch("portolan_cli.add.prepare_item") as mock_add:
             mock_add.side_effect = ValueError("Invalid data")
 
-            # Per Issue #175: errors are now collected instead of raised
-            added, skipped, failures = add_files(
+            # errors are now collected instead of raised
+            _added, _skipped, failures = add_files(
                 paths=[geojson],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1349,7 +1215,6 @@ class TestAddFilesCodePaths:
     def test_file_not_found_error_reraise_with_context(
         self, initialized_catalog: Path, tmp_path: Path
     ) -> None:
-        """add_files should collect FileNotFoundError with file context (Issue #175)."""
         collection_dir = tmp_path / "collection"
         collection_dir.mkdir(parents=True)
 
@@ -1359,8 +1224,8 @@ class TestAddFilesCodePaths:
         with patch("portolan_cli.add.prepare_item") as mock_add:
             mock_add.side_effect = FileNotFoundError("File missing")
 
-            # Per Issue #175: errors are now collected instead of raised
-            added, skipped, failures = add_files(
+            # errors are now collected instead of raised
+            _added, _skipped, failures = add_files(
                 paths=[geojson],
                 catalog_root=initialized_catalog,
                 collection_id="collection",
@@ -1371,9 +1236,7 @@ class TestAddFilesCodePaths:
             assert "data.geojson" in str(failures[0].path) or "Failed to add" in failures[0].error
 
 
-# =============================================================================
 # Mixed Format Integration Tests
-# =============================================================================
 
 
 class TestMixedFormatIntegration:
@@ -1397,7 +1260,7 @@ class TestMixedFormatIntegration:
         geojson = collection_dir / "data.geojson"
         _write_test_point_geojson(geojson)
 
-        # Per Issue #281: add_files now calls prepare_item + finalize_items
+        # add_files now calls prepare_item + finalize_items
         with (
             patch("portolan_cli.add.prepare_item") as mock_add,
             patch("portolan_cli.add.finalize_items") as mock_finalize,
@@ -1407,7 +1270,7 @@ class TestMixedFormatIntegration:
 
             with caplog.at_level(logging.INFO):
                 try:
-                    added, skipped, failures = add_files(
+                    _added, _skipped, _failures = add_files(
                         paths=[collection_dir],
                         catalog_root=initialized_catalog,
                         collection_id="collection",
@@ -1449,7 +1312,7 @@ class TestMixedFormatIntegration:
             for i in range(num_geo):
                 write_point_geojson(collection_dir / f"geo_{i}.geojson", i)
 
-            # Per Issue #281: add_files now calls prepare_item + finalize_items
+            # add_files now calls prepare_item + finalize_items
             with (
                 patch("portolan_cli.add.prepare_item") as mock_add,
                 patch("portolan_cli.add.finalize_items") as mock_finalize,

@@ -1,4 +1,4 @@
-"""Tests for LayerSource, run_layer_extraction, and extractor_from (#947)."""
+"""Tests for LayerSource, run_layer_extraction, and extractor_from."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from click.testing import CliRunner
 
-from portolan_cli import trace
 from portolan_cli.extract.common.source import (
     Discovery,
     EmptyLayerError,
@@ -25,6 +24,7 @@ from portolan_cli.extract.common.source import (
 )
 from portolan_cli.metadata_extraction import ExtractedMetadata
 from portolan_cli.plugins.extractors import Extractor
+from portolan_core import trace
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,11 +37,7 @@ _LAYERS = {"points": "points.geojson", "lines": "lines.geojson"}
 
 
 class _FixtureSource:
-    """Two fixture GeoJSON files as layers.
-
-    `fail` names layers whose fetch raises, `empty` names layers with no
-    features, and `slow` holds per-layer sleeps in seconds.
-    """
+    """Two fixture GeoJSON files as layers."""
 
     name = "fixtures"
     summary = "Layers from the test fixture GeoJSON files."
@@ -71,7 +67,7 @@ class _FixtureSource:
         )
 
     def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
-        import geoparquet_io as gpio  # type: ignore[import-untyped]
+        import geoparquet_io as gpio
 
         self.fetched.append(layer.name)
         self.threads.add(threading.current_thread().name)
@@ -447,6 +443,33 @@ def test_unsafe_layer_path_fails_even_when_filtered_out(fixtures_dir: Path, tmp_
     assert source.fetched == []
 
 
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("destination", ["direct", "directory-alias", "file-alias"])
+def test_layer_destination_cannot_use_reserved_directory(
+    fixtures_dir: Path, tmp_path: Path, raw: bool, destination: str
+) -> None:
+    from portolan_cli.input_hardening import InputValidationError
+
+    out = tmp_path / "out"
+    reserved = out / ".portolan" / "staging"
+    path = ".portolan/staging/roads"
+    if destination == "directory-alias":
+        reserved.mkdir(parents=True)
+        (out / "alias").symlink_to(reserved, target_is_directory=True)
+        path = "alias/roads"
+    elif destination == "file-alias":
+        reserved.mkdir(parents=True)
+        (out / "roads").mkdir()
+        (out / "roads/roads.parquet").symlink_to(reserved / "roads.parquet")
+        path = "roads"
+    source = _EscapingSource(fixtures_dir, path)
+    with pytest.raises(InputValidationError, match=r"reserved.*\.portolan"):
+        run_layer_extraction(source, "src", out, _options(raw=raw))
+    assert source.fetched == []
+    assert not (reserved / "roads").exists()
+    assert not (out / ".portolan/extraction-report.json").exists()
+
+
 def test_nested_layer_path_is_accepted(fixtures_dir: Path, tmp_path: Path) -> None:
     out = tmp_path / "out"
 
@@ -482,19 +505,25 @@ def _rewrite_report(out: Path, **changes: Any) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_resume_accepts_a_legacy_skipped_result(fixtures_dir: Path, tmp_path: Path) -> None:
+def test_resume_refetches_a_legacy_skipped_result(fixtures_dir: Path, tmp_path: Path) -> None:
     """An older Carto report marks a resumed table "skipped" with no output path."""
     out = tmp_path / "out"
     first = run_layer_extraction(_FixtureSource(fixtures_dir), "src", out, _options(raw=True))
     first_rows = first.layers[0].features
     _rewrite_report(
-        out, status="skipped", output_path=None, features=0, size_bytes=0, error="Already extracted"
+        out,
+        status="skipped",
+        output_path=None,
+        features=0,
+        size_bytes=0,
+        error="Already extracted",
+        source_identity=None,
     )
     second = _FixtureSource(fixtures_dir)
 
     report = run_layer_extraction(second, "src", out, _options(resume=True, raw=True))
 
-    assert second.fetched == []
+    assert second.fetched == ["points"]
     points = report.layers[0]
     assert (points.status, points.output_path, points.error) == (
         "success",
@@ -581,6 +610,31 @@ def test_parallel_styles_run_on_workers_and_move_with_the_data(
     assert not (out / ".portolan" / "staging").exists()
 
 
+class _UnconvertedSource(_StyledSource):
+    """Write a source SLD that gives no style."""
+
+    def styles(self, source: str, layer: LayerRef, collection_dir: Path) -> None:
+        (collection_dir / "styles").mkdir(parents=True)
+        (collection_dir / "styles" / "default.sld").write_text("<x/>", encoding="utf-8")
+
+
+def test_an_older_style_beside_an_unconverted_sld_stays_and_is_reported(
+    fixtures_dir: Path, tmp_path: Path
+) -> None:
+    """The older style can be the work of a person, so the run does not delete it."""
+    out = tmp_path / "out"
+    new = _UnconvertedSource(fixtures_dir)
+    first = run_layer_extraction(new, "src", out, _options(raw=True))
+    run_layer_extraction(_StyledSource(fixtures_dir), "src", out, _options(raw=True))
+
+    second = run_layer_extraction(new, "src", out, _options(raw=True))
+
+    loss = "styles/default.json is from before this run, and the new SLD is not converted"
+    assert [layer.warnings for layer in first.layers] == [[], []]
+    assert [layer.warnings for layer in second.layers] == [[loss], [loss]]
+    assert (out / "points" / "styles" / "default.json").read_text(encoding="utf-8") == "{}"
+
+
 def test_timeout_scan_skips_a_layer_that_finished(
     fixtures_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -623,10 +677,8 @@ def test_timed_out_layer_stops_its_retries(fixtures_dir: Path, tmp_path: Path) -
             if layer.name == "points":
                 calls.append(layer.name)
                 workers.append(threading.current_thread())
-                # Fail only after the run gave up on the layer. A fixed sleep
-                # raced the deadline check on a loaded CI runner, and the
-                # first failure then reached a retry before the run marked
-                # the layer abandoned.
+                # Fail only after the run gave up on the layer. A fixed sleep races the
+                # deadline check on a loaded CI runner.
                 run_returned.wait(timeout=30)
                 raise ConnectionError("points is down")
             return super().fetch(source, layer, dest)
@@ -657,6 +709,7 @@ def test_late_success_of_a_timed_out_layer_writes_no_styles(
         _FixtureSource(fixtures_dir), "src", prepared, _options(raw=True, layer_filter=["lines"])
     )
     done = threading.Event()
+    written = threading.Event()
 
     class _LateSource(_CopySource):
         def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
@@ -665,6 +718,7 @@ def test_late_success_of_a_timed_out_layer_writes_no_styles(
                 time.sleep(2.0)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.prepared, dest)
+                written.set()
                 return 1
             return super().fetch(source, layer, dest)
 
@@ -677,15 +731,20 @@ def test_late_success_of_a_timed_out_layer_writes_no_styles(
     out = tmp_path / "out"
 
     run_layer_extraction(source, "src", out, _options(workers=2, layer_timeout=1.0, raw=True))
-    time.sleep(2.0)
+    assert written.wait(timeout=10.0)
+    # The late worker removes its tree after the write, so wait for that on a slow runner.
+    staging = out / ".portolan" / "staging"
+    deadline = time.monotonic() + 10.0
+    while staging.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 
     assert not done.is_set()
     assert source.styled == ["lines"]
-    assert not (out / ".portolan" / "staging").exists()
+    assert not staging.exists()
 
 
 class _SkippingSource(_FixtureSource):
-    """A source whose `lines` layer cannot be fetched (issue #1001)."""
+    """A source whose `lines` layer cannot be fetched."""
 
     def discover(self, source: str, options: LayerSourceOptions) -> Discovery:
         found = super().discover(source, options)
@@ -743,7 +802,6 @@ def test_skipped_layer_stays_skipped_on_resume(fixtures_dir: Path, tmp_path: Pat
 
 
 def test_report_holds_the_fetch_wall_time(fixtures_dir: Path, tmp_path: Path) -> None:
-    """The summary holds the fetch wall time next to the per-layer sum (#991)."""
     source = _FixtureSource(fixtures_dir, slow={"points": 0.2, "lines": 0.2})
 
     report = run_layer_extraction(source, "src", tmp_path / "out", _options(workers=2, raw=True))
@@ -757,7 +815,6 @@ def test_report_holds_the_fetch_wall_time(fixtures_dir: Path, tmp_path: Path) ->
 
 
 def test_layer_spans_nest_under_fetch_on_worker_threads(fixtures_dir: Path, tmp_path: Path) -> None:
-    """Each layer gets an extract.layer span under extract.fetch, on its worker thread (#991)."""
     trace.enable()
     source = _FixtureSource(fixtures_dir, slow={"points": 0.1})
 
@@ -773,3 +830,67 @@ def test_layer_spans_nest_under_fetch_on_worker_threads(fixtures_dir: Path, tmp_
     assert all(node["attrs"]["status"] == "success" for node in layers)
     assert all(node["attrs"]["attempts"] == 1 for node in layers)
     assert all(node["tid"] != threading.main_thread().native_id for node in layers)
+
+
+def test_catalog_messages_reach_the_callback(fixtures_dir: Path, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    messages: list[tuple[str, str]] = []
+
+    run_layer_extraction(
+        _FixtureSource(fixtures_dir),
+        "https://example.org/src",
+        out,
+        _options(),
+        on_message=lambda level, text: messages.append((level, text)),
+    )
+
+    seeded = out / ".portolan" / "metadata.yaml"
+    host = out / "<collection>" / ".portolan" / "metadata.yaml"
+    assert messages == [
+        (
+            "warn",
+            (
+                "Derived catalog id 'out' from the directory name. It looks like a tooling "
+                "artifact, not the name of the data. Pass --id to set the catalog identity."
+            ),
+        ),
+        ("warn", "Derived catalog title 'Out' from directory name"),
+        ("info", "Seeded metadata.yaml from fixtures"),
+        (
+            "warn",
+            (
+                "No producer provider: the source publishes no author and no attribution. "
+                f"Add a provider with the producer role to {seeded}. Until then, "
+                "check reports PTL-PRV-001."
+            ),
+        ),
+        (
+            "warn",
+            (
+                f"No host provider: set contact.name and contact.email in {host}, then run "
+                "'portolan add --force <collection>'. Until then, check reports PTL-PRV-002."
+            ),
+        ),
+        # The add reports its rewrites, as `portolan add` prints them.
+        ("info", "Rewriting points.parquet (1.5KB): it carries no bbox covering column"),
+        ("info", "Rewriting lines.parquet (1.4KB): it carries no bbox covering column"),
+    ]
+
+
+def test_a_run_without_a_callback_prints_nothing(
+    fixtures_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from portolan_cli import logging_setup
+
+    logging_setup.reset_logging()
+    out = tmp_path / "out"
+
+    report = run_layer_extraction(
+        _FixtureSource(fixtures_dir), "https://example.org/src", out, _options()
+    )
+
+    assert report.summary.succeeded == 2
+    assert (out / ".portolan" / "metadata.yaml").is_file()
+    captured = capsys.readouterr()
+    for notice in ("Seeded metadata.yaml", "No producer provider", "No host provider"):
+        assert notice not in captured.out + captured.err

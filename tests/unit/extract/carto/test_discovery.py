@@ -140,8 +140,7 @@ def test_tables_from_names_lists_without_network() -> None:
 
 
 def test_failed_request_keeps_no_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#981: requests quotes the request URL with its api_key. The error drops the key."""
-    import requests  # type: ignore[import-untyped]
+    import requests
 
     from portolan_cli.extract.carto.discovery import carto_sql_request
 
@@ -162,10 +161,17 @@ def test_failed_request_keeps_no_api_key(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_url_without_scheme_error_keeps_no_api_key() -> None:
-    """#981: the error quotes the URL that the user typed, without its key."""
     with pytest.raises(CartoDiscoveryError) as caught:
         normalize_sql_api_url("phl.carto.com/api/v2/sql?api_key=K")
 
     assert str(caught.value) == (
         "Invalid Carto URL (missing scheme): phl.carto.com/api/v2/sql?api_key=***"
     )
+
+
+def test_invalid_url_error_holds_no_api_key() -> None:
+    with pytest.raises(CartoDiscoveryError) as caught:
+        normalize_sql_api_url("https://acct.carto.com/wrong?api_key=SECRET")
+
+    assert str(caught.value).startswith("Invalid Carto SQL API URL: https://acct.carto.com/wrong.")
+    assert "SECRET" not in str(caught.value)

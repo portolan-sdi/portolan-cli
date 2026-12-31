@@ -1,12 +1,4 @@
-"""WFS layer discovery.
-
-This module wraps geoparquet-io's WFS discovery functionality and normalizes
-the terminology to match Portolan conventions (typename → layer/name).
-
-Key functions:
-- list_layers: Quick listing of available layers (typenames)
-- discover_layers: Full discovery with service metadata
-"""
+"""WFS layer discovery."""
 
 from __future__ import annotations
 
@@ -15,9 +7,10 @@ import xml.etree.ElementTree as ET  # only for ParseError, this module parses wi
 from dataclasses import dataclass, field
 from typing import Any
 
-import requests  # type: ignore[import-untyped]
+import requests
 
 from portolan_cli.extract.common.urls import redact_credentials
+from portolan_cli.extract.redacted_logging import redacted_logs
 
 
 class WFSDiscoveryError(Exception):
@@ -26,21 +19,7 @@ class WFSDiscoveryError(Exception):
 
 @dataclass
 class LayerInfo:
-    """Information about a WFS layer (feature type).
-
-    Normalizes WFS terminology: "typename" is exposed as "name" for
-    consistency with Portolan's layer-centric terminology.
-
-    Attributes:
-        name: Layer name (alias for typename, used in UI/filtering).
-        typename: Original WFS typename (may include namespace prefix).
-        title: Human-readable title from GetCapabilities.
-        abstract: Layer description from GetCapabilities.
-        keywords: Layer-specific keywords from GetCapabilities.
-        metadata_urls: List of metadata URL dicts (e.g., CSW GetRecordById).
-        bbox: Bounding box in WGS84 (xmin, ymin, xmax, ymax).
-        id: Numeric ID for filtering compatibility (auto-assigned).
-    """
+    """Information about a WFS layer (feature type)."""
 
     name: str
     typename: str
@@ -50,22 +29,13 @@ class LayerInfo:
     metadata_urls: list[dict[str, Any]] | None = None
     bbox: tuple[float, float, float, float] | None = None
     id: int = 0
+    crs_list: list[str] = field(default_factory=list)
+    output_formats: list[str] = field(default_factory=list)
 
 
 @dataclass
 class WFSDiscoveryResult:
-    """Result of WFS service discovery.
-
-    Attributes:
-        service_url: The WFS service URL that was queried.
-        layers: List of discovered layers.
-        service_title: Service title from GetCapabilities.
-        service_abstract: Service description from GetCapabilities.
-        provider: Provider name from GetCapabilities.
-        keywords: Keywords from GetCapabilities.
-        access_constraints: Access constraints or license info.
-        fees: Fee information (typically "none" for public services).
-    """
+    """Result of WFS service discovery."""
 
     service_url: str
     layers: list[LayerInfo] = field(default_factory=list)
@@ -93,41 +63,28 @@ def gpio_list_layers(service_url: str, version: str = "1.1.0") -> list[dict[str,
     This function exists to make mocking easier in tests.
     """
     try:
-        from geoparquet_io.core.wfs import (  # type: ignore[import-untyped]
+        from geoparquet_io.core.wfs import (
             WFSError,
             list_available_layers,
         )
-
-        result: list[dict[str, Any]] = list_available_layers(service_url, version=version)
-        return result
     except ImportError as e:
         raise WFSDiscoveryError(
             "geoparquet-io is required for WFS extraction. Install with: pip install geoparquet-io"
         ) from e
+    try:
+        result: list[dict[str, Any]] = list_available_layers(service_url, version=version)
+        return result
     except (WFSError, *_NETWORK_ERRORS) as e:
-        raise WFSDiscoveryError(redact_credentials(f"Failed to list WFS layers: {e}")) from e
+        raise WFSDiscoveryError(redact_credentials(f"Failed to list WFS layers: {e}")) from None
 
 
 def list_layers(
     service_url: str,
     version: str = "1.1.0",
 ) -> list[LayerInfo]:
-    """List available layers in a WFS service.
-
-    Quick discovery that returns layer names and basic metadata.
-    For full service metadata, use discover_layers().
-
-    Args:
-        service_url: WFS service endpoint URL.
-        version: WFS version (1.0.0, 1.1.0, or 2.0.0).
-
-    Returns:
-        List of LayerInfo objects.
-
-    Raises:
-        WFSDiscoveryError: If connection or parsing fails.
-    """
-    raw_layers = gpio_list_layers(service_url, version)
+    """List available layers in a WFS service."""
+    with redacted_logs(service_url):
+        raw_layers = gpio_list_layers(service_url, version)
 
     layers = []
     for i, layer_dict in enumerate(raw_layers):
@@ -176,7 +133,24 @@ def _extract_service_metadata(wfs: Any) -> dict[str, Any]:
     return result
 
 
-def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
+def _output_formats(wfs: Any) -> list[str]:
+    """Return the GetFeature formats that a WFS service advertises."""
+    for operation in getattr(wfs, "operations", None) or []:
+        if getattr(operation, "name", None) != "GetFeature":
+            continue
+        parameters = getattr(operation, "parameters", None)
+        if parameters is None:  # WFS 1.0.0 lists XML tags. Later versions have a dummy list.
+            tags = getattr(operation, "formatOptions", None) or []
+            return [str(tag).split("}")[-1] for tag in tags]
+        for name, parameter in parameters.items():
+            if name.lower() == "outputformat":
+                return [str(value) for value in parameter.get("values", [])]
+    return []
+
+
+def _build_layer_info(
+    typename: str, layer: Any, layer_id: int, output_formats: list[str]
+) -> LayerInfo:
     """Build LayerInfo from OWSLib layer object."""
     keywords: list[str] | None = None
     if hasattr(layer, "keywords") and layer.keywords:
@@ -199,6 +173,8 @@ def _build_layer_info(typename: str, layer: Any, layer_id: int) -> LayerInfo:
         metadata_urls=metadata_urls,
         bbox=bbox,
         id=layer_id,
+        crs_list=[str(crs) for crs in getattr(layer, "crsOptions", None) or []],
+        output_formats=output_formats,
     )
 
 
@@ -206,30 +182,21 @@ def discover_layers(
     service_url: str,
     version: str = "1.1.0",
 ) -> WFSDiscoveryResult:
-    """Discover layers and service metadata from a WFS endpoint.
-
-    Full discovery that retrieves service-level metadata in addition
-    to layer information. Uses geoparquet-io's get_wfs_capabilities
-    to parse GetCapabilities response.
-
-    Args:
-        service_url: WFS service endpoint URL.
-        version: WFS version (1.0.0, 1.1.0, or 2.0.0).
-
-    Returns:
-        WFSDiscoveryResult with layers and service metadata.
-
-    Raises:
-        WFSDiscoveryError: If connection or parsing fails.
-    """
+    """Discover layers and service metadata from a WFS endpoint."""
     try:
         from geoparquet_io.core.wfs import WFSError, get_wfs_capabilities
-
-        wfs = get_wfs_capabilities(service_url, version)
+    except ImportError as e:
+        raise WFSDiscoveryError(
+            "geoparquet-io is required for WFS extraction. Install with: pip install geoparquet-io"
+        ) from e
+    try:
+        with redacted_logs(service_url):
+            wfs = get_wfs_capabilities(service_url, version)
         svc = _extract_service_metadata(wfs)
+        formats = _output_formats(wfs)
 
         layers = [
-            _build_layer_info(typename, layer, i)
+            _build_layer_info(typename, layer, i, formats)
             for i, (typename, layer) in enumerate(wfs.contents.items())
         ]
 
@@ -243,11 +210,12 @@ def discover_layers(
             access_constraints=svc["access_constraints"],
             fees=svc["fees"],
         )
-
-    except ImportError as e:
-        raise WFSDiscoveryError(
-            "geoparquet-io is required for WFS extraction. Install with: pip install geoparquet-io"
-        ) from e
     except (WFSError, *_NETWORK_ERRORS) as e:
-        # geoparquet-io and requests quote the service URL with its key (#981).
-        raise WFSDiscoveryError(redact_credentials(f"Failed to discover WFS layers: {e}")) from e
+        # geoparquet-io and requests quote the service URL with its key.
+        other = "1.1.0" if version == "2.0.0" else "2.0.0"
+        raise WFSDiscoveryError(
+            redact_credentials(
+                f"Failed to discover WFS layers at {service_url} with WFS {version}: {e} "
+                f"Try --wfs-version {other}, or the endpoint of one workspace."
+            )
+        ) from None

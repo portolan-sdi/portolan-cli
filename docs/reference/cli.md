@@ -97,9 +97,10 @@ Datetime handling:
         portolan add census/2020/ --datetime 2020-04-01
         portolan add census/2023/ --datetime 2023-04-01
 
-    If --datetime is omitted, items have a null temporal extent and carry
-    the sentinel start/end range. Run 'portolan check' to find items
-    needing dates.
+    If --datetime is omitted, an item takes defaults.temporal from
+    metadata.yaml, then the times it already has. A new item with neither
+    has a null temporal extent and carries the sentinel start/end range.
+    Run 'portolan check' to find items needing dates.
 
 ```text
 Examples:
@@ -116,6 +117,7 @@ Smart behavior:
 - Changed files are re-extracted with new metadata
 - Sidecar files (.dbf, .shx, .prj for shapefiles) are auto-detected
 - All files in the item directory are tracked, not just geo files
+- Excel files are not converted. Save each sheet as CSV and add that
 
 ```text
 Large file partitioning:
@@ -229,9 +231,14 @@ Validation runs on rashid, which reports PTL-* rule ids citing the spec
 requirements they enforce. By default it checks metadata, STAC 1.1.0
 structure, and the asset bytes themselves. The metadata and structural
 passes are offline. The data pass reads asset bytes, including remote https
-assets over HTTP range requests. Use --data-scope local to read only the
-assets inside the catalog tree. Use --no-data to skip the pass. With --fix,
-applies the mechanical repairs and re-checks.
+assets over HTTP range requests. It lists the bucket of a partition:glob only
+when the catalog tree holds none of the partition files, or with --live. Use
+--data-scope local to read only the assets inside the catalog tree. Use
+--no-data to skip the pass. With --fix, applies the mechanical repairs and
+re-checks. It also corrects file facts that an older Portolan recorded
+wrongly: the transform order, the cell size and proj:bbox of a raster, a null
+nodata, and a list of geometry types. The raster repairs read the raster, so
+it must be inside the catalog tree.
 
 The --live pass probes the published host for HTTP Range support and CORS
 headers. It also requests every link target under the base URL, and reports
@@ -282,10 +289,10 @@ portolan check [OPTIONS] [PATH]
 | ---- | ---- | ----------- | ------- |
 | `--json` | boolean | Output results as JSON | `False` |
 | `--verbose`, `-v` | boolean | Show all validation rules, not just failures. For log messages, use the root flag: portolan -v check. | `False` |
-| `--fix` | boolean | Fix issues: convert geo-assets to cloud-native, update stale metadata | `False` |
+| `--fix` | boolean | Fix issues: convert geo-assets to cloud-native, rewrite the data files that a finding names, update stale metadata, record a replaced thumbnail or other asset file | `False` |
 | `--dry-run` | boolean | Preview what would be fixed (use with --fix) | `False` |
 | `--remove-legacy` | boolean | Remove source files after successful conversion (use with --fix) | `False` |
-| `--force` | boolean | Re-optimize already-valid COGs by re-applying current COG settings, e.g. to add missing overviews (use with --fix; rasters only) | `False` |
+| `--force` | boolean | Re-optimize every valid COG by re-applying current COG settings, also the COGs that no finding names (use with --fix; rasters only) | `False` |
 | `--workers`, `-w` | integer range (`1` and above) | Parallel worker processes for conversion (default: auto-detect from CPU count; use 1 for sequential). Applies to --fix. | None |
 | `--metadata` | boolean | Only check/fix STAC metadata (links, schema, staleness). With --fix this is the metadata refresh. It exits 1 while an error remains, and the JSON success field is false only when a fix fails, an auto-fixable error remains, or a file does not parse or breaks the STAC schema. --strict also exits 1 on a warning. | `False` |
 | `--geo-assets` | boolean | Only check/fix geospatial assets (cloud-native status, convertibility) | `False` |
@@ -669,11 +676,13 @@ portolan extract arcgis [OPTIONS] URL [OUTPUT_DIR]
 | `--workers` | integer range (`1` and above) | Parallel page requests per layer (default: 3). | `3` |
 | `--retries` | integer range (`1` and above) | Attempts per layer or tile for a transient failure (default: 3). | `3` |
 | `--timeout` | float range (`0.0` and above) | Per-request timeout in seconds for discovery, feature, and tile requests (default: 60). | `60.0` |
+| `--allow-incomplete` | boolean | Keep a layer that has fewer rows than the server, or whose row count changes during the run. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded layers). | `False` |
 | `--dry-run` | boolean | List layers without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |
 | `--auto` | boolean | Skip confirmation prompts. | `False` |
 | `--raw` | boolean | Skip auto-init: create only extraction files, no STAC catalog. | `False` |
+| `--verbose`, `-v` | boolean | Show each retry and the feature count of the layers. Ignored with --json. | `False` |
 | `--tile-size` | integer range (between `256` and `8192`) | [ImageServer] Tile size in pixels (default: 4096). | `4096` |
 | `--coarse-scan` / `--no-coarse-scan` | boolean | [ImageServer] For a cache-only service, ask a coarse cache level which blocks hold data before reading them (default: off). It makes a sparse service much faster, but it can skip a thin feature that the coarse level drops. | `False` |
 | `--bbox` | text | [ImageServer] Bounding box filter: minx,miny,maxx,maxy. WGS84 coords auto-converted to service CRS. | None |
@@ -750,6 +759,7 @@ portolan extract carto [OPTIONS] URL [OUTPUT_DIR]
 | `--json` | boolean | Output extraction report as JSON. | `False` |
 | `--auto` | boolean | Skip confirmation prompts. | `False` |
 | `--raw` | boolean | Skip auto-init: create only extraction files, no STAC catalog. | `False` |
+| `--verbose`, `-v` | boolean | Show each retry and the feature count of the tables. Ignored with --json. | `False` |
 | `--id` | text | Catalog id. Defaults to the sanitized directory name. | None |
 | `--license` | text | SPDX license identifier, or 'other' with --license-url. Required unless the source publishes a license URL of its own. | None |
 | `--license-url` | text | URL of the license text. Required when --license is 'other'. | None |
@@ -817,19 +827,22 @@ portolan extract wfs [OPTIONS] URL [OUTPUT_DIR]
 | `--layers` | text | Include layers by name or glob (comma-separated). A pattern matches the full workspace:layer name or the part after the ':'. Example: 'roads,ws:build*' | None |
 | `--exclude-layers` | text | Exclude layers by name or glob (comma-separated), matched as for --layers. Example: 'test_*' | None |
 | `--wfs-version` | choice (`1.0.0` &#x7C; `1.1.0` &#x7C; `2.0.0` &#x7C; `auto`) | WFS version (default: auto-detect). | `auto` |
-| `--output-crs` | text | Target CRS for output (e.g., 'EPSG:4326'). Default keeps source CRS. | None |
-| `--bbox` | text | Bounding box filter: minx,miny,maxx,maxy in output CRS. | None |
+| `--output-crs` | text | Target CRS for output (e.g., 'EPSG:4326'). Default: EPSG:4326 when the layer offers it, else the layer's default CRS. | None |
+| `--bbox` | text | Bounding box filter: minx,miny,maxx,maxy in output CRS, longitude first. | None |
 | `--limit` | integer range (`1` and above) | Maximum features per layer. | None |
 | `--workers` | integer range (`1` and above) | Parallel workers for layer extraction (default: 1). Each layer is extracted independently. | `1` |
 | `--retries` | integer range (`1` and above) | Attempts per layer for a transient failure (default: 3). | `3` |
 | `--timeout` | float range (`0.0` and above) | Per-layer timeout in seconds (default: 300). Note: large layers use gpio's internal 10-minute HTTP timeout. | `300.0` |
 | `--page-size` | integer range (`100` and above) | Features per page for large layer pagination (default: 100000). | `100000` |
 | `--auto-tile` / `--no-auto-tile` | boolean | Subdivide the bbox and retry when a server caps maxFeatures, so capped layers extract completely (default: enabled). | `True` |
+| `--sort-by` | text | Attribute that orders the pages of a layer. Default: detected from the layer's schema. Set it when the server rejects the detected attribute. | None |
+| `--allow-incomplete` | boolean | Keep a layer that has fewer rows than the server, or whose row count changes during the run. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded layers). | `False` |
 | `--dry-run` | boolean | List layers without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |
 | `--auto` | boolean | Skip confirmation prompts. | `False` |
 | `--raw` | boolean | Skip auto-init: create only extraction files, no STAC catalog. | `False` |
+| `--verbose`, `-v` | boolean | Show each retry and the feature count of the layers. Ignored with --json. | `False` |
 | `--id` | text | Catalog id. Defaults to the sanitized directory name. | None |
 | `--license` | text | SPDX license identifier, or 'other' with --license-url. Required unless the source publishes a license URL of its own. | None |
 | `--license-url` | text | URL of the license text. Required when --license is 'other'. | None |
@@ -875,7 +888,7 @@ portolan info [OPTIONS] [TARGET]
 
 | Name | Type | Description | Default |
 | ---- | ---- | ----------- | ------- |
-| `--catalog` | path | Path to catalog root (default: current directory). | `.` |
+| `--catalog` | path | Path to catalog root (default: managed catalog root for collection targets, otherwise the current directory, or the collection directory for unmanaged collections outside it). | None |
 | `--json` | boolean | Output as JSON. | `False` |
 | `--help` | boolean | Show this message and exit. | `False` |
 
@@ -1216,6 +1229,14 @@ REMOTE_URL is the remote catalog URL (e.g., s3://bucket/catalog).
 If --collection is specified, pulls that collection only. If --collection
 is omitted, pulls all collections in the catalog.
 
+Pull also brings the STAC files, README, AGENTS.md, and styles, with or
+without a new version. It keeps a file that only you changed. When both
+sides changed a file, pull takes the remote one, names it, and keeps your
+file in a directory of this pull below .portolan/replaced/. When you have
+a version that you did not push, pull keeps your file and puts the remote
+one below .portolan/incoming/. Merge it into your file, and delete it.
+Push and sync stop until then.
+
 ```text
 Examples:
     # Pull a single collection
@@ -1271,28 +1292,92 @@ If not provided, uses 'remote' from PORTOLAN_REMOTE env var or .env file.
 If --collection is specified, pushes that collection only.
 If --collection is omitted, pushes all collections in the catalog.
 
+Push compares each STAC file, README, style, thumbnail, and other metadata
+file with the store. It uploads each one that differs in its bytes or its
+Content-Type, with or without a new version.
+
+Push remembers what it last saw on the remote. When another writer
+changed one of these files and you did not, push leaves it and tells you
+to run `portolan pull`. When both of you changed the same file, push
+uploads nothing and names it, also when it pushes all collections. Run
+`portolan pull`, which keeps both copies and prints their paths. Merge
+them, and push again. Push stops as long as a remote copy lies below
+.portolan/incoming/, so delete each copy after the merge. --force
+uploads your copy without a merge. A
+checkout that never read the remote, such as a new CI checkout, has no
+such memory: push uploads its files and lists the ones that it replaces.
+
+When you keep the catalog in git, run `portolan pull` after each
+`git pull`. Git does not carry this memory, and without the pull, push
+can report a conflict with a change that you already have.
+
+Push stores the SHA-256 of each uploaded file in the object metadata
+(x-amz-meta-sha256 on S3). When push replaces an object, it keeps the
+other user metadata and the Cache-Control, Content-Disposition, and
+Content-Language headers. It keeps nothing else, such as the tags, the
+ACL, the storage class, the KMS key, or the Expires header. Set those
+with a bucket policy or a lifecycle rule, or set them again after the push.
+
+Push stops when a tracked asset to upload is a symbolic link to a file
+outside the catalog.
+
+Push first compares each tracked file on disk with the size and checksum
+that the catalog records. When one differs, push names each such file,
+uploads nothing, and exits with an error. Run `portolan add` on changed
+data. Run `portolan check --fix` for any other file, such as a thumbnail.
+When only a sidecar of a shapefile changed, such as the .dbf file, run
+`portolan add --force --reconvert` on the .shp file.
+Then push again. Push does not read a file whose size and modification
+time match versions.json. It hashes each other file, so the first push
+after a clone or a pull reads all local data. A file that is not on disk
+is not compared. With --dry-run, push reports the same files.
+
 Push skips an asset when the remote manifest records the same sha256.
 Push does not read the object for that decision. Use --verify to check
 each skipped asset in the store. Push then sends one HEAD per skipped
-asset. It uploads the asset again when the object is missing or its size
-differs from the manifest. This works with no new version, and it adds
-no version. With no new version and no --force, push uploads only those
-assets and keeps the remote versions.json as is. The check compares
-sizes only. It cannot find a wrong object of the same size.
+asset. It uploads the asset again when the object is missing, or when
+its size or its recorded SHA-256 differs from the manifest. This works
+with no new version, and it adds no version. With no new version and no
+--force, push uploads only those assets and keeps the remote
+versions.json as is.
+
+An object that another tool or an older portolan uploaded can lack the
+recorded SHA-256. Push then compares only the size, and it reports how
+many objects that covers.
+
+--verify also corrects a wrong Content-Type of a skipped asset. On S3 it
+copies the object onto itself, which uploads no data. That needs the
+`portolan-cli[aws]` extra. Push names the object and leaves it as it is
+on another store, above 5 GiB, when the object has its own ACL, when
+its bucket uses Object Lock, or when S3 refuses the copy.
+
+On Source Cooperative, use the repository as the bucket and put the
+account in the endpoint. With the account as the bucket, push cannot
+delete its backup objects, and the push fails.
 
 ```text
 Examples:
+    # Push to Source Cooperative
+    export AWS_ENDPOINT_URL_S3=https://data.source.coop/my-account
+    portolan push s3://my-repository/catalog --profile source-coop
+```
+
+```text
     # Push a single collection
     portolan push s3://mybucket/catalog --collection demographics
     portolan push gs://mybucket/catalog -c imagery --dry-run
 ```
 
+```text
     # Push all collections
     portolan push s3://mybucket/catalog
     portolan push --dry-run  # Uses configured remote
+```
 
+```text
     # Repair objects that disagree with the manifest
     portolan push s3://mybucket/catalog -c demographics --verify
+```
 
 **Usage:**
 
@@ -1320,7 +1405,7 @@ portolan push [OPTIONS] [DESTINATION]
 | `--chunk-concurrency` | integer range (between `1` and `50`) | Maximum concurrent chunks per file upload (default: 4). Per-worker connections = concurrency × chunk-concurrency; catalog-wide total = workers × concurrency × chunk-concurrency. Lower values are safer for home networks. | `4` |
 | `--max-connections` | integer range (`1` and above) | Maximum total concurrent HTTP connections. If set, auto-adjusts concurrency and chunk-concurrency to stay within limit. Recommended for flaky or metered connections. | None |
 | `--adaptive` / `--no-adaptive` | boolean | Enable adaptive concurrency (default: on). Starts with low concurrency, ramps up on success, backs off on errors. Safer for home networks. | `True` |
-| `--verify` | boolean | Send a HEAD for each asset that push skips as unchanged. Upload the asset again when the object is missing or its size differs from the manifest. Works with no new version. A size check cannot find a wrong object of the same size. Without this flag, push sends no request for a skipped asset. | `False` |
+| `--verify` | boolean | Send a HEAD for each asset that push skips as unchanged. Upload the asset again when the object is missing, or its size or recorded SHA-256 differs from the manifest. Correct a wrong Content-Type without an upload where the store allows it. Works with no new version. Without this flag, push sends no request for a skipped asset. | `False` |
 | `--json` | boolean | Output as JSON. | `False` |
 | `--verbose`, `-v` | boolean | Show per-file upload details with size and speed. | `False` |
 | `--help` | boolean | Show this message and exit. | `False` |
@@ -1333,6 +1418,12 @@ Generates READMEs for the catalog and all collections by default. The README
 is a pure output - always generated from STAC (machine-extracted metadata)
 plus .portolan/metadata.yaml (human enrichment). Never hand-edit the README;
 edit metadata.yaml instead and regenerate.
+
+The examples and the file links use publish.public_url from config.yaml, or
+else the absolute self link of the root catalog.json. Without either they use
+relative paths. Set publish.docs_url when readers open the READMEs on another
+site than the data; the links between READMEs then point there. Set
+quick_start.bbox in metadata.yaml to choose the area that a raster example reads.
 
 Use --check in CI to verify READMEs are up-to-date:
 
@@ -1376,12 +1467,17 @@ Remove files from tracking.
 By default, removes the file from disk AND untracks it from the catalog.
 Requires --force for destructive operations (deleting files).
 
+A file takes with it only what Portolan wrote for it: its item, thumbnail,
+and sidecars. Every other file in its directory stays. A directory takes
+all files in it, and the output lists those that Portolan does not track.
+For a symlink, only the link goes.
+
 Works like git: run from anywhere inside a catalog and it auto-detects
 the catalog root. Use --portolan-dir to override.
 
 A file that is already gone from disk is still untracked, so you can drop a
-tracked asset that you deleted by hand. The removal is recorded as a new
-version.
+tracked asset that you deleted by hand. Its item goes too, unless you use
+--keep. The removal is recorded as a new version.
 
 ```text
 Safety flags:

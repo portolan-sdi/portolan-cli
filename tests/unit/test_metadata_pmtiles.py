@@ -1,8 +1,4 @@
-"""Tests for PMTiles metadata extraction.
-
-Tests the PMTilesMetadata dataclass and extract_pmtiles_metadata() function.
-PMTiles store bounds in WGS84 (4326) but tiles are Web Mercator (3857).
-"""
+"""Tests for PMTiles metadata extraction."""
 
 from __future__ import annotations
 
@@ -58,7 +54,7 @@ class TestPMTilesMetadata:
         props = meta.to_stac_properties()
 
         # The internal 3857 tile CRS is a visualization artifact and never
-        # surfaces as a projection field (#488, #654)
+        # surfaces as a projection field.
         assert "proj:epsg" not in props
         assert "proj:code" not in props
         # Zoom levels should be included
@@ -81,6 +77,15 @@ class TestExtractPMTilesMetadata:
         assert meta.bbox[1] == pytest.approx(37.8, abs=0.01)  # min_lat
         assert meta.bbox[2] == pytest.approx(-73.9, abs=0.01)  # max_lon
         assert meta.bbox[3] == pytest.approx(41.9, abs=0.01)  # max_lat
+
+    @pytest.mark.unit
+    def test_center_is_lon_lat(self, sample_pmtiles: Path) -> None:
+        """The published center lies in the bounds, with the longitude first."""
+        props = extract_pmtiles_metadata(sample_pmtiles).to_stac_properties()
+
+        lon, lat, _ = props["pmtiles:center"]
+        assert -122.4 <= lon <= -73.9
+        assert 37.8 <= lat <= 41.9
 
     @pytest.mark.unit
     def test_extracts_zoom_levels(self, sample_pmtiles: Path) -> None:

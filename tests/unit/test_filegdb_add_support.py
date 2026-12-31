@@ -1,18 +1,25 @@
-"""Unit tests for FileGDB add support (Issue #154).
-
-FileGDBs should be processable by `portolan add`, not just detected by `scan`.
-This requires promoting FileGDBs from `special_formats` to `ready` list.
-"""
+"""Unit tests for FileGDB add support."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from portolan_cli.scan.core import ScanOptions, scan_directory
+from portolan_cli.scan.classify import SkippedFile
+from portolan_cli.scan.core import ScanOptions, ScanResult, scan_directory
+
+
+def _skipped_paths(result: ScanResult) -> list[Path]:
+    """Return the path of each skipped file. A bare legacy Path fails the test."""
+    paths: list[Path] = []
+    for item in result.skipped:
+        assert isinstance(item, SkippedFile)
+        paths.append(item.path)
+    return paths
 
 
 @pytest.mark.unit
@@ -125,7 +132,7 @@ class TestFileGDBInReadyList:
         assert empty_gdb not in ready_paths, "Empty .gdb dir should not be in ready"
 
         # The txt file inside should be in skipped
-        skipped_paths = [f.path for f in result.skipped]
+        skipped_paths = _skipped_paths(result)
         txt_found = any(p.name == "readme.txt" for p in skipped_paths)
         assert txt_found, "Files inside invalid .gdb should be walked normally"
 
@@ -155,8 +162,9 @@ class TestFileGDBCountsInSummary:
 
         result = scan_directory(tmp_path)
         result_dict = result.to_dict()
+        summary = cast("dict[str, int]", result_dict["summary"])
 
-        assert result_dict["summary"]["ready_count"] >= 1, (
+        assert summary["ready_count"] >= 1, (
             f"ready_count should include FileGDB. Got: {result_dict['summary']}"
         )
 
@@ -175,7 +183,7 @@ class TestFileGDBCountsInSummary:
 
 @pytest.mark.unit
 class TestFileGDBNotInSpecialFormats:
-    """Tests that FileGDBs are NO LONGER in special_formats after this change."""
+    """FileGDBs are not in special_formats."""
 
     def test_filegdb_not_in_special_formats(self, tmp_path: Path) -> None:
         """FileGDB should NOT appear in special_formats anymore (moved to ready)."""
@@ -263,11 +271,7 @@ class TestFileGDBPropertyBased:
 
 @pytest.mark.realdata
 class TestFileGDBRealFixture:
-    """Tests using real FileGDB fixtures from GDAL test data.
-
-    These tests verify Portolan's orchestration works with production FileGDB structures.
-    The fixture is field_alias.gdb from GDAL autotest/ogr/data/filegdb/.
-    """
+    """Tests using real FileGDB fixtures from GDAL test data."""
 
     @pytest.fixture
     def real_filegdb(self) -> Path:
@@ -331,12 +335,6 @@ class TestFileGDBArchives:
     """Tests for FileGDB archive (.gdb.zip) handling."""
 
     def test_filegdb_archive_not_in_ready(self, tmp_path: Path) -> None:
-        """FileGDB archives (.gdb.zip) should NOT be in ready list.
-
-        Archives need extraction before they can be processed by `portolan add`.
-        They should remain as skipped files (or special_formats) until we
-        implement archive extraction.
-        """
         archive = tmp_path / "data.gdb.zip"
         archive.write_bytes(b"PK\x03\x04" + b"\x00" * 100)  # Minimal ZIP header
 
@@ -356,7 +354,7 @@ class TestFileGDBArchives:
         result = scan_directory(tmp_path)
 
         # Should be in skipped (as unknown) or special_formats
-        skipped_paths = [f.path for f in result.skipped]
+        skipped_paths = _skipped_paths(result)
         special_paths = [sf.path for sf in result.special_formats]
 
         is_tracked = archive in skipped_paths or archive in special_paths
@@ -433,11 +431,6 @@ class TestFileGDBDuplicateDetection:
     """Tests for FileGDB participation in duplicate/multi-asset detection."""
 
     def test_filegdb_tracked_in_basenames(self, tmp_path: Path) -> None:
-        """FileGDB should participate in duplicate basename detection.
-
-        If parcels.gdb and parcels.shp exist in the same directory, both should
-        be flagged as potential duplicates since they have the same base name.
-        """
         # Create FileGDB
         gdb_dir = tmp_path / "parcels.gdb"
         gdb_dir.mkdir()
@@ -458,18 +451,10 @@ class TestFileGDBDuplicateDetection:
         assert gdb_dir in ready_paths, "FileGDB should be in ready"
         assert shp in ready_paths, "Shapefile should be in ready"
 
-        # Verify FileGDB participates in duplicate/multi-asset tracking.
-        # The implementation tracks basenames, so both parcels.gdb and parcels.shp
-        # are registered. Whether this raises a warning depends on policy.
-        # The key assertion is that both files are discovered and tracked.
+        # The scan tracks basenames, so both parcels.gdb and parcels.shp are registered.
         assert len(result.ready) >= 2, "Both FileGDB and Shapefile should be tracked"
 
     def test_filegdb_tracked_in_primaries_by_dir(self, tmp_path: Path) -> None:
-        """FileGDB should be tracked as a primary file in its directory.
-
-        This enables multi-asset detection for directories containing both
-        FileGDB and other formats.
-        """
         # Create FileGDB
         gdb_dir = tmp_path / "data.gdb"
         gdb_dir.mkdir()

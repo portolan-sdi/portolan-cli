@@ -1,8 +1,4 @@
-"""Regression tests: every writer derives the collection fields from its members.
-
-Each test runs the real CLI on the data an issue reported, and asserts the
-exact value the issue expected. On origin/main at ff0c61b each one fails.
-"""
+"""Regression tests: every writer derives the collection fields from its members."""
 
 from __future__ import annotations
 
@@ -13,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-import geopandas as gpd
+import geopandas
 import pandas as pd
 import pytest
 import shapely
@@ -68,17 +64,102 @@ def _added_raster(root: Path, collection: str, *flags: str) -> Path:
 
 
 def _points(path: Path, coords: list[tuple[float, float]], **columns: list[Any]) -> None:
-    frame = gpd.GeoDataFrame(
+    frame = geopandas.GeoDataFrame(
         columns, geometry=[shapely.Point(x, y) for x, y in coords], crs="EPSG:4326"
     )
     frame.to_parquet(path)
 
 
+def _three_vector_item(root: Path) -> Path:
+    """Publish three distinct vector footprints as one Hive-partition Item."""
+    partition = root / "plots" / "year=2024"
+    partition.mkdir(parents=True)
+    for name, coords in (
+        ("a", [(1.0, 1.0), (2.0, 2.0)]),
+        ("b", [(5.0, 3.0), (6.0, 4.0)]),
+        ("c", [(9.0, 6.0), (10.0, 7.0)]),
+    ):
+        _points(partition / f"{name}.parquet", coords, id=[1, 2])
+    _run("add", "--portolan-dir", str(root), str(partition.parent), "--no-thumbnails")
+    item = partition / "year=2024.json"
+    document = _load(item)
+    assert document["bbox"] == [1, 1, 10, 7]
+    assert Path(document["assets"]["data"]["href"]).name == "a.parquet"
+    assert {
+        Path(asset["href"]).name
+        for asset in document["assets"].values()
+        if "data" in asset.get("roles", [])
+    } == {"a.parquet", "b.parquet", "c.parquet"}
+    return item
+
+
+def _assert_item_footprint(item_path: Path, collection: Path, expected: list[float]) -> None:
+    from portolan_core.bbox import bbox_geometry
+
+    item = _load(item_path)
+    assert item["bbox"] == expected
+    assert item["geometry"] == bbox_geometry(expected)
+    row = pd.read_parquet(collection / "items.parquet").set_index("id").loc[item["id"]]
+    assert row["bbox"] == dict(zip(("xmin", "ymin", "xmax", "ymax"), expected, strict=True))
+    assert _extent(collection) == [expected]
+
+
+def test_rm_primary_retains_the_extent_of_two_remaining_vectors(tmp_path: Path) -> None:
+    root = _catalog(tmp_path / "cat")
+    item = _three_vector_item(root)
+    collection = item.parent.parent
+
+    _run("rm", "--portolan-dir", str(root), "--force", str(item.parent / "a.parquet"))
+
+    assert not (item.parent / "a.parquet").exists()
+    assert Path(_load(item)["assets"]["data"]["href"]).name == "b.parquet"
+    assert {
+        Path(asset["href"]).name
+        for asset in _load(item)["assets"].values()
+        if "data" in asset.get("roles", [])
+    } == {"b.parquet", "c.parquet"}
+    _assert_item_footprint(item, collection, [5, 3, 10, 7])
+
+
+@pytest.mark.parametrize(
+    ("changed", "coords", "expected"),
+    [("a", [(11, 8), (12, 9)], [5, 3, 12, 9]), ("c", [(14, 10), (15, 11)], [1, 1, 15, 11])],
+)
+def test_refresh_linked_vector_item_preserves_all_data_extents(
+    tmp_path: Path, changed: str, coords: list[tuple[float, float]], expected: list[float]
+) -> None:
+    root = _catalog(tmp_path / "cat")
+    item = _three_vector_item(root)
+    collection = item.parent.parent
+    linked = collection / "linked.json"
+    document = _load(item)
+    document["id"] = "linked"
+    for asset in document["assets"].values():
+        asset["href"] = f"{item.parent.name}/{asset['href']}"
+    document["links"] = [
+        {"rel": "root", "href": "../catalog.json"},
+        {"rel": "parent", "href": "collection.json"},
+        {"rel": "collection", "href": "collection.json"},
+    ]
+    linked.write_text(json.dumps(document))
+    manifest_path = collection / "collection.json"
+    manifest = _load(manifest_path)
+    manifest["links"].append({"rel": "item", "href": linked.name})
+    manifest_path.write_text(json.dumps(manifest))
+    data_file = item.parent / f"{changed}.parquet"
+    _points(data_file, coords, id=[1, 2])
+
+    _run("add", "--portolan-dir", str(root), str(data_file), "--force", "--no-thumbnails")
+
+    _assert_item_footprint(item, collection, expected)
+    _assert_item_footprint(linked, collection, expected)
+
+
 class TestExtentFollowsTheMembers:
-    """Issue #801: an extent can shrink, and a wrong one does not survive a rebuild."""
+    """an extent can shrink, and a wrong one does not survive a rebuild."""
 
     def test_add_force_replaces_a_widened_extent(self, tmp_path: Path) -> None:
-        """The issue's own procedure: widen the stored extent, then add --force."""
+        """Widen the stored extent, then add --force."""
         root = _catalog(tmp_path / "cat")
         collection_dir = root / "forestal" / "housing"
         collection_dir.mkdir(parents=True)
@@ -149,11 +230,7 @@ class TestExtentFollowsTheMembers:
         )
 
     def test_each_multi_file_asset_counts_once(self, tmp_path: Path) -> None:
-        """The philadelphia-housing pair: the extent is the union of both files.
-
-        Adding the second file alone must not drop the first file's coverage,
-        so the extent reads the first file from disk.
-        """
+        """The philadelphia-housing pair: the extent is the union of both files."""
         root = _catalog(tmp_path / "cat")
         collection_dir = root / "housing"
         collection_dir.mkdir()
@@ -173,14 +250,16 @@ class TestExtentFollowsTheMembers:
 
 
 class TestAntimeridianExtent:
-    """Issue #852: a crossing extent is one bbox or three, never two."""
+    """a crossing extent is one bbox or three, never two."""
 
     def test_measured_crossing_writes_three_bboxes(self, tmp_path: Path) -> None:
         """FieldMaps in EPSG:4269: add measures the extent, which crosses 180."""
         root = _catalog(tmp_path / "cat")
         collection_dir = root / "boundaries"
         collection_dir.mkdir()
-        gpd.read_parquet(FIELDMAPS).to_crs(4269).to_parquet(collection_dir / "boundaries.parquet")
+        geopandas.read_parquet(FIELDMAPS).to_crs(4269).to_parquet(
+            collection_dir / "boundaries.parquet"
+        )
 
         _run("add", "--portolan-dir", str(root), str(collection_dir), "--no-thumbnails")
 
@@ -194,7 +273,7 @@ class TestAntimeridianExtent:
 
 
 class TestRemovedColumns:
-    """Issue #931: a column the data lost leaves table:columns under every strategy."""
+    """a column the data lost leaves table:columns under every strategy."""
 
     @pytest.mark.parametrize("strategy", ["smart", "keep", "overwrite"])
     def test_force_drops_the_removed_column(self, tmp_path: Path, strategy: str) -> None:
@@ -232,7 +311,7 @@ _PROVIDERS = [
 
 
 class TestMetadataYamlOnForce:
-    """Issue #813: add --force applies metadata.yaml to every collection kind."""
+    """add --force applies metadata.yaml to every collection kind."""
 
     def test_tabular_collection_takes_the_providers(self, tmp_path: Path) -> None:
         root = _catalog(tmp_path / "cat")
@@ -278,7 +357,7 @@ class TestMetadataYamlOnForce:
 
 
 class TestRasterSummaries:
-    """Issue #1023: a grid field is never summarized as a set of numbers."""
+    """a grid field is never summarized as a set of numbers."""
 
     def test_proj_transform_is_not_flattened(self, tmp_path: Path) -> None:
         root = _catalog(tmp_path / "cat")
@@ -291,7 +370,7 @@ class TestRasterSummaries:
 
 
 class TestItemIdLayout:
-    """Issue #840: --item-id names the item, not a directory."""
+    """--item-id names the item, not a directory."""
 
     def test_versions_keys_follow_the_files(self, tmp_path: Path) -> None:
         root = _catalog(tmp_path / "cat")
@@ -310,14 +389,10 @@ class TestItemIdLayout:
 
 
 class TestCheckFixRecordsTheMirror:
-    """Issue #1046: check --fix records the items.parquet it rewrites."""
+    """check --fix records the items.parquet it rewrites."""
 
     def test_snapshot_matches_the_regenerated_mirror(self, tmp_path: Path) -> None:
-        """The issue's repro: delete the item, run check --fix, compare sizes.
-
-        The recreated item is compared field by field here. The byte
-        comparison with an added item is in test_check_fix_no_regression.py.
-        """
+        """Delete the item, run check --fix, compare sizes."""
         root = _catalog(tmp_path / "cat")
         item_dir = _added_raster(root, "imagery").parent
         mirror = root / "imagery" / "items.parquet"
@@ -371,16 +446,10 @@ class TestCheckFixRecordsTheMirror:
 
 
 class TestRasterFreshness:
-    """Issue #839: freshness never compares a native-CRS bbox with a WGS84 one."""
+    """freshness never compares a native-CRS bbox with a WGS84 one."""
 
     def test_touched_projected_raster_is_fresh(self, tmp_path: Path) -> None:
-        """The issue's own verification, with the hash fallback disabled.
-
-        The stored sha256 does not match and a pixel count and a schema
-        fingerprint are stored, so only the heuristics can decide.
-        On main the UTM bbox in metres never equals the item's WGS84 bbox, so
-        the touched raster read as changed content.
-        """
+        """Only the heuristics decide, because the hash fallback is disabled."""
         root = _catalog(tmp_path / "cat")
         tif = _added_raster(root, "imagery", "--no-thumbnails")
 

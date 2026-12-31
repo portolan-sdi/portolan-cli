@@ -1,16 +1,8 @@
-"""Tests for arbitrary Hive partition column support (Issue #443).
-
-Tests the ability to:
-- Detect and handle arbitrary partition column names (not just kdtree/h3/s2/quadkey/a5)
-- Generate glob patterns for arbitrary column names
-- Support multi-level Hive partitions
-- Validate schema consistency across partitions
-- Configure partition columns via config.yaml
-"""
+"""Tests for arbitrary Hive partition column support."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -18,6 +10,11 @@ import pytest
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _keys(result: dict[str, object]) -> list[dict[str, Any]]:
+    """Return the partition keys of a get_partition_metadata result."""
+    return cast("list[dict[str, Any]]", result["partition:keys"])
 
 
 class TestArbitraryPartitionColumnDetection:
@@ -107,44 +104,9 @@ class TestMultiLevelHivePartitions:
 
         assert result == "./gms_feature_id=*/*.parquet"
 
-    @pytest.mark.unit
-    def test_build_remote_glob_multilevel(self) -> None:
-        """build_remote_glob works with multi-level partition columns."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob(
-            remote_base="s3://bucket/catalog",
-            collection_id="timeseries",
-            partition_columns=["year", "month"],
-        )
-
-        assert result == "s3://bucket/catalog/timeseries/year=*/month=*/*.parquet"
-
-    @pytest.mark.unit
-    def test_build_remote_glob_arbitrary_column(self) -> None:
-        """build_remote_glob works with arbitrary partition column name."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob(
-            remote_base="s3://bucket/catalog",
-            collection_id="sites",
-            partition_columns=["gms_feature_id"],
-        )
-
-        assert result == "s3://bucket/catalog/sites/gms_feature_id=*/*.parquet"
-
 
 class TestBackwardsCompatibility:
     """Tests ensuring backwards compatibility with strategy-based API."""
-
-    @pytest.mark.unit
-    def test_build_remote_glob_strategy_still_works(self) -> None:
-        """build_remote_glob still works with strategy parameter for backwards compat."""
-        from portolan_cli.partitioning import build_remote_glob
-
-        result = build_remote_glob("s3://bucket/catalog", "buildings", strategy="kdtree")
-
-        assert result == "s3://bucket/catalog/buildings/kdtree_cell=*/*.parquet"
 
     @pytest.mark.unit
     def test_partition_columns_takes_precedence_over_strategy(self) -> None:
@@ -169,13 +131,12 @@ class TestSchemaConsistencyValidation:
         from portolan_cli.partitioning import validate_partition_schemas
 
         # Create partitions with identical schemas
-        schema = pa.schema(
-            [
-                ("id", pa.int64()),
-                ("name", pa.string()),
-                ("value", pa.float64()),
-            ]
-        )
+        columns: list[tuple[str, pa.DataType]] = [
+            ("id", pa.int64()),
+            ("name", pa.string()),
+            ("value", pa.float64()),
+        ]
+        schema = pa.schema(columns)
 
         for i, partition_id in enumerate(["001", "002", "003"]):
             partition_dir = tmp_path / f"partition_id={partition_id}"
@@ -233,12 +194,11 @@ class TestSchemaConsistencyValidation:
         """validate_partition_schemas returns the unified schema when consistent."""
         from portolan_cli.partitioning import validate_partition_schemas
 
-        schema = pa.schema(
-            [
-                ("geometry", pa.binary()),
-                ("name", pa.string()),
-            ]
-        )
+        columns: list[tuple[str, pa.DataType]] = [
+            ("geometry", pa.binary()),
+            ("name", pa.string()),
+        ]
+        schema = pa.schema(columns)
 
         for partition_id in ["a", "b"]:
             partition_dir = tmp_path / f"site={partition_id}"
@@ -262,9 +222,9 @@ class TestPartitionConfigSupport:
     def test_config_set_rejects_partition_keys_that_no_reader_reads(
         self, tmp_path: Path, key: str
     ) -> None:
-        """No code reads these keys from the config, so `config set` rejects them (#1020)."""
-        from portolan_cli.config import set_setting
-        from portolan_cli.errors import ConfigError
+        """No code reads these keys from the config, so `config set` rejects them."""
+        from portolan_core.config import set_setting
+        from portolan_core.errors import ConfigError
 
         with pytest.raises(ConfigError, match=f"Unknown setting '{key}'"):
             set_setting(tmp_path, key, "kdtree_cell")
@@ -285,8 +245,8 @@ class TestPartitionConfigSupport:
             description="Site UUID — matches gms_site_feature_id in aois.parquet",
         )
 
-        assert result["partition:keys"][0]["name"] == "gms_feature_id"
-        assert "Site UUID" in result["partition:keys"][0]["description"]
+        assert _keys(result)[0]["name"] == "gms_feature_id"
+        assert "Site UUID" in _keys(result)[0]["description"]
 
     @pytest.mark.unit
     def test_get_partition_metadata_auto_detects_without_config(self, tmp_path: Path) -> None:
@@ -299,7 +259,7 @@ class TestPartitionConfigSupport:
         # No partition_columns specified — should auto-detect
         result = get_partition_metadata(tmp_path)
 
-        assert result["partition:keys"][0]["name"] == "custom_key"
+        assert _keys(result)[0]["name"] == "custom_key"
 
 
 class TestPartitionMetadataDescription:
@@ -319,7 +279,7 @@ class TestPartitionMetadataDescription:
             description="Unique site identifier from the sites registry",
         )
 
-        key_def = result["partition:keys"][0]
+        key_def = _keys(result)[0]
         assert key_def["name"] == "site_id"
         assert key_def["description"] == "Unique site identifier from the sites registry"
 
@@ -340,65 +300,6 @@ class TestPartitionMetadataDescription:
             },
         )
 
-        keys_by_name = {k["name"]: k for k in result["partition:keys"]}
+        keys_by_name = {k["name"]: k for k in _keys(result)}
         assert keys_by_name["year"]["description"] == "Calendar year of observation"
         assert keys_by_name["region"]["description"] == "Geographic region code"
-
-
-class TestGlobTransformArbitraryColumns:
-    """Tests for glob transformation with arbitrary column names."""
-
-    @pytest.mark.unit
-    def test_transform_glob_assets_arbitrary_column(self) -> None:
-        """_transform_collection_glob_assets handles arbitrary column names in href."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "sites",
-            "assets": {
-                "contours": {
-                    "href": "./gms_feature_id=*/contours.parquet",
-                    "type": "application/vnd.apache.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "s3://bucket/catalog", "sites")
-        result_json = json.loads(result)
-
-        asset = result_json["assets"]["contours"]
-        expected_glob = "s3://bucket/catalog/sites/gms_feature_id=*/contours.parquet"
-
-        assert asset["partition:glob"] == expected_glob
-        assert "portolan:glob" not in asset
-
-    @pytest.mark.unit
-    def test_transform_glob_assets_multilevel(self) -> None:
-        """_transform_collection_glob_assets handles multi-level partition paths."""
-        import json
-
-        from portolan_cli.sync.push import _transform_collection_glob_assets
-
-        collection_json = {
-            "type": "Collection",
-            "id": "timeseries",
-            "assets": {
-                "data": {
-                    "href": "./year=*/month=*/data.parquet",
-                    "type": "application/vnd.apache.parquet",
-                },
-            },
-        }
-
-        content = json.dumps(collection_json).encode("utf-8")
-        result = _transform_collection_glob_assets(content, "gs://bucket/catalog", "timeseries")
-        result_json = json.loads(result)
-
-        asset = result_json["assets"]["data"]
-        expected_glob = "gs://bucket/catalog/timeseries/year=*/month=*/data.parquet"
-
-        assert asset["partition:glob"] == expected_glob

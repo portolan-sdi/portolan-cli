@@ -1,14 +1,4 @@
-"""Tests for COG metadata extraction.
-
-Assertions here pin exact values rather than "is not None". The fixtures are
-committed and their georeferencing is fixed, so every extracted field has one
-correct answer:
-
-- ``raster/valid/singleband.tif``   64x64, 1 band uint8, EPSG:4326, no nodata
-- ``raster/valid/nodata.tif``       same, nodata 255
-- ``raster/valid/float32.tif``      same, float32
-- ``realdata/rapidai4eo-sample.tif`` 200x200, 4 bands int16, EPSG:32633, 3 m
-"""
+"""Tests for COG metadata extraction."""
 
 from __future__ import annotations
 
@@ -18,19 +8,14 @@ from typing import TYPE_CHECKING
 import pytest
 
 from portolan_cli.metadata.cog import COGMetadata, extract_cog_metadata, extract_schema_from_cog
-from portolan_cli.models.schema import BandSchema, SchemaModel
+from portolan_core.models.schema import BandSchema, SchemaModel
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def bands_of(schema: SchemaModel) -> list[BandSchema]:
-    """Return a COG schema's columns, asserting each one is a BandSchema.
-
-    `SchemaModel.columns` is a union covering vector and raster schemas, so a
-    raster assertion has to narrow it. Doing that here keeps the narrowing (and
-    the check that COG extraction really produces bands) in one place.
-    """
+    """Return a COG schema's columns, asserting each one is a BandSchema."""
     assert all(isinstance(column, BandSchema) for column in schema.columns)
     return [column for column in schema.columns if isinstance(column, BandSchema)]
 
@@ -42,7 +27,7 @@ SYNTHETIC_PIXEL = 0.15 / 64
 # The RapidAI4EO sample sits in UTM 33N on an exact 3 m grid, which makes it the
 # fixture to assert resolution and transform against.
 RAPIDAI4EO_BOUNDS = (364800.0, 4823400.0, 365400.0, 4824000.0)
-RAPIDAI4EO_GDAL_TRANSFORM = (364800.0, 3.0, 0.0, 4824000.0, 0.0, -3.0)
+RAPIDAI4EO_TRANSFORM = (3.0, 0.0, 364800.0, 0.0, -3.0, 4824000.0)
 
 
 class TestExtractCOGMetadata:
@@ -116,12 +101,6 @@ class TestExtractCOGMetadata:
 
     @pytest.mark.unit
     def test_nodatavals_keeps_per_band_none_slots(self, valid_singleband_cog: Path) -> None:
-        """An all-None nodatavals tuple survives; only an empty tuple becomes None.
-
-        rasterio always returns one slot per band, so a raster with no nodata
-        yields ``(None,)`` rather than ``None``. Consumers must read the slots,
-        not test the tuple for truthiness.
-        """
         metadata = extract_cog_metadata(valid_singleband_cog)
         assert metadata.nodatavals == (None,)
 
@@ -146,10 +125,10 @@ class TestExtractCOGMetadata:
         assert y_res == pytest.approx(SYNTHETIC_PIXEL)
 
     @pytest.mark.unit
-    def test_transform_is_gdal_ordered(self, valid_rgb_cog: Path) -> None:
-        """transform uses GDAL GeoTransform order, not affine order."""
+    def test_transform_is_in_stac_order(self, valid_rgb_cog: Path) -> None:
+        """transform uses the row order of proj:transform, not GDAL GeoTransform order."""
         metadata = extract_cog_metadata(valid_rgb_cog)
-        assert metadata.transform == RAPIDAI4EO_GDAL_TRANSFORM
+        assert metadata.transform == RAPIDAI4EO_TRANSFORM
 
     @pytest.mark.unit
     def test_raises_for_nonexistent_file(self, tmp_path: Path) -> None:
@@ -186,7 +165,7 @@ class TestCOGMetadataToDict:
             "nodata": 255.0,
             "resolution": (0.5, 0.25),
             "nodatavals": (255.0, None),
-            "transform": (0.0, 0.5, 0.0, 3.0, 0.0, -0.25),
+            "transform": (0.5, 0.0, 0.0, 0.0, -0.25, 3.0),
         }
         kwargs.update(overrides)
         return COGMetadata(**kwargs)  # type: ignore[arg-type]
@@ -204,7 +183,7 @@ class TestCOGMetadataToDict:
             "nodata": 255.0,
             "resolution": [0.5, 0.25],
             "nodatavals": [255.0, None],
-            "transform": [0.0, 0.5, 0.0, 3.0, 0.0, -0.25],
+            "transform": [0.5, 0.0, 0.0, 0.0, -0.25, 3.0],
         }
 
     @pytest.mark.unit
@@ -447,11 +426,6 @@ class TestCOGMetadataEdgeCases:
 
     @pytest.mark.unit
     def test_extract_crs_wkt_fallback(self, tmp_path: Path) -> None:
-        """Falls back to WKT when no EPSG code is available.
-
-        The CRS below is a Mercator with a non-standard central meridian, so no
-        EPSG code matches it and ``to_epsg()`` returns None.
-        """
         import numpy as np
         import rasterio
         from rasterio.crs import CRS

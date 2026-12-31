@@ -4,10 +4,8 @@ paths:
   - "portolan_cli/conversion_config.py"
   - "portolan_cli/formats.py"
   - "portolan_cli/crs.py"
-  - "portolan_cli/pmtiles.py"
+  - "portolan_cli/viz/**/*.py"
   - "portolan_cli/partitioning.py"
-  - "portolan_cli/viz/thumbnail.py"
-  - "portolan_cli/style.py"
   - "portolan_cli/metadata/cog.py"
   - "portolan_cli/metadata/geoparquet.py"
   - "portolan_cli/metadata/pmtiles.py"
@@ -26,6 +24,11 @@ reimplement geometry or raster math.
 ## Delegate, never reimplement, and guard the known crashes
 
 - Conversion goes through `geoparquet-io` (vector) and `rio-cogeo` (raster).
+- `conversion_config.overview_levels` counts the COG overviews for every writer.
+  rio-cogeo and rasterio count from the shorter side, which fails PTL-DAT-011 on
+  a raster that is over one tile on one side.
+- `add` rewrites a valid COG only without loss (`preparation._lossless`), whatever
+  `conversion.cog.compression` says. The source is often the only copy.
 - `geoparquet-io` crashes on edge inputs: multilayer conversion **aborts on
   macOS**, malformed input **segfaults on Windows**. The tests that hit those
   paths are `skipif`-guarded by platform, do not remove the guards. The skip
@@ -35,7 +38,7 @@ reimplement geometry or raster math.
   upstream version, and put the upstream URL in a comment or `xfail` reason at
   the affected site. Do not patch around it in our layer.
 
-## Vector conversion writes conforming GeoParquet by default (#805)
+## Vector conversion writes conforming GeoParquet by default
 
 `VectorSettings` defaults to `sort="hilbert"` and `add_bbox=True`, and
 `convert.apply_vector_settings` is the one place that applies them. rashid reads
@@ -53,7 +56,7 @@ records and an ArcGIS **Table** layer both read as a table with
 `geometry_column = None`, and `add_bbox()` / `sort_hilbert()` raise a DuckDB
 binder error on one.
 
-A `.parquet` handed to `add` is no longer copied blindly.
+`add` does not copy a `.parquet` blindly.
 `preparation._needs_spatial_rewrite` reads the footer once through
 `metadata.read_spatial_layout` (O(1)) and rewrites the file only when it is
 GeoParquet **and** `add_bbox` is on **and** the file carries no covering
@@ -63,16 +66,13 @@ report a reason it cannot fix. A tabular Parquet has no `geo` key and must
 never reach `add_bbox()`.
 
 The footer says nothing about row order, so `--force --reconvert` forces the
-rewrite anyway. That is the documented repair both for a file that has the
-column but is unsorted and for a sort-only configuration, and
-`docs/reference/configuration.md` and the `convert` fixer's decline message
-name it.
+rewrite anyway, for a sort-only configuration. `check --fix` rewrites the
+GeoParquet files that PTL-DAT-006, -007, and -008 name, through the handler's
+`reoptimize`, which is `reconvert`.
 
 **`--force` alone must still produce a conforming file.** `--force` skips
-conversion when the output exists (issue #386), and for a single-file
-collection the output *is* the source, so that skip once returned a file with
-no covering column and no warning — the exact failure #805 removes. The skip
-branch in `_convert_and_extract_metadata` now passes the existing output back
+conversion when the output exists, and for a single-file collection the output
+*is* the source. The skip branch in `_convert_and_extract_metadata` passes the existing output back
 through the handler's `convert` when the handler reads that format, and
 `preparation.convert_vector` runs the same footer test. If you add another
 early return there, keep that call.
@@ -95,15 +95,13 @@ the rewritten file on row count, column set, and declared CRS, and raises
 other rewrite failure, keeps the operator's file, and warns.
 
 **Keep the gate.** It guards a destructive in-place operation against any cause,
-and it is not a workaround for one dependency bug. geoparquet-io used to write
-**no `crs` key at all**, and the GeoParquet spec reads an absent `crs` as
-OGC:CRS84, so an ungated rewrite relabelled projected data as lon/lat. That is
-fixed in geoparquet-io 1.4.0 (geoparquet-io#625, `ff02db8`), so the gate is now
-silent on the normal path. Do **not** "fix" a future writer bug by writing the
-CRS back into gpio's output — that is the patch-around-upstream this repo
+and it is not a workaround for one dependency bug. The GeoParquet spec reads an
+absent `crs` as OGC:CRS84, so an ungated rewrite of a file with no `crs` key
+relabels projected data as lon/lat. The gate is silent on the normal path.
+Do **not** "fix" a future writer bug by writing the CRS back into gpio's output — that is the patch-around-upstream this repo
 refuses.
 
-The fix means gpio now hands Portolan the source CRS, including a PROJJSON dict
+gpio hands Portolan the source CRS, including a PROJJSON dict
 when the CRS carries no authority code (an ESRI `.prj` such as POSGAR 1994).
 `portolan_cli/crs.py` takes `str | dict | None` everywhere, and `describe_crs`
 labels a dict for a message. Do not convert PROJJSON to EPSG in Portolan: a CRS
@@ -123,12 +121,23 @@ drop layers (that is data loss).
 
 ## CRS: reproject explicitly, and the mismatch heuristic is projected-only
 
+- `transform_bbox_to_wgs84` takes the raster `cell_size`. A global grid in
+  degrees may pass ±180 or ±90 by 1.5 cells, and the bbox snaps to the globe.
+  A local grid past a pole gets no tolerance: that is data or a wrong CRS.
+- A projected raster can hold cells outside the domain of its projection (a
+  global Mollweide grid). PROJ returns infinity or a wrapped longitude there, so
+  test each point with a round trip, not with `isfinite` alone.
 - The ArcGIS-style "coords look like lat/lon but the declared CRS is not WGS84"
   mismatch heuristic applies **only to projected CRSes**. Skip it entirely when
   `parsed_crs.is_geographic`, otherwise it false-positives on legitimate ETRS89
   (EPSG:4258) and NAD83 (EPSG:4269) data and blocks every EU INSPIRE dataset.
 - Re-derive `proj:epsg` from the actual file on **every** add, it goes stale
   after an external reprojection.
+- A raster in degrees can count its longitudes from 0 to 360, or from another turn.
+  `add` accepts at most one turn between -360 and 720 in each geographic CRS. It
+  wraps the bbox, the geometry, and the extent to ±180. It does not change
+  the pixels, `proj:bbox`, or `proj:transform`. West > east means that the bbox
+  crosses the antimeridian, and the geometry is then cut there.
 - A CRS change is a **breaking** version bump (major), per `spec/versions.md`.
 
 ## Thumbnails: one render in EPSG:3857, one draw, both paths
@@ -139,11 +148,10 @@ change there reaches both paths. Do not add a second render function.
 
 - **Draw in EPSG:3857.** `_to_web_mercator` projects the sampled geometry and
   its bounds before the draw. Basemap tiles are in EPSG:3857, so no tile is
-  warped. Do not pass `crs=` to contextily: its tile warp took 17 s of a 36 s
-  100-collection add (#993). PMTiles coordinates are always EPSG:4326 (CRS84).
+  warped. Do not pass `crs=` to contextily: its tile warp is slow, a large part of
+  a 100-collection add. PMTiles coordinates are always EPSG:4326 (CRS84).
   The projection clips a valid latitude to the Web Mercator limit (85.05), so
-  polar data keeps its basemap. When the coordinates do not fit the CRS (#516
-  family) or the CRS is unknown, the render draws in the source CRS with no
+  polar data keeps its basemap. When the coordinates do not fit the CRS or the CRS is unknown, the render draws in the source CRS with no
   basemap. Every collection still gets a thumbnail.
 - **Frame before the basemap.** The frame comes from the **actual geometry
   bounds**: the GeoParquet footer bbox (O(1)), or the decoded PMTiles
@@ -185,8 +193,7 @@ change there reaches both paths. Do not add a second render function.
   row group, so a subset of groups draws strips.
 - `contextily` is an optional lazy import, guard for its absence. Basemaps are
   for **vector** thumbnails only; raster thumbnails get no basemap.
-- **The matplotlib floor is a punchy data-aware preset, NOT the extracted style**
-  (#518, Track 1). The WFS/Mapbox style is pale by design (`fill-opacity 0.2`,
+- **The matplotlib floor is a punchy data-aware preset, NOT the extracted style**. The WFS/Mapbox style is pale by design (`fill-opacity 0.2`,
   hairline outline) and washes out at 512 px, so do **not** read `fill_opacity`
   / `fill_outline_color` / the style's default fill into the thumbnail. Use
   `THUMB_FILL_COLOR` / `THUMB_EDGE_COLOR` and `_compute_render_params()` (scales
@@ -194,8 +201,8 @@ change there reaches both paths. Do not add a second render function.
   ≥ 0.5). Only the style's **categorical** color map is reused, via
   `resolve_color_for_properties` / `resolve_colors_for_gdf` with an explicit
   punchy `fallback`. The *real* style is rendered by the opt-in MapLibre-native
-  skill (Track 2), never here. Do not re-open fixed-preset tuning or
-  vision-in-the-loop (both rejected in #518).
+  skill, never here. Do not re-open fixed-preset tuning or
+  vision-in-the-loop.
 - **Frame the bbox before setting limits** with `_frame_bounds()` (margin +
   aspect-cap). Its real jobs are (1) adding a margin so geometry isn't flush to
   the edge and (2) giving degenerate extents — a single point, or a perfectly
@@ -223,10 +230,10 @@ change there reaches both paths. Do not add a second render function.
   `get_pmtiles_settings()` (in `pmtiles.py`) -> `generate_pmtiles_for_collection()`
   -> `geoparquet_io.api.ops.create_pmtiles`, which reprojects to WGS84 before
   tippecanoe. Dropping it breaks PMTiles for any projected source. The
-  deprecated `gpio-pmtiles` package is gone (#754); do not import it again.
+  deprecated `gpio-pmtiles` package is not a dependency. Do not import it.
 - `--force-pmtiles` implies `--pmtiles`. `generate_or_suggest_pmtiles` ORs the
   two into `requested`, which gates generation and decides whether a failure
-  exits non-zero (#760).
+  exits non-zero.
 - A generated `.pmtiles` MUST be a **collection-level** asset AND have a
   `rel: "pmtiles"` link (web-map-links extension). Item-level-only is
   non-conformant (rashid PTL-VIZ-003, an error). PMTiles discovery
@@ -243,9 +250,9 @@ change there reaches both paths. Do not add a second render function.
   `layers[].source` is always `"data"`.
 - **Roles carry the whole manifest.** A client finds the styles by filtering
   assets on `"style"` and the default by `"default"`, so exactly one style asset
-  carries `["style", "default"]` (rashid PTL-VIZ-006). The old
-  `portolan:styles` array is removed; `register_style_assets` strips it on
-  every run and `check` reports a collection that still has one (issue #739).
+  carries `["style", "default"]` (rashid PTL-VIZ-006). A
+  `portolan:styles` array is invalid: `register_style_assets` strips it on
+  every run and `check` reports a collection that has one.
 - `select_default_style_key` always names a default when styles exist, because
   PORTO-CORE-070 makes a collection with two styles and no `default` role
   nonconformant. Precedence: a mark a publisher already made wins, then
@@ -260,6 +267,15 @@ change there reaches both paths. Do not add a second render function.
   extension, reusing `stac_parquet.stamp_file_fields`/`sync_file_extension`
   (which is why the `viz-is-a-leaf` contract carries one scoped `ignore_imports`).
 - Vary default colors across a catalog so it is not monotone.
+- `extract` keeps a publisher's SLD at `styles/{stem}.sld`, with the asset key
+  `styles/{stem}.sld` and the role `source`. It has no `style` role, because
+  PTL-VIZ-005 requires a MapLibre media type for that role.
+- `converters/sld.py` turns each rule into parts, one per MapLibre layer, in
+  drawing order. `_group_rules` then merges the rules whose filters exclude each
+  other into one `match` or `step` layer. A construct that no part carries needs
+  a warning. The extraction report and the style's `metadata` list the warnings.
+- Labels need the `glyphs` URL that `make_mapbox_style` adds. MapLibre Native
+  crashes on a symbol layer without one.
 
 ## Partitioning: let geoparquet-io name things, detect Hive by pattern
 
@@ -273,6 +289,18 @@ change there reaches both paths. Do not add a second render function.
   files with `*.parquet`, never a hardcoded `data.parquet`. After integrating
   gpio output, verify the `versions.json` item paths against the **actual**
   on-disk Hive structure (an integration test reads it back via DuckDB).
+- A collection references its partitions by its items and by `partition:glob`,
+  never by an asset with a glob href (PORTO-FMT-065).
+  `partitioning.reference_partitions` is the one writer of `partition:glob`.
+  `add`, `check --fix`, and `push` call it. It needs an `s3://`, `gs://`, or
+  `az://` remote (PORTO-FMT-064), so a catalog with no remote gets the field at push.
+  It never overwrites an absolute `partition:glob`, because its author can name
+  another bucket. It removes a glob asset only when the asset is Parquet with the
+  role `data`, and the partition reference names the same set of files. A partial
+  glob, a sidecar glob, and a glob on another host stay, and `check` reports them.
+- `detect_partitioning` declares a key only when a Parquet file sits below it.
+  `require_partitions` stops a push whose partition files are neither on disk
+  nor in the current remote version.
 - Each partition is a STAC item with its own bbox. The collection adds the
   partition extension URL to `stac_extensions` and sets `partition:scheme` and
   `partition:keys`. `partitioning.py` is the reference implementation
@@ -283,9 +311,10 @@ change there reaches both paths. Do not add a second render function.
 
 COG defaults are DEFLATE and 512x512 tiles. Predictor and overview resampling
 default to `auto`, meaning `derive_cog_defaults()` reads them off the source
-raster's dtype: floats get predictor 3 and `average`, integers get predictor 2
-and `nearest`, multi-band uint8 imagery gets no predictor. Call
-`resolve_cog_settings()` before handing a profile to rio-cogeo (Issue #690).
+raster's dtype: float32 and float64 get predictor 3 and `average`, integers get
+predictor 2 and `nearest`, multi-band uint8 imagery gets no predictor. GDAL
+rejects a predictor for float16, complex, and odd-bit (`NBITS`) samples, so they get none. Call
+`resolve_cog_settings()` before handing a profile to rio-cogeo.
 Conversion output goes **side-by-side for vectors, in-place for rasters**.
 Accept non-cloud-native formats with a warning, do not hard-fail.
 Raster band metadata lands on the data asset, see `.claude/rules/stac-assets.md`.

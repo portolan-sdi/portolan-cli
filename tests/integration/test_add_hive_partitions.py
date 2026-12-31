@@ -1,11 +1,4 @@
-"""Integration tests for arbitrary Hive partition support in portolan add (Issue #443).
-
-Tests the full workflow:
-1. Adding pre-existing Hive-partitioned data with arbitrary column names
-2. Merge behavior preserving hand-authored partition metadata
-3. Glob pattern generation for arbitrary partitions
-4. Schema consistency validation across partitions
-"""
+"""Integration tests for arbitrary Hive partition support in portolan add."""
 
 from __future__ import annotations
 
@@ -38,17 +31,8 @@ def initialized_catalog(tmp_path: Path) -> Path:
 def create_partitioned_parquet(
     base_dir: Path, partition_col: str, partition_values: list[str]
 ) -> None:
-    """Create a Hive-partitioned GeoParquet collection with consistent schema.
-
-    Creates valid GeoParquet files with point geometries so they're recognized
-    as vector data by Portolan.
-
-    Args:
-        base_dir: Base directory for the partitioned collection.
-        partition_col: Name of the partition column.
-        partition_values: List of partition values to create.
-    """
-    import geopandas as gpd
+    """Create a Hive-partitioned GeoParquet collection with consistent schema."""
+    import geopandas
     from shapely.geometry import Point
 
     for i, val in enumerate(partition_values):
@@ -56,7 +40,7 @@ def create_partitioned_parquet(
         partition_dir.mkdir(parents=True, exist_ok=True)
 
         # Create GeoDataFrame with point geometries
-        gdf = gpd.GeoDataFrame(
+        gdf = geopandas.GeoDataFrame(
             {
                 "id": [i * 10 + j for j in range(5)],
                 "name": [f"item_{i}_{j}" for j in range(5)],
@@ -75,16 +59,8 @@ def create_multilevel_partitioned_parquet(
     level2_col: str,
     level2_values: list[str],
 ) -> None:
-    """Create a multi-level Hive-partitioned GeoParquet collection.
-
-    Args:
-        base_dir: Base directory for the partitioned collection.
-        level1_col: Name of first partition level column.
-        level1_values: Values for first partition level.
-        level2_col: Name of second partition level column.
-        level2_values: Values for second partition level.
-    """
-    import geopandas as gpd
+    """Create a multi-level Hive-partitioned GeoParquet collection."""
+    import geopandas
     from shapely.geometry import Point
 
     for i, l1_val in enumerate(level1_values):
@@ -93,7 +69,7 @@ def create_multilevel_partitioned_parquet(
             partition_dir.mkdir(parents=True, exist_ok=True)
 
             # Create GeoDataFrame with point geometries
-            gdf = gpd.GeoDataFrame(
+            gdf = geopandas.GeoDataFrame(
                 {"id": [1, 2], "measurement": [1.5, 2.5]},
                 geometry=[Point(i, j), Point(i + 0.1, j + 0.1)],
                 crs="EPSG:4326",
@@ -143,12 +119,12 @@ class TestAddArbitraryHivePartitions:
         assert "gms_feature_id" in key_names
 
     @pytest.mark.integration
-    def test_add_generates_glob_for_arbitrary_column(
+    def test_add_writes_no_glob_asset(
         self,
         runner: CliRunner,
         initialized_catalog: Path,
     ) -> None:
-        """portolan add generates correct glob pattern for arbitrary partition columns."""
+        """add references the partitions by their items, whatever the column is called."""
         collection_dir = initialized_catalog / "observations"
         collection_dir.mkdir()
 
@@ -171,16 +147,10 @@ class TestAddArbitraryHivePartitions:
         )
         assert result.exit_code == 0, f"Add failed: {result.output}"
 
-        # Check that glob asset has correct pattern
         collection_json = json.loads((collection_dir / "collection.json").read_text())
-        assets = collection_json.get("assets", {})
-
-        # Find the glob asset (should have a glob pattern in href)
-        glob_assets = [a for a in assets.values() if "*" in a.get("href", "")]
-        assert len(glob_assets) >= 1, "Should have at least one glob asset"
-
-        glob_asset = glob_assets[0]
-        assert "station_id=*" in glob_asset["href"]
+        assert not [a for a in collection_json["assets"].values() if "*" in a["href"]]
+        # No remote is configured, so the bucket URL is unknown.
+        assert "partition:glob" not in collection_json
 
 
 class TestAddMultilevelHivePartitions:
@@ -231,8 +201,10 @@ class TestAddMultilevelHivePartitions:
         self,
         runner: CliRunner,
         initialized_catalog: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """portolan add detects multi-level partitions and adds metadata."""
+        monkeypatch.setenv("PORTOLAN_REMOTE", "s3://bucket/data/")
         collection_dir = initialized_catalog / "sensors"
         collection_dir.mkdir()
 
@@ -264,47 +236,10 @@ class TestAddMultilevelHivePartitions:
         key_names = [k["name"] for k in partition_keys]
         assert "region" in key_names
         assert "sensor_type" in key_names
-
-    @pytest.mark.integration
-    def test_add_generates_multilevel_glob(
-        self,
-        runner: CliRunner,
-        initialized_catalog: Path,
-    ) -> None:
-        """portolan add generates correct glob for multi-level partitions."""
-        collection_dir = initialized_catalog / "sensors"
-        collection_dir.mkdir()
-
-        create_multilevel_partitioned_parquet(
-            collection_dir,
-            level1_col="region",
-            level1_values=["north", "south"],
-            level2_col="sensor_type",
-            level2_values=["temp", "humidity"],
+        # A configured remote gives add the bucket URL of both levels.
+        assert collection_json["partition:glob"] == (
+            "s3://bucket/data/sensors/region=*/sensor_type=*/*.parquet"
         )
-
-        result = runner.invoke(
-            cli,
-            [
-                "add",
-                "--portolan-dir",
-                str(initialized_catalog),
-                "--force",
-                str(collection_dir),
-            ],
-            catch_exceptions=False,
-        )
-        assert result.exit_code == 0, f"Add failed: {result.output}"
-
-        collection_json = json.loads((collection_dir / "collection.json").read_text())
-        assets = collection_json.get("assets", {})
-
-        glob_assets = [a for a in assets.values() if "*" in a.get("href", "")]
-        assert len(glob_assets) >= 1
-
-        glob_href = glob_assets[0]["href"]
-        assert "region=*" in glob_href
-        assert "sensor_type=*" in glob_href
 
 
 class TestMergePreservesPartitionMetadata:
@@ -377,67 +312,6 @@ class TestMergePreservesPartitionMetadata:
         assert site_key is not None
         assert "Site UUID" in site_key.get("description", "")
 
-    @pytest.mark.integration
-    def test_smart_merge_preserves_glob_asset_metadata(
-        self,
-        runner: CliRunner,
-        initialized_catalog: Path,
-    ) -> None:
-        """Smart merge preserves hand-authored glob asset title and description."""
-        collection_dir = initialized_catalog / "contours"
-        collection_dir.mkdir()
-
-        create_partitioned_parquet(
-            collection_dir,
-            partition_col="feature_id",
-            partition_values=["001", "002"],
-        )
-
-        # First add
-        result = runner.invoke(
-            cli,
-            [
-                "add",
-                "--portolan-dir",
-                str(initialized_catalog),
-                "--force",
-                str(collection_dir),
-            ],
-            catch_exceptions=False,
-        )
-        assert result.exit_code == 0
-
-        # Hand-author asset metadata
-        collection_json = json.loads((collection_dir / "collection.json").read_text())
-        for asset in collection_json.get("assets", {}).values():
-            if "*" in asset.get("href", ""):
-                asset["title"] = "Contour Lines by Feature"
-                asset["description"] = "Partitioned contour data for each feature polygon."
-        (collection_dir / "collection.json").write_text(json.dumps(collection_json, indent=2))
-
-        # Re-add
-        result = runner.invoke(
-            cli,
-            [
-                "add",
-                "--portolan-dir",
-                str(initialized_catalog),
-                "--force",
-                str(collection_dir),
-            ],
-            catch_exceptions=False,
-        )
-        assert result.exit_code == 0
-
-        # Verify metadata preserved
-        collection_json = json.loads((collection_dir / "collection.json").read_text())
-        glob_assets = [
-            a for a in collection_json.get("assets", {}).values() if "*" in a.get("href", "")
-        ]
-        assert len(glob_assets) >= 1
-        assert glob_assets[0].get("title") == "Contour Lines by Feature"
-        assert "Partitioned contour data" in glob_assets[0].get("description", "")
-
 
 class TestSchemaConsistencyValidation:
     """Tests for schema consistency validation during add."""
@@ -449,7 +323,7 @@ class TestSchemaConsistencyValidation:
         initialized_catalog: Path,
     ) -> None:
         """portolan add warns when partition schemas are inconsistent."""
-        import geopandas as gpd
+        import geopandas
         from shapely.geometry import Point
 
         collection_dir = initialized_catalog / "mixed"
@@ -458,7 +332,7 @@ class TestSchemaConsistencyValidation:
         # Create partitions with inconsistent schemas (different columns)
         partition1 = collection_dir / "part=001"
         partition1.mkdir()
-        gdf1 = gpd.GeoDataFrame(
+        gdf1 = geopandas.GeoDataFrame(
             {"id": [1], "name": ["a"]},
             geometry=[Point(0, 0)],
             crs="EPSG:4326",
@@ -467,7 +341,7 @@ class TestSchemaConsistencyValidation:
 
         partition2 = collection_dir / "part=002"
         partition2.mkdir()
-        gdf2 = gpd.GeoDataFrame(
+        gdf2 = geopandas.GeoDataFrame(
             {"id": [2], "extra_col": [1.5]},  # Different column!
             geometry=[Point(1, 1)],
             crs="EPSG:4326",

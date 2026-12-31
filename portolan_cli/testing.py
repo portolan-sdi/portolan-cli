@@ -1,21 +1,4 @@
-"""Conformance checks for plugin authors (#947).
-
-``isinstance`` on a ``runtime_checkable`` protocol checks member names only.
-These checks call the members and validate what they return. Run them in the
-plugin's own test suite::
-
-    from portolan_cli.testing import check_backend
-
-
-    def test_backend_conforms(tmp_path):
-        check_backend(ExampleBackend, tmp_path)
-
-``check_extractor`` checks an extractor the same way. Pass a source and an
-output directory to run ``extract()`` too.
-
-A failed check raises ``ConformanceError`` with one line per problem. This
-module follows semantic versioning, as ``portolan_cli.api`` does.
-"""
+"""Conformance checks for plugin authors."""
 
 from __future__ import annotations
 
@@ -27,6 +10,7 @@ from typing import TYPE_CHECKING, Any, get_type_hints
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+from portolan_core.bbox import BBOX_2D_LEN
 
 __all__ = ["ConformanceError", "check_backend", "check_extractor", "check_format_handler"]
 
@@ -40,9 +24,6 @@ class ConformanceError(AssertionError):
 
 def check_format_handler(handler: Any, sample: Path, output_dir: Path) -> None:
     """Check a format handler against ``FormatHandler`` with a sample file.
-
-    The check reads the handler attributes, converts ``sample`` into
-    ``output_dir``, and reads the metadata of the result.
 
     Args:
         handler: What ``portolan_formats`` returns.
@@ -65,7 +46,7 @@ def check_format_handler(handler: Any, sample: Path, output_dir: Path) -> None:
     if problems:
         raise ConformanceError("\n".join(problems))
 
-    output = handler.convert(sample, output_dir, None)
+    output: object = handler.convert(sample, output_dir, None)
     if not isinstance(output, Path) or not output.exists():
         raise ConformanceError(f"convert returned {output!r}, expected an existing Path.")
 
@@ -75,7 +56,7 @@ def check_format_handler(handler: Any, sample: Path, output_dir: Path) -> None:
             f"read_metadata returned {type(metadata).__name__}, expected FormatMetadata."
         )
     bbox = list(metadata.bbox or [])
-    if len(bbox) != 4 or not all(isinstance(v, (int, float)) for v in bbox):
+    if len(bbox) != BBOX_2D_LEN or not all(isinstance(v, (int, float)) for v in bbox):
         problems.append(f"read_metadata bbox is {bbox!r}, expected four numbers.")
     elif bbox[0] > bbox[2] or bbox[1] > bbox[3]:
         problems.append(f"read_metadata bbox {bbox!r} has a minimum above its maximum.")
@@ -167,10 +148,6 @@ def _check_handler_attributes(handler: Any) -> list[str]:
 def check_backend(factory: Callable[..., Any], catalog_root: Path) -> None:
     """Check a versioning backend factory against ``VersioningBackend``.
 
-    The check creates the backend in ``catalog_root``, publishes two versions
-    of one collection, and reads them back. ``rollback`` and ``prune`` may
-    raise ``NotImplementedError``, as the built-in ``file`` backend does.
-
     Args:
         factory: What ``portolan_backends`` returns for the backend name.
         catalog_root: An empty directory the backend may write to.
@@ -179,7 +156,7 @@ def check_backend(factory: Callable[..., Any], catalog_root: Path) -> None:
         ConformanceError: With one line per problem found.
     """
     from portolan_cli.backends.protocol import DriftReport, SchemaFingerprint, VersioningBackend
-    from portolan_cli.versions import Version
+    from portolan_core.versions import Version
 
     backend = factory(catalog_root=catalog_root)
     if not isinstance(backend, VersioningBackend):
@@ -219,7 +196,9 @@ def check_backend(factory: Callable[..., Any], catalog_root: Path) -> None:
         )
 
     history = backend.list_versions(_COLLECTION)
-    wrong = sorted({type(v).__name__ for v in history if not isinstance(v, Version)})
+    # A plugin can return any type at runtime.
+    items: list[object] = list(history)
+    wrong = sorted({type(v).__name__ for v in items if not isinstance(v, Version)})
     if wrong:
         problems.append(f"list_versions returned {', '.join(wrong)} items, expected Version.")
     elif [v.version for v in history] != [first.version, second.version]:
@@ -246,7 +225,7 @@ def _check_drift_report(report: Any, report_type: type) -> list[str]:
 
 def _check_optional(backend: Any, first_version: str) -> list[str]:
     """Check ``prune`` and ``rollback`` when the backend implements them."""
-    from portolan_cli.versions import Version
+    from portolan_core.versions import Version
 
     problems: list[str] = []
     try:
@@ -274,10 +253,6 @@ def check_extractor(
 ) -> None:
     """Check an extractor against ``Extractor``.
 
-    The check reads ``name`` and ``summary`` and builds the Click command.
-    With ``source`` and ``output_dir``, it also runs ``extract()`` and checks
-    the report.
-
     Args:
         extractor: What ``portolan_extractors`` returns.
         source: A source to extract, or None to skip the run.
@@ -294,13 +269,16 @@ def check_extractor(
         raise ConformanceError(f"{type(extractor).__name__} does not implement Extractor.")
 
     problems: list[str] = []
-    if not isinstance(extractor.name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", extractor.name):
-        problems.append(f"name {extractor.name!r} is not a lowercase command name.")
-    if not isinstance(extractor.summary, str) or not extractor.summary.strip():
+    # A plugin can set any type at runtime.
+    name: object = extractor.name
+    summary: object = extractor.summary
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+        problems.append(f"name {name!r} is not a lowercase command name.")
+    if not isinstance(summary, str) or not summary.strip():
         problems.append("summary is empty.")
     try:
         command = extractor.cli_command()
-    except Exception as err:  # noqa: BLE001 - report any load failure as a problem
+    except Exception as err:  # report any load failure as a problem
         problems.append(f"cli_command() raised {type(err).__name__}: {err}.")
     else:
         _check_command(extractor.name, command, problems)

@@ -1,11 +1,4 @@
-"""Generated collections declare providers and their derived provenance (issue #684).
-
-``init`` + ``add`` used to emit collections with no ``providers`` array, so every
-generated catalog failed PTL-PRV-001 against its own ``portolan check``. These
-tests build real catalogs both ways the spec recognises — official, where the
-producer also hosts, and mirror, where they differ — and assert that rashid finds
-nothing to report in either the provider or the provenance rule family.
-"""
+"""Generated collections declare providers and their derived provenance."""
 
 from __future__ import annotations
 
@@ -20,7 +13,8 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 from click.testing import CliRunner
-from rashid import Severity, validate
+from rashid_core import validate
+from rashid_core.api import Severity, ValidationOptions
 
 from portolan_cli.cli import cli
 
@@ -107,7 +101,7 @@ def _rel(collection: dict[str, Any], rel: str) -> list[dict[str, Any]]:
 
 
 def _provider_findings(root: Path) -> list[str]:
-    report = validate(root, structural=True, data=True)
+    report = validate(root, options=ValidationOptions(structural=True, data=True))
     return sorted(
         f.rule_id
         for f in report.findings

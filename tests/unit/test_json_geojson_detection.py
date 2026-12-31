@@ -1,20 +1,23 @@
-"""Tests for Issue #256: Detect if .json files are valid GeoJSON.
-
-GeoJSON files are often saved with .json extension rather than .geojson.
-Portolan should detect GeoJSON content by inspecting the file, not just
-relying on extension.
-
-See: https://github.com/portolan-sdi/portolan-cli/issues/256
-"""
+"""Detect if .json files are valid GeoJSON."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from portolan_cli.scan.classify import SkippedFile
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from portolan_cli.scan.core import ScanResult
+
+
+def _skipped(result: ScanResult) -> list[SkippedFile]:
+    """Return the skipped entries. The scanner records each one as a SkippedFile."""
+    assert all(isinstance(entry, SkippedFile) for entry in result.skipped)
+    return cast("list[SkippedFile]", result.skipped)
 
 
 @pytest.mark.unit
@@ -22,11 +25,6 @@ class TestJsonGeoJsonDetectionInScan:
     """Tests for .json file detection in scan_directory."""
 
     def test_json_with_geojson_content_is_detected_as_ready(self, fixtures_dir: Path) -> None:
-        """A .json file containing valid GeoJSON should be in ready list.
-
-        This is the core fix for Issue #256: rec_centers.json contains
-        a valid FeatureCollection but has .json extension instead of .geojson.
-        """
         from portolan_cli.scan.core import scan_directory
 
         scan_path = fixtures_dir / "scan" / "json_geojson"
@@ -36,7 +34,7 @@ class TestJsonGeoJsonDetectionInScan:
         ready_names = [f.path.name for f in result.ready]
         assert "rec_centers.json" in ready_names, (
             f"rec_centers.json should be detected as GeoJSON. "
-            f"Ready files: {ready_names}, Skipped: {[s.path.name for s in result.skipped]}"
+            f"Ready files: {ready_names}, Skipped: {[s.path.name for s in _skipped(result)]}"
         )
 
     def test_json_with_geojson_content_has_vector_format_type(self, fixtures_dir: Path) -> None:
@@ -63,11 +61,6 @@ class TestJsonGeoJsonDetectionInScan:
         assert rec_centers.extension == ".json"
 
     def test_plain_json_is_skipped(self, fixtures_dir: Path) -> None:
-        """A .json file without GeoJSON content should be in skipped list.
-
-        config.json is a plain settings file, not GeoJSON. It should not
-        be added to the ready list.
-        """
         from portolan_cli.scan.core import scan_directory
 
         scan_path = fixtures_dir / "scan" / "json_geojson"
@@ -75,7 +68,7 @@ class TestJsonGeoJsonDetectionInScan:
 
         # config.json should be skipped (not geospatial)
         ready_names = [f.path.name for f in result.ready]
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
 
         assert "config.json" not in ready_names, (
             f"config.json should NOT be in ready list (it's not GeoJSON). Ready: {ready_names}"
@@ -136,7 +129,7 @@ class TestJsonGeoJsonDetectionEdgeCases:
         json_file.write_text("[1, 2, 3, 4]")
 
         result = scan_directory(tmp_path)
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
         assert "array.json" in skipped_names
 
     def test_json_with_type_key_but_not_geojson_is_skipped(self, tmp_path: Path) -> None:
@@ -147,7 +140,7 @@ class TestJsonGeoJsonDetectionEdgeCases:
         json_file.write_text('{"type": "something_else", "data": [1, 2, 3]}')
 
         result = scan_directory(tmp_path)
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
         assert "not_geo.json" in skipped_names
 
     def test_large_json_geojson_is_detected(self, tmp_path: Path) -> None:
@@ -209,7 +202,7 @@ class TestJsonGeoJsonMixedDirectory:
 
         result = scan_directory(tmp_path)
         ready_names = [f.path.name for f in result.ready]
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
 
         assert "places.json" in ready_names
         assert "settings.json" in skipped_names
@@ -217,18 +210,9 @@ class TestJsonGeoJsonMixedDirectory:
 
 @pytest.mark.unit
 class TestJsonGeoJsonRobustness:
-    """Robustness tests for .json GeoJSON detection edge cases.
-
-    These tests cover error handling paths that could cause crashes or
-    incorrect behavior in production.
-    """
+    """Robustness tests for .json GeoJSON detection edge cases."""
 
     def test_binary_file_with_json_extension_is_skipped(self, tmp_path: Path) -> None:
-        """A binary file with .json extension should be skipped, not crash.
-
-        This tests the UnicodeDecodeError handling path. Binary files
-        cannot be decoded as UTF-8 and should be gracefully skipped.
-        """
         from portolan_cli.scan.core import scan_directory
 
         # Create a binary file with .json extension
@@ -240,18 +224,12 @@ class TestJsonGeoJsonRobustness:
 
         # Should be skipped, not raise an exception
         ready_names = [f.path.name for f in result.ready]
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
 
         assert "binary.json" not in ready_names
         assert "binary.json" in skipped_names
 
     def test_geojson_token_after_8kb_is_skipped(self, tmp_path: Path) -> None:
-        """A .json with GeoJSON type token AFTER 8KB should be skipped.
-
-        The detection reads only the first 8KB for performance.
-        If the type token appears later, the file is not detected as GeoJSON.
-        This is a known limitation documented in the code.
-        """
         from portolan_cli.scan.core import scan_directory
 
         # Create a file with GeoJSON type token appearing after 8KB
@@ -262,7 +240,7 @@ class TestJsonGeoJsonRobustness:
         json_file.write_text(content)
 
         result = scan_directory(tmp_path)
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
 
         # Should be skipped because token is beyond 8KB detection window
         assert "late_token.json" in skipped_names
@@ -299,7 +277,7 @@ class TestJsonGeoJsonRobustness:
         catalog_json.write_text('{"type": "Catalog", "id": "test"}')
 
         result = scan_directory(tmp_path)
-        skipped = [s for s in result.skipped if s.path.name == "catalog.json"]
+        skipped = [s for s in _skipped(result) if s.path.name == "catalog.json"]
 
         assert len(skipped) == 1
         assert skipped[0].category == FileCategory.STAC_METADATA
@@ -314,7 +292,7 @@ class TestJsonGeoJsonRobustness:
         collection_json.write_text('{"type": "Collection", "id": "test"}')
 
         result = scan_directory(tmp_path)
-        skipped = [s for s in result.skipped if s.path.name == "collection.json"]
+        skipped = [s for s in _skipped(result) if s.path.name == "collection.json"]
 
         assert len(skipped) == 1
         assert skipped[0].category == FileCategory.STAC_METADATA
@@ -328,17 +306,12 @@ class TestJsonGeoJsonRobustness:
         corrupt_json.write_bytes(b'{"type": "\x00FeatureCollection"}')
 
         result = scan_directory(tmp_path)
-        skipped_names = [s.path.name for s in result.skipped]
+        skipped_names = [s.path.name for s in _skipped(result)]
 
         # Should be skipped (null bytes don't match GeoJSON tokens)
         assert "corrupt.json" in skipped_names
 
     def test_json_with_bom_is_detected(self, tmp_path: Path) -> None:
-        """A GeoJSON .json file with UTF-8 BOM should still be detected.
-
-        Some editors add a BOM (Byte Order Mark) to UTF-8 files.
-        The detection should still work.
-        """
         from portolan_cli.scan.core import scan_directory
 
         # Create a GeoJSON file with UTF-8 BOM

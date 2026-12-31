@@ -1,26 +1,4 @@
-"""Directory scanning and issue detection for geospatial files.
-
-This module provides read-only analysis of directory structures to identify
-geospatial files ready for import and detect structural issues that could
-cause import failures.
-
-The scan command follows the ruff model: separate scanning/validation from
-import (like ruff check vs ruff format). See rationale.
-
-Example:
-    >>> from portolan_cli.scan.core import scan_directory, ScanOptions
-    >>> result = scan_directory(Path("/data/geospatial"))
-    >>> print(f"Found {len(result.ready)} files ready to import")
-    >>> if result.has_errors:
-    ...     print(f"Found {result.error_count} errors")
-
-Phase 1 MVP features:
-- File discovery with extension filtering
-- Recursive scanning with depth controls
-- Hidden file and symlink handling
-- Issue detection (14 types with 3 severity levels)
-- Human-readable and JSON output
-"""
+"""Directory scanning and issue detection for geospatial files."""
 
 from __future__ import annotations
 
@@ -35,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     # Type alias for progress callback
     from collections.abc import Callable, Iterator
+    from collections.abc import Set as AbstractSet
 
     from portolan_cli.scan.fix import ProposedFix
     from portolan_cli.scan.infer import CollectionSuggestion
@@ -49,10 +28,6 @@ from portolan_cli.collection_id import (
     normalize_collection_id,
     validate_collection_id,
 )
-from portolan_cli.constants import PARQUET_EXTENSION, WINDOWS_RESERVED_NAMES
-
-# Import format detection from formats.py (delegate to upstream)
-from portolan_cli.format_families import RASTER, VECTOR, is_geojson
 from portolan_cli.formats import (
     CloudNativeStatus,
     FormatInfo,
@@ -61,7 +36,7 @@ from portolan_cli.formats import (
     is_geoparquet,
     is_valid_parquet,
 )
-from portolan_cli.plugins.formats import plugin_extensions
+from portolan_cli.plugins.formats import extension_of, plugin_extensions
 from portolan_cli.scan.classify import (
     STAC_FILENAMES,
     FileCategory,
@@ -76,21 +51,32 @@ from portolan_cli.scan.detect import (
     is_filegdb,
     is_hive_partition_dir,
 )
+from portolan_core.constants import (
+    GEOSPATIAL_EXTENSIONS,
+    PARQUET_EXTENSION,
+    TABULAR_EXTENSIONS,
+    WINDOWS_RESERVED_NAMES,
+)
+from portolan_core.errors import ConfigError, ConversionError, NestedCollectionError
 
-# =============================================================================
+# Import format detection from formats.py (delegate to upstream)
+from portolan_core.format_families import RASTER, VECTOR, is_geojson
+from portolan_core.stac_links import require_flat_collections
+
+_PARENT_STEM_PARTS = 2
+_MIN_PARQUET_FILES = 2
+
 # Constants
-# =============================================================================
 
-# Recognized geospatial file extensions (primary assets)
-# Note: .parquet is NOT here because we need to check metadata to distinguish
-# GeoParquet (geospatial) from regular Parquet (tabular data).
+# Recognized geospatial file extensions. .parquet needs a metadata check to tell
+# GeoParquet from plain Parquet.
 RECOGNIZED_VECTOR_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".geojson",
         ".shp",
         ".gpkg",
         ".fgb",
-        ".pmtiles",  # PMTiles: cloud-native vector tiles (issue #198)
+        ".pmtiles",  # PMTiles: cloud-native vector tiles
     }
 )
 
@@ -98,11 +84,9 @@ RECOGNIZED_RASTER_EXTENSIONS: frozenset[str] = frozenset({".tif", ".tiff", ".jp2
 
 RECOGNIZED_EXTENSIONS: frozenset[str] = RECOGNIZED_VECTOR_EXTENSIONS | RECOGNIZED_RASTER_EXTENSIONS
 
-# Note: PARQUET_EXTENSION imported from portolan_cli.constants
+# Note: PARQUET_EXTENSION imported from portolan_core.constants
 
-# Overview/derivative formats (not primary assets)
-# Note: .pmtiles was removed from here — PMTiles is a primary cloud-native
-# format, not a derivative. See issue #198 and formats.py CLOUD_NATIVE_EXTENSIONS.
+# Overview/derivative formats (not primary assets). PMTiles is a primary format.
 OVERVIEW_EXTENSIONS: frozenset[str] = frozenset()
 
 # Shapefile sidecar extensions
@@ -117,12 +101,10 @@ LONG_PATH_THRESHOLD: int = 200
 # Matches: spaces, parentheses, brackets, control chars (0x00-0x1F, 0x7F), and non-ASCII
 INVALID_CHAR_PATTERN: re.Pattern[str] = re.compile(r"[\s()\[\]\x00-\x1f\x7f]|[^\x00-\x7f]")
 
-# WINDOWS_RESERVED_NAMES imported from portolan_cli.constants
+# WINDOWS_RESERVED_NAMES imported from portolan_core.constants
 
 
-# =============================================================================
 # Enums
-# =============================================================================
 
 
 class Severity(Enum):
@@ -147,6 +129,7 @@ class IssueType(Enum):
     LONG_PATH = "long_path"
     DUPLICATE_BASENAME = "duplicate_basename"
     MIXED_FORMATS = "mixed_formats"
+    FORMAT_HANDLER = "format_handler"
 
     # NEW: Special format detection
     FILEGDB_DETECTED = "filegdb_detected"
@@ -160,6 +143,7 @@ class IssueType(Enum):
 
     # NEW: Structure issues
     MIXED_FLAT_MULTIITEM = "mixed_flat_multiitem"
+    NESTED_COLLECTION = "nested_collection"
     ORPHAN_SIDECAR = "orphan_sidecar"
     MULTIPLE_GEO_PRIMARIES = "multiple_geo_primaries"
 
@@ -167,9 +151,7 @@ class IssueType(Enum):
     INVALID_COLLECTION_ID = "invalid_collection_id"
 
 
-# =============================================================================
 # Data Classes
-# =============================================================================
 
 
 @dataclass(frozen=True)
@@ -209,22 +191,7 @@ class ScanOptions:
 
 @dataclass(frozen=True)
 class ScannedFile:
-    """A geospatial file ready for import.
-
-    Attributes:
-        path: Absolute path to the file or directory.
-        relative_path: Path relative to scan root, using forward slashes.
-        extension: File extension (e.g., ".parquet", ".gdb").
-        format_type: Whether this is VECTOR or RASTER data.
-        size_bytes: Total size in bytes.
-        inferred_collection_id: Nested collection path derived from directory structure.
-            For nested catalogs, this is the parent directory path relative
-            to the scan root. Example: "climate/hittekaart" for a file at
-            climate/hittekaart/data.parquet. Empty string for files at scan root.
-        format_status: Cloud-native status classification (CLOUD_NATIVE, CONVERTIBLE, UNSUPPORTED).
-        format_display_name: Human-readable format name (e.g., "GeoParquet", "GeoTIFF (not COG)").
-        metadata: Format-specific metadata (e.g., gdbtable_count for FileGDB).
-    """
+    """A geospatial file ready for import."""
 
     path: Path
     relative_path: str
@@ -339,7 +306,7 @@ class ScanResult:
                     "format_type": f.format_type or "unknown",
                     "size_bytes": f.size_bytes,
                     "inferred_collection_id": f.inferred_collection_id or None,
-                    "format_status": f.format_status.value if f.format_status else None,
+                    "format_status": f.format_status.value,
                     "format_display_name": f.format_display_name or None,
                     "metadata": f.metadata,
                 }
@@ -388,9 +355,7 @@ class ScanResult:
             return False
 
 
-# =============================================================================
 # Internal Helper Classes
-# =============================================================================
 
 
 @dataclass
@@ -410,17 +375,19 @@ class _ScanContext:
     formats_by_dir: dict[Path, set[str]] = field(default_factory=lambda: defaultdict(set))
     # Track shapefile sidecars
     shapefile_sidecars: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    shapefile_primaries: set[str] = field(default_factory=set)
+    failed_handlers: set[Path] = field(default_factory=set)
+    handler_plans: dict[Path, tuple[str | None, Path | None]] = field(default_factory=dict)
     # Track special formats (FileGDB, etc.)
     special_formats: list[SpecialFormat] = field(default_factory=list)
     # Progress callback (called for each directory scanned)
     progress_callback: Callable[[], None] | None = None
     # Catalog that holds the scanned directory, for a conversion.handlers pin
     catalog_root: Path | None = None
+    nesting_metadata_or_uncertainty: bool = False
 
 
-# =============================================================================
 # Helper Functions
-# =============================================================================
 
 
 def _is_recognized_extension(ext: str) -> bool:
@@ -455,11 +422,7 @@ def _has_invalid_characters(name: str) -> bool:
 
 
 def _get_relative_path(path: Path, root: Path) -> str:
-    """Get path relative to root as forward-slash string.
-
-    Returns paths with forward slashes regardless of OS for STAC compatibility.
-    STAC uses URL-style paths which always use forward slashes.
-    """
+    """Get path relative to root as forward-slash string."""
     try:
         return path.relative_to(root).as_posix()
     except ValueError:
@@ -467,36 +430,7 @@ def _get_relative_path(path: Path, root: Path) -> str:
 
 
 def _infer_collection_id_from_relative_path(relative_path: str) -> str:
-    """Infer nested collection ID from a relative path.
-
-    The collection ID is the directory portion of the relative path,
-    representing the leaf collection in a nested catalog structure.
-    Hive-style partition directories (key=value) are stripped from the
-    collection ID since they represent Items, not Collections.
-
-    Warning:
-        ANY directory matching the pattern `key=value` (where key is a valid
-        identifier starting with letter/underscore) is treated as a Hive
-        partition and stripped. This includes directories that may not be
-        intended as partitions, e.g., "version=2.0/" or "config=prod/".
-        Users should avoid = in directory names unless intending partitioning.
-
-    Examples:
-        "data.parquet" -> ""
-        "collection/data.parquet" -> "collection"
-        "climate/hittekaart/data.parquet" -> "climate/hittekaart"
-        "env/air/quality/pm25.parquet" -> "env/air/quality"
-        "sites/contours/gms_feature_id=abc/data.parquet" -> "sites/contours"
-        "data/year=2024/month=01/file.parquet" -> "data"
-        "project/version=2.0/data.parquet" -> "project"  (version=2.0 stripped!)
-
-    Args:
-        relative_path: Path relative to scan root, using forward slashes.
-
-    Returns:
-        Collection ID (parent directory path, excluding Hive partitions).
-        Empty string for root-level files or files only under partition dirs.
-    """
+    """Infer nested collection ID from a relative path."""
     # Find the last slash - everything before it is the directory path
     last_slash_idx = relative_path.rfind("/")
     if last_slash_idx == -1:
@@ -507,28 +441,14 @@ def _infer_collection_id_from_relative_path(relative_path: str) -> str:
     dir_path = relative_path[:last_slash_idx]
     segments = dir_path.split("/")
 
-    # Filter out Hive partition directories (key=value pattern) and empty segments
-    # Per issue #448: any directory matching key=value is a partition, not collection
-    # Empty segments (from double slashes like "foo//bar") are also filtered
+    # Drop Hive partition segments (key=value) and empty segments from double slashes.
     non_partition_segments = [seg for seg in segments if seg and is_hive_partition_dir(seg) is None]
 
     return "/".join(non_partition_segments)
 
 
 def _get_format_info(path: Path, ext: str, catalog_root: Path | None = None) -> FormatInfo:
-    """Get cloud-native status and format info for a file.
-
-    This is a lightweight wrapper around get_cloud_native_status() that
-    handles errors gracefully for scan context.
-
-    Args:
-        path: Path to the file.
-        ext: File extension (lowercase).
-        catalog_root: Catalog root, for a ``conversion.handlers`` pin.
-
-    Returns:
-        FormatInfo with status, display_name, target_format, and error_message.
-    """
+    """Get cloud-native status and format info for a file."""
     try:
         return get_cloud_native_status(path, catalog_root)
     except (FileNotFoundError, IsADirectoryError):
@@ -548,16 +468,7 @@ def _make_skipped_file(
     path: Path,
     size_bytes: int | None = None,
 ) -> SkippedFile:
-    """Create a SkippedFile with proper classification.
-
-    Args:
-        ctx: Scan context (provides root for relative path).
-        path: Path to the file being skipped.
-        size_bytes: File size in bytes (for thumbnail classification).
-
-    Returns:
-        SkippedFile with category and reason from classify_file.
-    """
+    """Create a SkippedFile with proper classification."""
     category, reason_type, reason_message = classify_file(path, size_bytes)
     return SkippedFile(
         path=path,
@@ -576,9 +487,7 @@ def _is_overview_extension(ext: str) -> bool:
     return ext.lower() in OVERVIEW_EXTENSIONS
 
 
-# =============================================================================
 # Issue Detection Functions
-# =============================================================================
 
 
 def _check_incomplete_shapefile(ctx: _ScanContext, shp_path: Path) -> None:
@@ -655,19 +564,7 @@ def _check_long_path(ctx: _ScanContext, path: Path) -> None:
 
 
 def _check_symlink_loop(ctx: _ScanContext, path: Path, is_directory: bool) -> bool:
-    """Check for symlink loop using inode tracking. Returns True if loop detected.
-
-    Only tracks inodes for directories to prevent infinite recursion.
-    File symlinks pointing to the same target are NOT considered loops.
-
-    Args:
-        ctx: Scan context with visited_inodes set.
-        path: Path to check (must be a symlink).
-        is_directory: True if the symlink target is a directory.
-
-    Returns:
-        True if a directory symlink loop was detected, False otherwise.
-    """
+    """Check for symlink loop using inode tracking. Returns True if loop detected."""
     # Only track directory inodes - file symlinks to same target are valid
     if not is_directory:
         return False
@@ -696,23 +593,7 @@ def _check_symlink_loop(ctx: _ScanContext, path: Path, is_directory: bool) -> bo
 def _check_broken_symlink(
     ctx: _ScanContext, path: Path, is_symlink: bool, is_file: bool, is_dir: bool
 ) -> bool:
-    """Check if a symlink is broken (target doesn't exist). Returns True if broken.
-
-    A broken symlink is one where:
-    - is_symlink is True (it's a symlink)
-    - is_file is False (target isn't a file or doesn't exist)
-    - is_dir is False (target isn't a directory)
-
-    Args:
-        ctx: Scan context for recording issues.
-        path: Path to check.
-        is_symlink: True if entry is a symlink.
-        is_file: Result of is_file(follow_symlinks=True).
-        is_dir: Result of is_dir(follow_symlinks=True).
-
-    Returns:
-        True if broken symlink was detected and reported, False otherwise.
-    """
+    """Check if a symlink is broken (target doesn't exist). Returns True if broken."""
     if is_symlink and not is_file and not is_dir:
         # Read the symlink target for the message
         try:
@@ -736,25 +617,14 @@ def _check_broken_symlink(
 
 
 def _check_orphan_sidecars(ctx: _ScanContext) -> None:
-    """Check for sidecar files without a corresponding primary (.shp) file.
-
-    Orphan sidecars are .dbf, .shx, .prj, etc. files that don't have a
-    matching .shp file in the same directory with the same stem.
-    """
-    # Get all stems that have a .shp file
-    shp_stems: set[str] = set()
-    for scanned in ctx.ready:
-        if scanned.extension == ".shp":
-            key = f"{scanned.path.parent}/{scanned.path.stem}"
-            shp_stems.add(key)
-
+    """Check for sidecar files without a corresponding primary (.shp) file."""
     # Check each sidecar group for orphans
     for key, sidecars in ctx.shapefile_sidecars.items():
-        if key not in shp_stems and sidecars:
+        if key not in ctx.shapefile_primaries and sidecars:
             # This is an orphan - sidecars exist but no .shp
             # Extract parent dir and stem from key
             parts = key.rsplit("/", 1)
-            if len(parts) == 2:
+            if len(parts) == _PARENT_STEM_PARTS:
                 parent_str, stem = parts
                 parent = Path(parent_str)
             else:
@@ -777,22 +647,7 @@ def _check_orphan_sidecars(ctx: _ScanContext) -> None:
 
 
 def _check_mixed_structure(ctx: _ScanContext) -> None:
-    """Check for mixed flat/multi-item directory structure.
-
-    This detects directories that have both files directly AND files in
-    subdirectories, which indicates an unclear catalog structure.
-    Is this directory a single item with multiple files, or is each
-    subdirectory a separate item?
-
-    This check applies to ALL directories with geo-assets, not just root.
-
-    Algorithm: O(n × depth) where depth is tree depth (typically ~10).
-    For each directory with files, walk UP the parent chain checking if
-    any ancestor also has files. This replaces the previous O(n²) approach
-    that compared all pairs of directories.
-
-    See: https://github.com/portolan-sdi/portolan-cli/issues/314
-    """
+    """Check for mixed flat/multi-item directory structure."""
     # Build set of directories with files for O(1) lookup
     dirs_with_files: set[Path] = {d for d, files in ctx.primaries_by_dir.items() if files}
 
@@ -803,7 +658,7 @@ def _check_mixed_structure(ctx: _ScanContext) -> None:
     for dir_path in dirs_with_files:
         # Walk up the parent chain
         parent = dir_path.parent
-        while parent != ctx.root.parent and parent != dir_path:
+        while parent not in (ctx.root.parent, dir_path):
             if parent in dirs_with_files and parent not in flagged_dirs:
                 # Parent has files AND we (descendant) have files = mixed structure
                 flagged_dirs.add(parent)
@@ -820,24 +675,179 @@ def _check_mixed_structure(ctx: _ScanContext) -> None:
             parent = parent.parent
 
 
+def _plain_tables_need_no_targets(
+    ctx: _ScanContext, root: Path, tables: list[SkippedFile], extensions: AbstractSet[str]
+) -> bool:
+    """Use a complete, unowned scan of disabled plain Parquet without add planning."""
+    from portolan_core.config import get_setting
+
+    if (
+        ctx.ready
+        or ctx.failed_handlers
+        or ctx.nesting_metadata_or_uncertainty
+        or ctx.catalog_root is not None
+        or PARQUET_EXTENSION in extensions
+    ):
+        return False
+    if (
+        not ctx.options.recursive
+        or ctx.options.max_depth is not None
+        or ctx.options.follow_symlinks
+        or ctx.options.include_hidden
+        or not tables
+    ):
+        return False
+    if any(
+        file.path.suffix.lower() != PARQUET_EXTENSION
+        or file.category != FileCategory.TABULAR_DATA
+        or file.reason_type != SkipReasonType.NOT_GEOSPATIAL
+        for file in tables
+    ):
+        return False
+    return not bool(get_setting("tabular.enabled", catalog_path=root))
+
+
+def _check_nested_collections(ctx: _ScanContext, pins: dict[str, str]) -> None:
+    """Use cheap directory candidates before resolving add's collection targets."""
+    root = (ctx.catalog_root or ctx.root).resolve()
+    table_records = [
+        f
+        for f in ctx.skipped
+        if isinstance(f, SkippedFile) and f.path.suffix.lower() in TABULAR_EXTENSIONS
+    ]
+    extensions = plugin_extensions() | pins.keys()
+    if _plain_tables_need_no_targets(ctx, root, table_records, extensions):
+        return
+    tables = [file.path for file in table_records]
+    ambiguous = extensions and any(f.extension in extensions for f in ctx.ready)
+    possible = {path.parent for path in tables}
+    if extensions:
+        possible.update(path.parent.parent for path in tables if extension_of(path) in extensions)
+    for directory, formats in ctx.formats_by_dir.items():
+        if formats != {RASTER} or ambiguous:
+            possible.add(directory)
+        if RASTER in formats or ambiguous:
+            possible.add(directory.parent)
+    if ctx.options.follow_symlinks:
+        links = {p.resolve().parent for p in tables + [f.path for f in ctx.ready] if p.is_symlink()}
+        possible |= links | {d.parent for d in links}
+    keys = {
+        _infer_collection_id_from_relative_path(f"{path.relative_to(root)}/asset")
+        for path in map(Path.resolve, possible)
+        if path.is_relative_to(root)
+    } - {"", "."}
+    try:
+        require_flat_collections(root, keys)
+        return
+    except (NestedCollectionError, OSError, ValueError):
+        pass
+    targets = _scan_collection_targets(ctx, root, tables)
+    _report_nested_targets(ctx, root, targets)
+
+
+def _scan_collection_targets(ctx: _ScanContext, root: Path, tables: list[Path]) -> set[str]:
+    """Resolve each source directory independently so one bad host cannot hide another."""
+    from portolan_cli.add import (
+        _collect_files_for_add,
+        _collection_targets,
+        _pmtiles_rendered,
+        _RecordedItem,
+        _without_lone_pmtiles,
+    )
+    from portolan_core.run_state import RunState
+
+    @contextlib.contextmanager
+    def report_errors(directory: Path) -> Iterator[None]:
+        try:
+            yield
+        except (
+            ConfigError,
+            ConversionError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ) as error:
+            ctx.issues.append(
+                ScanIssue(
+                    directory,
+                    _get_relative_path(directory, ctx.root),
+                    IssueType.NESTED_COLLECTION,
+                    Severity.ERROR,
+                    f"Cannot check collection nesting: {error}",
+                )
+            )
+
+    state = RunState.open(root)
+    groups: dict[Path, list[Path]] = defaultdict(list)
+    for path in tables + [file.path for file in ctx.ready]:
+        resolved = path.resolve()
+        groups[resolved.parent].append(resolved)
+    collected: dict[Path, list[tuple[Path, str]]] = {}
+    outputs: dict[Path, Path | None] = {}
+    recorded: dict[Path, list[_RecordedItem]] = {}
+    standalone_ids: dict[Path, str] = {}
+    for directory, paths in groups.items():
+        with report_errors(directory):
+            collected[directory] = _collect_files_for_add(
+                paths,
+                root,
+                None,
+                [],
+                force=True,
+                state=state,
+                on_handler_error=lambda path, error: _report_handler_error(ctx, path, error),
+                excluded_paths=ctx.failed_handlers,
+                plans=ctx.handler_plans,
+                deferred_outputs=outputs,
+                recorded_items=recorded,
+                standalone_ids=standalone_ids,
+            )
+    rendered = _pmtiles_rendered(outputs)
+    targets: set[str] = set()
+    for directory, files in collected.items():
+        with report_errors(directory):
+            eligible = _without_lone_pmtiles(files, rendered, lambda _path, _reason: None)
+            targets.update(
+                _collection_targets(
+                    eligible, root, state, recorded_items=recorded, standalone_ids=standalone_ids
+                )
+            )
+    return targets
+
+
+def _report_nested_targets(ctx: _ScanContext, root: Path, targets: set[str]) -> None:
+    """Check independent catalog branches even when one cannot be read."""
+    branches: dict[Path, set[str]] = defaultdict(set)
+    directories = {key: (root / key).resolve() for key in sorted(targets)}
+    paths = set(directories.values())
+    for key, directory in directories.items():
+        branch = next(
+            (parent for parent in reversed(directory.parents) if parent in paths), directory
+        )
+        branches[branch].add(key)
+    for keys in branches.values():
+        try:
+            require_flat_collections(root, keys)
+        except NestedCollectionError as error:
+            message = error.message
+        except (OSError, ValueError) as error:
+            message = f"Cannot check collection nesting: {error}"
+        else:
+            continue
+        ctx.issues.append(
+            ScanIssue(ctx.root, ".", IssueType.NESTED_COLLECTION, Severity.ERROR, message)
+        )
+
+
 def _check_multiple_geo_primaries(ctx: _ScanContext) -> None:
-    """Check for multiple GeoParquet files in the same directory.
-
-    Multiple GeoParquet files in the same directory creates structural
-    ambiguity about which is the primary geo-asset for catalog purposes.
-    This is distinct from MULTIPLE_PRIMARIES (generic) because it specifically
-    targets the GeoParquet case and enables targeted guidance.
-
-    Key rule: One GeoParquet + multiple plain Parquet = VALID (companions OK)
-
-    Only GeoParquet files (those with geo metadata) are counted as geo-primaries.
-    Plain Parquet files (lookup tables, metadata) are companions, not primaries.
-    """
+    """Check for multiple GeoParquet files in the same directory."""
     for dir_path, primaries in ctx.primaries_by_dir.items():
         # Filter to only .parquet files
         parquet_files = [p for p in primaries if p.suffix.lower() == ".parquet"]
 
-        if len(parquet_files) < 2:
+        if len(parquet_files) < _MIN_PARQUET_FILES:
             continue  # At most 1 parquet file, no issue
 
         # Count how many are actual GeoParquet (have geo metadata)
@@ -858,12 +868,7 @@ def _check_multiple_geo_primaries(ctx: _ScanContext) -> None:
 
 
 def _check_collection_ids(ctx: _ScanContext) -> None:
-    """Check directory names for valid collection ID format.
-
-    Per portolan-spec/structure.md, collection IDs SHOULD:
-    - Contain only lowercase letters, numbers, hyphens, and underscores
-    - Start with a letter
-    """
+    """Check directory names for valid collection ID format."""
     # Get unique directories that contain geospatial files
     checked_dirs: set[Path] = set()
 
@@ -938,9 +943,8 @@ def _finalize_multi_asset_checks(ctx: _ScanContext) -> None:
                 )
             )
 
-    # Check for duplicate basenames WITHIN the same directory only.
-    # Files with same name in sibling directories (e.g., 2010/radios.parquet and
-    # 2022/radios.parquet) are intentional organization, not duplicates.
+    # Duplicate basenames count only within one directory. Sibling directories
+    # such as 2010/ and 2022/ are intentional.
     for paths in ctx.basenames.values():
         if len(paths) > 1:
             # Group by parent directory
@@ -964,24 +968,12 @@ def _finalize_multi_asset_checks(ctx: _ScanContext) -> None:
 
 
 def is_windows_reserved_name(name: str) -> bool:
-    """Check if a filename is a Windows reserved device name.
-
-    Args:
-        name: Filename (stem only, without extension) to check.
-
-    Returns:
-        True if the name is a Windows reserved name.
-    """
+    """Check if a filename is a Windows reserved device name."""
     return name.lower() in WINDOWS_RESERVED_NAMES
 
 
 def _check_windows_reserved(ctx: _ScanContext, path: Path) -> None:
-    """Check if path contains Windows reserved names.
-
-    This is a cross-platform compatibility check. Files with Windows
-    reserved names (CON, PRN, AUX, NUL, COMx, LPTx) cannot be created
-    or accessed on Windows systems.
-    """
+    """Check if path contains Windows reserved names."""
     # Check the file/directory name itself
     stem = path.stem.lower()
     if stem in WINDOWS_RESERVED_NAMES:
@@ -1015,20 +1007,11 @@ def _check_windows_reserved(ctx: _ScanContext, path: Path) -> None:
             break
 
 
-# =============================================================================
 # Core Scan Functions
-# =============================================================================
 
 
 def _get_dir_size(path: Path) -> int:
-    """Calculate total size of all files in a directory (non-recursive).
-
-    Args:
-        path: Path to directory.
-
-    Returns:
-        Total size in bytes of all files in the directory.
-    """
+    """Calculate total size of all files in a directory (non-recursive)."""
     total = 0
     try:
         for entry in os.scandir(path):
@@ -1041,16 +1024,7 @@ def _get_dir_size(path: Path) -> int:
 
 
 def _gather_filegdb_metadata(path: Path) -> dict[str, Any]:
-    """Gather FileGDB-specific metadata.
-
-    Args:
-        path: Path to FileGDB directory.
-
-    Returns:
-        Dict with keys:
-        - gdbtable_count: Number of .gdbtable files
-        - lock_files_present: True if lock files detected (ArcGIS may have it open)
-    """
+    """Gather FileGDB-specific metadata."""
     gdbtable_count = 0
     lock_files_present = False
 
@@ -1078,22 +1052,10 @@ def _walk_entry(
     entry: os.DirEntry[str],
     dirs_to_process: list[Path],
 ) -> Iterator[tuple[Path, int]]:
-    """Handle one directory entry found by the walk.
-
-    Yields the entry when it is a file or a FileGDB. Appends it to
-    dirs_to_process when it is a directory the walk must descend into. Yields
-    nothing for a hidden entry, a skipped symlink, or an entry that cannot be
-    read.
-
-    Args:
-        ctx: Scan context. The function appends an issue to it on a stat failure.
-        entry: Directory entry from os.scandir.
-        dirs_to_process: List that collects the subdirectories to walk next.
-
-    Yields:
-        Tuples of (path, size in bytes).
-    """
+    """Handle one directory entry found by the walk."""
     options = ctx.options
+    if entry.name.lower() in {".portolan", "catalog.json", "collection.json", "versions.json"}:
+        ctx.nesting_metadata_or_uncertainty = True
     if not options.include_hidden and _is_hidden(entry.name):
         return
 
@@ -1103,9 +1065,11 @@ def _walk_entry(
         is_dir = entry.is_dir(follow_symlinks=options.follow_symlinks)
         is_file = entry.is_file(follow_symlinks=options.follow_symlinks)
     except OSError:
+        ctx.nesting_metadata_or_uncertainty = True
         return
 
     if is_symlink:
+        ctx.nesting_metadata_or_uncertainty = True
         if not options.follow_symlinks:
             return
         if _check_symlink_loop(ctx, path, is_directory=is_dir):
@@ -1147,11 +1111,7 @@ def _walk_entry(
 def _discover_files(
     ctx: _ScanContext,
 ) -> Iterator[tuple[Path, int]]:
-    """Discover files using os.walk with depth control.
-
-    Yields (file_path, file_size) tuples for all files found.
-    Uses os.walk for performance as recommended in design doc.
-    """
+    """Discover files using os.walk with depth control."""
     root = ctx.root
     options = ctx.options
 
@@ -1173,6 +1133,7 @@ def _discover_files(
         try:
             entries = list(os.scandir(start))
         except PermissionError:
+            ctx.nesting_metadata_or_uncertainty = True
             ctx.issues.append(
                 ScanIssue(
                     path=start,
@@ -1199,10 +1160,7 @@ def _discover_files(
 
 
 def _other_format_type(path: Path, ext: str, catalog_root: Path | None = None) -> str | None:
-    """Return the family of a recognized or plugin extension, or None to skip.
-
-    A plugin format handler reads its own extensions (#947).
-    """
+    """Return the family of a recognized or plugin extension, or None to skip."""
     if _is_recognized_extension(ext):
         return _get_format_type(ext)
     if ext in plugin_extensions():
@@ -1210,44 +1168,106 @@ def _other_format_type(path: Path, ext: str, catalog_root: Path | None = None) -
     return None
 
 
+def _process_filegdb(ctx: _ScanContext, path: Path, size: int) -> None:
+    """Add a FileGDB directory to the ready list as one convertible asset."""
+    # Gather FileGDB-specific metadata
+    metadata = _gather_filegdb_metadata(path)
+
+    # Compute relative path and inferred collection ID
+    relative_path = _get_relative_path(path, ctx.root)
+    inferred_collection_id = _infer_collection_id_from_relative_path(relative_path)
+
+    # Create ScannedFile for FileGDB directory
+    # FileGDB is convertible to GeoParquet
+    scanned = ScannedFile(
+        path=path,
+        relative_path=relative_path,
+        extension=".gdb",
+        format_type=VECTOR,
+        size_bytes=size,
+        inferred_collection_id=inferred_collection_id,
+        format_status=CloudNativeStatus.CONVERTIBLE,
+        format_display_name="FileGDB",
+        metadata=metadata,
+    )
+    ctx.ready.append(scanned)
+
+    # Track for duplicate/multi-asset detection
+    ctx.basenames[path.name.lower()].append(path)
+    ctx.primaries_by_dir[path.parent].append(path)
+    ctx.formats_by_dir[path.parent].add(VECTOR)
+
+
+def _parquet_skip(path: Path, root: Path) -> SkippedFile | None:
+    """Return the skip record of a .parquet file that is not GeoParquet, or None."""
+    # First check if it's a valid Parquet file at all (not corrupted)
+    if not is_valid_parquet(path):
+        # File has .parquet extension but is corrupted or not a valid Parquet
+        return SkippedFile(
+            path=path,
+            relative_path=_get_relative_path(path, root),
+            category=FileCategory.UNKNOWN,
+            reason_type=SkipReasonType.INVALID_FORMAT,
+            reason_message="File has .parquet extension but is not a valid Parquet file (corrupted or wrong format)",
+        )
+    if not is_geoparquet(path):
+        # Regular Parquet (tabular data), not a geospatial asset
+        # Create SkippedFile directly since classify_file can't detect non-geo parquet
+        return SkippedFile(
+            path=path,
+            relative_path=_get_relative_path(path, root),
+            category=FileCategory.TABULAR_DATA,
+            reason_type=SkipReasonType.NOT_GEOSPATIAL,
+            reason_message="Parquet file without GeoParquet metadata (tabular data)",
+        )
+    return None
+
+
+def _json_skip(path: Path, name: str, root: Path) -> SkippedFile | None:
+    """Return the skip record of a .json file that is not GeoJSON, or None."""
+    # Skip STAC metadata files first. Other .json files may be GeoJSON, so inspect them.
+    if name in STAC_FILENAMES:
+        # STAC metadata file - skip with proper classification
+        return SkippedFile(
+            path=path,
+            relative_path=_get_relative_path(path, root),
+            category=FileCategory.STAC_METADATA,
+            reason_type=SkipReasonType.METADATA_FILE,
+            reason_message=f"{name} is STAC catalog metadata",
+        )
+    # A STAC item file is named after its parent directory: tile_0_0/tile_0_0.json.
+    if path.stem.lower() == path.parent.name.lower():
+        return SkippedFile(
+            path=path,
+            relative_path=_get_relative_path(path, root),
+            category=FileCategory.STAC_METADATA,
+            reason_type=SkipReasonType.METADATA_FILE,
+            reason_message=f"{path.name} is a STAC item metadata file",
+        )
+    if not is_geojson(path):
+        # Plain JSON, not GeoJSON. The content check overrides classify_file.
+        return SkippedFile(
+            path=path,
+            relative_path=_get_relative_path(path, root),
+            category=FileCategory.UNKNOWN,
+            reason_type=SkipReasonType.NOT_GEOSPATIAL,
+            reason_message="JSON file does not contain GeoJSON content",
+        )
+    return None
+
+
 def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
     """Process a single discovered file or FileGDB directory."""
-    # Check for FileGDB directory FIRST - these are yielded by _discover_files
-    # as directories to be treated as single assets
-    # Issue #154: FileGDBs should be added to ready list (not special_formats)
-    # so they can be processed by `portolan add`
+    # A FileGDB directory is one asset, ready for `portolan add`.
     if path.is_dir() and is_filegdb(path):
-        # Gather FileGDB-specific metadata
-        metadata = _gather_filegdb_metadata(path)
-
-        # Compute relative path and inferred collection ID
-        relative_path = _get_relative_path(path, ctx.root)
-        inferred_collection_id = _infer_collection_id_from_relative_path(relative_path)
-
-        # Create ScannedFile for FileGDB directory
-        # FileGDB is convertible to GeoParquet
-        scanned = ScannedFile(
-            path=path,
-            relative_path=relative_path,
-            extension=".gdb",
-            format_type=VECTOR,
-            size_bytes=size,
-            inferred_collection_id=inferred_collection_id,
-            format_status=CloudNativeStatus.CONVERTIBLE,
-            format_display_name="FileGDB",
-            metadata=metadata,
-        )
-        ctx.ready.append(scanned)
-
-        # Track for duplicate/multi-asset detection
-        ctx.basenames[path.name.lower()].append(path)
-        ctx.primaries_by_dir[path.parent].append(path)
-        ctx.formats_by_dir[path.parent].add(VECTOR)
+        _process_filegdb(ctx, path, size)
         return
 
     ext = path.suffix.lower()
     name = path.name
     parent = path.parent
+    if ext == ".shp":
+        ctx.shapefile_primaries.add(f"{parent}/{path.stem}")
 
     # Check for zero-byte file first
     if _check_zero_byte_file(ctx, path, size):
@@ -1279,79 +1299,16 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
 
     # Handle .parquet specially - must check if it's GeoParquet
     if ext == PARQUET_EXTENSION:
-        # First check if it's a valid Parquet file at all (not corrupted)
-        if not is_valid_parquet(path):
-            # File has .parquet extension but is corrupted or not a valid Parquet
-            ctx.skipped.append(
-                SkippedFile(
-                    path=path,
-                    relative_path=_get_relative_path(path, ctx.root),
-                    category=FileCategory.UNKNOWN,
-                    reason_type=SkipReasonType.INVALID_FORMAT,
-                    reason_message="File has .parquet extension but is not a valid Parquet file (corrupted or wrong format)",
-                )
-            )
-            return
-        if not is_geoparquet(path):
-            # Regular Parquet (tabular data), not a geospatial asset
-            # Create SkippedFile directly since classify_file can't detect non-geo parquet
-            ctx.skipped.append(
-                SkippedFile(
-                    path=path,
-                    relative_path=_get_relative_path(path, ctx.root),
-                    category=FileCategory.TABULAR_DATA,
-                    reason_type=SkipReasonType.NOT_GEOSPATIAL,
-                    reason_message="Parquet file without GeoParquet metadata (tabular data)",
-                )
-            )
+        skipped = _parquet_skip(path, ctx.root)
+        if skipped is not None:
+            ctx.skipped.append(skipped)
             return
         # It's GeoParquet - treat as vector format
         format_type = VECTOR
     elif ext == ".json":
-        # Handle .json files - need content inspection for GeoJSON detection
-        # Issue #256: GeoJSON files are often saved with .json extension
-        #
-        # But first, check for STAC metadata files (catalog.json, collection.json, etc.)
-        # These should be skipped as metadata, not inspected for GeoJSON content.
-        if name in STAC_FILENAMES:
-            # STAC metadata file - skip with proper classification
-            ctx.skipped.append(
-                SkippedFile(
-                    path=path,
-                    relative_path=_get_relative_path(path, ctx.root),
-                    category=FileCategory.STAC_METADATA,
-                    reason_type=SkipReasonType.METADATA_FILE,
-                    reason_message=f"{name} is STAC catalog metadata",
-                )
-            )
-            return
-        # Check for STAC item files: JSON files named after their parent directory
-        # Pattern: item_dir/item_dir.json (e.g., tile_0_0/tile_0_0.json)
-        # This is the standard Portolan item structure
-        if path.stem.lower() == path.parent.name.lower():
-            ctx.skipped.append(
-                SkippedFile(
-                    path=path,
-                    relative_path=_get_relative_path(path, ctx.root),
-                    category=FileCategory.STAC_METADATA,
-                    reason_type=SkipReasonType.METADATA_FILE,
-                    reason_message=f"{path.name} is a STAC item metadata file",
-                )
-            )
-            return
-        if not is_geojson(path):
-            # Plain JSON, not GeoJSON - skip with informative message
-            # We override classify_file here because we have specific knowledge:
-            # we inspected the content and determined it's not GeoJSON.
-            ctx.skipped.append(
-                SkippedFile(
-                    path=path,
-                    relative_path=_get_relative_path(path, ctx.root),
-                    category=FileCategory.UNKNOWN,
-                    reason_type=SkipReasonType.NOT_GEOSPATIAL,
-                    reason_message="JSON file does not contain GeoJSON content",
-                )
-            )
+        skipped = _json_skip(path, name, ctx.root)
+        if skipped is not None:
+            ctx.skipped.append(skipped)
             return
         # It's GeoJSON in a .json file - treat as vector format
         format_type = VECTOR
@@ -1388,13 +1345,50 @@ def _process_file(ctx: _ScanContext, path: Path, size: int) -> None:
     ctx.primaries_by_dir[parent].append(path)
     ctx.formats_by_dir[parent].add(format_type)
 
-    # Track shapefile primary for completeness check
-    if ext == ".shp":
-        stem = path.stem
-        key = f"{parent}/{stem}"
-        # Ensure key exists for later checking
-        if key not in ctx.shapefile_sidecars:
-            ctx.shapefile_sidecars[key] = set()
+
+def _report_handler_error(ctx: _ScanContext, path: Path, error: ConversionError) -> None:
+    """Report a handler-selection failure on the affected file."""
+    candidate = path.resolve()
+    if candidate in ctx.failed_handlers:
+        return
+    ctx.failed_handlers.add(candidate)
+    ctx.issues.append(
+        ScanIssue(
+            path,
+            _get_relative_path(path, ctx.root),
+            IssueType.FORMAT_HANDLER,
+            Severity.ERROR,
+            str(error),
+        )
+    )
+
+
+def _handler_check(
+    root: Path, pins: dict[str, str], plans: dict[Path, tuple[str | None, Path | None]]
+) -> Callable[[Path], None] | None:
+    """Use add's selection and output planning for extensions with custom handlers or pins."""
+    plugins = plugin_extensions()
+    extensions = (plugins | pins.keys()) & (GEOSPATIAL_EXTENSIONS | plugins)
+    if not extensions:
+        return None
+
+    from portolan_cli.add import _checked_add_plan
+    from portolan_core.config import get_ignored_files
+    from portolan_core.run_state import RunState
+
+    state = RunState.open(root)
+    patterns = get_ignored_files(root, state=state)
+
+    def check(path: Path) -> None:
+        candidate = path.resolve() if path.is_symlink() else path
+        extension = extension_of(candidate)
+        if extension not in extensions:
+            return
+        if extension == ".json" and _json_skip(candidate, candidate.name, root) is not None:
+            return
+        _checked_add_plan(candidate, root, patterns, state, plans=plans)
+
+    return check
 
 
 def scan_directory(
@@ -1402,30 +1396,7 @@ def scan_directory(
     options: ScanOptions | None = None,
     progress_callback: Callable[[], None] | None = None,
 ) -> ScanResult:
-    """Scan a directory for geospatial files and issues.
-
-    This is the primary entry point for the scan module.
-
-    Args:
-        path: Directory path to scan.
-        options: Scan configuration options. Defaults to ScanOptions().
-        progress_callback: Optional callback called for each directory scanned.
-            Used for progress reporting. Called with no arguments.
-
-    Returns:
-        ScanResult containing ready files, issues, and skipped files.
-
-    Raises:
-        FileNotFoundError: If path does not exist.
-        NotADirectoryError: If path is not a directory.
-
-    Example:
-        >>> from portolan_cli.scan.core import scan_directory, ScanOptions
-        >>> result = scan_directory(Path("/data/geospatial"))
-        >>> print(f"Found {len(result.ready)} files ready to import")
-        >>> if result.has_errors:
-        ...     print(f"Found {result.error_count} errors")
-    """
+    """Scan a directory for geospatial files and issues."""
     # Validate path
     if not path.exists():
         raise FileNotFoundError(f"Path does not exist: {path}")
@@ -1437,6 +1408,7 @@ def scan_directory(
         options = ScanOptions()
 
     from portolan_cli.catalog import find_catalog_root
+    from portolan_cli.conversion_config import get_handler_pins
 
     # Create scan context. A scan outside a catalog reads no handler pin.
     ctx = _ScanContext(
@@ -1446,9 +1418,22 @@ def scan_directory(
         catalog_root=find_catalog_root(path, require_operational=False),
     )
 
+    root = ctx.catalog_root or ctx.root
+    pins = get_handler_pins(root)
+    check_handler = _handler_check(root, pins, ctx.handler_plans)
+
     # Discover and process files
     for file_path, file_size in _discover_files(ctx):
-        _process_file(ctx, file_path, file_size)
+        try:
+            if check_handler is not None:
+                check_handler(file_path)
+            _process_file(ctx, file_path, file_size)
+        except ConversionError as error:
+            if file_path.suffix.lower() == ".shp":
+                ctx.shapefile_primaries.add(f"{file_path.parent}/{file_path.stem}")
+            elif _is_sidecar_extension(file_path.suffix):
+                _process_file(ctx, file_path, file_size)
+            _report_handler_error(ctx, file_path, error)
 
     # Check incomplete shapefiles
     for scanned in ctx.ready:
@@ -1463,6 +1448,7 @@ def scan_directory(
 
     # Check for mixed flat/multi-item structure
     _check_mixed_structure(ctx)
+    _check_nested_collections(ctx, pins)
 
     # Check for multiple GeoParquet files in same directory
     _check_multiple_geo_primaries(ctx)

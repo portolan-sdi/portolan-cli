@@ -1,8 +1,4 @@
-"""Tests for catalog-wide push functionality (issue #224).
-
-This module tests the ability to push all collections at once without
-specifying --collection flag.
-"""
+"""Tests for catalog-wide push functionality."""
 
 from __future__ import annotations
 
@@ -23,6 +19,8 @@ from portolan_cli.sync.push import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from portolan_cli.sync.report import Report
 
 # Mark all tests in this module as unit tests
 pytestmark = pytest.mark.unit
@@ -110,16 +108,21 @@ class TestDiscoverCollections:
         assert collections == ["apple", "mango", "zebra"]
 
 
+def _setup_collections(root: Path, *names: str) -> None:
+    _setup_valid_catalog(root)
+    empty = json.dumps({"spec_version": "1.0.0", "current_version": None, "versions": []})
+    for name in names:
+        (root / name).mkdir()
+        (root / name / "versions.json").write_text(empty)
+
+
 class TestPushAllCollections:
     """Tests for push_all_collections() function."""
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_pushes_single_collection(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections pushes a single collection successfully."""
-        _setup_valid_catalog(tmp_path)
-
-        (tmp_path / "col1").mkdir()
-        (tmp_path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -144,8 +147,7 @@ class TestPushAllCollections:
         assert result.total_files_uploaded == 5
         assert result.total_versions_pushed == 1
 
-        # Verify push_async was called with expected arguments
-        # Note: concurrency and chunk_concurrency use defaults (8 and 4 per Issue #344)
+        # concurrency and chunk_concurrency use the defaults (8 and 4).
         mock_push.assert_called_once()
         call_kwargs = mock_push.call_args.kwargs
         assert call_kwargs["catalog_root"] == tmp_path
@@ -162,11 +164,7 @@ class TestPushAllCollections:
         self, mock_push: MagicMock, tmp_path: Path
     ) -> None:
         """push_all_collections processes multiple collections in sequence."""
-        _setup_valid_catalog(tmp_path)
-
-        for name in ["col1", "col2", "col3"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1", "col2", "col3")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -198,11 +196,7 @@ class TestPushAllCollections:
         self, mock_push: MagicMock, tmp_path: Path
     ) -> None:
         """push_all_collections continues processing after individual failures."""
-        _setup_valid_catalog(tmp_path)
-
-        for name in ["col1", "col2", "col3"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1", "col2", "col3")
 
         def push_side_effect(**kwargs: Any) -> PushResult:
             if kwargs["collection"] == "col2":
@@ -243,13 +237,33 @@ class TestPushAllCollections:
         assert mock_push.call_count == 3
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
+    def test_failed_collection_that_landed_adds_its_counts(
+        self, mock_push: MagicMock, tmp_path: Path
+    ) -> None:
+        """A landed collection is live, so the totals count it. One that did not land adds none."""
+        _setup_collections(tmp_path, "ok", "landed", "lost")
+        results = {
+            "ok": PushResult(success=True, files_uploaded=2, versions_pushed=1),
+            "landed": PushResult(
+                success=False, files_uploaded=5, versions_pushed=1, errors=["x"], landed=True
+            ),
+            "lost": PushResult(success=False, files_uploaded=3, versions_pushed=1, errors=["y"]),
+        }
+        mock_push.side_effect = lambda **kwargs: results[kwargs["collection"]]
+
+        result = push_all_collections(catalog_root=tmp_path, destination="s3://bucket/catalog")
+
+        assert (result.successful_collections, result.failed_collections) == (1, 2)
+        assert (result.total_files_uploaded, result.total_versions_pushed) == (7, 2)
+        assert result.landed_collections == 1
+        data = result.to_dict()
+        assert (data["total_files_uploaded"], data["total_versions_pushed"]) == (7, 2)
+        assert data["landed_collections"] == 1
+
+    @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_reports_all_errors_at_end(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections collects and reports all errors."""
-        _setup_valid_catalog(tmp_path)
-
-        for name in ["col1", "col2"]:
-            (tmp_path / name).mkdir()
-            (tmp_path / name / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1", "col2")
 
         def push_side_effect(**kwargs: Any) -> PushResult:
             if kwargs["collection"] == "col1":
@@ -308,10 +322,7 @@ class TestPushAllCollections:
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_dry_run_mode(self, mock_push: MagicMock, tmp_path: Path) -> None:
         """push_all_collections passes dry_run flag to individual pushes."""
-        _setup_valid_catalog(tmp_path)
-
-        (tmp_path / "col1").mkdir()
-        (tmp_path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -341,19 +352,13 @@ class TestPushAllCollections:
 
     @patch("portolan_cli.sync.push.push_async", new_callable=AsyncMock)
     def test_dry_run_reports_would_push_estimate(
-        self, mock_push: MagicMock, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        mock_push: MagicMock,
+        print_report: Report,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Dry-run per-collection and summary counts use the would-push estimate.
-
-        Regression for Issue #804. A dry-run does no remote check, so push()
-        returns files_uploaded=0 and versions_pushed=0. The catalog-wide report
-        must show the local upper-bound estimate instead of 0/0, which otherwise
-        contradicts the "Would push up to N" line and misleads an operator.
-        """
-        _setup_valid_catalog(tmp_path)
-
-        (tmp_path / "col1").mkdir()
-        (tmp_path / "col1" / "versions.json").write_text(json.dumps({"versions": []}))
+        _setup_collections(tmp_path, "col1")
 
         mock_push.return_value = PushResult(
             success=True,
@@ -372,6 +377,7 @@ class TestPushAllCollections:
             force=False,
             dry_run=True,
             profile=None,
+            report=print_report,
         )
 
         # The uploaded counts stay at 0 because a dry-run uploads nothing.
@@ -396,12 +402,6 @@ class TestCatalogWideDryRunJson:
     def test_dry_run_json_reports_zero_uploaded(
         self, mock_push_all: MagicMock, tmp_path: Path
     ) -> None:
-        """A dry-run uploads nothing, so the JSON envelope reports 0 uploaded.
-
-        Regression for Issue #833. The estimate belongs in the would-push fields.
-        The total_files_uploaded and total_versions_pushed fields stay at 0. An
-        agent that reads total_files_uploaded must not see the estimate there.
-        """
         _setup_valid_catalog(tmp_path)
 
         mock_push_all.return_value = PushAllResult(

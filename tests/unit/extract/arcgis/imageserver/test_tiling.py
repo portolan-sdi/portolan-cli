@@ -1,11 +1,4 @@
-"""Tests for ImageServer tile grid calculation.
-
-These tests cover:
-- Basic tile grid computation
-- Edge cases: tiny extents, uneven divisions, negative coordinates
-- Tile count calculation
-- TileSpec properties
-"""
+"""Tests for ImageServer tile grid calculation."""
 
 from __future__ import annotations
 
@@ -114,7 +107,7 @@ class TestComputeTileGrid:
         tile = tiles[0]
         assert tile.x == 0
         assert tile.y == 0
-        assert tile.bbox == (0, 0, 100, 100)
+        assert tile.bbox == (0.0, 0.0, 100.0, 100.0)
         assert tile.width_px == 10
         assert tile.height_px == 10
 
@@ -128,12 +121,16 @@ class TestComputeTileGrid:
         assert len(tiles) == 4
 
         # Row 0
-        assert tiles[0].x == 0 and tiles[0].y == 0
-        assert tiles[1].x == 1 and tiles[1].y == 0
+        assert tiles[0].x == 0
+        assert tiles[0].y == 0
+        assert tiles[1].x == 1
+        assert tiles[1].y == 0
 
         # Row 1
-        assert tiles[2].x == 0 and tiles[2].y == 1
-        assert tiles[3].x == 1 and tiles[3].y == 1
+        assert tiles[2].x == 0
+        assert tiles[2].y == 1
+        assert tiles[3].x == 1
+        assert tiles[3].y == 1
 
     @pytest.mark.unit
     def test_tile_bbox_values(self) -> None:
@@ -144,10 +141,10 @@ class TestComputeTileGrid:
         assert len(tiles) == 2
 
         # First tile: (0,0) to (100,100)
-        assert tiles[0].bbox == (0, 0, 100, 100)
+        assert tiles[0].bbox == (0.0, 0.0, 100.0, 100.0)
 
         # Second tile: (100,0) to (200,100)
-        assert tiles[1].bbox == (100, 0, 200, 100)
+        assert tiles[1].bbox == (100.0, 0.0, 200.0, 100.0)
 
     @pytest.mark.unit
     def test_edge_tile_clipping(self) -> None:
@@ -158,11 +155,11 @@ class TestComputeTileGrid:
         assert len(tiles) == 2
 
         # First tile: full size
-        assert tiles[0].bbox == (0, 0, 100, 100)
+        assert tiles[0].bbox == (0.0, 0.0, 100.0, 100.0)
         assert tiles[0].width_px == 100
 
         # Edge tile: clipped
-        assert tiles[1].bbox == (100, 0, 150, 100)
+        assert tiles[1].bbox == (100.0, 0.0, 150.0, 100.0)
         assert tiles[1].width_px == 50  # Only 50 pixels wide
 
     @pytest.mark.unit
@@ -174,11 +171,11 @@ class TestComputeTileGrid:
         assert len(tiles) == 2
 
         # First tile: full size
-        assert tiles[0].bbox == (0, 0, 100, 100)
+        assert tiles[0].bbox == (0.0, 0.0, 100.0, 100.0)
         assert tiles[0].height_px == 100
 
         # Bottom tile: clipped
-        assert tiles[1].bbox == (0, 100, 100, 150)
+        assert tiles[1].bbox == (0.0, 100.0, 100.0, 150.0)
         assert tiles[1].height_px == 50
 
     @pytest.mark.unit
@@ -189,8 +186,8 @@ class TestComputeTileGrid:
 
         assert len(tiles) == 2
 
-        assert tiles[0].bbox == (-100, -50, 0, 50)
-        assert tiles[1].bbox == (0, -50, 100, 50)
+        assert tiles[0].bbox == (-100.0, -50.0, 0.0, 50.0)
+        assert tiles[1].bbox == (0.0, -50.0, 100.0, 50.0)
 
     @pytest.mark.unit
     def test_non_integer_pixel_size(self) -> None:
@@ -198,7 +195,6 @@ class TestComputeTileGrid:
         extent = {"xmin": 0, "ymin": 0, "xmax": 100.5, "ymax": 100.5}
         tiles = list(compute_tile_grid(extent, pixel_size_x=0.5, pixel_size_y=0.5, tile_size=100))
 
-        # 100.5 / (0.5 * 100) = 2.01 -> ceil = 3 tiles per axis? No, let's verify
         # tile_width_map = 100 * 0.5 = 50 map units
         # num_cols = ceil(100.5 / 50) = ceil(2.01) = 3
         assert len(tiles) == 9  # 3x3 grid
@@ -279,10 +275,8 @@ class TestComputeTileGrid:
         # X pixels are 2x larger than Y pixels
         tiles = list(compute_tile_grid(extent, pixel_size_x=2, pixel_size_y=1, tile_size=50))
 
-        # tile_width_map = 50 * 2 = 100
-        # tile_height_map = 50 * 1 = 50
-        # cols = ceil(200 / 100) = 2
-        # rows = ceil(100 / 50) = 2
+        # tile map size = 50 * 2 by 50 * 1 = 100 by 50
+        # cols = ceil(200 / 100) = 2, rows = ceil(100 / 50) = 2
         assert len(tiles) == 4
 
 

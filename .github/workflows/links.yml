@@ -5,15 +5,12 @@
 # their reasons live in portolan-ops norms/ci.md. Put this repo's exceptions
 # in lychee.toml (paths) or .lycheeignore (URLs) at the repo root.
 #
-# A push or pull request checks relative links and anchors, offline. The
-# weekly run checks external URLs and keeps one "Broken external links"
-# issue current. Link rot never fails a pull request.
+# The weekly run checks external URLs and keeps one "Broken external
+# links" issue current. A manual dispatch runs the same check. Link rot
+# never fails a pull request, and pull requests do not run this workflow.
 name: Links
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   schedule:
     - cron: "41 7 * * 2"
   workflow_dispatch:
@@ -22,18 +19,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   links:
-    # v1 is a moving major tag. A change to a rule reaches this repo when
-    # the tag moves, not when ops merges.
-    uses: portolan-sdi/portolan-ops/.github/workflows/reusable-links.yml@v1
+    # Sync delivers this workflow file from portolan-ops. A change to it
+    # arrives here as a sync PR.
+    # actionlint v1.7.12 rejects the $/ form that zizmor suggests.
+    uses: ./.github/workflows/reusable-links.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       issues: write
     with:
-      # Report only while the fleet fixes the links it has now. Then this
-      # changes to true and links / lychee becomes a required check.
+      # The weekly run reports through its issue. It does not fail.
       fail: false

@@ -1,9 +1,4 @@
-"""Unit tests for add._finalize_with_backend.
-
-Covers the versioning + on_post_add dispatch that occurs after a batch of
-items has been written to the filesystem.  All I/O is mocked so no real
-Iceberg installation is required.
-"""
+"""Unit tests for add._finalize_with_backend."""
 
 from __future__ import annotations
 
@@ -13,15 +8,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from portolan_cli.add import PreparedItem, _finalize_with_backend
-from portolan_cli.run_state import RunState
 from portolan_cli.version_ops import commit_run
+from portolan_core.run_state import RunState
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 
 def _publish_through_iceberg(tmp_path: Path, item: PreparedItem, state: RunState) -> MagicMock:
@@ -29,7 +22,7 @@ def _publish_through_iceberg(tmp_path: Path, item: PreparedItem, state: RunState
     with (
         patch("portolan_cli.version_ops.publish_version") as mock_publish,
         patch("portolan_cli.backends.get_backend") as mock_get_backend,
-        patch("portolan_cli.config.get_setting", return_value=None),
+        patch("portolan_core.config.get_setting", return_value=None),
     ):
         mock_get_backend.return_value = MagicMock(spec=[])
         _finalize_with_backend(
@@ -59,7 +52,7 @@ def _make_item(
     """
     item_dir = tmp_path / collection_id
     if not is_collection_level:
-        item_dir = item_dir / item_id
+        item_dir /= item_id
     item_dir.mkdir(parents=True, exist_ok=True)
     asset_path = item_dir / filename
     asset_path.write_bytes(b"fake data")
@@ -77,9 +70,7 @@ def _make_item(
     )
 
 
-# ---------------------------------------------------------------------------
 # Tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -102,7 +93,7 @@ class TestFinalizeWithBackend:
         with (
             patch("portolan_cli.version_ops.publish_version") as mock_publish,
             patch("portolan_cli.backends.get_backend") as mock_get_backend,
-            patch("portolan_cli.config.get_setting", return_value=None),
+            patch("portolan_core.config.get_setting", return_value=None),
         ):
             mock_backend = MagicMock(spec=[])  # no on_post_add
             mock_get_backend.return_value = mock_backend
@@ -189,7 +180,7 @@ class TestFinalizeWithBackend:
         with (
             patch("portolan_cli.version_ops.publish_version"),
             patch("portolan_cli.backends.get_backend") as mock_get_backend,
-            patch("portolan_cli.config.get_setting", return_value=None),
+            patch("portolan_core.config.get_setting", return_value=None),
         ):
             mock_backend = MagicMock()
             mock_backend.on_post_add.side_effect = RuntimeError("upload failed")
@@ -212,7 +203,6 @@ class TestFinalizeWithBackend:
     def test_item_id_does_not_rename_the_asset_directory(
         self, tmp_path: Path, state: RunState
     ) -> None:
-        """Issue #840: --item-id names the item. The key follows the file."""
         item_dir = tmp_path / "imagery" / "rapidai4eo"
         item_dir.mkdir(parents=True)
         tif = item_dir / "rapidai4eo.tif"
@@ -229,7 +219,7 @@ class TestFinalizeWithBackend:
         with (
             patch("portolan_cli.version_ops.publish_version") as mock_publish,
             patch("portolan_cli.backends.get_backend"),
-            patch("portolan_cli.config.get_setting", return_value=None),
+            patch("portolan_core.config.get_setting", return_value=None),
         ):
             _finalize_with_backend(
                 catalog_root=tmp_path,
@@ -255,7 +245,7 @@ class TestFinalizeWithBackend:
         with (
             patch("portolan_cli.version_ops.publish_version"),
             patch("portolan_cli.backends.get_backend") as mock_get_backend,
-            patch("portolan_cli.config.get_setting", return_value=None),
+            patch("portolan_core.config.get_setting", return_value=None),
         ):
             mock_backend = MagicMock()
             mock_get_backend.return_value = mock_backend

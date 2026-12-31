@@ -1,41 +1,33 @@
-"""Partitioning support for large GeoParquet files.
-
-This module provides automatic spatial partitioning of large GeoParquet files
-using geoparquet-io's KD-tree partitioning. Partitioned collections
-use Hive-style directories where each partition becomes a STAC Item.
-
-Issue #443: Supports arbitrary Hive partition column names (not just kdtree/h3/s2/quadkey/a5),
-multi-level partitions (year=*/month=*), and schema consistency validation.
-
-Usage:
-    from portolan_cli.partitioning import should_partition, partition_geoparquet
-
-    if should_partition(file_path, threshold_gb=2.0):
-        partitions = partition_geoparquet(file_path, output_dir)
-        # Each partition path can be used to create a STAC Item
-
-    # For pre-existing partitioned data with arbitrary columns:
-    from portolan_cli.partitioning import detect_partitioning, build_glob_pattern
-
-    metadata = detect_partitioning(directory)  # Auto-detects any Hive columns
-    glob = build_glob_pattern(partition_columns=["gms_feature_id"])
-"""
+"""Partitioning support for large GeoParquet files."""
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from portolan_cli.trace import count
+from portolan_core.config import get_setting
+from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import (
+    contained_link_target,
+    contained_path,
+    is_glob_href,
+    iter_links,
+    owned_item_hrefs,
+)
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
-    from portolan_cli.config import ConfigSource
+    from portolan_core.config import ConfigSource
 
 
 @dataclass
@@ -64,6 +56,9 @@ DEFAULT_STRATEGY = "kdtree"
 # through a symlink loop or a deeply nested tree.
 MAX_PARTITION_DEPTH = 20
 
+# A Hive-style directory name: column=value
+_HIVE_DIR = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)=.+$")
+
 # Partition column names by strategy
 PARTITION_COLUMNS = {
     "kdtree": "kdtree_cell",
@@ -79,16 +74,7 @@ def should_partition(
     threshold_gb: float = DEFAULT_THRESHOLD_GB,
     enabled: bool = True,
 ) -> bool:
-    """Check if a file should be partitioned based on size threshold.
-
-    Args:
-        file_path: Path to the GeoParquet file.
-        threshold_gb: Size threshold in GB (default: 2.0 per OGC best practices).
-        enabled: Whether partitioning is enabled (default: True).
-
-    Returns:
-        True if file exceeds threshold and partitioning is enabled.
-    """
+    """Check if a file should be partitioned based on size threshold."""
     if not enabled:
         return False
 
@@ -100,12 +86,7 @@ def should_partition(
 
 @dataclass
 class PartitionPromptDecision:
-    """Config-driven decision inputs for the interactive partition prompt.
-
-    The library computes *whether* there is anything to prompt about (config
-    gating + which files exceed the threshold); the CLI owns the actual TTY
-    check and ``click.confirm`` prompt.
-    """
+    """Config-driven decision inputs for the interactive partition prompt."""
 
     enabled: bool
     """Value of ``partitioning.enabled`` (default True)."""
@@ -127,23 +108,7 @@ def find_large_partition_candidates(
     *,
     state: ConfigSource | None = None,
 ) -> PartitionPromptDecision:
-    """Read partition config and scan paths for files that would be partitioned.
-
-    Reads ``partitioning.{enabled,prompt,threshold_gb}`` (hierarchical config)
-    and, when both ``enabled`` and ``prompt`` are set, scans ``resolved_paths``
-    for ``.parquet`` files exceeding the threshold. Returns an empty
-    ``large_files`` list when gating is disabled so the caller can skip the
-    prompt. Does no terminal I/O — the TTY check and confirmation live in the CLI.
-
-    Args:
-        resolved_paths: Paths (files or directories) the add command will import.
-        catalog_root: Catalog root used for hierarchical config lookup.
-        state: The run state, which parses the config once per run.
-
-    Returns:
-        A :class:`PartitionPromptDecision` describing the gating and candidates.
-    """
-    from portolan_cli.config import get_setting
+    """Read partition config and scan paths for files that would be partitioned."""
 
     def _setting(key: str) -> Any:
         if state is not None:
@@ -175,6 +140,17 @@ def find_large_partition_candidates(
     )
 
 
+def _large_parquet(path: Path, threshold_gb: float) -> tuple[Path, float] | None:
+    """Return the path and its size in GB when it exceeds ``threshold_gb``, else None."""
+    try:
+        if should_partition(path, threshold_gb=threshold_gb, enabled=True):
+            return (path, path.stat().st_size / (1024 * 1024 * 1024))
+    except OSError:
+        # Skip files with permission errors or broken symlinks
+        return None
+    return None
+
+
 def _scan_partition_candidates(
     resolved_paths: list[Path], threshold_gb: float
 ) -> list[tuple[Path, float]]:
@@ -182,19 +158,15 @@ def _scan_partition_candidates(
     large_files: list[tuple[Path, float]] = []
     for p in resolved_paths:
         try:
+            candidates: Iterable[Path] = []
             if p.is_file() and p.suffix.lower() == ".parquet":
-                if should_partition(p, threshold_gb=threshold_gb, enabled=True):
-                    size_gb = p.stat().st_size / (1024 * 1024 * 1024)
-                    large_files.append((p, size_gb))
+                candidates = [p]
             elif p.is_dir():
-                for pq_file in p.rglob("*.parquet"):
-                    try:
-                        if should_partition(pq_file, threshold_gb=threshold_gb, enabled=True):
-                            size_gb = pq_file.stat().st_size / (1024 * 1024 * 1024)
-                            large_files.append((pq_file, size_gb))
-                    except OSError:
-                        # Skip files with permission errors or broken symlinks
-                        continue
+                candidates = p.rglob("*.parquet")
+            for candidate in candidates:
+                found = _large_parquet(candidate, threshold_gb)
+                if found is not None:
+                    large_files.append(found)
         except OSError:
             # Skip paths with permission errors or broken symlinks
             continue
@@ -208,28 +180,10 @@ def partition_geoparquet(
     target_rows: int = DEFAULT_TARGET_ROWS,
     verbose: bool = False,
 ) -> list[Path]:
-    """Partition a GeoParquet file using spatial indexing.
-
-    Uses geoparquet-io's partition_by_kdtree (or other strategies) to split
-    large files into manageable partitions. Uses Hive-style
-    partitioning so each partition can become a STAC Item.
-
-    Args:
-        input_path: Path to the input GeoParquet file.
-        output_dir: Directory for partitioned output.
-        strategy: Partitioning strategy (kdtree, h3, s2, quadkey). Default: kdtree.
-        target_rows: Target rows per partition. Default: 120,000.
-        verbose: Enable verbose output.
-
-    Returns:
-        List of paths to the created partition files.
-
-    Raises:
-        ValueError: If strategy is not supported.
-    """
+    """Partition a GeoParquet file using spatial indexing."""
     import shutil
 
-    from geoparquet_io.core.partition.by_kdtree import (  # type: ignore[import-untyped]
+    from geoparquet_io.core.partition.by_kdtree import (
         partition_by_kdtree,
     )
 
@@ -265,15 +219,7 @@ def partition_geoparquet(
 
 
 def _collect_partition_files(output_dir: Path, strategy: str) -> list[Path]:
-    """Collect partition files from Hive-style output directory.
-
-    Args:
-        output_dir: Directory containing partitioned output.
-        strategy: Partitioning strategy used.
-
-    Returns:
-        List of paths to partition parquet files.
-    """
+    """Collect partition files from Hive-style output directory."""
     partition_col = PARTITION_COLUMNS.get(strategy, f"{strategy}_cell")
     pattern = f"{partition_col}=*"
 
@@ -288,16 +234,7 @@ def _collect_partition_files(output_dir: Path, strategy: str) -> list[Path]:
 
 
 def get_partition_info(partition_path: Path) -> dict[str, str]:
-    """Extract partition information from a partition file path.
-
-    Args:
-        partition_path: Path to a partition parquet file in Hive-style structure.
-
-    Returns:
-        Dict with partition metadata:
-        - cell_id: The partition cell identifier
-        - partition_column: The column name used for partitioning
-    """
+    """Extract partition information from a partition file path."""
     # Parse Hive-style directory name: "column_name=value"
     parent_name = partition_path.parent.name
     match = re.match(r"^(.+)=(.+)$", parent_name)
@@ -319,26 +256,7 @@ def build_glob_pattern(
     strategy: str = DEFAULT_STRATEGY,
     partition_columns: list[str] | None = None,
 ) -> str:
-    """Build glob pattern for collection-level asset href.
-
-    Per Issue #351, partitioned collections expose a glob URL for bulk access.
-    Per Issue #443, supports arbitrary partition column names and multi-level partitions.
-
-    Args:
-        strategy: Partitioning strategy used (for backwards compatibility).
-        partition_columns: Explicit list of partition column names. Takes precedence
-            over strategy. For multi-level partitions, provide columns in order
-            (e.g., ["year", "month"]).
-
-    Returns:
-        Relative glob pattern like "./kdtree_cell=*/*.parquet" for Hive-style partitions,
-        or "./year=*/month=*/*.parquet" for multi-level partitions.
-
-    Note:
-        The pattern matches ALL .parquet files in partition directories.
-        geoparquet-io creates files named by cell ID (e.g., "0000000000.parquet").
-        Do not place additional parquet files in partition directories.
-    """
+    """Build glob pattern for collection-level asset href."""
     if partition_columns:
         # Build multi-level glob pattern from explicit columns
         pattern_parts = [f"{col}=*" for col in partition_columns]
@@ -349,38 +267,387 @@ def build_glob_pattern(
     return f"./{partition_col}=*/*.parquet"
 
 
-def build_remote_glob(
-    remote_base: str,
-    collection_id: str,
-    strategy: str = DEFAULT_STRATEGY,
-    partition_columns: list[str] | None = None,
-) -> str:
-    """Build absolute remote glob URL for portolan:glob field.
+# The URL schemes whose objects a client can list (PORTO-FMT-064).
+_LISTABLE_SCHEMES = ("s3://", "gs://", "az://")
 
-    Per Issue #443, supports arbitrary partition column names and multi-level partitions.
 
-    Args:
-        remote_base: Remote storage base URL (e.g., "s3://bucket/").
-        collection_id: The collection identifier.
-        strategy: Partitioning strategy used (for backwards compatibility).
-        partition_columns: Explicit list of partition column names. Takes precedence
-            over strategy. For multi-level partitions, provide columns in order.
+def _pattern_in(collection_path: str, glob: str) -> str | None:
+    """The part of ``glob`` below the collection directory, or None when it points elsewhere."""
+    if "://" in glob:
+        marker = f"/{collection_path}/"
+        start = glob.rfind(marker)
+        pattern = glob[start + len(marker) :] if start >= 0 else ""
+    else:
+        pattern = glob.removeprefix("./")
+    return None if pattern.startswith(("/", "../")) else pattern or None
 
-    Returns:
-        Absolute glob URL like "s3://bucket/collection/kdtree_cell=*/*.parquet",
-        or "s3://bucket/collection/year=*/month=*/*.parquet" for multi-level.
+
+def _layout_pattern(document: dict[str, Any]) -> str | None:
+    """The local pattern of every partition file, from the partition keys."""
+    keys = document.get("partition:keys")
+    names = (
+        [key.get("name") for key in keys if isinstance(key, dict)] if isinstance(keys, list) else []
+    )
+    columns = [name for name in names if isinstance(name, str) and name]
+    if not columns:
+        return None
+    return build_glob_pattern(partition_columns=columns).removeprefix("./")
+
+
+def _glob_hrefs(document: dict[str, Any]) -> list[str]:
+    """The asset hrefs of a collection that are file patterns."""
+    assets = document.get("assets")
+    hrefs = [
+        asset.get("href")
+        for asset in (assets.values() if isinstance(assets, dict) else ())
+        if isinstance(asset, dict)
+    ]
+    return [href for href in hrefs if isinstance(href, str) and is_glob_href(href)]
+
+
+def _matches(collection_dir: Path, pattern: str) -> bool:
+    """Whether at least one local file matches ``pattern``."""
+    try:
+        return any(path.is_file() for path in collection_dir.glob(pattern))
+    except (NotImplementedError, ValueError):  # not a relative pattern pathlib accepts
+        return False
+
+
+def is_partitioned(document: dict[str, Any]) -> bool:
+    """Whether a collection declares any ``partition:`` field."""
+    return any(key.startswith("partition:") for key in document)
+
+
+def authored_glob(document: dict[str, Any]) -> str | None:
+    """A ``partition:glob`` that names files outside the collection directory, such as a URL."""
+    glob = document.get("partition:glob")
+    outside = isinstance(glob, str) and glob and _pattern_below(glob, None) is None
+    return str(glob) if outside else None
+
+
+def has_listable_glob(document: dict[str, Any]) -> bool:
+    """Whether ``partition:glob`` is an absolute URL that a client can list."""
+    glob = document.get("partition:glob")
+    return isinstance(glob, str) and glob.startswith(_LISTABLE_SCHEMES)
+
+
+@dataclass(frozen=True)
+class PartitionReference:
+    """What ``reference_partitions`` did to one collection."""
+
+    collection: str
+    changed: bool = False
+    removed: tuple[tuple[str, str], ...] = ()
+    """The key and href of each glob asset that it removed."""
+
+    kept_glob: str | None = None
+    """A ``partition:glob`` that does not start with ``base``."""
+
+    base: str | None = None
+    """The URL of the collection below the remote."""
+
+    def messages(self, *, dry_run: bool = False) -> list[str]:
+        """One line for the user per removed asset, and one for a glob that stays."""
+        verb = "Would remove" if dry_run else "Removed"
+        lines = [
+            f"{verb} asset '{key}' ({href}) of '{self.collection}': the partition reference "
+            "names the same files. No data file changes"
+            for key, href in self.removed
+        ]
+        if self.kept_glob is not None:
+            lines.append(
+                f"Kept partition:glob of '{self.collection}': {self.kept_glob} is not below "
+                f"{self.base}. To point it there, delete the field and run this again"
+            )
+        return lines
+
+
+def _files_of(collection_dir: Path, pattern: str) -> set[Path]:
+    """The local files that ``pattern`` matches, with symlinks resolved."""
+    try:
+        return {path.resolve() for path in collection_dir.glob(pattern) if path.is_file()}
+    except (NotImplementedError, ValueError):  # not a relative pattern pathlib accepts
+        return set()
+
+
+def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
+    """The partition files that the items of a collection name."""
+    root = collection_dir.resolve()
+    item_paths: list[Path] = []
+    for link, href, _ in iter_links(document, collection_dir, ("item", "child")):
+        path = contained_link_target(root, collection_dir, href)
+        if path is None:
+            continue
+        if link["rel"] == "item":
+            item_paths.append(path)
+        elif path.name == "catalog.json" and path.is_file():
+            item_paths.extend(item for _href, item in owned_item_hrefs(path, catalog_root=root))
+    # One file for each asset: the one on disk, else the decoded name.
+    return {
+        next((root / name for name in names if (root / name).is_file()), root / names[-1])
+        for path in item_paths
+        for names in _partition_files_of(path, root)
+    }
+
+
+def item_file_count(collection_dir: Path) -> int:
+    """How many partition files the items name. Zero without a ``partition:file_count``."""
+    path = collection_dir / "collection.json"
+    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    document = document if isinstance(document, dict) else {}
+    counted = isinstance(document.get("partition:file_count"), int)
+    return len(_item_files(document, collection_dir)) if counted else 0
+
+
+def lower_file_count(collection_dir: Path, before: int) -> None:
+    """Take the files that left the items since ``before`` off ``partition:file_count``."""
+    gone = before - item_file_count(collection_dir)
+    if not before or gone <= 0:
+        return
+    path = collection_dir / "collection.json"
+    if path.is_file():
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["partition:file_count"] = max(document["partition:file_count"] - gone, 0)
+        write_json_atomic(path, document)
+
+
+def _is_data_glob(asset: object) -> bool:
+    """Whether an asset is a pattern of Parquet data, the kind of asset that can repeat partitions."""
+    if not isinstance(asset, dict):
+        return False
+    href, roles, media_type = asset.get("href"), asset.get("roles"), asset.get("type")
+    return (
+        isinstance(href, str)
+        and is_glob_href(href)
+        and href.lower().endswith(".parquet")
+        and isinstance(roles, list)
+        and "data" in roles
+        and "source" not in roles
+        and (media_type is None or "parquet" in str(media_type).lower())
+    )
+
+
+def reference_partitions(
+    document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object
+) -> PartitionReference:
+    """Point ``partition:glob`` below ``remote``, and drop each asset that repeats the partitions.
+
+    An absolute ``partition:glob`` stays, because its author can name another host.
     """
-    # Normalize: ensure no trailing slash on base
-    base = remote_base.rstrip("/")
+    if not is_partitioned(document):
+        return PartitionReference(collection_path)
+    base = None
+    if isinstance(remote, str) and remote.startswith(_LISTABLE_SCHEMES):
+        base = f"{remote.rstrip('/')}/{collection_path}/"
+    declared = document.get("partition:glob") or None
+    pattern = _layout_pattern(document)
+    kept_glob = None
+    changed = False
+    authored = authored_glob(document)
+    if base is not None and authored is not None:
+        kept_glob = None if authored.startswith(base) else authored
+    elif base is not None and (own := _pattern_below(declared, None) or pattern):
+        document["partition:glob"] = base + own
+        changed = True
 
-    if partition_columns:
-        # Build multi-level glob pattern from explicit columns
-        pattern_parts = [f"{col}=*" for col in partition_columns]
-        return f"{base}/{collection_id}/" + "/".join(pattern_parts) + "/*.parquet"
+    glob = document.get("partition:glob") if has_listable_glob(document) else None
+    published = _pattern_below(glob, base) if glob and base and glob.startswith(base) else None
+    item_files: set[Path] | None = None
 
-    # Backwards compatibility: use strategy to determine column name
-    partition_col = PARTITION_COLUMNS.get(strategy, f"{strategy}_cell")
-    return f"{base}/{collection_id}/{partition_col}=*/*.parquet"
+    def repeats(href: str) -> bool:
+        """Whether the partition reference names every file that ``href`` names, and no others."""
+        nonlocal item_files
+        if href == glob:
+            return True
+        local = _pattern_below(href, base)
+        if local is None or not (published or pattern):
+            return False
+        files = _files_of(collection_dir, local)
+        whole = published or str(pattern)
+        if item_files is None:
+            item_files = _item_files(document, collection_dir)
+        # In a partial checkout, only the items tell of the partitions that are not on disk.
+        if local != whole and (
+            not files or files != _files_of(collection_dir, whole) or item_files - files
+        ):
+            return False
+        return bool(published) or (bool(item_files) and files <= item_files)
+
+    found = document.get("assets")
+    assets: dict[str, Any] = found if isinstance(found, dict) else {}
+    removed = []
+    for key, asset in list(assets.items()):
+        if _is_data_glob(asset) and repeats(asset["href"]):
+            del assets[key]
+            removed.append((key, asset["href"]))
+    return PartitionReference(
+        collection_path, changed or bool(removed), tuple(removed), kept_glob, base
+    )
+
+
+def _pattern_below(glob: object, base: str | None) -> str | None:
+    """The part of ``glob`` below the collection: a relative glob, or one that starts with ``base``."""
+    if not isinstance(glob, str):
+        return None
+    if base is not None and glob.startswith(base):
+        glob = glob[len(base) :]
+    pattern = glob.removeprefix("./")
+    outside = "://" in pattern or pattern.startswith(("/", "../"))
+    return None if outside else pattern or None
+
+
+def configured_remote(
+    catalog_root: Path, collection_dir: Path, *, state: ConfigSource | None = None
+) -> str | None:
+    """The remote setting of a collection. None for one in ``config.yaml``, which Portolan refuses."""
+    try:
+        remote = get_setting(
+            "remote", catalog_path=catalog_root, collection_path=collection_dir, state=state
+        )
+    except ValueError:
+        return None
+    return str(remote) if remote else None
+
+
+def reference_published_partitions(
+    content: bytes,
+    collection_dir: Path,
+    collection_path: str,
+    destination: str,
+    *,
+    remote: object = None,
+) -> tuple[bytes, PartitionReference]:
+    """The bytes of a ``collection.json`` with its partition reference below ``destination``.
+
+    The URL that ``add`` built from the configured ``remote`` moves with the copy.
+    """
+    unchanged = PartitionReference(collection_path)
+    try:
+        document = json.loads(content)
+    except ValueError:
+        return content, unchanged
+    if not isinstance(document, dict):
+        return content, unchanged
+    built = [
+        f"{str(base).rstrip('/')}/{collection_path}/{_layout_pattern(document)}"
+        for base in (remote, destination)
+    ]
+    if remote and document.get("partition:glob") == built[0] != built[1]:
+        document["partition:glob"] = None
+    reference = reference_partitions(document, collection_dir, collection_path, destination)
+    if reference.changed:
+        content = json.dumps(document, indent=2).encode("utf-8")
+    return content, reference
+
+
+def tree_pattern(
+    document: dict[str, Any], collection_dir: Path, collection_path: str, remote: object = None
+) -> str | None:
+    """The local pattern of a bucket ``partition:glob``, or None when no file on disk matches it.
+
+    A glob outside a configured ``remote`` names other files, whatever the tree holds.
+    """
+    if not has_listable_glob(document):
+        return None
+    listable = str(remote).startswith(_LISTABLE_SCHEMES)
+    if listable and not document["partition:glob"].startswith(f"{str(remote).rstrip('/')}/"):
+        return None
+    pattern = _pattern_in(collection_path, document["partition:glob"])
+    return pattern if pattern and _matches(collection_dir, pattern) else None
+
+
+def unmatched_patterns(
+    document: dict[str, Any], collection_dir: Path, collection_path: str
+) -> list[str]:
+    """Each local file pattern of a collection that no file matches."""
+    found = [
+        href.removeprefix("./")
+        for href in _glob_hrefs(document)
+        if "://" not in href
+        and not (collection_dir / href).exists()  # a file name can hold a bracket
+    ]
+    # Items name their own files. Without items, the partition: fields are the only claim.
+    links = document.get("links")
+    external = has_listable_glob(document) and not _pattern_in(
+        collection_path, document["partition:glob"]
+    )
+    if (
+        is_partitioned(document)
+        and not external
+        and not found
+        and not any(isinstance(k, dict) and k.get("rel") == "item" for k in links or ())
+    ):
+        declared = document.get("partition:glob")
+        pattern = _pattern_in(collection_path, declared) if isinstance(declared, str) else None
+        found = [found for found in (pattern or _layout_pattern(document),) if found]
+    return [
+        pattern
+        for pattern in dict.fromkeys(found)
+        if not pattern.startswith("/") and not _matches(collection_dir, pattern)
+    ]
+
+
+def missing_partitions(catalog_root: Path, collection: str, published: Iterable[str]) -> list[str]:
+    """The partition files a collection declares that neither the disk nor ``published`` holds."""
+    collection_dir = catalog_root / collection
+    path = collection_dir / "collection.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(document, dict) or not is_partitioned(document):
+        return []
+
+    remote = set(published)
+    declared: dict[str, bool] = {}
+    for _href, item_path in owned_item_hrefs(path, catalog_root=catalog_root):
+        for names in _partition_files_of(item_path, catalog_root.resolve()):
+            declared[names[0]] = any(
+                name in remote or (catalog_root / name).exists() for name in names
+            )
+    if declared:
+        return sorted(name for name, exists in declared.items() if not exists)
+    return [
+        name
+        for pattern in unmatched_patterns(document, collection_dir, collection)
+        if not fnmatch.filter(remote, name := f"{collection}/{pattern}")
+    ]
+
+
+def _partition_files_of(item_path: Path, root: Path) -> list[list[str]]:
+    """The data files of an item in a Hive directory, by the paths its href can name below root."""
+    try:
+        item = json.loads(item_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    assets = item.get("assets") if isinstance(item, dict) else None
+    files = []
+    for asset in assets.values() if isinstance(assets, dict) else ():
+        href = asset.get("href") if isinstance(asset, dict) else None
+        if not isinstance(href, str) or "://" in href or "data" not in (asset.get("roles") or ()):
+            continue
+        # A raw href can name a directory whose value holds a percent sign.
+        targets = [
+            contained_path(root, item_path.parent / href),
+            contained_link_target(root, item_path.parent, href),
+        ]
+        if "\x00" in unquote(href):
+            targets = [target for target in targets if target is not None and target.is_file()]
+        names = [
+            target.relative_to(root) for target in dict.fromkeys(targets) if target is not None
+        ]
+        if names and any(_HIVE_DIR.match(part) for part in names[0].parts):
+            files.append([name.as_posix() for name in names])
+    return files
+
+
+def require_partitions(catalog_root: Path, collection: str, published: Iterable[str]) -> None:
+    """Refuse to publish a collection that declares partition files nobody holds."""
+    missing = missing_partitions(catalog_root, collection, published)
+    if missing:
+        from portolan_core.errors import PartitionFilesMissingError
+
+        raise PartitionFilesMissingError(collection, missing)
 
 
 def get_partition_metadata(
@@ -390,30 +657,7 @@ def get_partition_metadata(
     description: str | None = None,
     descriptions: dict[str, str] | None = None,
 ) -> dict[str, object]:
-    """Extract partition metadata from Hive-style output directory.
-
-    Returns metadata conforming to the STAC Partition Extension schema:
-    https://portolan-sdi.github.io/stac-partition-extension/v1.0.0/schema.json
-
-    Per Issue #443, supports arbitrary partition column names and custom descriptions.
-
-    Args:
-        output_dir: Directory containing Hive-style partitioned output.
-        strategy: Partitioning strategy used (kdtree, h3, etc.). Optional if
-            partition_columns is provided.
-        partition_columns: Explicit list of partition column names. If not provided,
-            auto-detects from directory structure.
-        description: Free-text description for single-column partitions.
-        descriptions: Per-column descriptions for multi-level partitions.
-            Keys are column names, values are descriptions.
-
-    Returns:
-        Dict with partition extension fields:
-        - partition:scheme: "hive"
-        - partition:strategy: The strategy used (if known)
-        - partition:keys: List of partition key definitions
-        - partition:file_count: Total number of partition files
-    """
+    """Extract partition metadata from Hive-style output directory."""
     # Auto-detect partition columns if not provided
     if partition_columns is None:
         detected = detect_partitioning(output_dir)
@@ -466,17 +710,7 @@ def get_partition_metadata(
 
 
 def _count_partition_files(directory: Path, partition_columns: list[str]) -> int:
-    """Count parquet files across all partition directories.
-
-    Handles both single-level and multi-level partitions.
-
-    Args:
-        directory: Root directory containing partitions.
-        partition_columns: List of partition column names.
-
-    Returns:
-        Total count of .parquet files in leaf partition directories.
-    """
+    """Count parquet files across all partition directories."""
     if not partition_columns:
         return 0
 
@@ -488,54 +722,29 @@ def _count_partition_files(directory: Path, partition_columns: list[str]) -> int
 
 
 def detect_partitioning(directory: Path) -> dict[str, Any] | None:
-    """Detect existing Hive-style partitioning in a directory.
-
-    Scans for directories matching the pattern "column=value/" and extracts
-    partition metadata if found. Per Issue #443, supports multi-level partitions
-    like year=*/month=*/*.parquet.
-
-    Args:
-        directory: Directory to scan for partitions.
-
-    Returns:
-        Partition metadata dict if partitioning detected, None otherwise.
-    """
+    """Detect existing Hive-style partitioning in a directory."""
     # Guard: directory must exist
     if not directory.exists() or not directory.is_dir():
         return None
 
-    # Look for Hive-style directories: column=value
-    hive_pattern = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)=.+$")
-
-    # Detect partition levels by walking the tree
+    # Only a directory that holds a Parquet file below it proves a partition key.
     partition_keys: list[str] = []
-    all_partition_dirs: list[Path] = []
 
-    def _scan_level(current_dir: Path, depth: int = 0) -> None:
-        """Recursively scan for Hive partition directories."""
-        if depth >= MAX_PARTITION_DEPTH:
+    def _scan_level(current_dir: Path, levels: tuple[str, ...] = ()) -> None:
+        """Collect the keys above each Parquet file, outermost first."""
+        if levels and any(current_dir.glob("*.parquet")):
+            partition_keys.extend(key for key in levels if key not in partition_keys)
+        if len(levels) >= MAX_PARTITION_DEPTH:
             return  # Prevent unbounded recursion
-
-        for item in current_dir.iterdir():
-            if item.is_dir():
-                match = hive_pattern.match(item.name)
-                if match:
-                    key_name = match.group(1)
-                    # Track keys in order of first encounter (preserves level order)
-                    if key_name not in partition_keys:
-                        partition_keys.append(key_name)
-                    all_partition_dirs.append(item)
-                    # Recurse to find nested partition levels
-                    _scan_level(item, depth + 1)
+        for item in sorted(current_dir.iterdir()):
+            match = _HIVE_DIR.match(item.name)
+            if match and item.is_dir():
+                _scan_level(item, (*levels, match.group(1)))
 
     _scan_level(directory)
-
-    if not partition_keys:
-        return None
-
-    # Count parquet files at leaf level
-    # Build glob pattern for all partition levels
     file_count = _count_partition_files(directory, partition_keys)
+    if not file_count:
+        return None
 
     # Try to detect strategy from column name
     strategy = None
@@ -556,22 +765,7 @@ def detect_partitioning(directory: Path) -> dict[str, Any] | None:
 
 
 def validate_partition_schemas(directory: Path) -> SchemaValidationResult:
-    """Validate schema consistency across all partitions in a Hive-partitioned collection.
-
-    Per Issue #443, reads Parquet metadata (not data) from each partition file
-    to verify all partitions have identical schemas. This is fast because Parquet
-    stores schema in the file footer.
-
-    Args:
-        directory: Root directory containing Hive-style partitioned data.
-
-    Returns:
-        SchemaValidationResult with:
-        - is_consistent: True if all schemas match
-        - schema: The unified schema if consistent
-        - error_message: Description of mismatch if inconsistent
-        - partition_count: Number of partitions validated
-    """
+    """Validate schema consistency across all partitions in a Hive-partitioned collection."""
     # First detect the partition structure
     partition_info = detect_partitioning(directory)
     if partition_info is None:
@@ -642,12 +836,7 @@ def validate_partition_schemas(directory: Path) -> SchemaValidationResult:
 
 
 def _schemas_equal(schema1: pa.Schema, schema2: pa.Schema) -> bool:
-    """Check if two PyArrow schemas are equal.
-
-    Compares field names and types in an order-independent way.
-    Two schemas are equal if they have the same fields with the same types,
-    regardless of column order.
-    """
+    """Check if two PyArrow schemas are equal."""
     if len(schema1) != len(schema2):
         return False
 
@@ -694,27 +883,7 @@ def _describe_schema_diff(
 def partition_strategy(
     path: Path, catalog_root: Path | None, *, state: ConfigSource | None = None
 ) -> str | None:
-    """Decide whether and how to partition a converted GeoParquet file (#947).
-
-    This is the size rule. Only ``add`` applies it, as before #947, because
-    ``check --fix`` converts a source again on every run. A file at or above
-    ``partitioning.threshold_gb`` (2 GB by default) partitions by
-    ``partitioning.strategy`` (kdtree by default), unless
-    ``partitioning.enabled`` is false.
-
-    ``conversion.vector.partition`` is a different rule. Only ``check --fix``
-    applies it, when it converts. See ``preparation.convert_vector``.
-
-    Settings resolve for the file's directory, so a collection can set its own.
-
-    Args:
-        path: The converted GeoParquet file.
-        catalog_root: Catalog root. None applies only the built-in defaults.
-        state: The run state, which parses the config once per run.
-
-    Returns:
-        The strategy name, or None to keep one file.
-    """
+    """Decide whether and how to partition a converted GeoParquet file."""
     if catalog_root is None:
         return None
 
@@ -732,12 +901,7 @@ def partition_strategy(
 def _directory_setting(
     key: str, directory: Path, catalog_root: Path, state: ConfigSource | None
 ) -> Any:
-    """Resolve a setting for the config hierarchy of ``directory``.
-
-    The partition settings that ``add`` resolved through its run state win.
-    A format handler calls ``partition_vector_file`` without the state.
-    """
-    from portolan_cli.config import get_setting
+    """Resolve a setting for the config hierarchy of ``directory``."""
     from portolan_cli.conversion_config import partition_override
 
     override = partition_override(directory)
@@ -752,14 +916,6 @@ def partition_vector_file(
     path: Path, catalog_root: Path | None, *, state: ConfigSource | None = None
 ) -> list[Path]:
     """Partition a converted GeoParquet file when ``partition_strategy`` says so.
-
-    The partitions go next to the file in Hive directories, through
-    ``partition_geoparquet``. The file is removed only when the step wrote at
-    least one partition file.
-
-    The directory must hold no partitions for the strategy. geoparquet-io does
-    not write over a cell that exists, so a second source, or a re-add, would
-    lose the rows in each shared cell.
 
     Args:
         path: The converted GeoParquet file.
@@ -776,7 +932,7 @@ def partition_vector_file(
     if strategy is None or catalog_root is None:
         return []
 
-    from portolan_cli.errors import PartitionCollisionError
+    from portolan_core.errors import PartitionCollisionError
 
     column = PARTITION_COLUMNS.get(strategy, f"{strategy}_cell")
     existing = sorted(p.name for p in path.parent.glob(f"{column}=*") if p.is_dir())
@@ -806,3 +962,84 @@ def strategy_of_column(column: str) -> str:
         if column in (name, f"{name}_prefix"):
             return strategy
     return column.removesuffix("_cell")
+
+
+@dataclass(frozen=True)
+class PartitionPreview:
+    """The result of ``portolan partition --preview``. Nothing is written."""
+
+    file: Path
+    size_gb: float
+    recommended: bool
+    strategy: str
+    target_rows: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope data of ``portolan partition --preview``."""
+        return {
+            "file": str(self.file),
+            "size_gb": round(self.size_gb, 2),
+            "recommended_partition": self.recommended,
+            "strategy": self.strategy,
+            "target_rows": self.target_rows,
+        }
+
+
+@dataclass(frozen=True)
+class PartitionOutcome:
+    """The result of ``portolan partition``: the partition files it wrote."""
+
+    input: Path
+    output_dir: Path
+    files: list[Path]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope data of ``portolan partition``."""
+        return {
+            "input": str(self.input),
+            "output_dir": str(self.output_dir),
+            "partitions": len(self.files),
+            "files": [str(p) for p in self.files],
+        }
+
+
+def partition_file(
+    input_file: Path,
+    output_dir: Path | None,
+    *,
+    strategy: str = DEFAULT_STRATEGY,
+    target_rows: int = DEFAULT_TARGET_ROWS,
+    preview: bool = False,
+    verbose: bool = False,
+) -> PartitionPreview | PartitionOutcome:
+    """Partition a GeoParquet file into ``output_dir``, or preview the partition."""
+    if preview:
+        threshold_gb = get_setting("partitioning.threshold_gb") or 2.0
+        enabled = get_setting("partitioning.enabled")
+        return PartitionPreview(
+            file=input_file,
+            size_gb=input_file.stat().st_size / (1024 * 1024 * 1024),
+            recommended=should_partition(
+                input_file, threshold_gb=float(threshold_gb), enabled=enabled is not False
+            ),
+            strategy=strategy,
+            target_rows=target_rows,
+        )
+
+    from portolan_core.errors import PartitionError
+
+    if output_dir is None:
+        raise PartitionError("output_dir is required unless preview is set")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        files = partition_geoparquet(
+            input_path=input_file,
+            output_dir=output_dir,
+            strategy=strategy,
+            target_rows=target_rows,
+            verbose=verbose,
+        )
+    # geoparquet-io raises many types. The error keeps its message.
+    except Exception as e:
+        raise PartitionError(str(e)) from e
+    return PartitionOutcome(input_file, output_dir, files)

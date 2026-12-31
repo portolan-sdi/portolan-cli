@@ -1,8 +1,4 @@
-"""Integration tests for nested catalog clone (Issue #324).
-
-These tests verify that the full clone workflow correctly handles
-nested catalog structures where collections are organized under subcatalogs.
-"""
+"""Integration tests for clone of a catalog with nested subcatalogs."""
 
 from __future__ import annotations
 
@@ -12,34 +8,18 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from portolan_cli.sync.transport import CloneResult
 
 
 class TestNestedCatalogCloneIntegration:
-    """Integration tests for cloning catalogs with nested subcatalogs.
-
-    Issue #324: clone fails on nested catalog structures because
-    list_remote_collections() only looks one level deep.
-
-    These tests verify the end-to-end clone workflow.
-    """
+    """Integration tests for cloning catalogs with nested subcatalogs."""
 
     @pytest.mark.integration
     def test_clone_nested_catalog_end_to_end(self, tmp_path: Path) -> None:
-        """Full end-to-end test: clone discovers and pulls nested collections.
-
-        Structure:
-            root/
-            ├── catalog.json
-            └── climate/
-                ├── catalog.json (subcatalog)
-                └── hittekaart/
-                    ├── collection.json
-                    └── versions.json
-
-        Expected: clone should find 'climate/hittekaart' and pull it correctly.
-        """
-        from portolan_cli.sync.core import clone
+        from portolan_cli.sync.transport import clone
 
         # Root catalog pointing to subcatalog
         root_catalog = {
@@ -90,10 +70,11 @@ class TestNestedCatalogCloneIntegration:
 
         with (
             patch(
-                "portolan_cli.sync.core._fetch_remote_catalog_json", side_effect=mock_fetch_catalog
+                "portolan_cli.sync.transport._fetch_remote_catalog_json",
+                side_effect=mock_fetch_catalog,
             ),
-            patch("portolan_cli.sync.core.init_catalog"),
-            patch("portolan_cli.sync.core.pull", side_effect=mock_pull),
+            patch("portolan_cli.sync.transport.init_catalog"),
+            patch("portolan_cli.sync.transport.pull", side_effect=mock_pull),
         ):
             result = clone(
                 remote_url="s3://bucket/den-haag",
@@ -104,8 +85,7 @@ class TestNestedCatalogCloneIntegration:
         # Verify clone succeeded
         assert result.success is True
 
-        # Verify the FULL path was used for pull (not just 'hittekaart')
-        # This is the key fix for Issue #324
+        # Pull uses the full path, not just 'hittekaart'.
         assert "climate/hittekaart" in pulled_collections, (
             f"Expected 'climate/hittekaart' in pulled collections, got: {pulled_collections}. "
             "This means clone would try to pull from the wrong URL!"
@@ -113,17 +93,6 @@ class TestNestedCatalogCloneIntegration:
 
     @pytest.mark.integration
     def test_clone_deeply_nested_catalog(self, tmp_path: Path) -> None:
-        """Test cloning a deeply nested catalog (3+ levels).
-
-        Structure:
-            root/
-            └── europe/
-                └── netherlands/
-                    └── amsterdam/
-                        └── demographics/collection.json
-        """
-        from portolan_cli.sync.core import clone
-
         root_catalog = {
             "type": "Catalog",
             "id": "root",
@@ -154,24 +123,7 @@ class TestNestedCatalogCloneIntegration:
                 return europe_catalog
             return root_catalog
 
-        pulled_collections: list[str] = []
-
-        def mock_pull(
-            remote_url: str, local_root: Path, collection: str, **kwargs: Any
-        ) -> MagicMock:
-            pulled_collections.append(collection)
-            return MagicMock(success=True, files_downloaded=1, remote_version="1.0.0")
-
-        with (
-            patch("portolan_cli.sync.core._fetch_remote_catalog_json", side_effect=mock_fetch),
-            patch("portolan_cli.sync.core.init_catalog"),
-            patch("portolan_cli.sync.core.pull", side_effect=mock_pull),
-        ):
-            result = clone(
-                remote_url="s3://bucket/catalog",
-                local_path=tmp_path / "cloned",
-                collection=None,
-            )
+        result, pulled_collections = _clone_all(tmp_path, mock_fetch)
 
         assert result.success is True
         # Full nested path must be preserved
@@ -179,17 +131,6 @@ class TestNestedCatalogCloneIntegration:
 
     @pytest.mark.integration
     def test_clone_mixed_direct_and_nested_collections(self, tmp_path: Path) -> None:
-        """Test catalog with both direct links and nested subcatalogs.
-
-        Structure:
-            root/
-            ├── quick-data/collection.json  (direct link)
-            └── organized/
-                └── catalog.json (subcatalog)
-                    └── nested-data/collection.json
-        """
-        from portolan_cli.sync.core import clone
-
         root_catalog = {
             "type": "Catalog",
             "id": "root",
@@ -209,25 +150,29 @@ class TestNestedCatalogCloneIntegration:
                 return organized_catalog
             return root_catalog
 
-        pulled_collections: list[str] = []
-
-        def mock_pull(
-            remote_url: str, local_root: Path, collection: str, **kwargs: Any
-        ) -> MagicMock:
-            pulled_collections.append(collection)
-            return MagicMock(success=True, files_downloaded=1, remote_version="1.0.0")
-
-        with (
-            patch("portolan_cli.sync.core._fetch_remote_catalog_json", side_effect=mock_fetch),
-            patch("portolan_cli.sync.core.init_catalog"),
-            patch("portolan_cli.sync.core.pull", side_effect=mock_pull),
-        ):
-            result = clone(
-                remote_url="s3://bucket/catalog",
-                local_path=tmp_path / "cloned",
-                collection=None,
-            )
+        result, pulled_collections = _clone_all(tmp_path, mock_fetch)
 
         assert result.success is True
         # Both direct and nested paths preserved
         assert set(pulled_collections) == {"quick-data", "organized/nested-data"}
+
+
+def _clone_all(
+    tmp_path: Path, fetch: Callable[..., dict[str, Any]]
+) -> tuple[CloneResult, list[str]]:
+    """Clone every collection with ``fetch`` as the remote, and record each pull."""
+    from portolan_cli.sync.transport import clone
+
+    pulled: list[str] = []
+
+    def mock_pull(remote_url: str, local_root: Path, collection: str, **kwargs: Any) -> MagicMock:
+        pulled.append(collection)
+        return MagicMock(success=True, files_downloaded=1, remote_version="1.0.0")
+
+    with (
+        patch("portolan_cli.sync.transport._fetch_remote_catalog_json", side_effect=fetch),
+        patch("portolan_cli.sync.transport.init_catalog"),
+        patch("portolan_cli.sync.transport.pull", side_effect=mock_pull),
+    ):
+        result = clone(remote_url="s3://bucket/catalog", local_path=tmp_path / "cloned")
+    return result, pulled

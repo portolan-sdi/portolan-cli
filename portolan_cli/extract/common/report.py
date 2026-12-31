@@ -1,42 +1,27 @@
-"""Extraction report models.
-
-This module defines dataclasses for tracking extraction progress and results:
-- LayerResult: Status of individual layer extraction
-- ExtractionSummary: Aggregate statistics for the extraction
-- MetadataExtracted: Harvested metadata from source service
-- ExtractionReport: Complete extraction report
-
-Report files are stored at `.portolan/extraction-report.json`.
-"""
+"""Extraction report models."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.json_io import write_json_atomic
+from portolan_core.json_io import write_json_atomic
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+
+def source_options_digest(options: dict[str, Any]) -> str:
+    """Fingerprint effective extraction options without storing their values."""
+    return hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
 
 
 @dataclass
 class LayerResult:
-    """Result of extracting a single layer.
-
-    Attributes:
-        id: Layer ID (integer from service).
-        name: Layer name from service metadata.
-        status: Extraction status ("success", "failed", "skipped", "pending", "empty").
-        features: Number of features extracted (None if failed, 0 if empty).
-        size_bytes: Output file size in bytes (None if failed, 0 if empty).
-        duration_seconds: Extraction duration (None if failed).
-        output_path: Relative path to output parquet file (None if failed/empty).
-        warnings: List of non-fatal warnings during extraction.
-        error: Error message if status is "failed" or "empty" (None otherwise).
-        attempts: Number of extraction attempts (including retries).
-    """
+    """Result of extracting a single layer."""
 
     id: int
     name: str
@@ -48,6 +33,10 @@ class LayerResult:
     warnings: list[str]
     error: str | None
     attempts: int
+    completeness: dict[str, Any] | None = None
+    request: dict[str, Any] | None = None
+    source_identity: tuple[str, str] | None = None
+    source_options_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to JSON-serializable dict."""
@@ -59,22 +48,29 @@ class LayerResult:
             "attempts": self.attempts,
         }
 
-        if self.features is not None:
-            result["features"] = self.features
-        if self.size_bytes is not None:
-            result["size_bytes"] = self.size_bytes
-        if self.duration_seconds is not None:
-            result["duration_seconds"] = self.duration_seconds
-        if self.output_path is not None:
-            result["output_path"] = self.output_path
-        if self.error is not None:
-            result["error"] = self.error
-
+        optional = {
+            "features": self.features,
+            "size_bytes": self.size_bytes,
+            "duration_seconds": self.duration_seconds,
+            "output_path": self.output_path,
+            "error": self.error,
+            "completeness": self.completeness,
+            "request": self.request,
+            "source_identity": list(self.source_identity) if self.source_identity else None,
+            "source_options_sha256": self.source_options_sha256,
+        }
+        result |= {name: value for name, value in optional.items() if value is not None}
         return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LayerResult:
         """Create LayerResult from dict."""
+        identity: tuple[str, str] | None
+        match data.get("source_identity"):
+            case [str(service), str(layer_id)]:
+                identity = (service, layer_id)
+            case _:
+                identity = None
         return cls(
             id=data["id"],
             name=data["name"],
@@ -86,28 +82,16 @@ class LayerResult:
             warnings=data.get("warnings", []),
             error=data.get("error"),
             attempts=data.get("attempts", 1),
+            completeness=data.get("completeness"),
+            request=data.get("request"),
+            source_identity=identity,
+            source_options_sha256=data.get("source_options_sha256"),
         )
 
 
 @dataclass
 class ExtractionSummary:
-    """Aggregate statistics for an extraction operation.
-
-    Attributes:
-        total_layers: Total number of layers in the service.
-        succeeded: Number of successfully extracted layers.
-        failed: Number of failed layer extractions.
-        skipped: Number of skipped layers (e.g., from resume).
-        empty: Number of empty layers (0 features, skipped with warning).
-        total_features: Total features across all succeeded layers.
-        total_size_bytes: Total output size in bytes.
-        total_duration_seconds: The sum of the per-layer fetch durations. With
-            parallel workers the layers overlap, so this sum is larger than
-            the time the run took.
-        wall_duration_seconds: The wall-clock time of the fetch stage (issue
-            #991). None for a dry run and for a report written before the
-            field existed.
-    """
+    """Aggregate statistics for an extraction operation."""
 
     total_layers: int
     succeeded: int
@@ -137,11 +121,7 @@ class ExtractionSummary:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExtractionSummary:
-        """Create ExtractionSummary from dict.
-
-        Note: empty field defaults to 0 for backward compatibility with
-        reports created before Issue #450 (graceful empty layer handling).
-        """
+        """Create ExtractionSummary from dict."""
         return cls(
             total_layers=data["total_layers"],
             succeeded=data["succeeded"],
@@ -157,22 +137,7 @@ class ExtractionSummary:
 
 @dataclass
 class MetadataExtracted:
-    """Metadata harvested from source service.
-
-    Captures what was found in the service metadata. Null values indicate
-    the field was checked but not present in the source.
-
-    Attributes:
-        source_url: The service URL that was extracted.
-        description: Service description.
-        attribution: Copyright/attribution text from service.
-        keywords: Keywords from service metadata.
-        producer: Organization the source names as the author of the data.
-            The report never records a contact from the source.
-        processing_notes: Additional processing notes.
-        known_issues: Access information or caveats.
-        license_info_raw: Raw license text (not SPDX, for human review).
-    """
+    """Metadata harvested from source service."""
 
     source_url: str
     description: str | None
@@ -213,13 +178,7 @@ class MetadataExtracted:
 
 @dataclass
 class FolderCoverage:
-    """Coverage of a recursive services-root traversal.
-
-    Attributes:
-        folders_visited: Folder names successfully traversed.
-        folders_skipped: (folder, reason) pairs for folders that errored.
-        services_found: Total services discovered.
-    """
+    """Coverage of a recursive services-root traversal."""
 
     folders_visited: list[str]
     folders_skipped: list[tuple[str, str]]
@@ -246,9 +205,6 @@ class FolderCoverage:
 @dataclass
 class ExtractionReport:
     """Complete extraction report for a service.
-
-    This is the top-level report that gets written to
-    `.portolan/extraction-report.json`.
 
     Attributes:
         extraction_date: ISO 8601 timestamp of extraction.
@@ -302,6 +258,63 @@ class ExtractionReport:
                 else None
             ),
         )
+
+
+@dataclass(frozen=True)
+class ExtractRunResult:
+    """One run of ``extract arcgis``, ``extract carto``, ``extract wfs``, or a plugin source."""
+
+    report: ExtractionReport
+    output_dir: Path
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the envelope ``data`` of the command."""
+        summary = self.report.summary
+        data: dict[str, Any] = {
+            "source_url": self.report.source_url,
+            "output_dir": str(self.output_dir),
+            "summary": {
+                "total_layers": summary.total_layers,
+                "succeeded": summary.succeeded,
+                "failed": summary.failed,
+                "skipped": summary.skipped,
+                "empty": summary.empty,
+                "total_features": summary.total_features,
+                "total_size_bytes": summary.total_size_bytes,
+            },
+            "layers": [
+                {
+                    "id": layer.id,
+                    "name": layer.name,
+                    "status": layer.status,
+                    "features": layer.features,
+                    "output_path": layer.output_path,
+                    "error": layer.error,
+                    "warnings": layer.warnings,
+                    "completeness": layer.completeness,
+                }
+                for layer in self.report.layers
+            ],
+        }
+        if self.report.folder_coverage is not None:
+            data["folder_coverage"] = self.report.folder_coverage.to_dict()
+        return data
+
+
+def run_extract_command(
+    extract: Callable[..., ExtractionReport],
+    url: str,
+    output_dir: Path,
+    options: Any,
+    **arguments: Any,
+) -> ExtractRunResult:
+    """Run ``portolan extract carto``, ``extract wfs``, or the layer mode of ``extract arcgis``."""
+    from portolan_cli.input_hardening import validate_catalog_id
+
+    if options.catalog_id is not None:
+        validate_catalog_id(options.catalog_id)
+    report = extract(url=url, output_dir=output_dir, options=options, **arguments)
+    return ExtractRunResult(report, output_dir)
 
 
 def save_report(report: ExtractionReport, path: Path) -> None:

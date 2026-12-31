@@ -1,8 +1,4 @@
-"""The ``portolan extract carto`` command, part of the CLI layer.
-
-The command parses the options, and ``orchestrator.extract_carto_catalog``
-harvests the tables of a Carto SQL API account.
-"""
+"""The ``portolan extract carto`` command, part of the CLI layer."""
 
 from __future__ import annotations
 
@@ -11,8 +7,8 @@ from pathlib import Path
 import click
 
 from portolan_cli.cli import should_output_json
-from portolan_cli.errors import MissingLicenseError
 from portolan_cli.extract.common import cli_helpers
+from portolan_core.errors import MissingLicenseError
 
 
 @click.command("carto")
@@ -109,6 +105,7 @@ def extract_carto_cmd(
     json_output: bool,
     auto: bool,
     raw: bool,
+    verbose: bool,
 ) -> None:
     r"""Extract tables from a Carto SQL API account.
 
@@ -142,6 +139,7 @@ def extract_carto_cmd(
         ExtractionOptions,
         extract_carto_catalog,
     )
+    from portolan_cli.extract.common.report import run_extract_command
     from portolan_cli.output import detail, info
 
     use_json = should_output_json(ctx, json_output)
@@ -178,7 +176,9 @@ def extract_carto_cmd(
         license_url=license_url,
     )
 
-    on_progress = cli_helpers.make_extract_progress_callback(skipped_message="  ↪ Skipped")
+    on_progress = cli_helpers.make_extract_progress_callback(
+        skipped_message="  ↪ Skipped", verbose=verbose
+    )
 
     cli_helpers.confirm_extraction(
         url=url,
@@ -194,13 +194,15 @@ def extract_carto_cmd(
     )
 
     try:
-        report = extract_carto_catalog(
-            url=url,
-            output_dir=output_dir,
+        result = run_extract_command(
+            extract_carto_catalog,
+            url,
+            output_dir,
+            options,
             layer_filter=table_include,
             layer_exclude=table_exclude,
-            options=options,
             on_progress=None if use_json else on_progress,
+            on_message=cli_helpers.print_message,
         )
     except MissingLicenseError as e:
         cli_helpers.fail_missing_license(e, use_json=use_json, url=url, command="extract-carto")
@@ -210,11 +212,4 @@ def extract_carto_cmd(
         )
         raise SystemExit(1) from None
 
-    cli_helpers.output_extract_result(
-        report, output_dir, use_json, dry_run, command="extract-carto"
-    )
-
-
-# =============================================================================
-# Version management commands (iceberg backend only)
-# =============================================================================
+    cli_helpers.output_extract_result(result, use_json, dry_run, command="extract-carto")

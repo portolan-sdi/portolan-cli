@@ -1,8 +1,4 @@
-"""Tests for the CLI info command.
-
-TDD-first tests for the top-level `portolan info` command.
-Tests file-level, collection-level, and catalog-level info display.
-"""
+"""Tests for the CLI info command."""
 
 from __future__ import annotations
 
@@ -15,9 +11,7 @@ from click.testing import CliRunner
 if TYPE_CHECKING:
     from pathlib import Path
 
-# =============================================================================
 # Fixtures
-# =============================================================================
 
 
 @pytest.fixture
@@ -209,9 +203,7 @@ def catalog_with_subcatalog(tmp_path: Path, valid_points_parquet: Path) -> Path:
     return catalog_root
 
 
-# =============================================================================
 # Test: File Info Command
-# =============================================================================
 
 
 class TestInfoCommandFile:
@@ -294,9 +286,7 @@ class TestInfoCommandFile:
         assert result.exit_code != 0
 
 
-# =============================================================================
 # Test: Collection Info Command
-# =============================================================================
 
 
 class TestInfoCommandCollection:
@@ -339,10 +329,115 @@ class TestInfoCommandCollection:
         assert data["success"] is True
         assert "collection_id" in data["data"]
 
+    @pytest.mark.unit
+    def test_info_catalog_help_describes_collection_discovery(self, cli_runner: CliRunner) -> None:
+        from portolan_cli.cli import cli
 
-# =============================================================================
+        result = cli_runner.invoke(cli, ["info", "--help"])
+
+        assert result.exit_code == 0
+        assert "managed catalog root for collection targets" in " ".join(result.output.split())
+        assert "collection directory for unmanaged collections outside it" in " ".join(
+            result.output.split()
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(("managed", "inside"), [(True, False), (False, False), (True, True)])
+    def test_info_collection_discovers_implicit_catalog_boundary(
+        self,
+        cli_runner: CliRunner,
+        catalog_with_tracked_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        managed: bool,
+        inside: bool,
+    ) -> None:
+        from portolan_cli.cli import cli
+
+        root = catalog_with_tracked_file
+        collection = root / "demographics"
+        if not managed:
+            (root / ".portolan/config.yaml").unlink()
+        else:
+            document = collection / "collection.json"
+            data = json.loads(document.read_text())
+            item = data["links"].pop()
+            item["href"] = "../census/census.json"
+            organizer = root / "other.json"
+            organizer.write_text(json.dumps({"type": "Catalog", "links": [item]}))
+            alias = collection / "2024/catalog.json"
+            alias.parent.mkdir()
+            alias.symlink_to(organizer)
+            data["links"].append({"rel": "child", "href": "2024/catalog.json"})
+            document.write_text(json.dumps(data))
+        elsewhere = root.parent / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(collection if inside else elsewhere)
+        target = "." if inside else str(collection)
+
+        result = cli_runner.invoke(cli, ["info", target, "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["data"]["item_count"] == 1
+        if inside:
+            explicit = cli_runner.invoke(cli, ["info", ".", "--catalog", ".", "--json"])
+            assert explicit.exit_code == 1
+            assert json.loads(explicit.output)["errors"][0]["type"] == "InvalidStacObjectError"
+
+    @pytest.mark.unit
+    def test_info_unreadable_organizer_json_error(
+        self, cli_runner: CliRunner, catalog_with_tracked_file: Path
+    ) -> None:
+        from portolan_cli.cli import cli
+
+        root = catalog_with_tracked_file
+        collection = root / "demographics"
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["links"].append({"rel": "child", "href": "2024/catalog.json"})
+        document.write_text(json.dumps(data))
+        (collection / "2024/catalog.json").mkdir(parents=True)
+
+        result = cli_runner.invoke(cli, ["info", str(collection), "--catalog", str(root), "--json"])
+
+        assert result.exit_code == 1
+        envelope = json.loads(result.output)
+        assert not envelope["success"]
+        assert envelope["errors"][0]["type"] in {"IsADirectoryError", "PermissionError"}
+        assert "catalog.json" in envelope["errors"][0]["message"]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("links", [None, [{"rel": "item", "href": None}]])
+    def test_info_invalid_collection_links_json_error(
+        self, cli_runner: CliRunner, catalog_with_tracked_file: Path, links: object
+    ) -> None:
+        from portolan_cli.cli import cli
+        from portolan_core.errors import InvalidStacObjectError
+
+        collection = catalog_with_tracked_file / "demographics"
+        document = collection / "collection.json"
+        data = json.loads(document.read_text())
+        data["links"] = links
+        document.write_text(json.dumps(data))
+
+        result = cli_runner.invoke(
+            cli, ["info", str(collection), "--catalog", str(catalog_with_tracked_file), "--json"]
+        )
+
+        assert result.exit_code == 1
+        envelope = json.loads(result.output)
+        assert envelope["success"] is False
+        reason = "expected a links array" if links is None else "invalid STAC link"
+        assert envelope["errors"] == [
+            {
+                "type": "InvalidStacObjectError",
+                "message": str(InvalidStacObjectError(str(document), reason)),
+                "code": InvalidStacObjectError.code,
+            }
+        ]
+
+
 # Test: Catalog Info Command (no argument)
-# =============================================================================
 
 
 class TestInfoCommandCatalog:
@@ -381,17 +476,11 @@ class TestInfoCommandCatalog:
         assert "catalog_id" in data["data"]
 
 
-# =============================================================================
-# Test: Info with "." argument (GitHub Issues #291, #292)
-# =============================================================================
+# Test: Info with "." argument
 
 
 class TestInfoDotArgument:
-    """Tests for `portolan info .` to show catalog info when at catalog root.
-
-    Fixes GitHub issues #291 and #292 where `portolan info .` failed with
-    "Collection not found" instead of showing catalog-level information.
-    """
+    """Tests for `portolan info .` to show catalog info when at catalog root."""
 
     @pytest.mark.unit
     def test_info_dot_at_catalog_root_shows_catalog_info(
@@ -505,13 +594,6 @@ class TestInfoDotArgument:
     def test_info_directory_with_both_catalog_and_collection_prefers_catalog(
         self, cli_runner: CliRunner, tmp_path: Path
     ) -> None:
-        """Test that catalog.json takes precedence when both files exist.
-
-        Pattern 2, a directory CAN have both catalog.json and
-        collection.json (e.g., a collection with sub-catalogs organizing items).
-        When both exist, we prefer catalog.json since it represents the
-        organizational structure.
-        """
         from portolan_cli.cli import cli
 
         # Create a directory with BOTH catalog.json and collection.json

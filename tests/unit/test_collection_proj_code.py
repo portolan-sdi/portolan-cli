@@ -1,20 +1,10 @@
-"""Collection-level projection metadata lands as ``proj:code`` on the data asset.
-
-Issue #654 (spec reconciliation): projection v2.0.0 removed ``proj:epsg``.
-The reference catalog in portolan-spec places ``proj:code`` (e.g.
-``"EPSG:4269"``) on the collection's *data asset*, never on the collection
-top level. These tests replace the top-level ``proj:epsg`` behavior that
-tests/unit/test_collection_proj_epsg_488.py used to pin.
-
-The issue #488 clobber scenario (a PMTiles companion's hardcoded Web-Mercator
-tile CRS overwriting the real source CRS) is eliminated structurally: PMTiles
-metadata no longer contributes any projection field at all.
-"""
+"""Collection-level projection metadata lands as ``proj:code`` on the data asset."""
 
 from __future__ import annotations
 
 import pystac
 import pytest
+from pyproj import CRS
 
 from portolan_cli.metadata.geoparquet import GeoParquetMetadata
 from portolan_cli.metadata.pmtiles import PMTilesMetadata
@@ -22,14 +12,15 @@ from portolan_cli.stac import (
     EXTENSION_URLS,
     add_collection_properties_from_metadata,
     create_collection,
+    proj_code,
 )
 
 
-def _geoparquet(crs: str) -> GeoParquetMetadata:
+def _geoparquet(crs: str | None) -> GeoParquetMetadata:
     return GeoParquetMetadata(
         bbox=None,
         crs=crs,
-        geometry_type="Polygon",
+        geometry_type=["Polygon"],
         geometry_column="geometry",
         feature_count=10,
         schema={},
@@ -104,7 +95,6 @@ class TestCollectionProjCode:
 
     @pytest.mark.unit
     def test_pmtiles_never_clobbers_data_crs(self) -> None:
-        """#488 regression, restated: tile CRS never displaces the data CRS."""
         collection = _collection_with_assets(data=_data_asset(), tiles=_pmtiles_asset())
 
         add_collection_properties_from_metadata(collection, _pmtiles(), asset_keys=["tiles"])
@@ -149,3 +139,39 @@ class TestCollectionProjCode:
 
         assert collection.assets["data"].extra_fields["proj:code"] == "EPSG:4269"
         assert "proj:code" not in collection.assets["tiles"].extra_fields
+
+
+def test_the_geometry_type_key_follows_the_file() -> None:
+    """A later add drops the key that an earlier one wrote for another number of types."""
+    collection = _collection_with_assets()
+    collection.extra_fields["geoparquet:geometry_type"] = ["Polygon", "MultiPolygon"]
+    metadata = _geoparquet("EPSG:4326")
+
+    metadata.geometry_type = ["Polygon", "MultiPolygon"]
+    add_collection_properties_from_metadata(collection, metadata)
+    assert "geoparquet:geometry_type" not in collection.extra_fields
+    assert collection.extra_fields["geoparquet:geometry_types"] == ["MultiPolygon", "Polygon"]
+
+    metadata.geometry_type = ["Polygon"]
+    add_collection_properties_from_metadata(collection, metadata)
+    assert collection.extra_fields["geoparquet:geometry_type"] == "Polygon"
+    assert "geoparquet:geometry_types" not in collection.extra_fields
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("crs", "code"),
+    [
+        ("IGNF:ATIGBONNE.BOURD", "IGNF:ATIGBONNE.BOURD"),
+        ("IAU_2015:39900", "IAU_2015:39900"),
+        ("OGC:CRS84", "OGC:CRS84"),
+        (CRS("ESRI:102003").to_wkt(), "ESRI:102003"),
+        # GDAL 3.10 returns the WKT of a GeoTIFF without the id of its CRS.
+        (CRS("ESRI:102003").to_wkt().replace(',ID["ESRI",102003]', ""), "ESRI:102003"),
+        ("urn:ogc:def:crs:OGC:1.3:CRS84", "OGC:CRS84"),
+        (CRS("+proj=laea +lat_0=41 +lon_0=-99").to_wkt(), None),
+        (None, None),
+    ],
+)
+def test_the_code_of_a_crs_from_any_authority(crs: str | None, code: str | None) -> None:
+    assert proj_code(_geoparquet(crs)) == code

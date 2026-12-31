@@ -3,13 +3,13 @@ paths:
   - "portolan_cli/stac.py"
   - "portolan_cli/stac_parquet.py"
   - "portolan_cli/add.py"
-  - "portolan_cli/query.py"
+  - "packages/portolan-core/src/portolan_core/query.py"
   - "portolan_cli/remove.py"
   - "portolan_cli/catalog.py"
   - "portolan_cli/collection.py"
   - "portolan_cli/collection_id.py"
   - "portolan_cli/item.py"
-  - "portolan_cli/models/**"
+  - "packages/portolan-core/src/portolan_core/models/**"
 ---
 
 # STAC construction and asset wiring
@@ -25,8 +25,7 @@ executable form: it owns the rule set (`PTL-*` ids citing `PORTO-*` spec
 requirements) that `portolan check` reports. What Portolan generates
 must satisfy it, so when you change STAC output, run
 `tests/integration/test_generated_catalog_conformance.py` — the gate that runs
-rashid over a freshly generated catalog. The `RULE-*` ids some comments below
-still cite are the retired native namespace; treat them as historical.
+rashid over a freshly generated catalog.
 
 ## The `add` flow (where each artifact is written)
 
@@ -91,7 +90,7 @@ Derive collection-level asset keys from the **file stem** (`census.parquet` ->
 `census`), never a hardcoded literal like `"data"`. Multiple vector assets in one
 collection all keyed `"data"` silently overwrite each other.
 
-Two files with one stem must never both get the stem key (issue #933).
+Two files with one stem must never both get the stem key.
 `_stem_group_keys` in `preparation.py` holds the rule. It groups every scanned
 file by stem, including the companions of other stems that a single-file add
 scans. The lowest rank owns the stem: GeoParquet, then other data files, then
@@ -184,12 +183,24 @@ pystac fights this in two ways.
 - Generate STAC **v1.1.0**. Use the `STAC_VERSION` constant from
   `constants.py` (models read it through `models/_stac_version.py`)
   everywhere. **Never hardcode `"1.0.0"`**
-  in serialization (this regressed in `models/catalog.py`).
-- Raster band metadata (`bands`, formerly `raster:bands`) goes on the **data
+  in serialization.
+- `COGMetadata.transform` and `proj:transform` hold the first two rows of the
+  affine matrix (`[a, b, c, d, e, f]`), not the GDAL GeoTransform order.
+- STAC writes a non-finite nodata as `"nan"`, `"inf"`, or `"-inf"`. Use
+  `nodata_to_json` and `nodata_from_json` (`portolan_core/models/schema.py`).
+  `items.parquet` holds each nodata as a float, because an Arrow column has one type.
+- One declared geometry type goes in `geoparquet:geometry_type` as a string.
+  Several go in `geoparquet:geometry_types` as a sorted list, without the
+  singular key. Published catalogs can hold a list under the singular key.
+- Raster band metadata (`bands`, not `raster:bands`) goes on the **data
   asset**, never on `item.properties`. Declare the raster extension (v2.0.0)
   only when a `raster:`-prefixed field was actually written — v2.0.0 requires
   a declared item to carry at least one `raster:` field, and the unified
   `bands` array holds only core fields.
+- The `proj:` fields and `raster:spatial_resolution` of an item describe its
+  first raster. Each other raster asset states the fields that differ, and the
+  item bbox holds each data file that has a CRS. `raster_assets.py` writes both,
+  for `add` and for `check --fix`.
 - Collection CRS is `proj:code` (e.g. `"EPSG:4269"`) on the **data asset**,
   matching the portolan-spec reference catalog. Never write `proj:epsg`
   (removed in projection v2.0.0) or a top-level collection projection field.
@@ -206,14 +217,18 @@ pystac fights this in two ways.
   `application/x-parquet`. PMTiles is `application/vnd.pmtiles`.
 - Tabular (non-geo) status is **derived**, never flagged: a `.parquet` with no
   `geo` schema-metadata key is NOT GeoParquet, route it to the
-  tabular pipeline. Do not reintroduce `portolan:geospatial` (issue #654,
-  as amended) — the spec defines no `portolan:` namespace.
+  tabular pipeline. Do not add `portolan:geospatial`: the spec defines no `portolan:` namespace.
 - Every `catalog.json` and `collection.json` declares the versioned Portolan
   profile URI (`constants.PORTOLAN_SCHEMA_URI`) in `stac_extensions`, and
   carries a `README.md` behind a `rel="describedby"` link plus an `AGENTS.md`
   behind `rel="agents"`. `catalog.ensure_schema_uris` / `readme.ensure_readmes`
   / `agents_md.ensure_agents_md` are the single writers, shared by `init`,
   `add`, and `check --fix`.
+- `portolan_core.collection_facts` picks the example asset and states the schema,
+  CRS, and quick start for both guides. `portolan_core.markdown` encodes every
+  href and escapes every table cell. Do not format these facts anywhere else.
+- Links between READMEs come from STAC `child` and `item` links, never from a
+  directory listing.
 - The catalog **logo** is a `rel="icon"` link on the ROOT `catalog.json` only,
   never a collection, with the image copied to `_assets/` and a relative href
   (PORTO-CORE-074..077). `logo.set_catalog_logo` is the single writer, shared by

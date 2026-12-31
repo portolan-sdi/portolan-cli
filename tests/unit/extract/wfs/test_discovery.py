@@ -1,11 +1,8 @@
-"""Tests for WFS layer discovery.
-
-These tests verify the WFS discovery module which wraps geoparquet-io's
-WFS capabilities and normalizes terminology (typename → layer).
-"""
+"""Tests for WFS layer discovery."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +10,7 @@ import pytest
 from portolan_cli.extract.wfs.discovery import (
     LayerInfo,
     WFSDiscoveryError,
+    _output_formats,
     discover_layers,
     list_layers,
 )
@@ -212,8 +210,26 @@ class TestWFSDiscoveryError:
         assert str(error) == "Connection failed"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "operation",
+    [
+        SimpleNamespace(name="GetFeature", formatOptions=["{http://www.opengis.net/wfs}GML2"]),
+        SimpleNamespace(
+            name="GetFeature",
+            formatOptions=["text/xml"],
+            parameters={"outputFormat": {"values": ["GML2"]}},
+        ),
+    ],
+)
+def test_output_formats_of_each_wfs_version(operation: SimpleNamespace) -> None:
+    wfs = SimpleNamespace(operations=[SimpleNamespace(name="GetCapabilities"), operation])
+
+    assert _output_formats(wfs) == ["GML2"]
+
+
 class TestDiscoveryErrorKeepsNoCredential:
-    """#981: a failed discovery names the service and drops its key."""
+    """A failed discovery names the service and drops its key."""
 
     URL = "https://h.example/geoserver/wfs?api_key=SECRET"
     QUOTED = (
@@ -226,7 +242,7 @@ class TestDiscoveryErrorKeepsNoCredential:
     )
 
     def test_discover_layers(self) -> None:
-        from geoparquet_io.core.wfs import WFSError  # type: ignore[import-untyped]
+        from geoparquet_io.core.wfs import WFSError
 
         with (
             patch("geoparquet_io.core.wfs.get_wfs_capabilities", side_effect=WFSError(self.QUOTED)),
@@ -234,7 +250,10 @@ class TestDiscoveryErrorKeepsNoCredential:
         ):
             discover_layers(self.URL)
 
-        assert str(caught.value) == f"Failed to discover WFS layers: {self.CLEAN}"
+        assert str(caught.value) == (
+            "Failed to discover WFS layers at https://h.example/geoserver/wfs with WFS 1.1.0: "
+            f"{self.CLEAN} Try --wfs-version 2.0.0, or the endpoint of one workspace."
+        )
 
     def test_list_layers(self) -> None:
         from geoparquet_io.core.wfs import WFSError

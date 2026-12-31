@@ -1,18 +1,15 @@
-"""COG (Cloud-Optimized GeoTIFF) metadata extraction.
-
-Uses rasterio to read COG metadata without loading pixel data.
-Extracts bbox, CRS, dimensions, bands, and resolution.
-"""
+"""COG (Cloud-Optimized GeoTIFF) metadata extraction."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import rasterio
 
-from portolan_cli.models.schema import BandSchema, SchemaModel
-from portolan_cli.trace import count
+from portolan_core.models.schema import BandSchema, SchemaModel, nodata_to_json
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -20,21 +17,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class COGMetadata:
-    """Metadata extracted from a COG file.
-
-    Attributes:
-        bbox: Bounding box as (minx, miny, maxx, maxy).
-        crs: CRS as EPSG code or WKT.
-        width: Image width in pixels.
-        height: Image height in pixels.
-        band_count: Number of bands.
-        dtype: Data type (uint8, float32, etc.).
-        nodata: Legacy single nodata value (first band). Use nodatavals for per-band.
-        resolution: Pixel resolution as (x_res, y_res).
-        nodatavals: Per-band nodata values as tuple. If None, falls back to nodata.
-        transform: Affine transform as 6 coefficients (a, b, c, d, e, f).
-                  Maps pixel coordinates to CRS coordinates.
-    """
+    """Metadata extracted from a COG file. ``transform`` is in ``proj:transform`` order."""
 
     bbox: tuple[float, float, float, float]
     crs: str | None
@@ -56,25 +39,18 @@ class COGMetadata:
             "height": self.height,
             "band_count": self.band_count,
             "dtype": self.dtype,
-            "nodata": self.nodata,
+            "nodata": nodata_to_json(self.nodata),
             "resolution": list(self.resolution),
         }
         if self.nodatavals is not None:
             # Convert tuple to list, preserving None values
-            nodatavals_list: list[float | None] = list(self.nodatavals)
-            result["nodatavals"] = nodatavals_list
+            result["nodatavals"] = [nodata_to_json(value) for value in self.nodatavals]
         if self.transform is not None:
             result["transform"] = list(self.transform)
         return result
 
     def to_stac_properties(self) -> dict[str, Any]:
-        """Convert to STAC Item properties format (STAC v1.1.0 unified bands).
-
-        Returns unified `bands` array (not `raster:bands`) per STAC v1.1.0 spec.
-        Each band has: name, data_type, and optional nodata.
-
-        Also includes raster:spatial_resolution from resolution tuple.
-        """
+        """Convert to STAC Item properties format (STAC v1.1.0 unified bands)."""
         # Build unified bands array (STAC v1.1.0)
         bands: list[dict[str, Any]] = []
         for i in range(self.band_count):
@@ -85,10 +61,10 @@ class COGMetadata:
             # Per-band nodata (preferred)
             if self.nodatavals is not None and i < len(self.nodatavals):
                 if self.nodatavals[i] is not None:
-                    band["nodata"] = self.nodatavals[i]
+                    band["nodata"] = nodata_to_json(self.nodatavals[i])
             elif self.nodata is not None:
                 # Fall back to uniform nodata
-                band["nodata"] = self.nodata
+                band["nodata"] = nodata_to_json(self.nodata)
             bands.append(band)
 
         props: dict[str, Any] = {"bands": bands}
@@ -136,31 +112,17 @@ def cog_metadata_of(src: Any) -> COGMetadata:
         crs = f"EPSG:{epsg}" if epsg else src.crs.to_wkt()
 
     # Extract bbox from bounds
-    bbox = (
-        src.bounds.left,
-        src.bounds.bottom,
-        src.bounds.right,
-        src.bounds.top,
-    )
+    # A south-up raster has its bottom above its top, so sort each axis.
+    left, bottom, right, top = src.bounds
+    bbox = (min(left, right), min(bottom, top), max(left, right), max(bottom, top))
 
-    # Extract resolution from transform
-    resolution = (abs(src.transform.a), abs(src.transform.e))
+    # The length of each pixel side, which a rotation keeps.
+    a, b, c, d, e, f = tuple(src.transform)[:6]
+    resolution = (math.hypot(a, d), math.hypot(b, e))
 
     # Extract per-band nodata values
     # src.nodatavals returns a tuple with one value per band
     nodatavals = src.nodatavals or None
-
-    # Extract affine transform as GDAL GeoTransform format
-    # GDAL format: (origin_x, pixel_width, rotation_x, origin_y, rotation_y, pixel_height)
-    gdal_transform = src.transform.to_gdal()
-    transform = (
-        gdal_transform[0],
-        gdal_transform[1],
-        gdal_transform[2],
-        gdal_transform[3],
-        gdal_transform[4],
-        gdal_transform[5],
-    )
 
     return COGMetadata(
         bbox=bbox,
@@ -172,7 +134,7 @@ def cog_metadata_of(src: Any) -> COGMetadata:
         nodata=src.nodata,  # Keep for backward compatibility
         resolution=resolution,
         nodatavals=nodatavals,
-        transform=transform,
+        transform=(a, b, c, d, e, f),
     )
 
 
@@ -198,23 +160,7 @@ def extract_schema_from_cog(
     *,
     return_warnings: bool = False,
 ) -> SchemaModel | tuple[SchemaModel, list[str]]:
-    """Extract SchemaModel from a COG file.
-
-    Extracts band metadata including data types and nodata values.
-    Returns a SchemaModel compatible with the Portolan metadata model.
-
-    Args:
-        path: Path to COG file.
-        return_warnings: If True, return (SchemaModel, warnings) tuple.
-
-    Returns:
-        SchemaModel with band definitions as columns, or (SchemaModel, warnings)
-        tuple if return_warnings is True.
-
-    Raises:
-        FileNotFoundError: If file doesn't exist.
-        rasterio.errors.RasterioIOError: If file is not valid raster.
-    """
+    """Extract SchemaModel from a COG file."""
     if not path.exists():
         raise FileNotFoundError(f"File not found: {path}")
 

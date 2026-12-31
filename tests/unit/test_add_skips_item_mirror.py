@@ -1,12 +1,4 @@
-"""The add flow never re-ingests the item mirror it publishes (issue #654).
-
-With mirror generation on by default, every item-bearing collection gains an
-``items.parquet`` in its collection root after the first add. A re-add used
-to collect that derived file as vector data, which broke metadata
-aggregation on partitioned collections ("no items have valid bboxes"). The
-spec reserves ``items.parquet`` in the collection root for the mirror, so
-discovery skips the name outright.
-"""
+"""The add flow never re-ingests the item mirror it publishes."""
 
 from __future__ import annotations
 
@@ -17,6 +9,7 @@ import pytest
 from portolan_cli.add import _collect_files_for_add
 
 if TYPE_CHECKING:
+    from datetime import datetime
     from pathlib import Path
 
 
@@ -39,7 +32,6 @@ class TestAddSkipsItemMirror:
             tmp_path,
             None,
             skipped,
-            set(),
             force=True,
         )
 
@@ -49,13 +41,6 @@ class TestAddSkipsItemMirror:
 
     @pytest.mark.unit
     def test_mirror_asset_excluded_from_table_aggregation(self, tmp_path: Path) -> None:
-        """The tracked mirror never joins parquet metadata aggregation.
-
-        On a partitioned collection the data is tracked by a glob href, so
-        the mirror was the only asset the disk scan matched. Its metadata
-        carries no bbox, and aggregation then failed with "no items have
-        valid bboxes".
-        """
         import pyarrow as pa
         import pyarrow.parquet as pq
         import pystac
@@ -66,12 +51,13 @@ class TestAddSkipsItemMirror:
         collection_dir.mkdir()
         pq.write_table(pa.table({"id": [1, 2]}), collection_dir / "items.parquet")
 
+        open_interval: list[list[datetime | None]] = [[None, None]]
         collection = pystac.Collection(
             id="sites",
             description="d",
             extent=pystac.Extent(
-                spatial=pystac.SpatialExtent([[0, 0, 1, 1]]),
-                temporal=pystac.TemporalExtent([[None, None]]),
+                spatial=pystac.SpatialExtent([[0.0, 0.0, 1.0, 1.0]]),
+                temporal=pystac.TemporalExtent(open_interval),
             ),
         )
         collection.add_asset(
@@ -94,7 +80,6 @@ class TestAddSkipsItemMirror:
             tmp_path,
             None,
             skipped,
-            set(),
             force=True,
         )
 
@@ -112,7 +97,7 @@ class TestAddSkipsItemMirror:
         skipped: list[Path] = []
         reasons: dict[Path, str] = {}
         _collect_files_for_add(
-            [mirror, scratch], tmp_path, None, skipped, set(), force=True, skip_reasons=reasons
+            [mirror, scratch], tmp_path, None, skipped, force=True, skip_reasons=reasons
         )
 
         assert skipped == [mirror, scratch]

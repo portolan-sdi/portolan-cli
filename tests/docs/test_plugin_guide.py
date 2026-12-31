@@ -1,9 +1,4 @@
-"""Checks for the plugin author guide, docs/guides/plugins.md.
-
-The guide takes its code from the example plugin through pymdownx.snippets
-sections. These checks keep the guide inside its word budget and keep each
-hook documented.
-"""
+"""Check docs/guides/plugins.md: its word budget, and a section for each hook."""
 
 from __future__ import annotations
 
@@ -48,7 +43,7 @@ def _expanded_guide() -> str:
 
 
 def _hookspec_names() -> list[str]:
-    import portolan_cli.hookspecs as hookspecs
+    from portolan_cli import hookspecs
 
     marker = f"{hookspecs.PROJECT_NAME}_spec"
     return [name for name, value in vars(hookspecs).items() if hasattr(value, marker)]

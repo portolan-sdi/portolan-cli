@@ -1,10 +1,4 @@
-"""A catalog carrying a logo still passes rashid (issue #654, PORTO-CORE-074..077).
-
-The link is optional, so nothing else in the suite exercises it against the
-validator. This builds the smallest catalog that has one and runs rashid's
-metadata and structural passes over it: a malformed ``rel="icon"`` link — an
-absolute href, a missing ``type`` — would surface here.
-"""
+"""A catalog carrying a logo still passes rashid (PORTO-CORE-074..077)."""
 
 from __future__ import annotations
 
@@ -13,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from click.testing import CliRunner
-from rashid import Severity, validate
+from rashid_core import validate
+from rashid_core.api import Severity, ValidationOptions
 
 from portolan_cli.cli import cli
 
@@ -72,6 +67,6 @@ def test_logo_link_has_the_canonical_shape(catalog_with_logo: Path) -> None:
 
 
 def test_rashid_reports_no_errors(catalog_with_logo: Path) -> None:
-    report = validate(catalog_with_logo, structural=True)
+    report = validate(catalog_with_logo, options=ValidationOptions(structural=True))
     errors = [f.to_dict() for f in report.findings if f.severity is Severity.ERROR]
     assert errors == []

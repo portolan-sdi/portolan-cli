@@ -1,8 +1,4 @@
-"""Tests for WFS metadata extraction.
-
-These tests verify the WFS metadata extraction which parses
-GetCapabilities response to extract service-level metadata.
-"""
+"""Tests for WFS metadata extraction."""
 
 from __future__ import annotations
 
@@ -248,3 +244,14 @@ class TestIsBoilerplateDescription:
         from portolan_cli.extract.wfs.metadata import is_boilerplate_description
 
         assert is_boilerplate_description("Web Feature Service") is True
+
+
+@pytest.mark.unit
+def test_public_keywords_drops_internal_words() -> None:
+    from portolan_cli.extract.wfs.metadata import public_keywords
+
+    words = ["features", "WFS", "Roads", "ws:roads", "SDI_P_ROADS", "land use_2024 plan", "ASTAT"]
+
+    assert public_keywords(words, ["ws:roads"]) == ["land use_2024 plan", "ASTAT"]
+    assert public_keywords(["GEOSERVER"], []) is None
+    assert public_keywords(None, []) is None

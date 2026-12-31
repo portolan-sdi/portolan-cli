@@ -1,44 +1,22 @@
-"""Batch finalization for the add pipeline: STAC-write + backend coordination.
-
-Extracted from ``add.py`` (issue #624). This module owns the second phase of
-``add``: taking the per-item :class:`PreparedItem` objects produced by
-``preparation.prepare_item`` and writing the *collection-level* artifacts exactly
-once per collection — ``collection.json`` (assets, summaries, extents,
-extensions), ``versions.json``, and the parent ``catalog.json`` links — then
-routing the version snapshot to the active backend (file or plugin).
-
-Batching all writes by collection is the key optimization behind Issue #281:
-one write per collection instead of O(n) per item. A per-item preparation
-failure therefore leaves no partial version entry (see ``.claude/rules``:
-"add must be atomic").
-
-the CLI stays a thin wrapper; ``add.py`` orchestrates on top of the
-routines here. This module deliberately imports nothing from ``add`` so the
-dependency edge is one-directional (add -> finalization). Imports of
-``catalog`` / ``backends`` / ``version_ops`` are kept **function-local** on
-purpose: ``catalog`` re-exports ``add_files`` at import time, so a module-level
-``finalization -> catalog`` edge would reintroduce a load-time cycle.
-"""
+"""Batch finalization for the add pipeline: STAC-write + backend coordination."""
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import pystac
 from pystac.layout import AsIsLayoutStrategy
-from pystac.stac_io import DefaultStacIO
 
-from portolan_cli.config import load_merged_metadata, load_own_metadata
 from portolan_cli.hookspecs import EnrichContext
 from portolan_cli.humanize import humanize_slug
-from portolan_cli.json_io import write_json_atomic
 from portolan_cli.metadata import extract_geoparquet_metadata
 from portolan_cli.metadata.geoparquet import GeoParquetMetadata
-from portolan_cli.query import ItemInfo
+from portolan_cli.report import emit
 from portolan_cli.stac import (
     DEFAULT_LICENSE,
     PROVISIONAL_END_DATETIME,
@@ -47,6 +25,7 @@ from portolan_cli.stac import (
     MergeStrategy,
     add_asset_to_collection,
     add_collection_properties_from_metadata,
+    add_geoparquet_facts,
     add_item_to_collection,
     add_partition_metadata_to_collection,
     add_table_extension,
@@ -57,41 +36,62 @@ from portolan_cli.stac import (
     apply_human_providers,
     apply_human_titles,
     apply_provenance,
+    build_stac_extensions,
     create_collection,
     declare_file_extension,
     derive_collection_fields,
+    holds_other_vectors,
+    is_hand_written_column,
+    merge_table_columns,
+    summarize_tables,
     update_catalog_provenance,
 )
 from portolan_cli.stac_enrich import enrich_collection_file, enrich_item_file
-from portolan_cli.stac_links import in_link_order, iter_links
+from portolan_cli.stac_io import (
+    LocalStacIO,
+    current_extraction_io,
+    iter_object_links,
+    validate_extraction_stac_destination,
+)
 from portolan_cli.utils import href_root, relative_href
-from portolan_cli.versions import (
+from portolan_core.collection_facts import read_object
+from portolan_core.config import load_merged_metadata, load_own_metadata
+from portolan_core.errors import InvalidStacObjectError
+from portolan_core.json_io import write_json_atomic
+from portolan_core.query import ItemInfo
+from portolan_core.stac_links import (
+    ItemFile,
+    contained_asset_path,
+    contained_path,
+    file_href,
+    in_link_order,
+    is_glob_href,
+    is_stac_item,
+    iter_links,
+    local_file,
+    local_item_path,
+    owned_item_hrefs,
+    owned_item_links,
+    published_base,
+)
+from portolan_core.versions import (
     Asset,
     versions_asset_key,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from portolan_cli.backends.protocol import PostAddItemContext
     from portolan_cli.plugins.formats import FormatContext
     from portolan_cli.preparation import PreparedItem
-    from portolan_cli.run_state import RunState
+    from portolan_core.run_state import RunState
 
 logger = logging.getLogger(__name__)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Collection link management
-# ─────────────────────────────────────────────────────────────────────────────
-
-
 def _deduplicate_collection_item_links(collection: pystac.Collection) -> None:
-    """De-duplicate item links in a PySTAC collection.
-
-    PySTAC adds duplicate links when the same item is added multiple times.
-    This modifies collection.links in place.
-    """
+    """De-duplicate item links in a PySTAC collection."""
     seen_item_ids: set[str] = set()
     unique_links: list[pystac.Link] = []
     for link in collection.links:
@@ -111,15 +111,7 @@ def _deduplicate_collection_item_links(collection: pystac.Collection) -> None:
 
 
 def relative_root_href(catalog_root: PurePath, collection_dir: PurePath) -> str:
-    """The href from ``collection_dir`` to the root ``catalog.json``, in POSIX.
-
-    Args:
-        catalog_root: Directory holding the root ``catalog.json``.
-        collection_dir: Directory the link will live in.
-
-    Returns:
-        A relative POSIX href, e.g. ``../catalog.json``.
-    """
+    """The href from ``collection_dir`` to the root ``catalog.json``, in POSIX."""
     return relative_href(collection_dir, PurePath(catalog_root) / "catalog.json")
 
 
@@ -129,17 +121,7 @@ def _set_structural_link(
     href: str,
     media_type: str = "application/json",
 ) -> None:
-    """Point ``rel`` at ``href``, adding the link when it is absent.
-
-    Repointing matters as much as adding. PySTAC writes a ``parent`` link of its
-    own, so a generator that only fills in missing links leaves PySTAC's answer
-    standing, which is how the wrong parent survived to disk (issue #711).
-
-    The link carries no title. PySTAC stamps the title of the object it resolves
-    as the target, and on a first save it resolves the root to the collection
-    itself. The same add then wrote a title on a second run and none on the
-    first. ensure_link_titles backfills titles on child and item links only.
-    """
+    """Point ``rel`` at ``href``, adding the link when it is absent."""
     for link in links:
         if link.get("rel") == rel:
             link.pop("title", None)
@@ -149,23 +131,28 @@ def _set_structural_link(
     links.append({"rel": rel, "href": href, "type": media_type})
 
 
+def _encode_tree_links(document: dict[str, Any], base: Path, *, uri_owner: bool = False) -> None:
+    """Encode local object links from PySTAC's URI or filesystem representation."""
+    for link, href in iter_object_links(document):
+        if urlparse(href).scheme == "file":
+            target = LocalStacIO().local_path(href)
+            if target is not None:
+                link["href"] = file_href(relative_href(base, target))
+        elif (
+            "://" not in href
+            and (not uri_owner or Path(href).is_absolute())
+            and (base / href).is_file()
+        ):
+            path = Path(href)
+            link["href"] = file_href(relative_href(base, path) if path.is_absolute() else href)
+
+
 def _set_collection_links(
     collection_data: dict[str, Any],
     catalog_root: Path,
     collection_dir: Path,
 ) -> None:
-    """Fix the root and parent links and drop duplicate item links, in memory.
-
-    PySTAC sets root to self by default, so both structural links need
-    repointing: ``root`` at the catalog root, and ``parent`` at whatever catalog
-    contains this collection. Those two coincide only for a single-level id. For
-    a nested id the container is the intermediate ``catalog.json`` that
-    ``create_intermediate_catalogs`` writes one level up, and reusing the root
-    href walked straight past it (rashid PTL-LNK-006, issue #711).
-
-    Also deduplicates item links that can occur when add is called
-    multiple times on the same collection.
-    """
+    """Fix the root and parent links and drop duplicate item links, in memory."""
     links: list[dict[str, Any]] = collection_data.setdefault("links", [])
 
     _set_structural_link(links, "root", relative_root_href(catalog_root, collection_dir))
@@ -196,7 +183,9 @@ def _fix_collection_links(
         return
 
     collection_data = json.loads(collection_json_path.read_text(encoding="utf-8"))
+    _encode_tree_links(collection_data, collection_dir)
     _set_collection_links(collection_data, catalog_root, collection_dir)
+    validate_extraction_stac_destination(collection_json_path)
     write_json_atomic(collection_json_path, collection_data)
 
 
@@ -204,111 +193,89 @@ def _fix_item_links(
     collection_json_path: Path,
     catalog_root: Path,
     collection_dir: Path,
-    collection_data: dict[str, Any] | None = None,
 ) -> None:
-    """Repoint the structural links of every item this collection owns.
-
-    ``Collection.save`` serializes its items, but the collection is loaded
-    standalone and never attached to a parent ``pystac.Catalog``, so PySTAC
-    resolves each item's root to the collection itself and writes
-    ``root -> collection.json``. The spec wants the catalog root there
-    (core.md:262-264, rashid PTL-LNK-006), and until now only ``check --fix``
-    repaired it — generation and repair disagreed.
-
-    ``parent`` and ``collection`` both point at the owning collection, which is
-    what PySTAC already writes; they are set here so a hand-edited or partially
-    written item ends up complete.
-
-    Args:
-        collection_json_path: The ``collection.json`` whose item links to follow.
-        catalog_root: Directory holding the root ``catalog.json``.
-        collection_dir: Directory holding ``collection.json``.
-        collection_data: The collection in memory. None reads
-            ``collection_json_path``.
-    """
-    if collection_data is None:
-        if not collection_json_path.exists():
-            return
-        collection_data = json.loads(collection_json_path.read_text(encoding="utf-8"))
-    for _link, _href, linked_path in iter_links(collection_data, collection_dir, ("item",)):
-        item_path = linked_path.resolve()
-        if not item_path.exists():
+    """Repoint the structural links of every item this collection owns."""
+    collection_path = local_item_path(catalog_root, collection_dir / collection_json_path.name)
+    if collection_path is None:
+        return
+    root = catalog_root.resolve()
+    # Read the same incoming links as ownership discovery, including organizing catalogs.
+    seen: set[Path] = set()
+    for _href, item_path, parent in owned_item_links(collection_path, within=root):
+        if item_path in seen:
             continue
-
-        item_data = json.loads(item_path.read_text(encoding="utf-8"))
+        seen.add(item_path)
+        item = ItemFile.read_stac(item_path)
+        if item is None:
+            continue
+        item_data = item.item
         item_dir = item_path.parent
         item_links: list[dict[str, Any]] = item_data.setdefault("links", [])
-        collection_href = relative_href(item_dir, collection_dir / "collection.json")
 
         _set_structural_link(
-            item_links, "root", relative_href(item_dir, catalog_root / "catalog.json")
+            item_links, "root", file_href(relative_href(item_dir, root / "catalog.json"))
         )
-        _set_structural_link(item_links, "parent", collection_href)
-        _set_structural_link(item_links, "collection", collection_href)
+        _set_structural_link(item_links, "parent", file_href(relative_href(item_dir, parent)))
+        _set_structural_link(
+            item_links, "collection", file_href(relative_href(item_dir, collection_path))
+        )
         item_data["links"] = in_link_order(item_links)
+        validate_extraction_stac_destination(item_path)
         write_json_atomic(item_path, item_data)
 
 
 def _update_catalog_links(catalog_root: Path, collection_id: str) -> None:
-    """Ensure the catalog tree has a child link down to this collection.
-
-    ``update_catalog_links_for_nested`` handles both shapes: a flat id gets one
-    child link on the root, a nested id gets one at every level. It edits only
-    the ``links`` arrays it must, which is why the flat case routes here too.
-
-    The flat case used to load the root with PySTAC and call
-    ``save(SELF_CONTAINED)``. That walks and re-serializes every descendant, and
-    ``normalize_hrefs`` lays children out by ``id`` — so an intermediate catalog,
-    whose id is its POSIX path, was relocated from ``env/air/`` to
-    ``env/env/air/`` and its child link followed. Adding a flat collection
-    corrupted the nested half of the catalog (issue #711).
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection_id: Collection identifier (may be nested like "climate/hittekaart").
-    """
+    """Ensure the catalog tree has a child link down to this collection."""
     from portolan_cli.catalog import update_catalog_links_for_nested
 
     update_catalog_links_for_nested(catalog_root, collection_id)
 
 
-class _HoldCollectionIO(DefaultStacIO):
-    """Write each item that PySTAC saves, and hold the collection dict.
+def _load_collection(path: Path) -> pystac.Collection:
+    """Read a ``collection.json`` whose links PySTAC can follow."""
+    return pystac.Collection.from_file(str(path), stac_io=LocalStacIO())
 
-    ``Collection.save`` writes the items and then the collection. The caller
-    finishes the held dict and writes it once.
-    """
 
-    def __init__(self, collection_json_path: Path) -> None:
+class _HoldCollectionIO(LocalStacIO):
+    """Write each item that PySTAC saves, and hold the collection dict."""
+
+    def __init__(self, collection_json_path: Path, state: RunState) -> None:
         super().__init__()
         self._target = collection_json_path.resolve()
+        self._state = state
         self.held: dict[str, Any] | None = None
 
     def save_json(self, dest: Any, json_dict: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         href = dest.get_absolute_href() if isinstance(dest, pystac.Link) else str(dest)
-        if href is not None and Path(href).resolve() == self._target:
+        if href is None:
+            return
+        local = self.local_path(href)
+        path = local_item_path(self._state.catalog_root, local) if local is not None else None
+        if path == self._target and json_dict.get("type") == "Collection":
+            _encode_tree_links(json_dict, path.parent, uri_owner=urlparse(href).scheme == "file")
             self.held = json_dict
             return
+        if (
+            path is None
+            or self._target.parent not in self._state.item_collections(path)
+            or not is_stac_item(json_dict)
+        ):
+            return
+        _encode_tree_links(json_dict, path.parent, uri_owner=urlparse(href).scheme == "file")
         super().save_json(dest, json_dict, *args, **kwargs)
 
 
 def _declare_conformance_links(
     collection_data: dict[str, Any], collection_dir: Path, *, readme_link: bool
 ) -> None:
-    """Add the profile schema URI and the AGENTS.md and README.md links in memory.
-
-    The tree sweeps of ``finalize_items`` add them too. A collection written
-    here already carries them, so the sweeps only create the two files and do
-    not write ``collection.json`` again. With ``readme_link`` False, the
-    README.md link stays out, because no sweep writes the README.md file.
-    """
-    from portolan_cli.agents_md import (
+    """Add the profile schema URI and the AGENTS.md and README.md links in memory."""
+    from portolan_cli.readme import _ensure_readme_link
+    from portolan_cli.stac import ensure_portolan_schema_uri
+    from portolan_core.agents_md import (
         agents_link_is_wellformed,
         build_agents_link,
         find_agents_link,
     )
-    from portolan_cli.readme import _ensure_readme_link
-    from portolan_cli.stac import ensure_portolan_schema_uri
 
     ensure_portolan_schema_uri(collection_data)
     links = collection_data.setdefault("links", [])
@@ -321,6 +288,25 @@ def _declare_conformance_links(
         _ensure_readme_link(collection_dir, collection_data)
 
 
+def _deduplicate_owned_links(data: dict[str, Any], collection_path: Path, root: Path) -> None:
+    """Keep incoming links via organizing catalogs, and one direct link per local target."""
+    root = root.resolve()
+    collection_path = collection_path.resolve()
+    prior = owned_item_links(collection_path, within=root)
+    direct = {path for _href, path, parent in prior if parent == collection_path}
+    through_catalog = {path for _href, path, parent in prior if parent != collection_path}
+    seen = through_catalog - direct
+    duplicate: set[int] = set()
+    for link, _href, target in iter_links(
+        data, collection_path.parent, ("item",), within=root, published_base=published_base(root)
+    ):
+        if target in seen:
+            duplicate.add(id(link))
+        seen.add(target)
+    if duplicate:
+        data["links"] = [link for link in data["links"] if id(link) not in duplicate]
+
+
 def _save_collection_with_links(
     collection: pystac.Collection,
     collection_dir: Path,
@@ -329,53 +315,40 @@ def _save_collection_with_links(
     finish: Callable[[dict[str, Any]], None] | None = None,
     *,
     readme_link: bool = True,
+    state: RunState | None = None,
 ) -> None:
-    """Write ``collection.json`` once, with its links and conformance links.
-
-    PySTAC writes the items. The collection dict stays in memory until its
-    links, the conformance links, and ``finish`` apply, and then one write
-    puts it on disk (issue #995).
-
-    Args:
-        collection: PySTAC collection to save.
-        collection_dir: Collection directory path.
-        catalog_root: Catalog root path.
-        collection_id: Collection identifier.
-        finish: Edits the collection dict before the write, such as the
-            companion assets of ``add``.
-        readme_link: Add the README.md link. A caller that runs no README
-            sweep, such as ``add-external``, passes False, so no link dangles.
-    """
+    """Write ``collection.json`` once, with its links and conformance links."""
     collection_json_path = collection_dir / "collection.json"
+    if collection._stac_io is None and (io := current_extraction_io()) is not None:
+        collection._stac_io = io
     _deduplicate_collection_item_links(collection)
     collection.set_self_href(str(collection_json_path))
-    collection.normalize_hrefs(href_root(collection_dir), strategy=AsIsLayoutStrategy())
-    stac_io = _HoldCollectionIO(collection_json_path)
+    collection.normalize_hrefs(
+        href_root(collection_dir), strategy=AsIsLayoutStrategy(), skip_unresolved=True
+    )
+    from portolan_core.run_state import RunState
+
+    stac_io = _HoldCollectionIO(collection_json_path, state or RunState.open(catalog_root))
     collection.save(catalog_type=pystac.CatalogType.SELF_CONTAINED, stac_io=stac_io)
     data = stac_io.held
     if data is None:
         raise RuntimeError(f"PySTAC did not save {collection_json_path}")
 
     _set_collection_links(data, catalog_root, collection_dir)
+    _deduplicate_owned_links(data, collection_json_path, catalog_root)
     if finish is not None:
         finish(data)
     _declare_conformance_links(data, collection_dir, readme_link=readme_link)
+    validate_extraction_stac_destination(collection_json_path)
     write_json_atomic(collection_json_path, data)
 
-    _fix_item_links(collection_json_path, catalog_root, collection_dir, data)
+    _fix_item_links(collection_json_path, catalog_root, collection_dir)
     _update_catalog_links(catalog_root, collection_id)
 
-    # Scaffold AGENTS.md next to the collection. The link is already in the
-    # file, so this writes no JSON. It never overwrites an existing AGENTS.md,
-    # so re-running `add` preserves human edits.
-    from portolan_cli.agents_md import ensure_agents_md
+    from portolan_core.agents_md import ensure_agents_md
 
-    ensure_agents_md(collection_json_path)
+    ensure_agents_md(collection_json_path, catalog_root=catalog_root, state=state)
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Collection members: the input of derive_collection_fields
-# ─────────────────────────────────────────────────────────────────────────────
 
 # Roles of collection-level assets that describe the collection itself, not data.
 _NON_MEMBER_ROLES = frozenset({"collection-mirror", "stac-items", "source"})
@@ -397,32 +370,59 @@ def _item_member(item: pystac.Item) -> CollectionMember:
         start=start,
         end=end,
         properties=props,
+        asset_properties=[
+            {
+                name: asset.extra_fields[name]
+                for name in ("proj:code", "raster:spatial_resolution")
+                if name in asset.extra_fields
+            }
+            for asset in item.assets.values()
+        ],
+        extensions=tuple(
+            dict.fromkeys(
+                [
+                    *item.stac_extensions,
+                    *build_stac_extensions(
+                        dict.fromkeys(
+                            [
+                                *props,
+                                *item.extra_fields,
+                                *(
+                                    key
+                                    for asset in item.assets.values()
+                                    for key in asset.extra_fields
+                                ),
+                            ]
+                        )
+                    ),
+                ]
+            )
+        ),
     )
 
 
-def _asset_member_path(collection_dir: Path, asset: pystac.Asset) -> Path | None:
+def _asset_member_path(
+    collection_dir: Path, asset: pystac.Asset, catalog_root: Path
+) -> Path | None:
     """The local file a collection-level data asset names, or None."""
     roles = set(asset.roles or [])
     if "data" not in roles or roles & _NON_MEMBER_ROLES:
         return None
-    href = asset.get_absolute_href() or asset.href
-    if "://" in href or "*" in href:
-        return None
-    path = Path(href)
-    return path if path.is_absolute() else collection_dir / href.removeprefix("./")
+    href = asset.href
+    path = (
+        contained_path(catalog_root, Path(href))
+        if Path(href).is_absolute()
+        else contained_asset_path(catalog_root, collection_dir, href)
+    )
+    return path if path is not None and (not is_glob_href(href) or path.is_file()) else None
 
 
 def _read_wgs84_bbox(
     path: Path, catalog_root: Path | None, state: RunState | None = None
 ) -> list[float] | None:
-    """The WGS84 footprint of a data file, measured the way ``add`` measures it.
-
-    None when no handler reads the file, so a table or a remote asset adds no
-    footprint, and the extent is never invented. With ``state``, the run reads
-    the footprint of each unchanged file once.
-    """
+    """The WGS84 footprint of a data file, measured the way ``add`` measures it."""
     from portolan_cli.plugins.formats import handler_for
-    from portolan_cli.preparation import _extract_bbox_wgs84
+    from portolan_cli.preparation import wgs84_bbox
 
     def _load(file_path: Path) -> list[float] | None:
         handler = handler_for(file_path, catalog_root, state=state)
@@ -431,35 +431,36 @@ def _read_wgs84_bbox(
         metadata = handler.read_metadata(file_path)
         if not getattr(metadata, "bbox", None):
             return None
-        return _extract_bbox_wgs84(metadata, file_path)  # type: ignore[arg-type]
+        return wgs84_bbox(metadata, file_path)  # type: ignore[arg-type]
 
     try:
         return state.memo("wgs84_bbox", path, _load) if state is not None else _load(path)
-    except Exception:  # noqa: BLE001 - an unreadable file contributes no footprint
+    except Exception:  # an unreadable file contributes no footprint
         logger.debug("Cannot read the footprint of %s", path, exc_info=True)
         return None
 
 
-def _linked_items(collection: pystac.Collection) -> list[pystac.Item]:
-    """Every item the collection links, skipping a link whose file is gone.
-
-    ``rm`` deletes an item directory but leaves its link, so one dead link must
-    not stop the derivation of the rest.
-    """
-    try:
-        return list(collection.get_items(recursive=True))
-    except Exception:  # noqa: BLE001 - fall back to resolving each link alone
-        logger.debug("Collection '%s' links an unreadable item", collection.id, exc_info=True)
-    items: list[pystac.Item] = []
-    for link in collection.get_links(pystac.RelType.ITEM):
-        try:
-            target = link.resolve_stac_object(root=collection.get_root()).target
-        except Exception:  # noqa: BLE001 - a dead link contributes no member
-            logger.debug("Skipping the dead item link %s", link.href)
-            continue
-        if isinstance(target, pystac.Item):
-            items.append(target)
-    return items
+def _linked_items(collection: pystac.Collection, catalog_root: Path) -> list[pystac.Item]:
+    """The collection's local members, including items newly prepared in memory."""
+    members: dict[Path, pystac.Item] = {}
+    href = collection.get_self_href()
+    if href is not None:
+        for _href, path in owned_item_hrefs(Path(href), within=catalog_root, strict=True):
+            item = ItemFile.read_stac(path)
+            if item is None:
+                raise ValueError(f"Cannot read STAC Item {path}")
+            try:
+                members[path] = pystac.Item.from_dict(item.item, href=str(path))
+            except (*_UNREADABLE, ValueError, OSError) as exc:
+                raise ValueError(f"Cannot read STAC Item {path}: {exc}") from exc
+    for link in collection.get_item_links():
+        if isinstance(link.target, pystac.Item):
+            item_href = link.target.get_self_href()
+            target_path = LocalStacIO().local_path(item_href) if item_href is not None else None
+            local = local_item_path(catalog_root, target_path) if target_path is not None else None
+            if local is not None:
+                members[local] = link.target
+    return list(members.values())
 
 
 def collection_members(
@@ -469,28 +470,20 @@ def collection_members(
     catalog_root: Path | None = None,
     known_bboxes: dict[str, list[float]] | None = None,
     state: RunState | None = None,
+    items: Iterable[pystac.Item] | None = None,
 ) -> list[CollectionMember]:
-    """Every item and collection-level data asset of a collection, from disk.
-
-    An item contributes its bbox, times, and properties. A collection-level
-    data asset contributes its footprint: the bbox ``add`` measured in this
-    run when ``known_bboxes`` has it, else the bbox read from the file again.
-    The stored extent is never an input (issue #801).
-
-    Args:
-        collection: The collection, with its items linked.
-        collection_dir: Directory holding collection.json.
-        catalog_root: Catalog root, for the format handler pins.
-        known_bboxes: WGS84 bbox per resolved asset path, measured in this run.
-        state: The run state, which parses the config once per run.
-
-    Returns:
-        One member per item and per collection-level data asset.
-    """
+    """Every item and collection-level data asset of a collection, from disk."""
     known = known_bboxes or {}
-    members = [_item_member(item) for item in _linked_items(collection)]
+    members = [
+        _item_member(item)
+        for item in (
+            _linked_items(collection, catalog_root or collection_dir.parent)
+            if items is None
+            else items
+        )
+    ]
     for asset in collection.assets.values():
-        path = _asset_member_path(collection_dir, asset)
+        path = _asset_member_path(collection_dir, asset, catalog_root or collection_dir)
         if path is None:
             continue
         bbox = known.get(str(path.resolve()))
@@ -509,12 +502,19 @@ def derive_and_apply_fields(
     state: RunState | None = None,
 ) -> None:
     """Replace the derived fields of an in-memory collection from its members."""
+    try:
+        items = _linked_items(collection, catalog_root or collection_dir.parent)
+    except (ValueError, OSError, InvalidStacObjectError) as exc:
+        logger.warning("%s keeps its extent and summaries: %s", collection_dir, exc)
+        return
+    declare_file_extension(collection, items=items)
     members = collection_members(
         collection,
         collection_dir,
         catalog_root=catalog_root,
         known_bboxes=known_bboxes,
         state=state,
+        items=items,
     )
     own = (
         state.metadata(collection_dir, inherit=False)
@@ -524,57 +524,46 @@ def derive_and_apply_fields(
     apply_collection_fields(collection, derive_collection_fields(members, own))
 
 
+#: What pystac raises for a document that is not a valid STAC object.
+_UNREADABLE = (pystac.STACError, pystac.STACTypeError, KeyError, TypeError, AttributeError)
+
+
 def refresh_collection_fields(
     catalog_root: Path, collection_dir: Path, *, state: RunState | None = None
 ) -> bool:
-    """Derive the fields of a saved collection again, after its members changed.
-
-    ``rm`` and ``check --fix --metadata`` change the members without passing
-    through ``finalize_items``. They call this, so the extent and summaries
-    follow the members that remain. The file is edited as JSON, so fields an
-    enrichment hook wrote survive.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection_dir: Directory holding collection.json.
-        state: The run state, which reads metadata.yaml once per command.
-
-    Returns:
-        True when collection.json changed.
-    """
+    """Derive the fields of a saved collection again, after its members changed."""
     path = collection_dir / "collection.json"
-    if not path.is_file():
+    if contained_path(catalog_root, path) is None or not path.is_file():
         return False
     try:
-        collection = pystac.Collection.from_file(str(path))
-    except (pystac.STACError, pystac.STACTypeError, ValueError, OSError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        collection = _load_collection(path)
+    except (*_UNREADABLE, ValueError, OSError, InvalidStacObjectError):
         # Not a collection pystac can read: nothing to derive, and check
         # reports the file itself.
         logger.warning("Cannot read %s; its extent is not derived", path)
         return False
-    members = collection_members(collection, collection_dir, catalog_root=catalog_root)
+    items = _linked_items(collection, catalog_root)
+    members = collection_members(
+        collection, collection_dir, catalog_root=catalog_root, state=state, items=items
+    )
     own = (
         state.metadata(collection_dir, inherit=False)
         if state is not None
         else load_own_metadata(collection_dir)
     )
     fields = derive_collection_fields(members, own)
-    data = json.loads(path.read_text(encoding="utf-8"))
     before = json.dumps(data, sort_keys=True)
     apply_collection_fields_to_dict(data, fields)
     if json.dumps(data, sort_keys=True) == before:
         return False
+    validate_extraction_stac_destination(path)
     write_json_atomic(path, data)
     return True
 
 
 def _batch_bboxes(items: list[PreparedItem]) -> dict[str, list[float]]:
-    """The bbox ``add`` measured for each collection-level data file of the batch.
-
-    The scan of a flat collection also lists the other files beside the one
-    added, so only the files of the item's own stem take its bbox. Any other
-    file is read from disk.
-    """
+    """The bbox ``add`` measured for each collection-level data file of the batch."""
     known: dict[str, list[float]] = {}
     for p in items:
         if not p.is_collection_level_asset:
@@ -585,42 +574,28 @@ def _batch_bboxes(items: list[PreparedItem]) -> dict[str, list[float]]:
     return known
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Collection assembly helpers
-# ─────────────────────────────────────────────────────────────────────────────
-
-
 def _get_or_create_collection(
     catalog_root: Path,
     collection_id: str,
     initial_bbox: list[float],
 ) -> pystac.Collection:
-    """Load existing collection or create new one.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection_id: Collection identifier (may be nested path like "climate/hittekaart").
-        initial_bbox: Initial bounding box for new collections.
-
-    Returns:
-        pystac.Collection object.
-    """
+    """Load existing collection or create new one."""
     # STAC at root level, handle nested paths
     collection_path = catalog_root / Path(*collection_id.split("/")) / "collection.json"
 
     if collection_path.exists():
-        return pystac.Collection.from_file(str(collection_path))
+        return _load_collection(collection_path)
 
-    # Create new collection. Issue #502: derive a human-readable title from
-    # the collection id and default the description to it (no "Collection:
-    # <slug>" placeholder). create_collection fills both in when omitted.
+    # New collection: derive a human-readable title from the id.
     title = humanize_slug(collection_id)
-    return create_collection(
+    collection = create_collection(
         collection_id=collection_id,
         description=title,
         title=title,
         bbox=initial_bbox,
     )
+    collection._stac_io = current_extraction_io()
+    return collection
 
 
 def apply_human_metadata(
@@ -629,26 +604,7 @@ def apply_human_metadata(
     catalog_root: Path,
     state: RunState | None = None,
 ) -> None:
-    """Write human-authored metadata onto a collection, own value over inherited.
-
-    A metadata.yaml the collection owns is authoritative. Portolan re-applies its
-    title, description, license, and providers on every add. A metadata.yaml an
-    ancestor owns only fills a title or a license the collection still lacks. So a
-    re-add never replaces a title or a license a maintainer set on this
-    collection, and a catalog title never becomes a collection title (issue #755).
-
-    Providers differ. A ``providers`` array in any metadata.yaml, own or
-    inherited, rebuilds the array on every add, because the human file is the
-    override (issue #813). An own ``contact`` counts as an own providers
-    declaration too: it seeds the host provider. Either one replaces a providers
-    array a maintainer hand-edited into collection.json.
-
-    Args:
-        collection: The collection to update in place.
-        collection_dir: The collection's directory under the catalog root.
-        catalog_root: Root directory of the catalog.
-        state: The run state, which parses each metadata.yaml once per run.
-    """
+    """Write human-authored metadata onto a collection, own value over inherited."""
     if state is not None:
         own = state.metadata(collection_dir, inherit=False)
         merged = state.metadata(collection_dir)
@@ -669,10 +625,6 @@ def apply_human_metadata(
         # still resolve its link.
         apply_human_license(collection, own)
 
-    # Providers: a providers array in any metadata.yaml, own or inherited, or an
-    # own contact rebuilds the array, because the human file is the override
-    # (issue #813). An inherited contact alone only seeds a collection that
-    # declares no providers yet.
     if "providers" in merged or "contact" in own or not collection.providers:
         apply_human_providers(collection, merged)
 
@@ -691,18 +643,7 @@ def apply_human_metadata_to_dict(
     catalog_root: Path,
     state: RunState | None = None,
 ) -> None:
-    """Apply :func:`apply_human_metadata` to a parsed ``collection.json`` in place.
-
-    The tabular writer keeps collection.json as JSON. It calls this so an
-    ``add --force`` applies metadata.yaml to a tabular collection the way it
-    does to a spatial one (issue #813).
-
-    Args:
-        data: Parsed ``collection.json``, mutated in place.
-        collection_dir: The collection's directory under the catalog root.
-        catalog_root: Root directory of the catalog.
-        state: The run state, which parses each metadata.yaml once per run.
-    """
+    """Apply :func:`apply_human_metadata` to a parsed ``collection.json`` in place."""
     collection = pystac.Collection.from_dict(data, migrate=False)
     apply_human_metadata(collection, collection_dir, catalog_root, state)
     applied = collection.to_dict(include_self_link=False, transform_hrefs=False)
@@ -718,17 +659,7 @@ def _preflight_asset_keys(
     by_collection: dict[str, list[PreparedItem]],
     merge_strategy: MergeStrategy,
 ) -> None:
-    """Refuse the batch before any write when an asset key collides (Issue #933).
-
-    ``finalize_items`` writes one collection at a time. A collision in a later
-    collection would otherwise leave the earlier collections written. This
-    check merges each collection-level asset into an in-memory copy of its
-    collection and discards the copy.
-
-    Raises:
-        AssetKeyCollisionError: A key holds a different file of another media
-            type.
-    """
+    """Refuse the batch before any write when an asset key collides."""
     for collection_id, items in by_collection.items():
         level_items = [p for p in items if p.is_collection_level_asset and p.stac_assets]
         if not level_items:
@@ -746,16 +677,7 @@ def _add_prepared_items_to_collection(
     items: list[PreparedItem],
     merge_strategy: MergeStrategy = MergeStrategy.SMART,
 ) -> None:
-    """Add prepared items or collection-level assets to a collection.
-
-    Collection-level vector assets go directly in collection.assets.
-    Item-level assets get linked via add_item_to_collection.
-
-    Args:
-        collection: The pystac Collection to add to.
-        items: List of PreparedItem objects.
-        merge_strategy: How to merge auto-detected metadata with existing values.
-    """
+    """Add prepared items or collection-level assets to a collection."""
     for p in items:
         if p.is_collection_level_asset and p.stac_assets is not None:
             # Collection-level asset: add directly to collection.assets
@@ -763,12 +685,30 @@ def _add_prepared_items_to_collection(
                 add_asset_to_collection(collection, asset_key, asset, merge_strategy=merge_strategy)
             # Add format-specific properties (proj:code, pmtiles:*, flatgeobuf:*)
             if p.metadata is not None:
-                add_collection_properties_from_metadata(
-                    collection, p.metadata, asset_keys=p.stac_assets.keys()
-                )
+                # prepare_item already gave each asset the CRS of its own file.
+                add_collection_properties_from_metadata(collection, p.metadata, asset_keys=())
         elif p.stac_item is not None:
             # Item-level: add item link to collection
             add_item_to_collection(collection, p.stac_item)
+
+
+def _drop_item_documents(
+    collection: pystac.Collection, collection_dir: Path, collection_id: str, state: RunState
+) -> None:
+    """Drop the assets that an older release made from the item of another collection."""
+    by_href: dict[str, set[str]] = {}
+    for name, record in state.tracked_assets(collection_dir).items():
+        by_href.setdefault(record.href, set()).add(name)
+    for key, asset in list(collection.assets.items()):
+        if "://" in asset.href:
+            continue
+        path = local_file(collection_dir, asset.href)
+        if state.owns_item(path):
+            del collection.assets[key]
+            href = path.resolve().relative_to(state.catalog_root.resolve()).as_posix()
+            removed = by_href.get(href)
+            if removed:
+                state.stage(collection_id, removed=removed)
 
 
 def _collect_parquet_metadata_from_disk(
@@ -776,51 +716,19 @@ def _collect_parquet_metadata_from_disk(
     collection: pystac.Collection,
     state: RunState | None = None,
 ) -> list[GeoParquetMetadata]:
-    """Scan collection directory and extract metadata from tracked parquet assets.
-
-    Issue #447: Used to recompute row counts from disk instead of carrying forward
-    potentially stale aggregated counts. This ensures correctness when:
-    - Re-adding the same file (no double-count)
-    - Files are replaced on disk with different content
-    - Files are deleted and re-added
-
-    IMPORTANT: Only counts files that are tracked as assets in collection.json.
-    Untracked parquet files (temp files, work-in-progress) are ignored to prevent
-    inflating row counts.
-
-    Args:
-        collection_dir: Path to the collection directory.
-        collection: The collection to check tracked assets against.
-        state: The run state. Its memo holds the footer that preparation read,
-            so a file of this run opens once (issue #995).
-
-    Returns:
-        List of GeoParquetMetadata for tracked parquet assets found on disk.
-    """
+    """Scan collection directory and extract metadata from tracked parquet assets."""
     # Build set of tracked asset hrefs (normalized without ./ prefix)
     tracked_hrefs: set[str] = set()
     for asset in collection.assets.values():
-        # The item mirror is derived metadata, not data: it carries no
-        # GeoParquet bbox, and folding it into table aggregation broke
-        # partitioned collections whose data is tracked by a glob href
-        # (#654). stac-items covers catalogs written before the role
-        # upgrade, mirroring the skip in viz/pmtiles.py.
         roles = asset.roles or []
         if "collection-mirror" in roles or "stac-items" in roles:
             continue
         if asset.href:
-            # Normalize to match relative_to(...).as_posix() below: drop only an
-            # exact "./" prefix. lstrip("./") would also strip leading dots from
-            # hidden paths (".hidden/x.parquet" -> "hidden/x.parquet") and never
-            # match, silently dropping the asset from row-count aggregation.
             href = asset.href.removeprefix("./")
             tracked_hrefs.add(href)
 
     metadata_list: list[GeoParquetMetadata] = []
 
-    # Walk the tracked hrefs, not the directory: a glob of a large collection
-    # costs a directory walk per finalize (issue #995). A glob href, an href
-    # outside the collection, and the .portolan directory hold no table.
     root = collection_dir.resolve()
     for href in sorted(tracked_hrefs):
         parquet_file = collection_dir / href
@@ -847,22 +755,12 @@ def _warn_about_stale_assets(
     collection: pystac.Collection,
     collection_dir: Path,
 ) -> list[str]:
-    """Check for assets that reference missing files and return warnings.
-
-    Issue #447: Emits warnings for assets pointing to files that no longer exist.
-    Does NOT remove them - that's the job of `check --fix`.
-
-    Args:
-        collection: The collection to check.
-        collection_dir: Path to the collection directory.
-
-    Returns:
-        List of warning messages for stale assets.
-    """
+    """Check for assets that reference missing files and return warnings."""
     warnings: list[str] = []
 
     for key, asset in collection.assets.items():
-        if not asset.href:
+        # A file pattern names no single file.
+        if not asset.href or is_glob_href(asset.href):
             continue
 
         # Resolve href relative to collection directory
@@ -884,26 +782,8 @@ def _ensure_partition_metadata(
     collection_dir: Path,
     items: list[PreparedItem],
 ) -> list[str]:
-    """Add partition metadata to collection from items or auto-detection.
-
-    Issue #232: Adds partition extension if any items have partition metadata.
-    Issue #443: Auto-detects pre-existing Hive partitions if no metadata was set
-    from items. This handles the case where users add pre-partitioned data not
-    created by Portolan. Also creates glob assets for bulk access.
-
-    Args:
-        collection: The STAC collection to update.
-        collection_dir: Directory containing the collection.
-        items: List of prepared items for this collection.
-
-    Returns:
-        List of warning messages (e.g., schema inconsistency warnings).
-    """
-    from portolan_cli.partitioning import (
-        build_glob_pattern,
-        detect_partitioning,
-        validate_partition_schemas,
-    )
+    """Add partition metadata to collection from items or auto-detection."""
+    from portolan_cli.partitioning import detect_partitioning, validate_partition_schemas
 
     warnings: list[str] = []
 
@@ -923,47 +803,7 @@ def _ensure_partition_metadata(
     detected = detect_partitioning(collection_dir)
     if detected:
         add_partition_metadata_to_collection(collection, detected)
-        partition_keys = detected.get("partition:keys", [])
-        partition_columns = [k["name"] for k in partition_keys]
-        file_count = detected.get("partition:file_count", 0)
-
-        logger.debug("Auto-detected Hive partitions in %s: %s", collection_dir, partition_columns)
-
-        # Create glob asset for bulk access (Issue #443)
-        # Only add if not already present (avoid duplicates on re-add)
-        glob_pattern = build_glob_pattern(partition_columns=partition_columns)
-        glob_asset_key = "partitioned_data"
-
-        # Check if glob asset already exists (any asset with * in href)
-        existing_glob = None
-        for key, asset in collection.assets.items():
-            if asset.href and "*" in asset.href:
-                existing_glob = key
-                break
-
-        if existing_glob is None:
-            # Check if target key is occupied by a non-glob asset (avoid clobbering)
-            # Per Issue #443: Don't overwrite user-defined assets at this key
-            existing_at_key = collection.assets.get(glob_asset_key)
-            if existing_at_key is not None and (
-                not existing_at_key.href or "*" not in existing_at_key.href
-            ):
-                # Key is occupied by non-glob asset - use alternate key
-                glob_asset_key = "partitioned_data_glob"
-                logger.debug(
-                    "Key 'partitioned_data' occupied by non-glob asset, using '%s' instead",
-                    glob_asset_key,
-                )
-
-            glob_asset = pystac.Asset(
-                href=glob_pattern,
-                media_type="application/vnd.apache.parquet",
-                roles=["data"],
-                title="Partitioned GeoParquet",
-                description=f"Glob pattern for {file_count} partitioned files",
-            )
-            collection.assets[glob_asset_key] = glob_asset
-            logger.debug("Added glob asset with pattern: %s", glob_pattern)
+        logger.debug("Auto-detected Hive partitions in %s: %s", collection_dir, detected)
 
         # Validate schema consistency for auto-detected partitions
         validation = validate_partition_schemas(collection_dir)
@@ -971,11 +811,6 @@ def _ensure_partition_metadata(
             warnings.append(f"Schema inconsistency in partitioned data: {validation.error_message}")
 
     return warnings
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Versioning (file backend) + freshness tracking
-# ─────────────────────────────────────────────────────────────────────────────
 
 
 _FRESHNESS_CHECKABLE_SUFFIXES = frozenset({".parquet", ".tif", ".tiff"})
@@ -987,19 +822,7 @@ def _asset_freshness_fields(
     is_collection_level: bool,
     state: RunState | None = None,
 ) -> tuple[float | None, int | None, str | None]:
-    """Compute (source_mtime, feature_count, schema_fingerprint) for tracking.
-
-    Only collection-level, freshness-checkable assets (GeoParquet / COG) get a
-    baseline: they have no companion item.json, so the metadata_fresh check
-    reads their freshness straight from versions.json (#512). Item-level assets
-    are left to their existing item.json / ``--fix`` path.
-
-    Best-effort: any extraction failure falls back to ``(None, None, None)`` so
-    tracking never blocks an otherwise successful ``add``. The asset's own mtime
-    doubles as ``source_mtime`` — mirroring ``update_versions_tracking`` — since
-    the freshness fast path compares the asset file's current mtime to it.
-    With ``state``, the read reuses the footer that preparation read.
-    """
+    """Compute (source_mtime, feature_count, schema_fingerprint) for tracking."""
     if not is_collection_level:
         return (None, None, None)
     if file_path.suffix.lower() not in _FRESHNESS_CHECKABLE_SUFFIXES:
@@ -1025,31 +848,14 @@ def _stage_items(
     collection_dir: Path,
     items: list[PreparedItem],
 ) -> None:
-    """Stage one version of the collection with the assets of every item.
-
-    The commit at the end of the run writes it (issue #281, issue #995). Each
-    record carries the checksum that preparation computed, so the commit hashes
-    nothing again.
-
-    Args:
-        state: The run state that holds the staged versions.
-        collection_id: Collection identifier.
-        collection_dir: Path to collection directory.
-        items: List of PreparedItem objects to add versions for.
-    """
-    assets: dict[str, Asset] = {}
+    """Stage the assets of prepared items at their respective versions owners."""
+    by_owner: dict[str, dict[str, Asset]] = {}
     for p in items:
+        owner_id = p.version_owner_id or collection_id
+        version_dir = state.collection_dir(owner_id) if p.version_owner_id else collection_dir
+        assets = by_owner.setdefault(owner_id, {})
         for file_path, file_checksum, file_size in p.asset_files.values():
-            # The key is the path of the file under the collection, and the href
-            # adds the collection id. Both follow where the file is, never the
-            # item id: --item-id names the item, not a directory (issue #840).
-            asset_key = versions_asset_key(file_path, collection_dir)
-            # Collection-level assets have no companion item.json, so
-            # the freshness check reads their baseline straight from
-            # versions.json. Persist source_mtime + heuristics here so a plain
-            # `add` produces a FRESH asset instead of a perpetual STALE (#512),
-            # and so a touched-but-identical asset stays FRESH via the
-            # heuristic fallback rather than flipping to STALE/BREAKING.
+            asset_key = versions_asset_key(file_path, version_dir)
             source_mtime, feature_count, schema_fingerprint = _asset_freshness_fields(
                 file_path, is_collection_level=p.is_collection_level_asset, state=state
             )
@@ -1057,14 +863,15 @@ def _stage_items(
             assets[asset_key] = Asset(
                 sha256=file_checksum,
                 size_bytes=file_size,
-                href=f"{collection_id}/{asset_key}",
+                href=f"{owner_id}/{asset_key}",
                 mtime=file_path.stat().st_mtime,
                 source_mtime=source_mtime,
                 source_path=p.source_paths.get(file_path),
                 feature_count=feature_count,
                 schema_fingerprint=schema_fingerprint,
             )
-    state.stage(collection_id, assets=assets)
+    for owner_id, assets in by_owner.items():
+        state.stage(owner_id, assets=assets)
 
 
 def _finalize_with_backend(
@@ -1077,33 +884,39 @@ def _finalize_with_backend(
     state: RunState,
     companions: tuple[Path, ...] = (),
 ) -> None:
-    """Run backend versioning and post-add hooks for a non-file backend.
-
-    Stage the version and its post-add hook together. Deferred companions
-    join this stage before commit, so the plugin ingests each asset once and
-    the hook sees the final, enriched documents after publication.
-    """
+    """Run backend versioning and post-add hooks for a non-file backend."""
     from portolan_cli.backends.protocol import PostAddItemContext
 
     _stage_items(state, collection_id, collection_dir, items)
     if companions:
         stage_companions(state, collection_id, list(companions))
 
-    _stage_backend_hook(
-        catalog_root,
-        state,
-        collection_id,
-        collection,
-        [
+    by_owner: dict[str, list[PostAddItemContext]] = {}
+    for p in items:
+        owner_id = p.version_owner_id or collection_id
+        by_owner.setdefault(owner_id, []).append(
             PostAddItemContext(
                 item_id=p.item_id,
                 item_dir=p.item_json_path.parent if p.item_json_path else collection_dir,
                 asset_files=p.asset_files,
             )
-            for p in items
-        ],
-        active_backend,
-    )
+        )
+    for owner_id, contexts in by_owner.items():
+        backend = (
+            active_backend
+            if owner_id == collection_id
+            else state.backend(state.collection_dir(owner_id))
+        )
+        if backend != "file":
+            _stage_backend_hook(
+                catalog_root,
+                state,
+                collection_id,
+                collection,
+                contexts,
+                backend,
+                version_owner_id=owner_id,
+            )
 
 
 def _stage_backend_hook(
@@ -1113,8 +926,10 @@ def _stage_backend_hook(
     collection: object,
     items: list[PostAddItemContext],
     active_backend: str,
+    *,
+    version_owner_id: str | None = None,
 ) -> None:
-    """Attach the post-add hook to the collection's one pending publish."""
+    """Attach the Collection's post-add context to its versions owner's pending publish."""
     from portolan_cli.backends import get_backend
     from portolan_cli.backends.protocol import PostAddContext
 
@@ -1146,7 +961,7 @@ def _stage_backend_hook(
                 exc_info=True,
             )
 
-    state.stage(collection_id, on_publish=post_add)
+    state.stage(version_owner_id or collection_id, on_publish=post_add)
 
 
 def stage_deferred_post_add(
@@ -1155,11 +970,7 @@ def stage_deferred_post_add(
     assets: Mapping[str, Asset],
     item_ids: Mapping[Path, str],
 ) -> None:
-    """Register the plugin hook when an add changed only deferred assets.
-
-    Build the context from the staged records, so item companions and standalone
-    tabular collections both get a hook without another asset scan or hash.
-    """
+    """Register the plugin hook when an add changed only deferred assets."""
     from portolan_cli.backends.protocol import PostAddItemContext
 
     directory = state.collection_dir(collection_id)
@@ -1174,7 +985,7 @@ def stage_deferred_post_add(
         state.catalog_root,
         state,
         collection_id,
-        pystac.Collection.from_file(str(directory / "collection.json")),
+        _load_collection(directory / "collection.json"),
         [
             PostAddItemContext(
                 item_id=item_ids.get(parent, next(iter(files.values()))[0].stem),
@@ -1196,14 +1007,9 @@ def _publish_collection_version(
     state: RunState,
     companions: tuple[Path, ...] = (),
 ) -> None:
-    """Route the collection's version snapshot to the active backend.
-
-    Both backends stage the version until ``version_ops.commit_run``. A plugin
-    stage also holds its post-add hook. Deferred companions join that one
-    version before the backend publishes.
-    """
+    """Route the collection's version snapshot to the active backend."""
     active_backend = state.backend(collection_dir)
-    if active_backend != "file":
+    if active_backend != "file" or any(p.version_owner_id for p in items):
         _finalize_with_backend(
             catalog_root=catalog_root,
             collection_id=collection_id,
@@ -1220,19 +1026,9 @@ def _publish_collection_version(
             stage_companions(state, collection_id, list(companions))
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Companion assets: collection-level files without geometry (issue #383)
-# ─────────────────────────────────────────────────────────────────────────────
-
-
 @dataclass(frozen=True)
 class CompanionAsset:
-    """A collection-level file without geometry that ``add`` tracks as an asset.
-
-    Attributes:
-        path: The file in the collection directory.
-        role: The asset role. None takes the role of the file extension.
-    """
+    """A collection-level file without geometry that ``add`` tracks as an asset."""
 
     path: Path
     role: str | None = None
@@ -1253,27 +1049,12 @@ def add_companion_assets(
     merge_strategy: MergeStrategy,
     state: RunState,
 ) -> None:
-    """Put each companion in the collection dict, with its table fields.
-
-    The spec asks a tabular collection to document its columns with the table
-    extension, and to populate ``extent.temporal`` when the data carries a time
-    dimension (issue #749). Both come from the Parquet footer.
-    :func:`extract_tabular_metadata` returns None for a non-Parquet file and
-    for GeoParquet, so those get no table fields. The caller applies
-    metadata.yaml to the collection before this call.
-
-    Args:
-        collection_data: Parsed ``collection.json``, mutated in place.
-        collection_dir: The collection directory.
-        companions: The files to add.
-        merge_strategy: Decides only the column descriptions (issue #931).
-        state: The run state, which hashes each file once per run.
-    """
+    """Put each companion in the collection dict, with its table fields."""
     from portolan_cli.metadata.tabular import extract_tabular_metadata
     from portolan_cli.preparation import _get_asset_role, _get_media_type
     from portolan_cli.stac import document_tabular_table, set_temporal_extent
     from portolan_cli.stac_parquet import sync_file_extension
-    from portolan_cli.sync.checksums import file_fields_from
+    from portolan_core.checksums import file_fields_from
 
     assets = collection_data.setdefault("assets", {})
     for companion in companions:
@@ -1288,19 +1069,21 @@ def add_companion_assets(
         metadata = extract_tabular_metadata(path)
         if metadata is None:
             continue
-        document_tabular_table(collection_data, key, metadata, merge_strategy)
+        document_tabular_table(
+            collection_data,
+            key,
+            metadata,
+            merge_strategy,
+            first_parquet=not _holds_parquet(collection_dir),
+        )
         if metadata.temporal_interval is not None:
             set_temporal_extent(collection_data, metadata.temporal_interval)
     sync_file_extension(collection_data, assets, collection_dir / "collection.json")
 
 
 def stage_companions(state: RunState, collection_id: str, paths: list[Path]) -> None:
-    """Stage the version records of companion files, with the checksums of the run.
-
-    A companion bumps the minor, as it did when ``add`` published it through
-    the backend.
-    """
-    from portolan_cli.versions import generated_asset_record
+    """Stage the version records of companion files, with the checksums of the run."""
+    from portolan_core.versions import generated_asset_record
 
     collection_dir = state.collection_dir(collection_id)
     records = dict(
@@ -1310,28 +1093,56 @@ def stage_companions(state: RunState, collection_id: str, paths: list[Path]) -> 
     state.stage(collection_id, assets=records, minor=True)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Per-collection assembly + batch entry point
-# ─────────────────────────────────────────────────────────────────────────────
+def stage_rewritten(
+    state: RunState, paths: Iterable[Path], *, collection_dir: Path | None = None
+) -> list[Path]:
+    """Stage rewritten tracked files in their recorded owners, and return the staged paths."""
+    root = state.catalog_root.resolve()
+    staged: list[Path] = []
+    for path in paths:
+        if collection_dir is None:
+            owners = state.tracked_local_owners(path)
+        else:
+            tracked = state.tracked_local_asset(path, collection_dir)
+            owners = [(collection_dir.resolve(), *tracked)] if tracked is not None else []
+        if not owners:
+            continue
+        state.invalidate(path)
+        stat = path.stat()
+        checksum = state.checksum(path)
+        for directory, key, previous in owners:
+            _, feature_count, fingerprint = _asset_freshness_fields(
+                path, is_collection_level=path.parent.resolve() == directory, state=state
+            )
+            record = replace(
+                previous,
+                sha256=checksum,
+                size_bytes=stat.st_size,
+                mtime=stat.st_mtime,
+                source_mtime=None if previous.source_mtime is None else stat.st_mtime,
+            )
+            if fingerprint is not None:
+                record = replace(
+                    record, feature_count=feature_count, schema_fingerprint=fingerprint
+                )
+            state.stage(directory.relative_to(root).as_posix(), assets={key: record})
+        staged.append(path)
+    return staged
 
 
 def _emit_stale_asset_warnings(
     collection: pystac.Collection,
     collection_dir: Path,
 ) -> None:
-    """Warn about assets referencing missing files (issue #447).
-
-    Warns but does not remove; removal is handled by ``check --fix``.
-    """
+    """Warn about assets referencing missing files."""
     stale_warnings = _warn_about_stale_assets(collection, collection_dir)
     if not stale_warnings:
         return
 
-    from portolan_cli.output import warn as warn_output
-
-    warn_output(
+    emit(
+        "warn",
         f"{len(stale_warnings)} asset(s) reference missing files "
-        "(run `portolan check --fix` to clean up)"
+        "(run `portolan check --fix` to clean up)",
     )
     for warning_msg in stale_warnings:
         logger.debug(warning_msg)
@@ -1345,18 +1156,7 @@ def _describe_collection(
     merge_strategy: MergeStrategy,
     state: RunState | None = None,
 ) -> None:
-    """Let each format handler in this batch add its collection fields (#947).
-
-    The GeoParquet handler aggregates the table extension, for example.
-
-    Args:
-        collection: The collection in memory.
-        catalog_root: Catalog root.
-        collection_dir: Directory holding collection.json.
-        items: Prepared items of this batch.
-        merge_strategy: How to merge detected values into existing ones.
-        state: The run state, which parses the config once per run.
-    """
+    """Let each format handler in this batch add its collection fields."""
     from portolan_cli.plugins.formats import FormatContext, handler_named
 
     by_handler: dict[str, list[Any]] = {}
@@ -1375,16 +1175,35 @@ def _describe_collection(
             handler.describe_collection(collection, metadata, context)
 
 
+#: The facts with one value. ``table:columns`` has an entry per column.
+_PARQUET_FACTS = (
+    "table:row_count",
+    "table:primary_geometry",
+    "geoparquet:feature_count",
+    "geoparquet:geometry_type",
+    "geoparquet:geometry_types",
+)
+
+
+#: The roles of ``items.parquet``, which holds items and no data.
+_MIRROR_ROLES = {"collection-mirror", "stac-items"}
+
+
+def _holds_parquet(collection_dir: Path) -> bool:
+    """Whether the saved collection has a Parquet asset, before this run changes it."""
+    assets = (read_object(collection_dir / "collection.json") or {}).get("assets")
+    return isinstance(assets, dict) and any(
+        isinstance(asset, dict)
+        and str(asset.get("href")).lower().endswith(".parquet")
+        and not _MIRROR_ROLES & set(asset.get("roles") or [])
+        for asset in assets.values()
+    )
+
+
 def aggregate_table_extension(
     collection: pystac.Collection, metadata: list[Any], context: FormatContext
 ) -> None:
-    """Aggregate table:* metadata from tracked parquet on disk (issues #304/#447).
-
-    Runs only when the batch holds at least one NEW GeoParquet file.
-    Recomputes aggregates from ALL tracked parquet files on disk instead of
-    carrying forward stale counts. This prevents double-counting on re-add and
-    stale counts when files are replaced. The built-in GeoParquet handler
-    calls this from ``describe_collection``.
+    """Aggregate table:* metadata from tracked parquet on disk.
 
     Args:
         collection: The collection in memory.
@@ -1393,7 +1212,7 @@ def aggregate_table_extension(
     """
     if not any(isinstance(m, GeoParquetMetadata) for m in metadata):
         return
-    from portolan_cli.run_state import RunState
+    from portolan_core.run_state import RunState
 
     # FormatContext types its state as a config source for plugins. The run
     # passes a RunState, whose memo holds the footers.
@@ -1403,7 +1222,111 @@ def aggregate_table_extension(
     )
     if all_parquet_metadata:
         aggregated = aggregate_table_metadata(all_parquet_metadata)
-        add_table_extension(collection, aggregated, merge_strategy=context.merge_strategy)
+        add_table_extension(
+            collection,
+            aggregated,
+            merge_strategy=context.merge_strategy,
+            first_parquet=not _holds_parquet(context.collection_dir),
+        )
+        add_geoparquet_facts(collection, all_parquet_metadata)
+
+
+@dataclass(frozen=True)
+class ParquetFacts:
+    """The collection fields that Portolan writes for the Parquet files of a collection."""
+
+    files: frozenset[str]
+    fields: dict[str, Any]
+    #: False when a file is absent or unreadable, so ``fields`` does not cover it.
+    complete: bool
+
+
+def read_parquet_facts(collection_dir: Path) -> ParquetFacts | None:
+    """Derive the facts from the files, or None when Portolan does not derive them here."""
+    path = collection_dir / "collection.json"
+    if not path.is_file():
+        return None
+    try:
+        collection = pystac.Collection.from_file(str(path))
+    except _UNREADABLE as exc:
+        raise ValueError(f"{path} is not a STAC collection: {exc}") from exc
+    # A partition field or pattern stands for files that this function does not read.
+    if any(key.startswith("partition:") for key in collection.extra_fields) or any(
+        "*" in asset.href for asset in collection.assets.values()
+    ):
+        return None
+    files = frozenset(
+        asset.href.removeprefix("./")
+        for asset in collection.assets.values()
+        if asset.href.lower().endswith(".parquet")
+        and not _MIRROR_ROLES & set(asset.roles or [])
+        and ("://" not in asset.href or "data" in (asset.roles or []))
+    )
+    metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    complete = len(metadata) >= len(files)
+    if not any(m.has_geo for m in metadata):
+        # Beside spatial files, a plain table holds its columns on its own asset.
+        for key in [k for k, a in collection.assets.items() if "table:columns" in a.extra_fields]:
+            del collection.assets[key]
+        metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
+    fresh = pystac.Collection("fresh", "", collection.extent)
+    if metadata:
+        add_table_extension(fresh, summarize_tables(metadata))
+        add_geoparquet_facts(fresh, metadata)
+    return ParquetFacts(files, fresh.extra_fields, complete)
+
+
+def refresh_table_facts(collection_dir: Path, before: ParquetFacts) -> bool:
+    """Update the facts of a collection that lost a Parquet file. Other fields stay."""
+    after = read_parquet_facts(collection_dir)
+    if after is None or after.files == before.files:
+        return False
+    path = collection_dir / "collection.json"
+    if not after.complete:
+        logger.warning("%s keeps its counts, because some files are not here", path)
+        return False
+    data = json.loads(path.read_text(encoding="utf-8"))
+    updated = dict(data)
+    for key in _PARQUET_FACTS:
+        # Each add of a Parquet file writes the row count. Only a spatial file writes the others.
+        if key == "table:row_count" or key in before.fields or not before.complete:
+            updated.pop(key, None)
+        if key in after.fields:
+            updated[key] = after.fields[key]
+    columns = _remaining_columns(data, before, after)
+    if columns:
+        updated["table:columns"] = columns
+    elif columns is not None:
+        updated.pop("table:columns", None)
+    if updated == data:
+        return False
+    validate_extraction_stac_destination(path)
+    write_json_atomic(path, updated)
+    return True
+
+
+def _remaining_columns(
+    data: dict[str, Any], before: ParquetFacts, after: ParquetFacts
+) -> list[Any] | None:
+    """The columns of the remaining files, then those that no removed file explains."""
+    existing = data.get("table:columns", [])
+    if not isinstance(existing, list):
+        return None
+    removed = {column["name"] for column in before.fields.get("table:columns", [])}
+    schema = {column["name"]: column["type"] for column in after.fields.get("table:columns", [])}
+    mixed = holds_other_vectors(data.get("assets"))
+
+    def stays(column: Any) -> bool:
+        if not isinstance(column, dict) or "name" not in column:
+            return True
+        if column["name"] in schema or (before.complete and column["name"] not in removed):
+            return column["name"] not in schema
+        return is_hand_written_column(column) and (mixed or not before.complete)
+
+    return [
+        *merge_table_columns(existing, schema, MergeStrategy.SMART),
+        *(column for column in existing if stays(column)),
+    ]
 
 
 def _emit_partition_warnings(
@@ -1411,15 +1334,13 @@ def _emit_partition_warnings(
     collection_dir: Path,
     items: list[PreparedItem],
 ) -> None:
-    """Add partition metadata (issues #232/#443) and surface any schema warnings."""
+    """Add partition metadata and surface any schema warnings."""
     partition_warnings = _ensure_partition_metadata(collection, collection_dir, items)
     if not partition_warnings:
         return
 
-    from portolan_cli.output import warn as warn_output
-
     for warning_msg in partition_warnings:
-        warn_output(warning_msg)
+        emit("warn", warning_msg)
 
 
 def _enrich_saved_documents(
@@ -1428,17 +1349,7 @@ def _enrich_saved_documents(
     collection_dir: Path,
     items: list[PreparedItem],
 ) -> None:
-    """Run the item hook on each prepared item file, then the collection hook.
-
-    A collection-level asset has no item file, so only the collection hook
-    sees it.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection_id: Collection identifier (may be nested).
-        collection_dir: Directory holding collection.json.
-        items: Prepared items of this collection.
-    """
+    """Run the item hook on each prepared item file, then the collection hook."""
     for prepared in items:
         item_path = prepared.item_json_path
         if item_path is not None and item_path.exists():
@@ -1470,24 +1381,9 @@ def _finalize_collection(
     state: RunState,
     companions: list[CompanionAsset] | None = None,
 ) -> list[ItemInfo]:
-    """Assemble and persist a single collection from its prepared items.
+    """Assemble and persist a single collection from its prepared items."""
+    from portolan_cli.partitioning import configured_remote, reference_partitions
 
-    Builds collection.json (assets, summaries, extents, extensions) in memory,
-    saves it once, and publishes the version snapshot via the active backend.
-    See ``finalize_items`` for the batch orchestration around this.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        collection_id: Collection identifier (may be nested).
-        items: Prepared items belonging to this collection.
-        merge_strategy: How to merge auto-detected metadata with existing values.
-        state: The run state, which holds the staged version.
-        companions: Collection-level files without geometry that go in the
-            same write and the same version.
-
-    Returns:
-        List of ItemInfo for each finalized item in this collection.
-    """
     collection_dir = catalog_root / Path(*collection_id.split("/"))
 
     # Get or create collection, then add all items at once
@@ -1498,28 +1394,26 @@ def _finalize_collection(
         initial_bbox=first_item.bbox,
     )
 
-    # Issue #502/#654/#684/#755: apply human title/description/license/providers
-    # from metadata.yaml. The collection's own metadata.yaml wins; inherited
-    # ancestor metadata only fills fields the collection still lacks.
     apply_human_metadata(collection, collection_dir, catalog_root, state)
 
+    from portolan_cli.preparation import describe_item_rasters
+
+    describe_item_rasters(items, state, catalog_root)
+    _drop_item_documents(collection, collection_dir, collection_id, state)
     # Add items or collection-level assets to collection (in memory)
     _add_prepared_items_to_collection(collection, items, merge_strategy)
 
-    # Issue #447: Check for stale assets (reference missing files)
+    # Check for stale assets (reference missing files)
     _emit_stale_asset_warnings(collection, collection_dir)
 
-    # Add table extension if any items are GeoParquet format (Issue #304/#447)
+    # Add table extension if any items are GeoParquet format
     _describe_collection(collection, catalog_root, collection_dir, items, merge_strategy, state)
 
-    # Add partition extension if any items have partition metadata (Issue #232/#443)
+    # Add partition extension if any items have partition metadata
     _emit_partition_warnings(collection, collection_dir, items)
 
-    # Declare the file extension the assets use (Issue #501, narrowed by #654)
-    declare_file_extension(collection)
-
     # Extent, summaries, and the extensions the summaries use come from the
-    # members, never from the stored values (issues #801, #852, #1023).
+    # members, never from the stored values.
     derive_and_apply_fields(
         collection,
         collection_dir,
@@ -1530,13 +1424,19 @@ def _finalize_collection(
 
     # Save collection.json ONCE for all items in this collection
     def finish(data: dict[str, Any]) -> None:
+        remote = configured_remote(catalog_root, collection_dir, state=state)
+        reference = reference_partitions(data, collection_dir, collection_id, remote)
+        for line in reference.messages():
+            emit("info", line)
         if companions:
             add_companion_assets(data, collection_dir, companions, merge_strategy, state)
 
-    _save_collection_with_links(collection, collection_dir, catalog_root, collection_id, finish)
+    _save_collection_with_links(
+        collection, collection_dir, catalog_root, collection_id, finish, state=state
+    )
 
     # Run the enrichment hooks on the saved files. A backend may upload the
-    # STAC JSON when it publishes, so the hooks run first (#947).
+    # STAC JSON when it publishes, so the hooks run first.
     _enrich_saved_documents(catalog_root, collection_id, collection_dir, items)
 
     # Route version snapshot to the active backend (plugin or file)
@@ -1571,28 +1471,7 @@ def finalize_items(
     state: RunState | None = None,
     companions: Mapping[str, list[CompanionAsset]] | None = None,
 ) -> list[ItemInfo]:
-    """Finalize prepared items by writing versions.json and collection.json.
-
-    This function batches all writes by collection, enabling O(n) versioning
-    instead of O(n²). See Issue #281.
-
-    Args:
-        catalog_root: Root directory of the catalog.
-        prepared: List of PreparedItem objects from prepare_item().
-        merge_strategy: How to merge auto-detected metadata with existing values.
-        state: The run state, which holds the staged versions. Without one,
-            this opens a state and commits it before it returns.
-        companions: Collection id to the collection-level files without
-            geometry that ``add`` tracks beside the data. A collection of the
-            batch writes them in its one ``collection.json`` write.
-
-    Returns:
-        List of ItemInfo for each finalized item.
-
-    Raises:
-        AssetKeyCollisionError: A key holds a different file of another media
-            type. No collection of the batch is written.
-    """
+    """Finalize prepared items by writing versions.json and collection.json."""
     if not prepared:
         return []
 
@@ -1616,8 +1495,22 @@ def _finalize_batch(
     by_collection: dict[str, list[PreparedItem]] = defaultdict(list)
     for p in prepared:
         by_collection[p.collection_id].append(p)
+        if p.item_json_path is not None:
+            state.mark_item_written(p.item_json_path, state.collection_dir(p.collection_id))
 
+    from portolan_cli.preparation import (
+        complete_items,
+        rank_collection_batch_assets,
+        refresh_linked_items,
+    )
+
+    for items in by_collection.values():
+        rank_collection_batch_assets(items)
     _preflight_asset_keys(catalog_root, by_collection, merge_strategy)
+
+    for items in by_collection.values():
+        complete_items(items, catalog_root, state)
+    affected = refresh_linked_items(prepared, state)
 
     results: list[ItemInfo] = []
     for collection_id, items in by_collection.items():
@@ -1632,35 +1525,34 @@ def _finalize_batch(
             )
         )
 
+    from portolan_cli.preparation import warn_about_longitudes
+
+    warn_about_longitudes(prepared, state)
+    for directory in sorted(affected):
+        try:
+            refresh_collection_fields(catalog_root, directory, state=state)
+        except (ValueError, OSError, InvalidStacObjectError) as exc:
+            logger.warning("Cannot refresh collection fields of %s: %s", directory, exc)
+
     from portolan_cli.catalog import (
         apply_catalog_human_titles,
         ensure_link_titles,
         ensure_schema_uris,
     )
 
-    # Issue #815: the root catalog takes its title and description from the root
-    # metadata.yaml, as every collection already does. It runs before the README
-    # sweep below, which reads catalog.json.
     apply_catalog_human_titles(catalog_root, state=state)
 
-    # Issue #502: backfill human-readable titles onto child/item links so STAC
-    # Browser renders names without fetching every child. Done once per batch
-    # (O(catalog), not per-collection) after all collections are written.
     ensure_link_titles(catalog_root)
 
-    # / issue #654: every catalog and collection declares the Portolan
-    # profile schema URI and carries AGENTS.md and README.md behind their links.
-    # Swept once per batch so subcatalogs created along the way (
-    # nesting) and pre-existing objects are covered, not just what was written.
-    from portolan_cli.agents_md import ensure_agents_md_tree
+    # Every catalog and collection declares the profile schema URI and links AGENTS.md and README.md.
     from portolan_cli.readme import ensure_readmes
+    from portolan_core.agents_md import ensure_agents_md_tree
 
     ensure_schema_uris(catalog_root)
-    ensure_agents_md_tree(catalog_root)
+    ensure_agents_md_tree(catalog_root, state=state)
     ensure_readmes(catalog_root, state=state)
 
-    # Issue #684: a catalog whose every collection is a mirror carries the sync
-    # time itself. Needs the whole tree, so it runs after the last collection.
+    # A catalog whose collections are all mirrors carries the sync time. It needs the whole tree.
     update_catalog_provenance(catalog_root)
 
     return results

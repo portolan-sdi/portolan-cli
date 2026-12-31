@@ -1,11 +1,4 @@
-"""Tests for collection ID validation and normalization.
-
-Per portolan-spec/structure.md, collection IDs SHOULD:
-- Contain only lowercase letters, numbers, hyphens, underscores, and forward slashes
-- Start with a letter or number (not hyphen/underscore)
-- Be unique within the catalog (uniqueness tested elsewhere)
-- Support nested paths (e.g., climate/hittekaart, rivers/2020/q1)
-"""
+"""Tests for collection ID validation and normalization."""
 
 from __future__ import annotations
 
@@ -292,7 +285,7 @@ class TestScanFixCollectionId:
         result = _compute_collection_id_fix(dir_path)
 
         assert result is not None
-        new_path, preview = result
+        new_path, _preview = result
         assert new_path == Path("/data/my-data")
 
     def test_compute_collection_id_fix_starts_with_number(self) -> None:
@@ -340,7 +333,7 @@ class TestAddValidation:
         test_file.write_text('{"type": "FeatureCollection", "features": []}')
 
         # Try to add with invalid collection ID
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match=r"Invalid collection ID") as exc_info:
             add(
                 path=test_file,
                 catalog_root=tmp_path,
@@ -358,7 +351,7 @@ class TestAddValidation:
         test_file = tmp_path / "data.geojson"
         test_file.write_text('{"type": "FeatureCollection", "features": []}')
 
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match=r"Invalid collection ID") as exc_info:
             add(
                 path=test_file,
                 catalog_root=tmp_path,

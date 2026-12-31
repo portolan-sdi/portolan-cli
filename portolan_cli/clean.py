@@ -1,56 +1,20 @@
-"""Clean command for removing Portolan metadata while preserving data files.
-
-This module provides functionality to remove all Portolan-generated metadata
-from a catalog while preserving user data files. Essential for testing
-workflows where you want to reset a catalog to a "clean slate" state.
-
-Files removed (metadata only):
-- .portolan/ directory (entire thing)
-- catalog.json (with "type": "Catalog")
-- */collection.json (with "type": "Collection")
-- */*/item.json or similar with "type": "Feature" (STAC items)
-- */versions.json (Portolan-specific schema)
-
-Files preserved (all data):
-- .parquet, .tif, .gpkg, .geojson, .shp, etc.
-- ANY file that isn't STAC metadata
-- Non-STAC JSON files (checked by "type" field)
-"""
+"""Clean command for removing Portolan metadata while preserving data files."""
 
 from __future__ import annotations
 
 import json
 import shutil
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from portolan_cli.constants import PORTOLAN_DIR
+from portolan_core.constants import PORTOLAN_DIR
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def is_stac_metadata(path: Path) -> bool:
-    """Check if a JSON file is STAC metadata (safe to remove).
-
-    STAC metadata files have a "type" field with one of:
-    - "Catalog" (root catalog.json)
-    - "Collection" (collection.json)
-    - "Feature" (item.json - STAC items are GeoJSON Features)
-
-    Args:
-        path: Path to the file to check.
-
-    Returns:
-        True if the file is STAC metadata, False otherwise.
-
-    Examples:
-        >>> is_stac_metadata(Path("catalog.json"))  # has type=Catalog
-        True
-        >>> is_stac_metadata(Path("style.json"))  # non-STAC JSON
-        False
-        >>> is_stac_metadata(Path("data.parquet"))
-        False
-    """
+    """Check if a JSON file is STAC metadata (safe to remove)."""
     # Only check JSON files
     if path.suffix.lower() != ".json":
         return False
@@ -66,32 +30,12 @@ def is_stac_metadata(path: Path) -> bool:
 
 
 def is_versions_json(path: Path) -> bool:
-    """Check if a file is versions.json (Portolan-specific, safe to remove).
-
-    Args:
-        path: Path to the file to check.
-
-    Returns:
-        True if the file is named versions.json, False otherwise.
-    """
+    """Check if a file is versions.json (Portolan-specific, safe to remove)."""
     return path.name == "versions.json"
 
 
 def collect_files_to_remove(catalog_root: Path) -> tuple[list[Path], list[Path]]:
-    """Collect all metadata files and directories to remove from a catalog.
-
-    Walks the catalog structure and identifies:
-    1. .portolan/ directory (always removed entirely)
-    2. STAC metadata files (catalog.json, collection.json, item.json with proper type)
-    3. versions.json files (Portolan-specific)
-
-    Args:
-        catalog_root: Path to the catalog root directory.
-
-    Returns:
-        Tuple of (files_to_remove, directories_to_remove).
-        Files are sorted for deterministic output.
-    """
+    """Collect all metadata files and directories to remove from a catalog."""
     files_to_remove: list[Path] = []
     directories_to_remove: list[Path] = []
 
@@ -117,25 +61,14 @@ def collect_files_to_remove(catalog_root: Path) -> tuple[list[Path], list[Path]]
 
 
 def remove_empty_directories(catalog_root: Path, removed_files: list[Path]) -> list[Path]:
-    """Remove directories that became empty after file removal.
-
-    Walks bottom-up from the deepest directories and removes any that are empty.
-    Stops at the catalog root.
-
-    Args:
-        catalog_root: Path to the catalog root directory.
-        removed_files: List of files that were removed.
-
-    Returns:
-        List of directories that were removed.
-    """
+    """Remove directories that became empty after file removal."""
     directories_removed: list[Path] = []
 
     # Get unique parent directories of removed files, sorted deepest first
     parent_dirs = set()
     for file_path in removed_files:
         parent = file_path.parent
-        while parent != catalog_root and parent != catalog_root.parent:
+        while parent not in (catalog_root, catalog_root.parent):
             parent_dirs.add(parent)
             parent = parent.parent
 
@@ -161,18 +94,7 @@ def clean_catalog(
     *,
     dry_run: bool = False,
 ) -> tuple[list[Path], list[Path], int]:
-    """Remove all Portolan metadata from a catalog while preserving data.
-
-    Args:
-        catalog_root: Path to the catalog root directory.
-        dry_run: If True, only report what would be removed without deleting.
-
-    Returns:
-        Tuple of (files_removed, directories_removed, data_files_preserved).
-
-    Raises:
-        OSError: If file deletion fails (permission errors, etc.).
-    """
+    """Remove all Portolan metadata from a catalog while preserving data."""
     files_to_remove, directories_to_remove = collect_files_to_remove(catalog_root)
 
     # Count data files (files that are NOT being removed)
@@ -205,3 +127,37 @@ def clean_catalog(
     directories_removed.extend(empty_dirs_removed)
 
     return files_removed, directories_removed, data_files
+
+
+@dataclass(frozen=True)
+class CleanResult:
+    """The outcome of ``portolan clean``."""
+
+    catalog_root: Path
+    files: list[Path]
+    directories: list[Path]
+    data_files_preserved: int
+    dry_run: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the outcome as the ``clean`` envelope data."""
+        files = [str(f.relative_to(self.catalog_root)) for f in self.files]
+        directories = [str(d.relative_to(self.catalog_root)) for d in self.directories]
+        if self.dry_run:
+            return {
+                "would_remove_files": files,
+                "would_remove_directories": directories,
+                "data_files_preserved": self.data_files_preserved,
+                "dry_run": True,
+            }
+        return {
+            "files_removed": files,
+            "directories_removed": directories,
+            "data_files_preserved": self.data_files_preserved,
+        }
+
+
+def clean_metadata(catalog_root: Path, *, dry_run: bool = False) -> CleanResult:
+    """Remove all Portolan metadata from a catalog while preserving data."""
+    files, directories, data_files = clean_catalog(catalog_root, dry_run=dry_run)
+    return CleanResult(catalog_root, files, directories, data_files, dry_run)

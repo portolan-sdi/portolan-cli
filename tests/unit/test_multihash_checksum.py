@@ -1,8 +1,4 @@
-"""Unit tests for multihash encoding of ``file:checksum`` (issue #654).
-
-The STAC file extension defines ``file:checksum`` as a hex-encoded multihash,
-not a bare digest; rashid's PTL-AST-004 rejects anything else.
-"""
+"""Unit tests for multihash encoding of ``file:checksum``."""
 
 from __future__ import annotations
 
@@ -11,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli.sync.checksums import file_fields, file_fields_from, multihash_sha256
+from portolan_core.checksums import file_fields, file_fields_from, multihash_sha256
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -29,7 +25,7 @@ class TestMultihashSha256:
         assert encoded == f"1220{digest}"
 
     def test_decodes_as_a_well_formed_multihash(self) -> None:
-        from rashid.api import decode_multihash
+        from rashid_core.api import decode_multihash
 
         decoded = decode_multihash(multihash_sha256(hashlib.sha256(b"x").hexdigest()))
 
@@ -44,11 +40,7 @@ class TestMultihashSha256:
 
 
 class TestFileFields:
-    """The paired ``file:size``/``file:checksum`` fields the file extension defines.
-
-    Four call sites used to inline the same two lines. These cover the shared
-    helpers they now share.
-    """
+    """The paired ``file:size``/``file:checksum`` fields the file extension defines."""
 
     def test_reads_both_fields_from_a_file(self, tmp_path: Path) -> None:
         payload = b"portolan file fields"
@@ -91,5 +83,5 @@ class TestFileFields:
             file_fields(tmp_path / "absent.bin")
 
     def test_rejects_a_directory(self, tmp_path: Path) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"Not a regular file"):
             file_fields(tmp_path)

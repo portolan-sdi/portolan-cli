@@ -1,11 +1,4 @@
-"""Unit tests for collection creation (User Story 2).
-
-Tests cover:
-- create_collection() returns CollectionModel
-- Extent extraction from GeoParquet
-- Schema extraction and writing
-- Collection JSON serialization
-"""
+"""Unit tests for collection creation (User Story 2)."""
 
 from __future__ import annotations
 
@@ -14,14 +7,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli.constants import STAC_VERSION
-from portolan_cli.models.collection import (
+from portolan_core.constants import STAC_VERSION
+from portolan_core.models.collection import (
     CollectionModel,
     ExtentModel,
     SpatialExtent,
     TemporalExtent,
 )
-from portolan_cli.models.schema import ColumnSchema, SchemaModel
+from portolan_core.models.schema import ColumnSchema, SchemaModel
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -36,13 +29,12 @@ class TestCollectionCreation:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        schema = pa.schema(
-            [
-                ("id", pa.int64()),
-                ("name", pa.string()),
-                ("geometry", pa.binary()),
-            ]
-        )
+        types: dict[str, pa.DataType] = {
+            "id": pa.int64(),
+            "name": pa.string(),
+            "geometry": pa.binary(),
+        }
+        schema = pa.schema(types)
 
         geo_metadata = {
             "version": "1.0.0",
@@ -225,11 +217,61 @@ class TestWriteCollectionJson:
 
         result_path = write_collection_json(sample_collection, tmp_path)
 
-        with open(result_path) as f:
+        with open(result_path, encoding="utf-8") as f:
             data = json.load(f)
 
         assert data["type"] == "Collection"
         assert data["id"] == "test-collection"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("outer_first", [False, True])
+    def test_write_refuses_new_nested_collection(
+        self, tmp_path: Path, sample_collection: CollectionModel, outer_first: bool
+    ) -> None:
+        from portolan_cli.collection import write_collection_json
+
+        outer = tmp_path / "outer"
+        inner = outer / "inner"
+        first, second = (outer, inner) if outer_first else (inner, outer)
+        write_collection_json(sample_collection, first)
+        with pytest.raises(ValueError, match="subdirectory"):
+            write_collection_json(sample_collection, second)
+        assert not (second / "collection.json").exists()
+
+    @pytest.mark.unit
+    def test_write_respects_managed_catalog_boundary(
+        self, tmp_path: Path, sample_collection: CollectionModel
+    ) -> None:
+        from portolan_cli.catalog import init_catalog
+        from portolan_cli.collection import write_collection_json
+
+        outside = tmp_path / "foreign"
+        write_collection_json(sample_collection, outside)
+        root = outside / "catalog"
+        init_catalog(root, license_id="CC-BY-4.0")
+        collection = root / "inside"
+
+        assert write_collection_json(sample_collection, collection).is_file()
+        with pytest.raises(ValueError, match="subdirectory"):
+            write_collection_json(sample_collection, collection / "nested")
+        assert not (collection / "nested/collection.json").exists()
+
+    @pytest.mark.unit
+    def test_scoped_config_does_not_hide_containing_collection(
+        self, tmp_path: Path, sample_collection: CollectionModel
+    ) -> None:
+        from portolan_cli.catalog import init_catalog
+        from portolan_cli.collection import write_collection_json
+
+        init_catalog(tmp_path, license_id="CC-BY-4.0")
+        outer = tmp_path / "outer"
+        write_collection_json(sample_collection, outer)
+        inner = outer / "inner"
+        (inner / ".portolan").mkdir(parents=True)
+        (inner / ".portolan/config.yaml").write_text("tabular:\n  enabled: true\n")
+        with pytest.raises(ValueError, match="outside 'outer'"):
+            write_collection_json(sample_collection, inner)
+        assert not (inner / "collection.json").exists()
 
 
 class TestWriteSchemaJson:
@@ -274,7 +316,7 @@ class TestWriteSchemaJson:
 
         result_path = write_schema_json(sample_schema, tmp_path)
 
-        with open(result_path) as f:
+        with open(result_path, encoding="utf-8") as f:
             data = json.load(f)
 
         assert data["format"] == "geoparquet"

@@ -1,9 +1,6 @@
 """Generate the public CLI, Python API, and configuration reference wrappers.
 
-The generated pages expose only Portolan's supported public API. Run this
-script after changing the Click tree, an export list of ``portolan_cli``,
-``portolan_cli.api``, or ``portolan_cli.testing``, a hookspec, or the
-conversion settings dataclasses.
+Run it after a change to the Click tree, a public export list, a hookspec, or the conversion settings.
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ import portolan_cli
 import portolan_cli.api
 import portolan_cli.hookspecs
 import portolan_cli.testing
+import portolan_core.writer
 from portolan_cli.conversion_config import (
     VALID_SORT_METHODS,
     VALID_SPATIAL_INDEXES,
@@ -32,11 +30,8 @@ from portolan_cli.plugins.commands import PluginGroup
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-# This module renders the Click tree itself. It replaces a third-party MkDocs
-# directive for two reasons. The directive dropped a line only when the line
-# held the backspace character, so the 47 two-character markers in this repo's
-# docstrings reached the built page. The directive also read the terminal width
-# at render time, which a checked-in page cannot depend on.
+# This module renders the Click tree itself: a third-party MkDocs directive leaked raw ``\b``
+# markers to the page and read the terminal width at render time.
 
 # A pipe ends a table cell, so every cell escapes it.
 _HTML_PIPE = "&#x7C;"
@@ -58,12 +53,7 @@ _OPAQUE_DEFAULT = re.compile(r"0x[0-9a-f]+|^/")
 
 
 def _slug(text: str) -> str:
-    """Return the anchor that Python-Markdown derives from a heading.
-
-    This reproduces ``markdown.extensions.toc.slugify(text, "-")`` without the
-    import, so the generator needs Click alone. A test asserts that the two
-    agree for every command in the shipped tree.
-    """
+    """Return the anchor that Python-Markdown derives from a heading."""
     ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     stripped = re.sub(r"[^\w\s-]", "", ascii_text).strip().lower()
     return re.sub(r"[-\s]+", "-", stripped)
@@ -75,11 +65,7 @@ def _walk(
     prog_name: str = "portolan",
     depth: int = _CLI_DEPTH,
 ) -> Iterator[tuple[click.Context, int]]:
-    """Yield a context and a heading depth for every visible command.
-
-    The bullet list and the full reference both read this walk. One walk means
-    the two cannot disagree about which commands ship.
-    """
+    """Yield a context and a heading depth for every visible command."""
     if command.hidden:
         return
 
@@ -91,9 +77,7 @@ def _walk(
     if not isinstance(command, click.Group):
         return
 
-    # Read the shipped commands rather than `Group.list_commands(ctx)`, which
-    # also lists commands from installed plugins. The reference documents what
-    # portolan-cli ships, including the commands it declares as entry points.
+    # `Group.list_commands(ctx)` would also list the commands of installed plugins.
     subcommands = (
         command.shipped_commands(ctx) if isinstance(command, PluginGroup) else command.commands
     )
@@ -124,23 +108,13 @@ def _fenced(block: list[str]) -> list[str]:
 
 
 def _command_title(ctx: click.Context, depth: int) -> list[str]:
-    """Return the heading for one command.
-
-    The heading text is the full command path, so every anchor is unique. The
-    table of contents shows the leaf name, because the tree already shows the
-    hierarchy.
-    """
+    """Return the heading for one command."""
     attributes = f"#{_slug(ctx.command_path)} data-toc-label='{ctx.info_name}'"
     return [f"{'#' * (depth + 1)} {ctx.command_path} {{ {attributes} }}", ""]
 
 
 def _command_description(ctx: click.Context) -> list[str]:
-    """Return the command help text, with each no-rewrap block fenced.
-
-    Click marks a preformatted paragraph with a marker on its own line.
-    Markdown has no equivalent, so the paragraph becomes a fenced block and the
-    marker line never reaches the page.
-    """
+    """Return the command help text, with each no-rewrap block fenced."""
     help_text = ctx.command.help or ctx.command.short_help
     if not help_text:
         return []
@@ -169,9 +143,7 @@ def _command_description(ctx: click.Context) -> list[str]:
 def _command_usage(ctx: click.Context) -> list[str]:
     """Return the usage line for one command.
 
-    This builds the formatter rather than call ``ctx.make_formatter()``, which
-    reads the terminal size. A checked-in page must not change with the window
-    that generated it.
+    It skips ``ctx.make_formatter()``, which reads the terminal size and would make the page vary.
     """
     formatter = click.HelpFormatter(width=_HELP_WIDTH, max_width=_HELP_MAX_WIDTH)
     formatter.write_usage(
@@ -203,34 +175,37 @@ def _option_type(option: click.Option) -> str:
     return type_name
 
 
-def _reject_opaque_default(ctx: click.Context, option: click.Option) -> None:
-    """Stop the generator when a default would differ between two machines.
+def _default(ctx: click.Context, option: click.Option) -> object:
+    """Return the declared default. Click 8.5 stores an unset flag default as a sentinel."""
+    return option.get_default(ctx, call=False)
 
-    A memory address or an absolute path ties the checked-in page to the
-    machine that wrote it. ``--check`` then fails in CI for no real reason.
-    """
-    if option.default is None:
+
+def _reject_opaque_default(ctx: click.Context, option: click.Option) -> None:
+    """Stop the generator when a default would differ between two machines."""
+    default = _default(ctx, option)
+    if default is None:
         return
-    if _OPAQUE_DEFAULT.search(str(option.default)):
+    if _OPAQUE_DEFAULT.search(str(default)):
         message = (
-            f"{ctx.command_path} {option.opts}: the default {option.default!r} names a "
+            f"{ctx.command_path} {option.opts}: the default {default!r} names a "
             "memory address or an absolute path. Give the option a stable default, "
             "or mark it hidden."
         )
         raise ValueError(message)
 
 
-def _option_row(option: click.Option) -> str:
+def _option_row(ctx: click.Context, option: click.Option) -> str:
     """Return one Markdown table row for an option."""
     names = ", ".join(f"`{opt}`" for opt in option.opts)
     if option.secondary_opts:
         names += " / " + ", ".join(f"`{opt}`" for opt in option.secondary_opts)
 
     description = _cell(option.help) if option.help else "N/A"
-    if option.default is None:
+    value = _default(ctx, option)
+    if value is None:
         default = "_required" if option.required else "None"
     else:
-        default = f"`{_cell(str(option.default))}`"
+        default = f"`{_cell(str(value))}`"
     return f"| {names} | {_option_type(option)} | {description} | {default} |"
 
 
@@ -252,7 +227,7 @@ def _command_options(ctx: click.Context) -> list[str]:
         "",
         "| Name | Type | Description | Default |",
         "| ---- | ---- | ----------- | ------- |",
-        *[_option_row(option) for option in options],
+        *[_option_row(ctx, option) for option in options],
         "",
     ]
 
@@ -260,10 +235,7 @@ def _command_options(ctx: click.Context) -> list[str]:
 def _command_arguments(ctx: click.Context) -> list[str]:
     """Return the arguments table for one command.
 
-    Click holds no help text for an argument. ``Argument.get_help_record``
-    returns ``None`` by design. This table therefore gives the name, the type,
-    and whether the argument is required. Each command's own help text states
-    what the argument means.
+    Click keeps no help text for an argument, so the table gives name, type, and required.
     """
     arguments = [
         param for param in ctx.command.get_params(ctx) if isinstance(param, click.Argument)
@@ -321,12 +293,7 @@ This page is generated from the shipped Click command tree.
 
 
 def _api_groups() -> list[tuple[str, list[str]]]:
-    """Group the ``portolan_cli.api`` names as its module docstring does.
-
-    Each ``Groups:`` bullet names its members in double backticks. One bullet
-    may name no member. It receives every name that the other bullets leave
-    out, in ``__all__`` order. A name that no bullet places stops the build.
-    """
+    """Group the ``portolan_cli.api`` names as its module docstring does."""
     doc = inspect.getdoc(portolan_cli.api) or ""
     _, _, listing = doc.partition("Groups:\n")
     bullets: list[str] = []
@@ -383,6 +350,7 @@ def _api_reference() -> str:
     )
     hooks = _members("portolan_cli.hookspecs", _hook_names())
     testing = _members("portolan_cli.testing", portolan_cli.testing.__all__)
+    writer = _members("portolan_core.writer", portolan_core.writer.__all__)
     return f"""# Python API Reference
 
 <!-- Generated by scripts/generate_reference_docs.py. Do not edit. -->
@@ -409,7 +377,14 @@ Use `@hookimpl` to implement these hooks from `portolan_cli.hookspecs`.
 
 Call these checks from `portolan_cli.testing` in your plugin tests.
 
-{testing}"""
+{testing}
+## Catalog writer
+
+Import these names from `portolan_core.writer`. The `portolan-core` package
+installs them, and it does not need `portolan-cli`. Only `portolan_core.writer`
+is a supported API. Every other `portolan_core` module can change in any release.
+
+{writer}"""
 
 
 def _reference_index() -> str:
@@ -425,26 +400,30 @@ def _reference_index() -> str:
 
 
 def _configuration_reference() -> str:
-    """Build the conversion configuration reference from the shipped defaults.
-
-    Every default is read from :class:`VectorSettings` rather than written out,
-    so a change to the dataclass cannot leave the page stale (issue #805).
-    """
+    """Build the conversion configuration reference from the shipped defaults."""
     defaults = VectorSettings()
     # A literal pipe would end the table cell, so the alternatives are escaped.
     indexes = r" \| ".join(sorted(VALID_SPATIAL_INDEXES))
     sorts = r" \| ".join(sorted(VALID_SORT_METHODS))
     rows = "\n".join(
         [
-            f"| `spatial_index` | {indexes} | `{defaults.spatial_index}` |"
-            " Spatial index column to add. |",
-            f"| `resolution` | auto \\| integer | `{defaults.resolution}` |"
-            " Index resolution. `auto` uses the geoparquet-io defaults. |",
+            (
+                f"| `spatial_index` | {indexes} | `{defaults.spatial_index}` |"
+                " Spatial index column to add. |"
+            ),
+            (
+                f"| `resolution` | auto \\| integer | `{defaults.resolution}` |"
+                " Index resolution. `auto` uses the geoparquet-io defaults. |"
+            ),
             f"| `sort` | {sorts} | `{defaults.sort}` | Row ordering method. |",
-            f"| `add_bbox` | true \\| false | `{str(defaults.add_bbox).lower()}` |"
-            " Add a bbox covering column. |",
-            f"| `partition` | true \\| false | `{str(defaults.partition).lower()}` |"
-            " Produce hive-partitioned output. Requires a spatial index. |",
+            (
+                f"| `add_bbox` | true \\| false | `{str(defaults.add_bbox).lower()}` |"
+                " Add a bbox covering column. |"
+            ),
+            (
+                f"| `partition` | true \\| false | `{str(defaults.partition).lower()}` |"
+                " Produce hive-partitioned output. Requires a spatial index. |"
+            ),
         ]
     )
     return f"""# Configuration Reference
@@ -503,10 +482,14 @@ $ portolan add roads/data.parquet
 ✓ Added 1 file to 1 collection
 ```
 
-`add` does not inspect row order. To reorder a file that has the column but is
-not sorted, run `portolan add <path> --force --reconvert`. That is also the
-way to apply `sort` to an existing file when you set `add_bbox: false`,
-because the footer then shows nothing `add` can act on.
+`add` does not inspect row order. `portolan check --fix` rewrites each
+GeoParquet file that `check` reports as not sorted (`PTL-DAT-006`), without
+row-group statistics (`PTL-DAT-007`), or with row groups that are too large
+(`PTL-DAT-008`). To apply `sort` to a file that `check` does not report, for
+example when you set `add_bbox: false`, run
+`portolan add <path> --force --reconvert`.
+`check --fix` keeps a file when the settings cannot clear the rule, for
+example `PTL-DAT-006` under `sort: none`, and names the setting to change.
 """
 
 

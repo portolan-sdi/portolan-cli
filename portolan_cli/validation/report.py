@@ -1,58 +1,23 @@
-"""Build the machine-readable payload `portolan check --json` emits.
-
-Pure data: no Click, no Rich, no exit codes. ``cli.py`` wraps the returned dict
-in the standard output envelope and renders the human view from the same
-:class:`~portolan_cli.validation.runner.CheckOutcome`.
-
-The contract, per finding, is rashid's ``Finding.to_dict()`` verbatim plus three
-CLI-owned keys:
-
-- ``remediation`` — ``auto`` / ``instruct`` / ``external``.
-- ``auto_fixable`` — shorthand for ``remediation == "auto"``.
-- ``requirement`` — the imperative sentence for the defect, empty when the rule
-  id is not in the remediation table.
-
-An agent reads the loop off ``counts_by_remediation``: run ``--fix`` while
-``auto`` is non-zero, then work the ``instruct`` findings by hand.
-
-A ``workflow`` section appears when the manifest and the filesystem disagree
-about which files exist: ``unregistered`` data files and ``missing`` assets.
-Those are not conformance defects and never appear in ``findings`` — see
-:class:`~portolan_cli.validation.runner.WorkflowNotice`.
-
-Under ``--fix`` the payload gains a ``fix`` section describing the one repair
-pass that ran:
-
-- ``selected`` — the fixer-registry keys the findings called for, in execution
-  order.
-- ``applied`` — the subset of those that actually changed something.
-- ``skipped`` — ``{key: [reason, ...]}`` for every selected key that changed
-  nothing, so "ran" is never reported as "fixed".
-- ``auto_count`` — AUTO findings the pre-fix check reported.
-- ``fixed_count`` — how many of those are gone: ``auto_count`` less the
-  survivors that were already among them. A finding a repair *exposed* is a
-  survivor but not a repair undone, so it never decrements this.
-- ``survivors`` — ``{rule_id, path, json_pointer, index}`` for every AUTO
-  finding still present after the re-check; ``index`` separates repeat
-  occurrences of one rule on one file. A non-empty list is the signal to
-  **stop** calling ``--fix``: those defects need a person, whatever their
-  bucket says.
-- ``fixers`` — the :class:`~portolan_cli.metadata.fix.FixReport` from the
-  registry, per-file.
-- ``metadata_fix`` / ``conversion`` — the item-freshness and geo-asset reports.
-- ``dry_run`` — true when nothing was written and no re-check ran.
-"""
+"""Build the machine-readable payload `portolan check --json` emits."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.constants import PORTOLAN_SPEC_VERSION
-from portolan_cli.validation.remediation import Bucket, remediation_for
+from rashid_core.api import Severity
+
+from portolan_cli.validation.remediation import (
+    Bucket,
+    Remediation,
+    paired_checksum_keys,
+    remediations_of,
+)
+from portolan_core.constants import PORTOLAN_SPEC_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from portolan_cli.metadata.fix import FixReport
     from portolan_cli.validation.runner import CheckOutcome
@@ -60,38 +25,59 @@ if TYPE_CHECKING:
 VALIDATOR_NAME = "rashid"
 
 
-def _enrich(finding: Any) -> dict[str, Any]:
+def _enrich(finding: Any, remediation: Remediation) -> dict[str, Any]:
     payload: dict[str, Any] = finding.to_dict()
-    remediation = remediation_for(finding.rule_id)
     payload["remediation"] = remediation.bucket.value
     payload["auto_fixable"] = remediation.bucket is Bucket.AUTO
     payload["requirement"] = remediation.requirement
     return payload
 
 
+def count_by_remediation(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """Count the effective remediation buckets for the supplied findings."""
+    counts = dict.fromkeys((bucket.value for bucket in Bucket), 0)
+    for finding in findings:
+        counts[finding["remediation"]] += 1
+    return counts
+
+
+def _has_redundant_checksum_hint(
+    finding: dict[str, Any], omissions: set[tuple[str | None, str | None]]
+) -> bool:
+    return (
+        finding["rule_id"] == "PTL-AST-004"
+        and (finding["path"], finding.get("json_pointer")) in omissions
+    )
+
+
+@dataclass(frozen=True)
+class CheckFindingView:
+    """Findings that need action and informational suggestions for terminal output."""
+
+    actionable: list[dict[str, Any]]
+    suggestions: list[dict[str, Any]]
+
+    @classmethod
+    def from_findings(cls, findings: list[dict[str, Any]]) -> CheckFindingView:
+        actionable: list[dict[str, Any]] = []
+        suggestions: list[dict[str, Any]] = []
+        omissions = paired_checksum_keys(
+            (f["rule_id"], f["path"], f.get("json_pointer")) for f in findings
+        )
+        for finding in findings:
+            target = suggestions if finding["severity"] == Severity.INFO.value else actionable
+            target.append(
+                {**finding, "fix_hint": None}
+                if _has_redundant_checksum_hint(finding, omissions)
+                else finding
+            )
+        return cls(actionable, suggestions)
+
+
 def build_check_payload(
     outcome: CheckOutcome, *, mode: str, fix_failed: bool = False
 ) -> dict[str, Any]:
-    """Render ``outcome`` as the JSON payload.
-
-    ``passed`` is fed by exactly two inputs: rashid's verdict (absent when
-    ``--metadata`` was not run, in which case there is nothing to fail) and
-    whether the ``--fix`` pass itself failed. The exit code follows ``passed``,
-    so ``passed: false`` always exits 1, also after ``--fix`` repaired
-    something. The one documented exception is ``--strict``, which escalates
-    warnings and the workflow notice to exit 1 without calling the catalog
-    non-conformant.
-
-    Args:
-        outcome: What :func:`~portolan_cli.validation.runner.run_check` produced.
-        mode: Scope the run covered — ``metadata``, ``geo-assets``, or ``all``.
-        fix_failed: Whether the repair pass reported a failure — a conversion
-            that errored, or a fixer that could not write. Exits 1, so it must
-            not be published as ``passed: true``.
-
-    Returns:
-        A JSON-serializable dict.
-    """
+    """Render ``outcome`` as the JSON payload."""
     payload: dict[str, Any] = {
         "mode": mode,
         "spec_version": PORTOLAN_SPEC_VERSION,
@@ -101,12 +87,10 @@ def build_check_payload(
 
     report = outcome.report
     if report is not None:
-        counts = dict.fromkeys((bucket.value for bucket in Bucket), 0)
-        findings = []
-        for finding in report.findings:
-            enriched = _enrich(finding)
-            counts[enriched["remediation"]] += 1
-            findings.append(enriched)
+        findings = [
+            _enrich(finding, remediation)
+            for finding, remediation in remediations_of(report.findings)
+        ]
 
         payload.update(
             passed=report.passed and not fix_failed,
@@ -115,7 +99,7 @@ def build_check_payload(
             warning_count=len(report.warnings),
             info_count=len(report.infos),
             findings=findings,
-            counts_by_remediation=counts,
+            counts_by_remediation=count_by_remediation(findings),
         )
 
     if outcome.format_report is not None:
@@ -127,6 +111,9 @@ def build_check_payload(
         payload["workflow"] = {
             "unregistered": outcome.workflow_notice.unregistered,
             "missing": outcome.workflow_notice.missing,
+            "no_metadata": outcome.workflow_notice.no_metadata,
+            "unmatched_patterns": outcome.workflow_notice.unmatched_patterns,
+            "duplicate_items": outcome.workflow_notice.duplicate_items,
             "message": outcome.workflow_notice.message,
         }
     if outcome.live_hint is not None:
@@ -148,87 +135,52 @@ def build_fix_payload(
     pre_findings: Iterable[Any],
     dry_run: bool,
 ) -> dict[str, Any]:
-    """Build the ``fix`` section from the repair pass, before the re-check.
-
-    ``selected`` and ``applied`` are not the same list, and the difference is
-    the point: a fixer the findings called for may run and change nothing —
-    a bbox with no child extents to recompute from, a convert pass the
-    geo-asset sweep already owns. Reporting the selection as the outcome told
-    an agent "Applied: bbox" for a defect still sitting in the catalog.
-
-    Args:
-        legacy: The item-freshness and conversion reports (``metadata_fix``,
-            ``conversion``).
-        fixer_report: What the fixer registry did.
-        applied: Fixer keys that actually changed something.
-        selected: Fixer keys the findings called for, in execution order.
-        skipped: For each selected key that changed nothing, why not.
-        pre_findings: Findings from the check that drove the fixers; their AUTO
-            count is the denominator ``fixed_count`` is measured against.
-        dry_run: Whether anything was written.
-
-    Returns:
-        The ``fix`` section, pending :func:`annotate_survivors`.
-    """
+    """Build the ``fix`` section from the repair pass, before the re-check."""
     payload = dict(legacy)
     payload["fixers"] = fixer_report.to_dict()
     payload["applied"] = applied
     payload["selected"] = selected
     payload["skipped"] = skipped
     payload["auto_count"] = sum(
-        1 for finding in pre_findings if remediation_for(finding.rule_id).bucket is Bucket.AUTO
+        remediation.bucket is Bucket.AUTO for _, remediation in remediations_of(pre_findings)
     )
     payload["dry_run"] = dry_run
     return payload
 
 
-def _auto_occurrences(findings: Iterable[Any]) -> list[tuple[str, str | None, str | None, int]]:
-    """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys.
+FindingKey = tuple[str, str | None, str | None, int]
 
-    The index disambiguates repeat occurrences of one rule on one file with no
-    pointer, which are distinct defects that would otherwise collapse into one.
-    """
+
+def finding_occurrences(
+    findings: Iterable[dict[str, Any]],
+) -> Iterator[tuple[dict[str, Any], FindingKey | None]]:
+    """Pair each AUTO finding with its occurrence key, and other findings with None."""
     seen: dict[tuple[str, str | None, str | None], int] = {}
-    keys: list[tuple[str, str | None, str | None, int]] = []
     for finding in findings:
-        if remediation_for(finding.rule_id).bucket is not Bucket.AUTO:
+        if finding["remediation"] != Bucket.AUTO.value:
+            yield finding, None
             continue
-        group = (finding.rule_id, finding.path, finding.json_pointer)
+        group = (finding["rule_id"], finding["path"], finding.get("json_pointer"))
         index = seen.get(group, 0)
         seen[group] = index + 1
-        keys.append((*group, index))
-    return keys
+        yield finding, (*group, index)
+
+
+def _auto_occurrences(findings: Iterable[Any]) -> list[FindingKey]:
+    """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys."""
+    return [
+        key
+        for _, key in finding_occurrences(
+            _enrich(f, remediation) for f, remediation in remediations_of(findings)
+        )
+        if key is not None
+    ]
 
 
 def annotate_survivors(
     fix_payload: dict[str, Any], outcome: CheckOutcome, *, pre_findings: Iterable[Any]
 ) -> None:
-    """Record which AUTO findings outlived the fixers, and how many did not.
-
-    A survivor is an AUTO finding the re-check still reports. Naming them is what
-    lets an agent stop: without this list, ``auto_fixable: true`` invites another
-    ``--fix`` pass forever on a defect no fixer resolves.
-
-    Each entry carries an ``index``: its occurrence number within its
-    (rule_id, path, json_pointer) group. Two findings of one rule on one file
-    with no pointer are distinct defects, and without the index they collapsed
-    into a single survivor entry — so only one of them got the "the automatic
-    fix did not resolve this" annotation.
-
-    ``fixed_count`` subtracts only the survivors that were *there before* the
-    fixers ran, matched on (rule_id, path, json_pointer, occurrence index). A
-    repair can expose a defect nothing could report earlier — the links fixer
-    writes a child link and the title rule then fires on it — and counting that
-    against the pass reported ``Fixed automatically (0)`` for work that really
-    happened. Newly exposed findings are still listed as survivors: they are the
-    reason to stop calling ``--fix``, they are just not repairs undone.
-
-    Args:
-        fix_payload: The section from :func:`build_fix_payload`; mutated in place.
-        outcome: The post-fix check.
-        pre_findings: The findings the fixers were handed, i.e. the same list
-            ``build_fix_payload`` measured ``auto_count`` from.
-    """
+    """Record which AUTO findings outlived the fixers, and how many did not."""
     findings = outcome.report.findings if outcome.report is not None else []
     post = _auto_occurrences(findings)
     fix_payload["survivors"] = [

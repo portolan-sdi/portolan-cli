@@ -1,18 +1,10 @@
-"""Regression tests for standalone tabular add reporting (issue #712).
-
-A first, successful add of a standalone tabular file reported it as already
-tracked and unchanged, because the deferred phase of `add` appended it to
-`skipped` rather than `added`. The add itself worked, only the reporting lied.
-
-The spec puts a tabular collection on "the single-file collection pattern, no
-item directory or item JSON" (portolan-spec `specs/portolan/formats.md`,
-Tabular). A single-file *geo* collection asset already reports through `added`
-despite writing no item JSON, so tabular follows the same path.
-"""
+"""Regression tests for standalone tabular add reporting."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -24,6 +16,7 @@ from portolan_cli import cli
 from portolan_cli.add import add_files
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
@@ -86,27 +79,39 @@ def test_genuine_no_op_still_reports_unchanged(tmp_path: Path) -> None:
 
 
 def test_a_companion_that_meets_an_asset_key_collision_is_a_skip(tmp_path: Path) -> None:
-    """The rescan of the item raised the collision, and add reported a failure.
-
-    A single file reports the same collision as a skip. The copy goes again,
-    so the item directory and the item JSON stay as they were.
-    """
     from portolan_cli.add import _DeferredPlan, _write_deferred
-    from portolan_cli.run_state import RunState
     from portolan_cli.stac import MergeStrategy
+    from portolan_core.run_state import RunState
 
     item_dir = tmp_path / "land" / "scene"
     item_dir.mkdir(parents=True)
     (item_dir / "scene.tif").write_bytes(b"cog")
-    (item_dir / "data").write_bytes(b"notes")
-    item_json = json.dumps({"assets": {"data": {"href": "scene.tif", "roles": ["data"]}}})
+    (item_dir / "notes.txt").write_text("notes")
+    (item_dir / "other.csv").write_text("a\n2\n")
+    item_json = json.dumps(
+        {
+            "type": "Feature",
+            "stac_version": "1.1.0",
+            "id": "scene",
+            "assets": {
+                "data": {"href": "scene.tif", "roles": ["data"]},
+                "prices": {"href": "notes.txt"},
+                "prices.csv": {"href": "other.csv"},
+            },
+        }
+    )
     (item_dir / "scene.json").write_text(item_json)
-    source_dir = tmp_path / "incoming"
-    source_dir.mkdir()
-    companion = source_dir / "prices.csv"
+    (item_dir.parent / "collection.json").write_text(
+        json.dumps(
+            {
+                "type": "Collection",
+                "links": [{"rel": "item", "href": "scene/scene.json"}],
+            }
+        )
+    )
+    companion = item_dir / "prices.csv"
     companion.write_text("a\n1\n")
     skipped: list[Path] = []
-    failures: list[object] = []
     reasons: dict[Path, str] = {}
 
     plan = _DeferredPlan(item_companions=[(companion, (item_dir / "scene.json", "land", "scene"))])
@@ -123,14 +128,93 @@ def test_a_companion_that_meets_an_asset_key_collision_is_a_skip(tmp_path: Path)
         state=RunState.open(tmp_path),
     )
 
-    assert failures == []
     assert skipped == [companion]
     assert reasons == {
         companion: (
-            "Collection 'land': asset key 'data' already holds 'scene.tif'. Adding 'data' "
+            "Collection 'land': asset key 'prices.csv' already holds 'other.csv'. Adding 'prices.csv' "
             "under the same key would remove that asset. Remove one of the two files from "
             "the collection, or rename it."
         )
     }
-    assert sorted(p.name for p in item_dir.iterdir()) == ["data", "scene.json", "scene.tif"]
+    assert sorted(p.name for p in item_dir.iterdir()) == [
+        "notes.txt",
+        "other.csv",
+        "prices.csv",
+        "scene.json",
+        "scene.tif",
+    ]
+    assert companion.read_text() == "a\n1\n"
+    assert not (item_dir.parent / "versions.json").exists()
     assert (item_dir / "scene.json").read_text() == item_json
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("name", ["book.xlsx", "BOOK.XLS"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_named_excel_file_gives_the_reason_and_the_way_on(
+    tmp_path: Path, name: str, enabled: bool, as_json: bool
+) -> None:
+    root = tmp_path / "catalog"
+    (root / ".portolan").mkdir(parents=True)
+    (root / ".portolan" / "config.yaml").write_text(f"tabular:\n  enabled: {enabled}\n".lower())
+    book = root / "tables" / name
+    book.parent.mkdir()
+    book.write_bytes(b"PK")
+
+    args = ["add", str(book), "--portolan-dir", str(root), *(["--json"] if as_json else [])]
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0
+    if as_json:
+        (skip,) = json.loads(result.stdout)["data"]["skipped"]
+        assert "CSV" in skip["reason"]
+    for part in (f"Skipping {name}", "Excel", "CSV", "tabular.enabled"):
+        assert part in result.output
+
+
+def test_directory_with_an_excel_file_stays_quiet(tmp_path: Path) -> None:
+    """A workbook beside a data file is a companion, so a directory add does not warn."""
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text("version: 1\n")
+    (tmp_path / "tables").mkdir()
+    (tmp_path / "tables" / "book.xlsx").write_bytes(b"PK")
+    result = CliRunner().invoke(
+        cli, ["add", str(tmp_path / "tables"), "--portolan-dir", str(tmp_path)]
+    )
+    assert "Skipping" not in result.output
+
+
+@pytest.mark.parametrize("tracked_first", [False, True])
+def test_workbook_beside_a_named_geospatial_file_is_not_reported_as_skipped(
+    build_conformant_catalog: Callable[..., Path],
+    tmp_path: Path,
+    valid_points_geojson: Path,
+    tracked_first: bool,
+) -> None:
+    root = build_conformant_catalog(tmp_path / "geo")
+    data = root / "tab" / "points.geojson"
+    data.parent.mkdir()
+    shutil.copy(valid_points_geojson, data)
+    book = data.with_name("codebook.xlsx")
+    add = ["add", "--portolan-dir", str(root)]
+    if tracked_first:
+        assert CliRunner().invoke(cli, [*add, str(data)]).exit_code == 0
+        add.append("--force")
+    book.write_bytes(b"PK")
+
+    result = CliRunner().invoke(cli, [*add, str(data), str(book)])
+
+    assert result.exit_code == 0, result.output
+    versions = json.loads((data.parent / "versions.json").read_text())["versions"]
+    assert "codebook.xlsx" in versions[-1]["assets"]
+    assert "Skipping" not in result.output
+
+    book.write_bytes(b"PK new")
+    result = CliRunner().invoke(cli, ["add", "--portolan-dir", str(root), str(data), str(book)])
+    assert "Skipping codebook.xlsx" in result.output
+    assert "portolan check --fix" in result.output
+    assert "unchanged" not in result.output
+    CliRunner().invoke(cli, ["check", "--fix", str(root)])
+    versions = json.loads((data.parent / "versions.json").read_text())["versions"]
+    digest = hashlib.sha256(b"PK new").hexdigest()
+    assert versions[-1]["assets"]["codebook.xlsx"]["sha256"] == digest

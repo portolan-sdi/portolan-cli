@@ -1,13 +1,11 @@
-"""Tests for README catalog-level aggregation.
-
-Tests that catalog-level READMEs aggregate extent and collection info
-from child collections.
-"""
+"""Tests for README catalog-level aggregation."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -15,6 +13,21 @@ from portolan_cli.readme import aggregate_catalog_extent, generate_catalog_readm
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _link_children(catalog_dir: Path) -> None:
+    """Give the catalog one child link for each collection directory in it."""
+    path = catalog_dir / "catalog.json"
+    data = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.exists()
+        else {"type": "Catalog", "id": "root", "description": "Root"}
+    )
+    data["links"] = [
+        {"rel": "child", "href": f"./{found.parent.name}/collection.json"}
+        for found in sorted(catalog_dir.glob("*/collection.json"))
+    ]
+    path.write_text(json.dumps(data), encoding="utf-8")
 
 
 class TestAggregateCatalogExtent:
@@ -56,6 +69,7 @@ class TestAggregateCatalogExtent:
             )
         )
 
+        _link_children(tmp_path)
         result = aggregate_catalog_extent(tmp_path)
 
         # Envelope: min of mins, max of maxes
@@ -96,6 +110,7 @@ class TestAggregateCatalogExtent:
             )
         )
 
+        _link_children(tmp_path)
         result = aggregate_catalog_extent(tmp_path)
 
         assert result["temporal_start"] == "2018-01-01T00:00:00Z"
@@ -103,7 +118,7 @@ class TestAggregateCatalogExtent:
 
     @pytest.mark.unit
     def test_lists_collection_ids(self, tmp_path: Path) -> None:
-        """Should return list of collection IDs."""
+        """A collection without a title shows its ID."""
         for name in ["alpha", "beta", "gamma"]:
             (tmp_path / name).mkdir()
             (tmp_path / name / "collection.json").write_text(
@@ -119,9 +134,14 @@ class TestAggregateCatalogExtent:
                 )
             )
 
-        result = aggregate_catalog_extent(tmp_path)
+        _link_children(tmp_path)
+        readme = generate_catalog_readme(tmp_path)
 
-        assert sorted(result["collections"]) == ["alpha", "beta", "gamma"]
+        assert [line for line in readme.splitlines() if line.startswith("### ")] == [
+            "### [alpha](alpha/README.md)",
+            "### [beta](beta/README.md)",
+            "### [gamma](gamma/README.md)",
+        ]
 
     @pytest.mark.unit
     def test_handles_null_temporal_extent(self, tmp_path: Path) -> None:
@@ -140,6 +160,7 @@ class TestAggregateCatalogExtent:
             )
         )
 
+        _link_children(tmp_path)
         result = aggregate_catalog_extent(tmp_path)
 
         # Should not crash, temporal can be None
@@ -149,34 +170,28 @@ class TestAggregateCatalogExtent:
     @pytest.mark.unit
     def test_returns_empty_for_no_collections(self, tmp_path: Path) -> None:
         """Empty catalog should return empty aggregation."""
+        _link_children(tmp_path)
         result = aggregate_catalog_extent(tmp_path)
 
-        assert result["collections"] == []
-        assert result["bbox"] is None
+        assert result == {"bbox": None, "temporal_start": None, "temporal_end": None}
 
     @pytest.mark.unit
-    def test_ignores_non_collection_directories(self, tmp_path: Path) -> None:
-        """Directories without collection.json should be ignored."""
-        (tmp_path / ".portolan").mkdir()  # Internal dir
-        (tmp_path / "not-a-collection").mkdir()  # No collection.json
-
-        (tmp_path / "real-collection").mkdir()
-        (tmp_path / "real-collection" / "collection.json").write_text(
+    def test_ignores_a_collection_that_no_link_names(self, tmp_path: Path) -> None:
+        """Navigation follows the STAC links, not the directories."""
+        _link_children(tmp_path)
+        (tmp_path / "loose").mkdir()
+        (tmp_path / "loose" / "collection.json").write_text(
             json.dumps(
                 {
                     "type": "Collection",
-                    "id": "real-collection",
-                    "extent": {
-                        "spatial": {"bbox": [[0, 0, 1, 1]]},
-                        "temporal": {"interval": [[None, None]]},
-                    },
+                    "id": "loose",
+                    "extent": {"spatial": {"bbox": [[0, 0, 1, 1]]}},
                 }
             )
         )
 
-        result = aggregate_catalog_extent(tmp_path)
-
-        assert result["collections"] == ["real-collection"]
+        assert aggregate_catalog_extent(tmp_path)["bbox"] is None
+        assert "loose" not in generate_catalog_readme(tmp_path)
 
 
 class TestGenerateCatalogReadme:
@@ -196,18 +211,13 @@ class TestGenerateCatalogReadme:
             )
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         assert "# My Data Catalog" in readme
 
     @pytest.mark.unit
     def test_omits_seeded_junk_keyword_wall(self, tmp_path: Path) -> None:
-        """A catalog seeded with a junk keyword dump renders no badge wall (#515).
-
-        Reproduces the IGN Argentina case: extraction seeds hundreds of WFS
-        layer ids / FACC codes into catalog .portolan/metadata.yaml. The catalog
-        README must not render them as badges and bury the description.
-        """
         (tmp_path / "catalog.json").write_text(
             json.dumps(
                 {
@@ -223,9 +233,10 @@ class TestGenerateCatalogReadme:
         junk = [f"vial_AP{i:03d}" for i in range(40)] + ["AP010", "orden:30"]
         (tmp_path / ".portolan").mkdir()
         (tmp_path / ".portolan" / "metadata.yaml").write_text(
-            "keywords:\n" + "".join(f"  - {k}\n" for k in junk + ["roads", "census"])
+            "keywords:\n" + "".join(f"  - {k}\n" for k in [*junk, "roads", "census"])
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # The long, junk-dominated list is suppressed entirely.
@@ -237,7 +248,7 @@ class TestGenerateCatalogReadme:
 
     @pytest.mark.unit
     def test_renders_curated_catalog_keywords(self, tmp_path: Path) -> None:
-        """A small curated keyword list still renders as badges (#515)."""
+        """A small curated keyword list still renders as badges."""
         (tmp_path / "catalog.json").write_text(
             json.dumps(
                 {
@@ -253,10 +264,13 @@ class TestGenerateCatalogReadme:
             "keywords:\n  - census\n  - demographics\n  - population\n"
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         assert "![census]" in readme
-        assert "shields.io" in readme
+        badge = re.search(r"\]\((https?://[^)\s]+)\)", readme)
+        assert badge is not None
+        assert urlsplit(badge[1]).hostname == "img.shields.io"
 
     @pytest.mark.unit
     def test_includes_collections_section(self, tmp_path: Path) -> None:
@@ -288,6 +302,7 @@ class TestGenerateCatalogReadme:
             )
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         assert "## Collections" in readme
@@ -295,15 +310,7 @@ class TestGenerateCatalogReadme:
         assert "Demographics Data" in readme or "Census" in readme
 
     @pytest.mark.unit
-    def test_collection_link_includes_catalog_dir(self, tmp_path: Path) -> None:
-        """Collection links include the catalog directory name (#549).
-
-        Static hosts like source.coop serve the catalog README at a URL with no
-        trailing slash (e.g. ``/tyler/colombia-ecosystems-map``). A bare
-        ``./ecosistemas/`` link then resolves against ``/tyler/``, dropping the
-        catalog name and 404-ing. Prefixing the link with the catalog directory
-        name makes it resolve to ``/tyler/colombia-ecosystems-map/ecosistemas/``.
-        """
+    def test_collection_link_is_relative_to_the_readme(self, tmp_path: Path) -> None:
         catalog_dir = tmp_path / "colombia-ecosystems-map"
         catalog_dir.mkdir()
         (catalog_dir / "catalog.json").write_text(
@@ -333,20 +340,14 @@ class TestGenerateCatalogReadme:
             )
         )
 
+        _link_children(catalog_dir)
         readme = generate_catalog_readme(catalog_dir)
 
-        assert "[Ecosistemas](colombia-ecosystems-map/ecosistemas/)" in readme
-        # The old root-relative link dropped the catalog name and 404-ed.
-        assert "(./ecosistemas/)" not in readme
+        assert "### [Ecosistemas](ecosistemas/README.md)" in readme
+        assert "colombia-ecosystems-map" not in readme
 
     @pytest.mark.unit
     def test_collections_listing_uses_collection_metadata_yaml(self, tmp_path: Path) -> None:
-        """Collections listing uses each collection's metadata.yaml title/description (#534).
-
-        When a collection's STAC title/description is still the slug-humanized
-        default but its .portolan/metadata.yaml carries a human-authored
-        title/description, the catalog README must show the metadata.yaml values.
-        """
         (tmp_path / "catalog.json").write_text(
             json.dumps(
                 {
@@ -379,6 +380,7 @@ class TestGenerateCatalogReadme:
             'description: "Modeled riverine flood water depth (meters)."\n'
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         assert "Flood Depth - 100-Year Return Period" in readme
@@ -388,7 +390,7 @@ class TestGenerateCatalogReadme:
 
     @pytest.mark.unit
     def test_catalog_title_uses_metadata_yaml_override(self, tmp_path: Path) -> None:
-        """Catalog title/description come from metadata.yaml when set (#534)."""
+        """Catalog title/description come from metadata.yaml when set."""
         (tmp_path / "catalog.json").write_text(
             json.dumps(
                 {
@@ -404,6 +406,7 @@ class TestGenerateCatalogReadme:
             'title: "Curated Catalog Name"\ndescription: "A human-authored catalog description."\n'
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         assert "# Curated Catalog Name" in readme
@@ -452,6 +455,7 @@ class TestGenerateCatalogReadme:
             )
         )
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # Should show aggregated bbox covering both coasts
@@ -462,11 +466,7 @@ class TestGenerateCatalogReadme:
 
 
 class TestCollapsibleCollections:
-    """Tests for collapsible collections list (#424).
-
-    Large catalogs (many collections) should use <details> tags to make
-    the collections list collapsible, improving README navigability.
-    """
+    """Tests for collapsible collections list."""
 
     def _create_collections(self, tmp_path: Path, count: int) -> None:
         """Helper to create N collections."""
@@ -503,6 +503,7 @@ class TestCollapsibleCollections:
         """Catalogs with few collections should NOT use <details> tags."""
         self._create_collections(tmp_path, 5)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # Should NOT contain <details> tags for small catalogs
@@ -517,6 +518,7 @@ class TestCollapsibleCollections:
         """Catalogs with many collections SHOULD use <details> tags."""
         self._create_collections(tmp_path, 15)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # Should contain <details> tags
@@ -532,6 +534,7 @@ class TestCollapsibleCollections:
         # Default threshold is 10
         self._create_collections(tmp_path, 10)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # At threshold, should be collapsible
@@ -543,6 +546,7 @@ class TestCollapsibleCollections:
         """Collections just below threshold should NOT be collapsible."""
         self._create_collections(tmp_path, 9)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # Just below threshold, should NOT be collapsible
@@ -553,6 +557,7 @@ class TestCollapsibleCollections:
         """Collapsible section should contain all collection links."""
         self._create_collections(tmp_path, 12)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # All collections should be present
@@ -565,6 +570,7 @@ class TestCollapsibleCollections:
         """Summary should include folder emoji for visual clarity."""
         self._create_collections(tmp_path, 20)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         # Summary should have emoji
@@ -575,6 +581,7 @@ class TestCollapsibleCollections:
         """Very large catalogs (100+ collections) should be collapsible."""
         self._create_collections(tmp_path, 100)
 
+        _link_children(tmp_path)
         readme = generate_catalog_readme(tmp_path)
 
         assert "<details>" in readme

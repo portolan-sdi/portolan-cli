@@ -1,40 +1,29 @@
-"""Unit tests for upload module.
-
-Tests for cloud object storage upload functionality with mocked obstore.
-Following TDD: these tests are written FIRST, before implementation.
-
-Test categories:
-- URL parsing
-- Credential checking
-- Single file upload
-- Directory upload with parallel processing
-- Dry-run mode
-- Error handling (fail_fast behavior)
-- AWS profile loading
-- Region inference
-"""
+"""Unit tests for upload module."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
+import obstore as obs
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from obstore.store import MemoryStore
 
 from tests.conftest import aws_files_environ, cleared_environ
 
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    from obstore.store import S3Credential
 
-# =============================================================================
+
 # Test fixtures
-# =============================================================================
 
 
 @pytest.fixture
@@ -96,9 +85,7 @@ region = eu-west-1
         yield aws_dir
 
 
-# =============================================================================
 # URL Parsing Tests
-# =============================================================================
 
 
 class TestParseObjectStoreUrl:
@@ -174,18 +161,10 @@ class TestParseObjectStoreUrl:
         with pytest.raises(ValueError, match="Unsupported URL scheme"):
             parse_object_store_url("ftp://server/path")
 
-    # =========================================================================
     # HTTP/HTTPS URL Handling Tests
-    # =========================================================================
 
     @pytest.mark.unit
     def test_http_url_returned_unchanged(self) -> None:
-        """HTTP URLs are returned unchanged with empty prefix.
-
-        HTTP stores are treated as read-only references to public data.
-        The full URL is returned as the bucket_url for obstore HTTPStore,
-        and no prefix manipulation is performed.
-        """
         from portolan_cli.sync.upload import parse_object_store_url
 
         bucket_url, prefix = parse_object_store_url("http://example.com/data/file.parquet")
@@ -203,12 +182,6 @@ class TestParseObjectStoreUrl:
 
     @pytest.mark.unit
     def test_http_url_no_trailing_slash_normalization(self) -> None:
-        """HTTP URLs do NOT have trailing slashes normalized.
-
-        Unlike cloud storage URLs (s3://, gs://, az://), HTTP URLs are passed
-        through without modification. This is intentional: HTTP URLs may point
-        to specific resources where the trailing slash is meaningful.
-        """
         from portolan_cli.sync.upload import parse_object_store_url
 
         # Trailing slash preserved (not normalized)
@@ -216,17 +189,10 @@ class TestParseObjectStoreUrl:
         assert bucket_url == "https://api.example.com/v1/"  # Preserved as-is
         assert prefix == ""
 
-    # =========================================================================
-    # Trailing Slash Normalization Tests (Issue #144)
-    # =========================================================================
+    # Trailing Slash Normalization Tests
 
     @pytest.mark.unit
     def test_s3_url_trailing_slash_normalized(self) -> None:
-        """S3 URL with trailing slash should have it stripped from prefix.
-
-        Regression test for issue #144: trailing slash in destination URL
-        causes double-slash in path construction, leading to parse errors.
-        """
         from portolan_cli.sync.upload import parse_object_store_url
 
         bucket_url, prefix = parse_object_store_url("s3://mybucket/prefix/")
@@ -274,15 +240,6 @@ class TestParseObjectStoreUrl:
 
     @pytest.mark.unit
     def test_s3_internal_double_slashes_preserved(self) -> None:
-        """Internal double slashes in path are preserved.
-
-        This documents intentional behavior: only TRAILING slashes are stripped.
-        Internal double slashes (e.g., s3://bucket/a//b/) are part of the user's
-        intended path structure and should be preserved as "a//b".
-
-        Note: While unusual, some object storage systems may interpret double
-        slashes differently. Portolan preserves user intent.
-        """
         from portolan_cli.sync.upload import parse_object_store_url
 
         bucket_url, prefix = parse_object_store_url("s3://mybucket/a//b/")
@@ -307,9 +264,7 @@ class TestParseObjectStoreUrl:
         assert bucket_url == "az://account/container"
         assert prefix == "a//b"
 
-    # =========================================================================
-    # Hypothesis Property-Based Tests (Issue #144)
-    # =========================================================================
+    # Hypothesis Property-Based Tests
 
     @pytest.mark.unit
     @given(
@@ -342,10 +297,7 @@ class TestParseObjectStoreUrl:
         path_segments: list[str],
         num_trailing_slashes: int,
     ) -> None:
-        """Property: prefix should NEVER end with a slash.
-
-        This is the core invariant that issue #144 violated.
-        """
+        """Property: prefix should NEVER end with a slash."""
         from portolan_cli.sync.upload import parse_object_store_url
 
         # Build URL with optional trailing slashes
@@ -368,7 +320,7 @@ class TestParseObjectStoreUrl:
                 else f"{scheme}://{bucket}{trailing}"
             )
 
-        bucket_url, prefix = parse_object_store_url(url)
+        _bucket_url, prefix = parse_object_store_url(url)
 
         # The invariant: prefix never ends with slash
         assert not prefix.endswith("/"), f"Prefix {prefix!r} should not end with '/'"
@@ -401,11 +353,6 @@ class TestParseObjectStoreUrl:
         bucket: str,
         prefix_path: str,
     ) -> None:
-        """Property: constructing paths with prefix should never create double slashes.
-
-        Simulates the path construction in push.py:
-        key = f"{prefix}/{collection}/versions.json"
-        """
         from portolan_cli.sync.upload import parse_object_store_url
 
         # Build URL - Azure requires account/container structure
@@ -428,9 +375,7 @@ class TestParseObjectStoreUrl:
         )
 
 
-# =============================================================================
 # Credential Checking Tests
-# ==============================================================================
 
 
 class TestCheckCredentials:
@@ -606,9 +551,7 @@ class TestCheckCredentials:
         assert hint == ""
 
 
-# =============================================================================
 # Upload Result Tests
-# =============================================================================
 
 
 class TestUploadResult:
@@ -653,9 +596,7 @@ class TestUploadResult:
         assert len(result.errors) == 2
 
 
-# =============================================================================
 # Single File Upload Tests
-# =============================================================================
 
 
 class TestUploadFile:
@@ -823,9 +764,7 @@ class TestUploadFile:
             assert target_key.endswith(temp_file.name)
 
 
-# =============================================================================
 # Directory Upload Tests
-# =============================================================================
 
 
 class TestUploadDirectory:
@@ -1017,9 +956,7 @@ class TestUploadDirectory:
         assert "nested/file3.parquet" in nested_keys[0]
 
 
-# =============================================================================
 # AWS Profile Loading Tests
-# =============================================================================
 
 
 class TestLoadAwsCredentials:
@@ -1146,9 +1083,7 @@ class TestSetupStoreSessionToken:
         assert kwargs["aws_session_token"] == "env-session-token"
 
 
-# =============================================================================
 # Region Inference Tests
-# =============================================================================
 
 
 class TestRegionInference:
@@ -1195,9 +1130,7 @@ class TestRegionInference:
         assert region is None
 
 
-# =============================================================================
 # Target Key Building Tests
-# =============================================================================
 
 
 class TestBuildTargetKey:
@@ -1258,21 +1191,20 @@ class TestBuildTargetKey:
         assert "//" not in key
 
 
-# =============================================================================
 # Integration with output.py Tests
-# =============================================================================
 
 
 class TestOutputIntegration:
-    """Tests for integration with portolan_cli.output module."""
+    """Tests for the notices that an upload sends."""
 
     @pytest.mark.unit
-    def test_upload_file_uses_output_functions(
+    def test_upload_file_sends_notices(
         self, temp_file: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        """Upload should use portolan_cli.output for logging."""
+        """Upload reports each step through the report callback and prints nothing."""
         from portolan_cli.sync.upload import upload_file
 
+        notices: list[tuple[str, str]] = []
         with (
             patch("portolan_cli.sync.upload.obs"),
             patch("portolan_cli.sync.upload.S3Store"),
@@ -1284,18 +1216,17 @@ class TestOutputIntegration:
             result = upload_file(
                 source=temp_file,
                 destination="s3://mybucket/data.parquet",
+                report=lambda level, message: notices.append((level, message)),
             )
 
         assert result.success is True
-        # The output module uses click.echo, so the lines reach stdout
-        out = capsys.readouterr().out
-        assert "Uploading test_data.parquet (0.00 MB) -> data.parquet" in out
-        assert "Upload complete" in out
+        assert capsys.readouterr() == ("", "")
+        assert notices[0] == ("info", "Uploading test_data.parquet (0.00 MB) -> data.parquet")
+        assert notices[1][0] == "success"
+        assert notices[1][1].startswith("Upload complete (")
 
 
-# =============================================================================
 # Profile endpoint_url Tests
-# =============================================================================
 
 
 @pytest.fixture
@@ -1395,17 +1326,26 @@ class TestProfileEndpointRegion:
         assert kwargs["region"] == "us-west-2"
 
     @pytest.mark.unit
-    def test_profile_endpoint_names_its_source(
-        self, default_profile_endpoint: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_profile_endpoint_names_its_source(self, default_profile_endpoint: Path) -> None:
         """The upload must name the profile that supplies the endpoint."""
         from portolan_cli.sync.upload import _create_s3_store
 
-        with cleared_environ(), patch("portolan_cli.sync.upload.S3Store"):
-            _create_s3_store("s3://mybucket", None, None, None, None)
+        notices: list[tuple[str, str]] = []
+        with (
+            cleared_environ(),
+            patch("portolan_cli.sync.upload.S3Store"),
+        ):
+            _create_s3_store(
+                "s3://mybucket",
+                None,
+                None,
+                None,
+                None,
+                report=lambda level, message: notices.append((level, message)),
+            )
 
-        assert capsys.readouterr().out.splitlines() == [
-            "  Endpoint https://data.source.coop from AWS profile 'default'"
+        assert notices == [
+            ("detail", "Endpoint https://data.source.coop from AWS profile 'default'")
         ]
 
     @pytest.mark.unit
@@ -1552,16 +1492,14 @@ class TestProfileEndpointStore:
     @pytest.mark.unit
     def test_plaintext_profile_endpoint_is_refused(self, mock_profile_endpoint: Path) -> None:
         """An http profile endpoint with credentials should raise."""
-        from portolan_cli.errors import InsecureS3EndpointError
         from portolan_cli.sync.upload import _create_s3_store
+        from portolan_core.errors import InsecureS3EndpointError
 
         with cleared_environ(), pytest.raises(InsecureS3EndpointError):
             _create_s3_store("s3://mybucket", "plaintext", None, None, None)
 
 
-# =============================================================================
 # Delegated profile credential Tests
-# =============================================================================
 
 
 @pytest.fixture
@@ -1621,8 +1559,8 @@ class TestFailingCredentialProcess:
     def test_credential_process_failure_raises(self, failing_credential_process: Path) -> None:
         """A credential_process that fails must stop with its message."""
         pytest.importorskip("boto3")
-        from portolan_cli.errors import ProfileCredentialsError
         from portolan_cli.sync.upload import _create_s3_store
+        from portolan_core.errors import ProfileCredentialsError
 
         with (
             cleared_environ(AWS_CONFIG_FILE=str(failing_credential_process / "config")),
@@ -1649,10 +1587,10 @@ class TestGuardedCredentialProvider:
     @pytest.mark.unit
     def test_refresh_failure_raises_profile_error(self) -> None:
         """A provider that fails on a later call must report the profile."""
-        from portolan_cli.errors import ProfileCredentialsError
         from portolan_cli.sync.upload import _GuardedCredentialProvider
+        from portolan_core.errors import ProfileCredentialsError
 
-        def failing_provider() -> dict[str, str]:
+        def failing_provider() -> S3Credential:
             raise RuntimeError("credential_process returned nonzero")
 
         guarded = _GuardedCredentialProvider(failing_provider, "work")
@@ -1668,7 +1606,11 @@ class TestGuardedCredentialProvider:
         """A working provider must return its credentials unchanged."""
         from portolan_cli.sync.upload import _GuardedCredentialProvider
 
-        credential = {"access_key_id": "AKIAKEY", "secret_access_key": "secret"}
+        credential: S3Credential = {
+            "access_key_id": "AKIAKEY",
+            "secret_access_key": "secret",
+            "expires_at": None,
+        }
         guarded = _GuardedCredentialProvider(lambda: credential, "work")
 
         assert guarded() == credential
@@ -1698,6 +1640,7 @@ class TestDelegatedCredentialProvider:
             assert provider is not None
             credential = provider()
 
+        assert isinstance(credential, dict)
         assert credential["access_key_id"] == "ASIAPROCESSKEY"
         assert credential["token"] == "process-session-token"
 
@@ -1798,9 +1741,7 @@ class TestDelegatedCredentialProvider:
         assert hint == ""
 
 
-# =============================================================================
-# put_object: one helper for every write (issues #807, #908)
-# =============================================================================
+# put_object: one helper for every write
 
 MIB = 1024 * 1024
 
@@ -1826,7 +1767,18 @@ class TestPutObject:
             ("col/dem.TIFF", "image/tiff; application=geotiff; profile=cloud-optimized"),
             ("col/map.pmtiles", "application/vnd.pmtiles"),
             ("col/thumbnail.png", "image/png"),
-            ("README.md", "text/markdown"),
+            ("README.md", "text/markdown; charset=utf-8"),
+            ("llms.txt", "text/plain; charset=utf-8"),
+            ("a/index.html", "text/html; charset=utf-8"),
+            ("a/table.csv", "text/csv; charset=utf-8"),
+            ("roads/styles/default.json", "application/vnd.mapbox.style+json"),
+            ("roads/style.json", "application/vnd.mapbox.style+json"),
+            ("roads/styles/sprite@2x.json", "application/json"),
+            ("styles/collection.json", "application/json"),
+            ("roads/styles/styles.json", "application/json"),
+            ("a/features.jsonl", "application/x-ndjson"),
+            ("a/features.ndjson", "application/x-ndjson"),
+            ("a/crs.projjson", "application/json"),
             ("col/photo.jpg", "image/jpeg"),
             ("col/scene/rgb.tif.aux.xml", "application/xml"),
             ("col/blob.unknownext", "application/octet-stream"),
@@ -1845,21 +1797,24 @@ class TestPutObject:
         assert _stored_content_type(store, key) == expected
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("key", ["roads/style/style.json", "roads/styles/a.json"])
+    def test_item_with_the_name_of_a_style_is_json(self, key: str) -> None:
+        from portolan_cli.sync.upload import content_type_for
+
+        assert content_type_for(key, b'{"stac_version": "1.1.0"}') == "application/json"
+        assert content_type_for(key, b'{"version": 8}') == "application/vnd.mapbox.style+json"
+
+    @pytest.mark.unit
     def test_xml_type_does_not_come_from_the_platform_registry(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A .aux.xml sidecar is application/xml on Windows too.
-
-        The stdlib reads the Windows registry, which maps .xml to text/xml.
-        The table decides, not the registry.
-        """
         import mimetypes
 
         from portolan_cli.sync.upload import content_type_for
 
         monkeypatch.setattr(mimetypes, "guess_type", lambda key: ("text/xml", None))
 
-        assert content_type_for("col/scene/rgb.tif.aux.xml") == "application/xml"
+        assert content_type_for("col/scene/rgb.tif.aux.xml", b"") == "application/xml"
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -1889,7 +1844,7 @@ class TestPutObject:
 
     @pytest.mark.unit
     def test_file_put_passes_part_size_and_concurrency(self, tmp_path: Path) -> None:
-        """A file put sends chunk_size from the file size (issue #908)."""
+        """A file put sends chunk_size from the file size."""
         from portolan_cli.sync.upload import put_object
 
         src = tmp_path / "dem.tif"
@@ -1905,8 +1860,81 @@ class TestPutObject:
         assert kwargs["chunk_size"] == 7 * MIB
         assert kwargs["max_concurrency"] == 3
         assert kwargs["attributes"] == {
-            "Content-Type": "image/tiff; application=geotiff; profile=cloud-optimized"
+            "Content-Type": "image/tiff; application=geotiff; profile=cloud-optimized",
+            "sha256": hashlib.sha256(b"x" * 1000).hexdigest(),
         }
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("size", [0, 3, 11 * MIB], ids=["empty", "small", "multipart"])
+    @pytest.mark.parametrize("from_file", [True, False], ids=["file", "bytes"])
+    async def test_every_put_records_the_digest_of_all_bytes(
+        self, tmp_path: Path, size: int, from_file: bool
+    ) -> None:
+        from portolan_cli.sync.upload import put_object, put_object_async, stat_object_async
+
+        content = b"x" * size
+        (tmp_path / "a.parquet").write_bytes(content)
+        data = tmp_path / "a.parquet" if from_file else content
+        store = MemoryStore()
+        put_object(store, "sync", data)
+        await put_object_async(store, "async", data)
+        for key in ("sync", "async"):
+            stat = await stat_object_async(store, key)
+            assert (stat.size, stat.sha256) == (size, hashlib.sha256(content).hexdigest())
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "recorded", [None, "", "abc", "0" * 63 + "g", "0" * 64 + "-3", "x3nMz1Yr+A0=-2"]
+    )
+    async def test_a_value_that_is_no_full_digest_is_ignored(self, recorded: str | None) -> None:
+        """A composite multipart checksum covers the part digests, so it cannot match the bytes."""
+        from portolan_cli.sync.upload import stat_object_async
+
+        store = MemoryStore()
+        attributes = {} if recorded is None else {"sha256": recorded}
+        obs.put(store, "a", b"data", attributes=attributes)
+        stat = await stat_object_async(store, "a")
+        assert (stat.size, stat.sha256, stat.content_type) == (4, None, None)
+        assert stat.etag == obs.head(store, "a")["e_tag"]
+
+    @pytest.mark.unit
+    @given(content=st.one_of(st.binary(max_size=8), st.text(max_size=8).map(str.encode)))
+    @example(content="Métropole".encode("latin-1"))
+    @example(content="é".encode()[:1])
+    def test_charset_is_stated_for_utf8_bytes_only(self, content: bytes) -> None:
+        """A wrong charset stops the browser from detecting the real one."""
+        from portolan_cli.sync.upload import content_type_for
+
+        try:
+            content.decode("utf-8")
+            expected = "text/html; charset=utf-8"
+        except UnicodeDecodeError:
+            expected = "text/html"
+        assert content_type_for("a.html", content) == expected
+
+    @pytest.mark.unit
+    def test_character_across_two_chunks_is_utf8(self, tmp_path: Path) -> None:
+        from portolan_cli.sync.upload import content_type_for
+
+        path = tmp_path / "a.csv"
+        path.write_bytes(b"x" * (MIB - 1) + "é".encode())
+        assert content_type_for("a.csv", path) == "text/csv; charset=utf-8"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("served", "drifted"),
+        [
+            (None, False),
+            ("text/markdown; charset=utf-8", False),
+            ("text/markdown;charset=UTF-8", False),
+            ("text/markdown", True),
+            ("text/plain; charset=utf-8", True),
+        ],
+    )
+    def test_content_type_drift(self, served: str | None, drifted: bool) -> None:
+        from portolan_cli.sync.upload import content_type_drifted
+
+        assert content_type_drifted("README.md", b"", served) is drifted
 
     @pytest.mark.unit
     async def test_async_put_passes_the_mode(self) -> None:
@@ -1929,3 +1957,17 @@ def _stored_bytes(store: Any, key: str) -> bytes:
     import obstore as obs
 
     return bytes(obs.get(store, key).bytes())
+
+
+@pytest.mark.unit
+def test_server_of_an_azure_store_is_its_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The URL gives the container only, and the account can come from the environment."""
+    from obstore.store import from_url
+
+    from portolan_cli.sync.upload import server_of
+
+    servers = []
+    for account in ("staging", "production"):
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", account)
+        servers.append(server_of(from_url("az://container")))
+    assert servers == ["staging", "production"]

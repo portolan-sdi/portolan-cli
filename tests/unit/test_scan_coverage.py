@@ -1,12 +1,9 @@
-"""Comprehensive unit tests to achieve 90%+ coverage on scan modules.
-
-This file tests edge cases and helper functions that aren't covered by
-the main feature tests.
-"""
+"""Comprehensive unit tests to achieve 90%+ coverage on scan modules."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import assume, given, settings
@@ -37,9 +34,7 @@ from portolan_cli.scan.detect import (
     is_hive_partition_dir,
 )
 
-# =============================================================================
 # scan.py Helper Function Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -142,9 +137,7 @@ class TestHelperFunctions:
         assert is_windows_reserved_name("normal") is False
 
 
-# =============================================================================
 # scan_detect.py Serialization Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -202,9 +195,7 @@ class TestDualFormatPairSerialization:
         assert ".parquet" in result["format_types"]
 
 
-# =============================================================================
 # ScanResult Serialization Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -228,7 +219,7 @@ class TestScanResultSerialization:
                 )
             ],
         )
-        d = result.to_dict()
+        d: dict[str, Any] = result.to_dict()
         assert "special_formats" in d
         assert len(d["special_formats"]) == 1
         assert d["special_formats"][0]["format_type"] == "filegdb"
@@ -249,7 +240,7 @@ class TestScanResultSerialization:
                 )
             ],
         )
-        d = result.to_dict()
+        d: dict[str, Any] = result.to_dict()
         assert "dual_format_pairs" in d
         assert len(d["dual_format_pairs"]) == 1
 
@@ -274,9 +265,7 @@ class TestScanResultSerialization:
         assert summary["geo_asset"] == 1
 
 
-# =============================================================================
 # Hive Partition Detection Edge Cases
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -309,9 +298,7 @@ class TestHivePartitionEdgeCases:
         assert len(results) >= 1
 
 
-# =============================================================================
 # STAC Detection Edge Cases
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -334,9 +321,7 @@ class TestSTACDetectionEdgeCases:
         assert "stac_collection" in types
 
 
-# =============================================================================
 # Scan Options Validation
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -360,9 +345,7 @@ class TestScanOptionsValidation:
         ScanOptions(fix=True, dry_run=True)
 
 
-# =============================================================================
 # Symlink Handling Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -434,9 +417,7 @@ class TestSymlinkHandling:
         assert len(loop_issues) == 1
 
 
-# =============================================================================
 # Hypothesis Property-Based Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -554,9 +535,7 @@ class TestPropertyBasedScanResult:
             assert result.has_errors == (error_count > 0)
 
 
-# =============================================================================
-# _get_dir_size Error Path Tests (lines 872-875 coverage)
-# =============================================================================
+# _get_dir_size Error Path Tests
 
 
 @pytest.mark.unit
@@ -567,6 +546,8 @@ class TestGetDirSizeErrorPaths:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """OSError during scandir should be caught and return 0."""
+        import os
+
         from portolan_cli.scan import core as scan_module
 
         # Create a FileGDB structure
@@ -578,7 +559,7 @@ class TestGetDirSizeErrorPaths:
         def raise_oserror(path: Path) -> None:
             raise OSError("Permission denied")
 
-        monkeypatch.setattr(scan_module.os, "scandir", raise_oserror)
+        monkeypatch.setattr(os, "scandir", raise_oserror)
 
         # Call _get_dir_size - should catch OSError and return 0
         result = scan_module._get_dir_size(gdb_dir)
@@ -603,7 +584,7 @@ class TestGetDirSizeErrorPaths:
 
         # Create a wrapper that makes stat fail for one file
         class FailingStatEntry:
-            def __init__(self, entry: os.DirEntry) -> None:
+            def __init__(self, entry: os.DirEntry[str]) -> None:
                 self._entry = entry
                 self._fail_stat = "a00000001" in entry.name
 
@@ -623,7 +604,7 @@ class TestGetDirSizeErrorPaths:
             for entry in original_scandir(path):
                 yield FailingStatEntry(entry)
 
-        monkeypatch.setattr(scan_module.os, "scandir", wrapped_scandir)
+        monkeypatch.setattr(os, "scandir", wrapped_scandir)
 
         # Call _get_dir_size - should catch OSError on one file, still count the other
         result = scan_module._get_dir_size(gdb_dir)
@@ -666,9 +647,7 @@ class TestGetDirSizeErrorPaths:
         assert result == 100  # Only top-level file
 
 
-# =============================================================================
 # Integration Tests for Edge Cases
-# =============================================================================
 
 
 @pytest.mark.integration

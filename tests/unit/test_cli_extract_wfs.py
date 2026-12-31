@@ -1,4 +1,4 @@
-"""CLI wiring tests for `extract wfs` page-size and auto-tile flags (Issue #529)."""
+"""CLI wiring tests for `extract wfs` page-size and auto-tile flags."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from portolan_cli.cli import cli
+from portolan_cli.extract.wfs.orchestrator import ExtractionOptions
 from tests.support.extract import make_report
 
 if TYPE_CHECKING:
@@ -15,7 +16,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from portolan_cli.extract.common.report import ExtractionReport
-    from portolan_cli.extract.wfs.orchestrator import ExtractionOptions
 
 
 def _make_capturing_fake(
@@ -23,16 +23,9 @@ def _make_capturing_fake(
 ) -> Callable[..., ExtractionReport]:
     """Build a fake extract_wfs_catalog that records the resolved options."""
 
-    def fake_extract(
-        url: str,
-        output_dir: Path,
-        *,
-        layer_filter: list[str] | None = None,
-        layer_exclude: list[str] | None = None,
-        options: ExtractionOptions | None = None,
-        on_progress: object = None,
-    ) -> ExtractionReport:
-        assert options is not None
+    def fake_extract(url: str, output_dir: Path, **kwargs: object) -> ExtractionReport:
+        options = kwargs["options"]
+        assert isinstance(options, ExtractionOptions)
         captured["page_size"] = options.page_size
         captured["auto_tile"] = options.auto_tile
         captured["catalog_id"] = options.catalog_id
@@ -86,7 +79,6 @@ def test_extract_wfs_no_auto_tile_threads_false(monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.unit
 def test_extract_wfs_id_threads_into_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    """--id threads catalog_id into ExtractionOptions (issue #821)."""
     captured: dict[str, object] = {}
     monkeypatch.setattr(
         "portolan_cli.extract.wfs.orchestrator.extract_wfs_catalog",
@@ -119,7 +111,6 @@ def test_extract_wfs_id_defaults_to_none(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.unit
 def test_extract_wfs_rejects_bad_id_before_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bad --id fails before the download starts, not after it (issue #821)."""
     calls: list[str] = []
 
     def _never_called(*args: object, **kwargs: object) -> None:
@@ -138,7 +129,6 @@ def test_extract_wfs_rejects_bad_id_before_extraction(monkeypatch: pytest.Monkey
 
 @pytest.mark.unit
 def test_extract_wfs_warns_that_raw_ignores_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    """--raw writes no catalog, so --id does nothing and says so (issue #821)."""
     captured: dict[str, object] = {}
     monkeypatch.setattr(
         "portolan_cli.extract.wfs.orchestrator.extract_wfs_catalog",
@@ -165,7 +155,6 @@ def test_extract_wfs_warns_that_raw_ignores_id(monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.mark.unit
 def test_prompt_names_the_service_without_its_key() -> None:
-    """#981: the confirmation prompt names the service, not the key in its URL."""
     result = CliRunner().invoke(
         cli, ["extract", "wfs", "https://h.example/geoserver/wfs?api_key=SECRET"], input="n\n"
     )

@@ -8,9 +8,13 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 pytestmark = pytest.mark.integration
 
@@ -18,7 +22,7 @@ pytestmark = pytest.mark.integration
 class TestProcessHookInput:
     """Tests for the full hook processing pipeline."""
 
-    def test_process_hook_input_python_file_with_import(self) -> None:
+    def test_process_hook_input_python_file_with_import(self, gitingest_module: ModuleType) -> None:
         """Process hook input for Python file with tracked import."""
         from scripts.fetch_lib_docs import process_hook_input
 
@@ -35,7 +39,7 @@ class TestProcessHookInput:
                 "tool_result": {"content": "from geoparquet_io import read"},
             }
 
-            with patch("gitingest.ingest") as mock_ingest:
+            with patch.object(gitingest_module, "ingest") as mock_ingest:
                 mock_ingest.return_value = ("summary", "tree", "content")
                 result = process_hook_input(hook_input, session_id)
 
@@ -97,7 +101,7 @@ class TestProcessHookInput:
             if cache_path.exists():
                 cache_path.unlink()
 
-    def test_process_hook_input_multiple_libraries(self) -> None:
+    def test_process_hook_input_multiple_libraries(self, gitingest_module: ModuleType) -> None:
         """Fetch docs for multiple libraries in same file."""
         from scripts.fetch_lib_docs import process_hook_input
 
@@ -116,7 +120,7 @@ class TestProcessHookInput:
                 },
             }
 
-            with patch("gitingest.ingest") as mock_ingest:
+            with patch.object(gitingest_module, "ingest") as mock_ingest:
                 mock_ingest.return_value = ("summary", "tree", "content")
                 result = process_hook_input(hook_input, session_id)
 
@@ -131,12 +135,14 @@ class TestProcessHookInput:
 class TestHookEndToEnd:
     """End-to-end tests simulating actual hook JSON I/O."""
 
-    def test_main_with_valid_input(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_main_with_valid_input(
+        self, gitingest_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test main() with valid JSON input."""
         import sys
         from io import StringIO
 
-        import scripts.fetch_lib_docs as fetch_lib_docs
+        from scripts import fetch_lib_docs
 
         session_id = "test-e2e-main"
         cache_path = Path(tempfile.gettempdir()) / f"claude-libdocs-fetched-{session_id}"
@@ -158,7 +164,7 @@ class TestHookEndToEnd:
 
             with (
                 patch.dict("os.environ", {"CLAUDE_SESSION_ID": session_id}),
-                patch("gitingest.ingest") as mock_ingest,
+                patch.object(gitingest_module, "ingest") as mock_ingest,
             ):
                 mock_ingest.return_value = ("summary", "tree", "content")
                 fetch_lib_docs.main()
@@ -177,7 +183,7 @@ class TestHookEndToEnd:
         import sys
         from io import StringIO
 
-        import scripts.fetch_lib_docs as fetch_lib_docs
+        from scripts import fetch_lib_docs
 
         # Use monkeypatch for exception-safe stdin/stdout replacement
         captured_output = StringIO()
@@ -194,12 +200,9 @@ class TestHookEndToEnd:
 
 
 @pytest.mark.network
+@pytest.mark.usefixtures("gitingest_module")
 class TestRealGitingestFetch:
-    """Tests that actually fetch from GitHub.
-
-    These are marked with @pytest.mark.network and skipped locally.
-    Run with: pytest -m network
-    """
+    """Tests that actually fetch from GitHub."""
 
     def test_fetch_docs_real_geoparquet_io(self) -> None:
         """Actually fetch geoparquet-io docs from GitHub."""

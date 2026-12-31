@@ -1,9 +1,4 @@
-"""Unit tests for versioning backend protocol and plugin discovery.
-
-Tests the VersioningBackend protocol and get_backend() discovery function
-that allows external backends (like portolake) to integrate with portolan-cli.
-
-"""
+"""Unit tests for versioning backend protocol and plugin discovery."""
 
 from __future__ import annotations
 
@@ -27,19 +22,14 @@ class TestVersioningBackendProtocol:
 
     @pytest.mark.unit
     def test_json_file_backend_is_protocol_compliant(self) -> None:
-        """JsonFileBackend passes isinstance check against VersioningBackend protocol.
-
-        This uses @runtime_checkable to verify protocol compliance at runtime,
-        which is more meaningful than hasattr checks on the Protocol class itself.
-        """
         backend: VersioningBackend = JsonFileBackend()
         assert isinstance(backend, VersioningBackend)
 
     @pytest.mark.unit
     def test_protocol_is_runtime_checkable(self) -> None:
         """VersioningBackend has @runtime_checkable decorator for isinstance checks."""
-        # Protocol must be runtime_checkable for isinstance to work
-        assert hasattr(VersioningBackend, "__protocol_attrs__")
+        # The flag that @runtime_checkable sets on every supported Python.
+        assert getattr(VersioningBackend, "_is_runtime_protocol", False) is True
 
     @pytest.mark.unit
     def test_non_compliant_class_fails_isinstance(self) -> None:
@@ -134,7 +124,7 @@ class TestGetBackend:
     @pytest.mark.unit
     def test_get_backend_error_lists_available_backends(self) -> None:
         """ValueError message includes list of available backends."""
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match=r"Unknown backend: nonexistent") as exc_info:
             get_backend("nonexistent")
         # Should mention 'file' as available
         assert "file" in str(exc_info.value)
@@ -182,7 +172,7 @@ class _RaisingPlugin:
 
 
 class TestGetBackendPlugins:
-    """`get_backend` finds backends through the `portolan_backends` hook (#947)."""
+    """`get_backend` finds backends through the `portolan_backends` hook."""
 
     @pytest.mark.unit
     def test_plugin_backend_receives_catalog_root(
@@ -303,13 +293,6 @@ class TestJsonFileBackend:
 
     @pytest.mark.unit
     def test_nested_collection_id_keeps_its_full_path(self, tmp_path: Any) -> None:
-        """A nested collection id resolves under every one of its segments (#723).
-
-        ``add`` creates collections under subcatalogs (``infer_nested_collection_id``,
-        ADR-0032), so ``climate/hittekaart`` is a real collection id. Flattening it
-        through ``Path(collection).name`` wrote ``{root}/hittekaart/versions.json``
-        and left the collection's own file untouched.
-        """
         from pathlib import Path
 
         backend = JsonFileBackend(catalog_root=Path(tmp_path))
@@ -356,14 +339,6 @@ class TestJsonFileBackend:
         ],
     )
     def test_absolute_collection_path_rejected(self, tmp_path: Any, collection: str) -> None:
-        """An absolute collection id raises instead of escaping the catalog root.
-
-        The guard must not depend on the host's path flavor. ``pathlib`` splits
-        by platform, so on Windows ``/etc/passwd`` is rooted but not absolute
-        (absolute needs a drive) and slipped through, while on POSIX every
-        backslash form is one filename and slipped through the other way. A
-        collection id is a slash-separated spec string, so both flavors judge it.
-        """
         from pathlib import Path
 
         backend = JsonFileBackend(catalog_root=Path(tmp_path))
@@ -447,7 +422,7 @@ class TestJsonFileBackendIntegration:
         collection_dir = catalog_root / "test"
         collection_dir.mkdir(parents=True)
 
-        versions_data = {
+        versions_data: dict[str, Any] = {
             "spec_version": "1.0.0",
             "current_version": None,
             "versions": [],
@@ -693,11 +668,6 @@ class TestJsonFileBackendIntegration:
 
     @pytest.mark.integration
     def test_publish_produces_catalog_root_relative_hrefs(self, tmp_path: Any) -> None:
-        """publish() stores hrefs as collection/asset_key (catalog-root-relative).
-
-        pull.py resolves files via `catalog_root / asset.href`, so the href
-        must be relative to catalog root, not an absolute filesystem path.
-        """
         from pathlib import Path
 
         catalog_root = Path(tmp_path)
@@ -807,10 +777,7 @@ class TestGetBackendMisbehavingPlugins:
 
 
 class TestLegacyBackendsEntryPointGroup:
-    """`portolan.backends` still works for one minor release, with a warning (#947).
-
-    v0.8.0 and v1.0.0b0 found plugin backends in this group.
-    """
+    """`portolan.backends` still works for one minor release, with a warning."""
 
     @pytest.fixture
     def legacy(self, monkeypatch: pytest.MonkeyPatch) -> list[Any]:

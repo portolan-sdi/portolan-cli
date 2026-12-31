@@ -191,7 +191,6 @@ def test_imageserver_rejects_auth_flags() -> None:
 
 @pytest.mark.unit
 def test_extract_arcgis_has_output_crs_flag() -> None:
-    """The --output-crs flag must appear in help (issue #802)."""
     runner = CliRunner()
     result = runner.invoke(cli, ["extract", "arcgis", "--help"])
     assert result.exit_code == 0
@@ -201,7 +200,6 @@ def test_extract_arcgis_has_output_crs_flag() -> None:
 
 @pytest.mark.unit
 def test_output_crs_threads_into_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    """--output-crs reaches ExtractionOptions passed to extract_arcgis_catalog (issue #802)."""
     from types import SimpleNamespace
 
     from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions
@@ -252,7 +250,6 @@ def test_output_crs_threads_into_options(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.unit
 def test_catalog_id_threads_into_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    """--id reaches ExtractionOptions passed to extract_arcgis_catalog (issue #821)."""
     from types import SimpleNamespace
 
     from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions
@@ -303,7 +300,6 @@ def test_catalog_id_threads_into_options(monkeypatch: pytest.MonkeyPatch) -> Non
 
 @pytest.mark.unit
 def test_extract_arcgis_rejects_bad_id_before_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bad --id fails before the download starts, not after it (issue #821)."""
     calls: list[str] = []
 
     def _never_called(*args: object, **kwargs: object) -> None:
@@ -334,18 +330,13 @@ def test_extract_arcgis_rejects_bad_id_before_extraction(monkeypatch: pytest.Mon
 def test_extract_arcgis_rejects_bad_id_before_imageserver_extraction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The raster path checks --id at the boundary too (issue #821).
-
-    An ImageServer URL dispatches to a different handler than the vector path,
-    so the check must sit before that branch, not inside it.
-    """
     calls: list[str] = []
 
-    def _never_called(*args: object, **kwargs: object) -> None:
+    async def _never_called(*args: object, **kwargs: object) -> None:
         calls.append("imageserver")
 
     monkeypatch.setattr(
-        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver_extraction_sync",
+        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver",
         _never_called,
     )
     runner = CliRunner()
@@ -375,12 +366,14 @@ def _capture_imageserver_options(
     """Run `extract arcgis` against a raster URL and capture the options it built."""
     captured: list[ImageServerCLIOptions] = []
 
-    def _capture(url: str, output_dir: object, options: ImageServerCLIOptions) -> tuple[int, None]:
+    async def _capture(
+        url: str, output_dir: object, options: ImageServerCLIOptions, **_: object
+    ) -> tuple[int, None]:
         captured.append(options)
         return 0, None
 
     monkeypatch.setattr(
-        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver_extraction_sync",
+        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver",
         _capture,
     )
     runner = CliRunner()
@@ -395,11 +388,6 @@ def _capture_imageserver_options(
 def test_extract_arcgis_passes_retries_to_imageserver_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`--retries` reaches the raster path (issue #870).
-
-    Before the fix the CLI accepted the flag and dropped it, so every tile
-    got the default three attempts.
-    """
     captured = _capture_imageserver_options(monkeypatch, ["--retries", "5"])
 
     assert captured[0].max_retries == 5
@@ -409,7 +397,6 @@ def test_extract_arcgis_passes_retries_to_imageserver_options(
 def test_extract_arcgis_passes_license_to_imageserver_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`--license` and `--license-url` reach the raster path (issue #870)."""
     captured = _capture_imageserver_options(
         monkeypatch,
         ["--license", "other", "--license-url", "https://example.com/terms.html"],
@@ -420,6 +407,11 @@ def test_extract_arcgis_passes_license_to_imageserver_options(
 
 
 KEYED_IMAGESERVER_URL = f"{IMAGESERVER_URL}?token=SECRET"
+
+
+async def _no_tiles(*_args: object, **_kwargs: object) -> tuple[int, None]:
+    """Stand in for the raster extraction: success, no report."""
+    return 0, None
 
 
 @pytest.mark.unit
@@ -433,10 +425,9 @@ KEYED_IMAGESERVER_URL = f"{IMAGESERVER_URL}?token=SECRET"
 def test_imageserver_text_names_the_service_without_its_token(
     monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...], answer: str | None, line: str
 ) -> None:
-    """#981: the prompt and the progress line name the service, not the token in its URL."""
     monkeypatch.setattr(
-        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver_extraction_sync",
-        lambda url, output_dir, options: (0, None),
+        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver",
+        _no_tiles,
     )
 
     result = CliRunner().invoke(
@@ -452,12 +443,11 @@ def test_imageserver_text_names_the_service_without_its_token(
 def test_imageserver_json_names_the_service_without_its_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#981: the JSON envelope names the service, not the token in its URL."""
     import json
 
     monkeypatch.setattr(
-        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver_extraction_sync",
-        lambda url, output_dir, options: (0, None),
+        "portolan_cli.extract.arcgis.imageserver.orchestrator.run_imageserver",
+        _no_tiles,
     )
 
     result = CliRunner().invoke(cli, ["extract", "arcgis", KEYED_IMAGESERVER_URL, "--json"])
@@ -468,7 +458,6 @@ def test_imageserver_json_names_the_service_without_its_token(
 
 @pytest.mark.unit
 def test_list_services_names_the_root_without_its_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#981: the listing header names the services root, not the token in its URL."""
     from portolan_cli.extract.arcgis.orchestrator import ServicesRootDiscoveryResult
 
     monkeypatch.setattr(
@@ -485,3 +474,47 @@ def test_list_services_names_the_root_without_its_token(monkeypatch: pytest.Monk
 
     assert result.exit_code == 0, result.output
     assert result.output.splitlines()[0] == "Services at https://x/server/rest/services:"
+
+
+def _fail_imageserver_license(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the raster extraction raise the license error before any download."""
+    from unittest.mock import AsyncMock
+
+    from portolan_core.errors import MissingLicenseError
+
+    monkeypatch.setattr(
+        "portolan_cli.extract.arcgis.imageserver.orchestrator.extract_imageserver",
+        AsyncMock(
+            side_effect=MissingLicenseError(
+                "this extraction", "the source publishes no license URL to link to"
+            )
+        ),
+    )
+
+
+@pytest.mark.unit
+def test_imageserver_missing_license_prints_the_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fail_imageserver_license(monkeypatch)
+
+    result = CliRunner().invoke(cli, ["extract", "arcgis", IMAGESERVER_URL, "--auto"])
+
+    assert result.exit_code == 1
+    assert "No usable license for this extraction" in result.stderr
+    assert "Pass --license with an SPDX identifier" in result.stdout
+
+
+@pytest.mark.unit
+def test_imageserver_missing_license_json_has_no_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """JSON output carries the error envelope, so prose would break it."""
+    import json
+
+    _fail_imageserver_license(monkeypatch)
+
+    result = CliRunner().invoke(cli, ["extract", "arcgis", IMAGESERVER_URL, "--json"])
+
+    assert result.exit_code == 1
+    assert "Pass --license" not in result.output
+    envelope = json.loads(result.stdout)
+    assert envelope["errors"] == [
+        {"type": "ExtractionError", "message": "ImageServer extraction failed"}
+    ]

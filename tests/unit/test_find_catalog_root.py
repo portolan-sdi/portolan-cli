@@ -1,8 +1,4 @@
-"""Unit tests for unified find_catalog_root function.
-
-Find_catalog_root() uses .portolan/config.yaml as the single sentinel
-for catalog root detection, unifying behavior across all CLI commands.
-"""
+"""Unit tests for unified find_catalog_root function."""
 
 from __future__ import annotations
 
@@ -107,7 +103,7 @@ class TestFindCatalogRoot:
     def test_depth_limit_prevents_traversal_beyond_max(self, tmp_path: Path) -> None:
         """find_catalog_root stops after MAX_CATALOG_SEARCH_DEPTH levels."""
         from portolan_cli.catalog import find_catalog_root
-        from portolan_cli.constants import MAX_CATALOG_SEARCH_DEPTH
+        from portolan_core.constants import MAX_CATALOG_SEARCH_DEPTH
 
         # Setup: Create catalog at root, then nest beyond MAX_CATALOG_SEARCH_DEPTH
         portolan_dir = tmp_path / ".portolan"
@@ -117,7 +113,7 @@ class TestFindCatalogRoot:
         # Create nested path deeper than MAX_CATALOG_SEARCH_DEPTH
         deep_path = tmp_path
         for i in range(MAX_CATALOG_SEARCH_DEPTH + 5):
-            deep_path = deep_path / f"level{i}"
+            deep_path /= f"level{i}"
         deep_path.mkdir(parents=True)
 
         # Act
@@ -130,7 +126,7 @@ class TestFindCatalogRoot:
     def test_depth_limit_finds_within_max(self, tmp_path: Path) -> None:
         """find_catalog_root finds catalog within MAX_CATALOG_SEARCH_DEPTH levels."""
         from portolan_cli.catalog import find_catalog_root
-        from portolan_cli.constants import MAX_CATALOG_SEARCH_DEPTH
+        from portolan_core.constants import MAX_CATALOG_SEARCH_DEPTH
 
         # Setup: Create catalog at root
         portolan_dir = tmp_path / ".portolan"
@@ -141,7 +137,7 @@ class TestFindCatalogRoot:
         # Create nested path exactly at MAX_CATALOG_SEARCH_DEPTH - 1 (should find)
         deep_path = tmp_path
         for i in range(MAX_CATALOG_SEARCH_DEPTH - 1):
-            deep_path = deep_path / f"level{i}"
+            deep_path /= f"level{i}"
         deep_path.mkdir(parents=True)
 
         # Act
@@ -336,9 +332,7 @@ class TestFindCatalogRootEdgeCases:
         # Act
         result = find_catalog_root(tmp_path)
 
-        # Assert: Should NOT find wrong case (on case-sensitive filesystems)
-        # Note: This test may pass trivially on case-insensitive filesystems (macOS default)
-        # but is important for Linux
+        # Only a case-sensitive filesystem can tell the cases apart.
         if not (tmp_path / ".portolan").exists():
             assert result is None
 
@@ -361,11 +355,6 @@ class TestFindCatalogRootEdgeCases:
 
     @pytest.mark.unit
     def test_require_operational_false_for_init(self, tmp_path: Path) -> None:
-        """find_catalog_root with require_operational=False finds config.yaml-only repos.
-
-        This mode is used during init_catalog() when config.yaml is written
-        before catalog.json is created.
-        """
         from portolan_cli.catalog import find_catalog_root
 
         # Setup: Only config.yaml, no operational files (simulates mid-init state)

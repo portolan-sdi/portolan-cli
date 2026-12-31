@@ -1,8 +1,4 @@
-"""E2E test fixtures for iceberg backend with Docker (REST catalog + RustFS).
-
-Session-scoped Docker lifecycle: starts docker-compose before tests,
-tears down after. Provides REST catalog and RustFS S3 client fixtures.
-"""
+"""E2E test fixtures for iceberg backend with Docker (REST catalog + RustFS)."""
 
 from __future__ import annotations
 
@@ -44,12 +40,7 @@ def _wait_for_service(url: str, timeout: int = 60) -> None:
 
 
 def require_docker() -> None:
-    """Skip the test when the docker binary is absent.
-
-    A machine without Docker raised FileNotFoundError from subprocess, which
-    reported each e2e test as an error. CI installs Docker, so the e2e jobs
-    still run these tests.
-    """
+    """Skip the test when the docker binary is absent."""
     if shutil.which("docker") is None:
         pytest.skip("the e2e tests need the docker binary on PATH")
 
@@ -79,7 +70,7 @@ def docker_services():
 
 
 @pytest.fixture
-def rest_catalog(docker_services):  # noqa: ARG001
+def rest_catalog(docker_services):
     """PyIceberg catalog pointing at the dockerized REST catalog + RustFS."""
     _ = docker_services  # Fixture dependency: ensures Docker services are running
     return load_catalog(
@@ -101,7 +92,7 @@ def rest_iceberg_backend(rest_catalog):
 
 
 @pytest.fixture
-def rustfs_client(docker_services):  # noqa: ARG001
+def rustfs_client(docker_services):
     """boto3 S3 client for direct RustFS verification."""
     _ = docker_services  # Fixture dependency: ensures Docker services are running
     import boto3

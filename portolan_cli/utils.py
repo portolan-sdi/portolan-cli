@@ -8,20 +8,18 @@ from __future__ import annotations
 import posixpath
 import re
 from pathlib import Path, PurePath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+_KIB = 1024
 
 
 def format_size(size_bytes: int) -> str:
-    """Format a file size in human-readable format.
-
-    Args:
-        size_bytes: Size in bytes.
-
-    Returns:
-        Human-readable size string (e.g., "4.2MB", "100B").
-    """
-    if size_bytes < 1024:
+    """Format a file size in human-readable format."""
+    if size_bytes < _KIB:
         return f"{size_bytes}B"
     if size_bytes < 1024 * 1024:
         return f"{size_bytes / 1024:.1f}KB"
@@ -31,90 +29,32 @@ def format_size(size_bytes: int) -> str:
 
 
 def href_root(path: Path) -> str:
-    """The root string to hand pystac's ``normalize_hrefs``.
-
-    ``normalize_hrefs`` tells a file from a directory by looking for a dot in
-    the final path component, so a directory named ``tmp.XXXXXX`` reads as a
-    file and the catalog lands in its parent (issue #401). A trailing slash is
-    what settles it.
-
-    The slash alone is not enough. pystac absolutizes a relative root against
-    the working directory and drops the trailing slash on the way, which put the
-    heuristic back in play for ``init``'s ``"."`` default (issue #731).
-    Resolving first keeps the slash meaningful.
-
-    This is the single writer for that string. Every ``normalize_hrefs`` call
-    takes its root from here, and ``tests/unit/test_href_root.py`` fails if one
-    builds it by hand instead.
-
-    Args:
-        path: Directory the catalog or collection is written to.
-
-    Returns:
-        The absolute directory path with exactly one trailing slash.
-    """
+    """The root string to hand pystac's ``normalize_hrefs``."""
     return f"{path.resolve()}/"
 
 
 def relative_href(from_dir: PurePath, to_file: PurePath) -> str:
-    r"""The POSIX href from a directory to a STAC file.
-
-    A STAC href is a relative URL reference, so its separator is ``/`` on every
-    platform. ``os.path.relpath`` returns the *native* one, and on Windows that
-    shipped ``..\\catalog.json`` — not a Windows spelling of a parent link but a
-    filename containing backslashes, which resolves nowhere (rashid
-    ``PTL-LNK-006``). Normalizing both sides to POSIX first keeps the
-    computation itself platform-independent.
-
-    Both link ends flow through here so that ``root`` and ``parent`` are derived
-    separately rather than sharing one href. Reusing the root href for ``parent``
-    is what made a nested collection point past its own intermediate catalog
-    (issue #711).
-
-    Args:
-        from_dir: Directory the link will live in.
-        to_file: File the link points at.
-
-    Returns:
-        A relative POSIX href, e.g. ``../catalog.json``.
-    """
+    r"""The POSIX href from a directory to a STAC file."""
     return posixpath.relpath(
         PurePath(to_file).as_posix(),
         PurePath(from_dir).as_posix(),
     )
 
 
+LOCAL_STAC_LINK_RELS = ("item", "child", "root", "parent", "collection")
+
+
 def get_dict(data: dict[str, Any], key: str) -> dict[str, Any]:
-    """Safely get a dict value, returning empty dict if not a dict.
-
-    Args:
-        data: Dictionary to read from.
-        key: Key to look up.
-
-    Returns:
-        The value if it's a dict, otherwise an empty dict.
-    """
+    """Safely get a dict value, returning empty dict if not a dict."""
     value = data.get(key, {})
     return value if isinstance(value, dict) else {}
 
 
 def get_list(data: dict[str, Any], key: str) -> list[Any]:
-    """Safely get a list value, returning empty list if not a list.
-
-    Args:
-        data: Dictionary to read from.
-        key: Key to look up.
-
-    Returns:
-        The value if it's a list, otherwise an empty list.
-    """
+    """Safely get a list value, returning empty list if not a list."""
     value = data.get(key, [])
     return value if isinstance(value, list) else []
 
-
-# =============================================================================
-# URL credentials (#981). Extract and the log handlers share one sanitizer.
-# =============================================================================
 
 #: Query parameter names (lower case) that carry a credential.
 CREDENTIAL_QUERY_PARAMS = frozenset(
@@ -143,49 +83,155 @@ CREDENTIAL_QUERY_PARAMS = frozenset(
     }
 )
 
-# A credential parameter anywhere in a text, also in a URL with no scheme,
-# such as "phl.carto.com/api/v2/sql?api_key=K". Its value goes.
+# A credential parameter in a text, also with no scheme ("h.example/sql?api_key=K") or in a
+# percent-encoded URL ("next=%2Fwfs%3Ftoken%3DK"). XML ends an ampersand with ";".
 _CREDENTIAL_VALUE = re.compile(
-    r"([?&](?:"
+    r"((?:[?&;]|%(?:25)*(?:3F|26|3B))(?:"
     + "|".join(re.escape(name) for name in sorted(CREDENTIAL_QUERY_PARAMS, key=len, reverse=True))
-    + r")=)[^&\s<>\"'`]+",
+    # An encoded "&" ends the value only when the "=" has the same encoding.
+    + r")(?:=|%(?P<depth>(?:25)*)3D))(?:(?!\]\]>|-->)(?(depth)(?!%(?P=depth)26))[^&\s<>\"'`])+",
     re.IGNORECASE,
 )
-# A URL inside a text, such as an error message that quotes a request. The
-# second form is a path with a query and no host. A requests error quotes the
-# request in that form: "Max retries exceeded with url: /wfs?api_key=...".
 _URL_IN_TEXT = re.compile(
-    r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+|(?<![^\s(:=])/[^\s<>\"'`?]*\?[^\s<>\"'`]+"
+    r"[A-Za-z][A-Za-z0-9+.-]{0,63}://[^\s<>\"'`]+"
+    # The query is optional, so the scan of a path with no query does not start again inside it.
+    r"|(?<![^\s(:=])/[^\s<>\"'`?]*(?P<query>\?[^\s<>\"'`]+)?"
+)
+
+
+# A bounded scheme scan and a forward scan of each intervening segment keep the time linear.
+_SCHEME = re.compile(r"(['\"`]?)[A-Za-z][A-Za-z0-9+.-]{0,63}://")
+_QUERY_CONTEXT = re.compile(r"[?&][^?&=/\s<>\"'`]*=|[\s<>\"'`]")
+_AUTHORITY_END = re.compile(r"[/?#\s<>]")
+_NESTED_AUTHORITY_END = re.compile(r"[/?#&\s<>]")
+# The same in a percent-encoded URL. Each mark has the encoding of the first ":", or is "/".
+_ENCODED_USERINFO = re.compile(
+    r"(%(?P<depth>(?:25)*)3A(?:/|%(?P=depth)2F){2})"
+    r"(?:(?!%(?P=depth)(?:2F|3F|23))[^\s/?#@&<>\"'`])*?%(?P=depth)40",
+    re.IGNORECASE,
 )
 
 
 def redact_credentials(text: str) -> str:
-    """Return ``text`` with no credential in any URL that it quotes.
-
-    Each URL loses its userinfo and every credential query parameter. The
-    host and the path stay, so the message still names the service. A local
-    path stays too, because a message is not a published value. A credential
-    parameter that no URL holds, as in a URL with no scheme, keeps its name
-    and loses its value.
-
-    Args:
-        text: A message, a log line, or a URL.
-
-    Returns:
-        The text with each URL sanitized.
-    """
-    text = _URL_IN_TEXT.sub(lambda match: _sanitize_url(match.group()), text)
+    """Return ``text`` with no credential in any URL that it quotes."""
+    text = _drop_userinfo(text)
+    text = _ENCODED_USERINFO.sub(r"\1", text)
+    text = _URL_IN_TEXT.sub(
+        lambda match: (
+            match.group()
+            if match.group().startswith("/") and not match["query"]
+            else sanitize_url(match.group())
+        ),
+        text,
+    )
     return _CREDENTIAL_VALUE.sub(r"\1***", text)
 
 
-def _sanitize_url(text: str) -> str:
+# One character of an XML text, as it is or as a numeric reference.
+_XML_CHARACTER = re.compile(r"&#(?:\d{1,9}|x[0-9a-f]{1,9});|.", re.IGNORECASE | re.DOTALL)
+
+
+def mask_credentials(text: str) -> str:
+    """Remove each credential in place, so an XML text or a CDATA section stays well-formed."""
+    characters = _XML_CHARACTER.findall(text)
+    # A bracket ends the value of a parameter, but not a login.
+    for pattern, mask, inner in (
+        (None, "", "<>"),
+        (_ENCODED_USERINFO, "", "<>"),
+        (_CREDENTIAL_VALUE, "***", ""),
+    ):
+        # One character for each entry, so a position in ``plain`` is a position in the list.
+        plain = "".join(_read_reference(character, inner) for character in characters)
+        # Building a new list keeps the time linear. Each replacement in place moves the rest.
+        spans = (
+            _userinfo_ranges(plain)
+            if pattern is None
+            else ((match.end(1), match.end()) for match in pattern.finditer(plain))
+        )
+        kept: list[str] = []
+        end = 0
+        for start, stop in spans:
+            kept += characters[end:start]
+            kept += mask
+            end = stop
+        characters = kept + characters[end:]
+    return "".join(characters)
+
+
+def _read_reference(character: str, inner: str) -> str:
+    """Return the character of a numeric XML reference, or U+FFFD for one that ends no credential."""
+    if len(character) == 1:
+        return character
+    digits = character[2:-1].lower()
+    code = int(digits[1:], 16) if digits.startswith("x") else int(digits)
+    ends = code <= ord("~") and chr(code) not in inner
+    return chr(code) if ends else "\N{REPLACEMENT CHARACTER}"
+
+
+def _quoted_end(text: str, quote: str, start: int, stop: int) -> int:
+    """Keep a separate email that follows a quoted URL in a list."""
+    closing = text.rfind(quote + ",", start, stop)
+    if closing < start:
+        return stop
+    prefix = text[start:closing]
+    if "@" not in prefix:
+        at = text.rfind("@", closing, stop)
+        return closing if at >= closing and ":" not in text[start:at] else stop
+    if stop < len(text) and text[stop] in "/?#":
+        return stop
+    email = text[closing + 2 : stop]
+    marks = ("'", '"', "`")
+    if email[:1] in marks and email[:1] == email[-1:]:
+        email = email[1:-1]
+    # A separate email is a complete field, with no dangling quote or URL path.
+    if (
+        email.count("@") == 1
+        and ":" not in email
+        and not email.startswith(marks)
+        and not email.endswith(marks)
+    ):
+        return closing
+    return stop
+
+
+def _userinfo_ranges(text: str) -> Iterator[tuple[int, int]]:
+    """Find complete logins without scanning across an outer query field delimiter."""
+    nested, pos = False, 0
+    for scheme in _SCHEME.finditer(text):
+        for marker in _QUERY_CONTEXT.finditer(text, pos, scheme.start()):
+            nested = marker.group().startswith(("?", "&"))
+        pos = scheme.end()
+        boundary = (_NESTED_AUTHORITY_END if nested else _AUTHORITY_END).search(text, pos)
+        stop = boundary.start() if boundary else len(text)
+        if scheme[1] and not nested:
+            stop = _quoted_end(text, scheme[1], pos, stop)
+        end = text.rfind("@", pos, stop) + 1
+        if end > pos:
+            yield pos, end
+            pos = end
+
+
+def _drop_userinfo(text: str) -> str:
+    """Remove the logins, keeping all other text."""
+    kept = []
+    end = 0
+    for start, stop in _userinfo_ranges(text):
+        kept.append(text[end:start])
+        end = stop
+    return "".join([*kept, text[end:]])
+
+
+def sanitize_url(text: str) -> str:
     """Return the URL in ``text`` with no userinfo and no credential parameter.
 
     Punctuation at the end of ``text`` ends the sentence, not the URL.
     """
     url = text.rstrip(".,:;!?)")
-    parsed = urlparse(url)
-    changed = parsed.username is not None or parsed.password is not None
+    try:
+        parsed = urlparse(url)
+        changed = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        return _drop_userinfo(text)
     if changed:
         parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[1])
     pairs = parse_qsl(parsed.query, keep_blank_values=True)

@@ -1,9 +1,4 @@
-"""Iceberg uses the built-in plugin form (#947).
-
-Its backend comes from a `portolan_backends` hook module, and its `version
-rollback` and `version prune` commands come from `portolan.commands` entry
-points that portolan-cli declares.
-"""
+"""Iceberg uses the built-in plugin form."""
 
 from __future__ import annotations
 
@@ -40,7 +35,7 @@ def test_missing_extra_keeps_the_install_hint(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setitem(sys.modules, "portolan_cli.backends.iceberg.backend", None)
 
-    with pytest.raises(ValueError) as excinfo:
+    with pytest.raises(ValueError, match=r"requires the iceberg extra") as excinfo:
         get_backend("iceberg")
 
     assert str(excinfo.value) == (

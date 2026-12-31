@@ -11,9 +11,9 @@ import rasterio
 from rasterio.enums import Resampling
 from rasterio.transform import from_origin
 
-from portolan_cli import trace
 from portolan_cli.conversion_config import CogSettings
 from portolan_cli.convert import validate_cog, write_cog
+from portolan_core import trace
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -310,7 +310,7 @@ def test_packbits_tiling_overviews_and_mask(tmp_path: Path) -> None:
         np.testing.assert_array_equal(cog.read(), pixels)
         for band in cog.indexes:
             np.testing.assert_array_equal(cog.read_masks(band), mask)
-            assert cog.overviews(band) == [2, 4]
+            assert cog.overviews(band) == [2, 4, 8]
         assert cog.block_shapes == [(128, 128)] * 3
         assert cog.tags(ns="IMAGE_STRUCTURE")["COMPRESSION"] == "PACKBITS"
     assert validate_cog(output) is None

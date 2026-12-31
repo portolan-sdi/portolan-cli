@@ -1,4 +1,4 @@
-"""Fixtures shared by the RunState, commit, and catalog-scale unit tests (issue #995)."""
+"""Fixtures shared by the RunState, commit, and catalog-scale unit tests."""
 
 from __future__ import annotations
 
@@ -8,12 +8,27 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli import trace
-from portolan_cli.versions import Asset, Version, VersionsFile, write_versions
+from portolan_core import trace
+from portolan_core.versions import Asset, Version, VersionsFile, write_versions
+from tests.print_report import print_report_fixture  # noqa: F401 - a shared fixture
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
+
+
+def setup_valid_catalog(catalog_root: Path) -> None:
+    """Create the config sentinel for catalog-wide concurrency tests."""
+    portolan_dir = catalog_root / ".portolan"
+    portolan_dir.mkdir(parents=True, exist_ok=True)
+    (portolan_dir / "config.yaml").write_text("version: '1.0'\n")
+
+
+def create_empty_collection(catalog_root: Path, name: str) -> None:
+    """Create a collection with an empty file-backend manifest."""
+    directory = catalog_root / name
+    directory.mkdir()
+    write_versions(directory / "versions.json", VersionsFile("1.0.0", None, []))
 
 
 @pytest.fixture
@@ -51,3 +66,17 @@ def write_snapshot() -> Callable[[Path, dict[str, Asset]], None]:
         )
 
     return write
+
+
+@pytest.fixture
+def no_document_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the documents of a pull, for a test whose fake store holds assets only."""
+
+    async def refreshed(*_args: object, **_kwargs: object) -> tuple[bool, int]:
+        return True, 0
+
+    async def prepared(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr("portolan_cli.sync.pull._refresh_documents", refreshed)
+    monkeypatch.setattr("portolan_cli.sync.pull._prepare_remote_documents", prepared)

@@ -1,11 +1,6 @@
 ---
 paths:
-  - "portolan_cli/push.py"
-  - "portolan_cli/pull.py"
-  - "portolan_cli/sync.py"
-  - "portolan_cli/upload.py"
-  - "portolan_cli/upload_progress.py"
-  - "portolan_cli/download.py"
+  - "portolan_cli/sync/**/*.py"
   - "portolan_cli/async_utils.py"
 ---
 
@@ -46,15 +41,17 @@ flowchart TD
         P7 --> P8[update versions.json if changed]
     end
     subgraph PUSH["push_async"]
-        PA[read local versions.json] --> PB{dry_run?}
+        PA[read local versions.json] --> PX{local file differs from its record?}
+        PX -->|yes| PY[raise PushDriftError, NO network]
+        PX -->|no| PB{dry_run?}
         PB -->|yes| PC[list files, return, NO network]
         PB -->|no| PD[setup_store + fetch remote]
         PD --> PE{conflict and not force?}
         PE -->|yes| PF[raise PushConflictError]
-        PE -->|no| PG[upload local current snapshot minus remote current matches]
+        PE -->|no| PG[plan: stale documents, plus local current snapshot minus remote current matches]
         PG --> PH[upload assets first]
-        PH --> PI[items, collection.json, catalog.json]
-        PI --> PJ[metadata: styles, thumbnails, items.parquet]
+        PH --> PI[stale items, collection.json, catalog.json]
+        PI --> PJ[stale metadata: styles, thumbnails, items.parquet]
         PJ --> PK[versions.json LAST]
         PK --> PL[READMEs; root catalog.json after all collections]
     end
@@ -86,6 +83,93 @@ uploaded.
   `_SECURITY_EXCLUDE_PATTERNS`) are always enforced and cannot be overridden by
   user config.
 
+## One rule decides which documents are stale
+
+`_compare_files` in `push.py` is the only test for a file that `versions.json`
+does not track: each STAC document, `README.md`, `AGENTS.md`, style, thumbnail,
+and `items.parquet`. A file is stale when its object is missing, holds other
+bytes than push would write, or is served with another Content-Type. Push uploads the stale files and no others, with a
+new version, without one, and with `--force`.
+
+A stale file is not always ours to send. `remote_record.py` keeps the SHA-256 of
+each document as this checkout last saw it on one remote (a URL and an endpoint), in
+`.portolan/remotes/`. Push, pull, and clone write it. `remotes/`, `replaced/`, and `incoming/`
+are local: each has a `.gitignore`, and push never uploads them. `changed_side` compares the local file, the remote
+object, and that record:
+
+| Changed since the record | `push` | `pull` |
+|---|---|---|
+| only here | uploads it | keeps it |
+| only on the remote | leaves it, and says to run `pull` | takes it |
+| on both sides | `PushConflictError` before any upload | takes it, and keeps the old file in `.portolan/replaced/` |
+| on both sides, with an unpushed version | the same | keeps it, and puts the remote copy in `.portolan/incoming/` |
+| no record, for example in CI | uploads it, and lists what it replaces | keeps it, and warns |
+
+Each file below `.portolan/incoming/` is an open conflict (`open_conflicts`). Push, and the
+push step of `sync`, raise `PushConflictError` before any request until the user merges and
+deletes it. A forced push or pull moves the copies of its remote to `.portolan/replaced/`. A pull lists the open conflicts, also in its JSON output.
+
+`--force` takes the side of the command. The child links of the root
+`catalog.json` and the entries of the root `versions.json` never conflict, because
+push merges them. A push of one collection adds only the child link of that collection.
+
+`RemoteRecord.begin` notes the digests before the first upload. When a push stops midway, the
+next one then knows its own files on the remote. A push of the whole catalog compares the
+edited documents of every collection before the first upload (`_compare_root_files`).
+
+A checkout that takes a commit with `git pull` has an old record. Run `portolan pull` after it.
+
+- The comparison uses the published bytes. `collection.json` gets its
+  `partition:glob`, and the root `catalog.json` gets the child links of other
+  writers.
+- Each put stores the SHA-256 of all bytes in the object metadata `sha256`
+  (`x-amz-meta-sha256` on S3). One HEAD reads it with the size and the type
+  (`stat_object_async`). Push downloads an object only when it records no such
+  digest, or when it is the root `catalog.json`. A value that is not 64 hex
+  digits, such as a composite multipart checksum, is not a digest.
+- A put repeats the `kept` attributes of the object that it replaces: the user
+  metadata, `Cache-Control`, `Content-Disposition`, and `Content-Language`. The
+  comparison HEAD gives them for a document. A replaced asset takes one more
+  HEAD. obstore reads no other header, tag, or ACL, so push loses those.
+- The put of a compared document carries the ETag of the comparison. A write of
+  another writer in between fails the push. GCS needs the version beside the ETag (`ETag.version`).
+- `--verify` writes nothing before the document comparison passes. It corrects
+  each `Content-Type` last, after a push that worked.
+- An asset or a document that links outside the catalog raises `LinkOutsideCatalogError`. The
+  key comes from the href, so a link inside the catalog keeps its own name.
+- When push cannot read the object, the file is stale. An extra upload is safe,
+  and a silent skip is not.
+- A push without a new version runs the same phases in the same order (items,
+  `collection.json`, `catalog.json`, metadata, READMEs) and writes no
+  `versions.json`. A failed STAC upload stops the later phases and fails the
+  push.
+- That push cannot use the `versions.json` write to detect another writer. It
+  reads the `versions.json` ETag again before its first write and after its last
+  one, and a change raises `PushConflictError`.
+- A metadata file or a README that fails to upload fails the push. With a new
+  version, the version stays live (`landed`).
+
+## A changed local file stops the push
+
+`sync/drift.py` compares each file of the local current snapshot with the size
+and sha256 in `versions.json`, and with `file:size` and `file:checksum` in the
+collection and its items. Any difference raises `PushDriftError` before the
+first request. No flag turns this off.
+
+- A push of the whole catalog checks every collection first. One changed file
+  refuses all of them.
+- A file whose size and mtime match `versions.json` is not hashed. A pull or a
+  clone does not restore the mtime, and the next push then hashes all data.
+- An absent file, a remote href, and an entry with no recorded value do not
+  count. A `file:checksum` in another hash than SHA-256 is not compared.
+- `check --fix` records a replaced thumbnail, style, or other file that `add`
+  does not process (`fixers.record_replaced_files`). It leaves a changed source
+  file alone, because only `add` converts it again.
+- The error lists the commands that clear it (`drift.recording_commands`):
+  `add` for a file that `add` converts, `add --force --reconvert` on the `.shp` file for a
+  sidecar, and `check --fix` for any other file, such as a tracked `README.md`.
+  `tests/integration/test_push_drift_advice.py` runs each one.
+
 ## `push` diffs against the remote, it does not re-upload everything
 
 `versions.json` stores **complete snapshots**, so naively uploading
@@ -93,8 +177,8 @@ uploaded.
 one. Diff by sha256 against the remote `versions.json` and upload only new or
 changed assets. (See `_get_assets_to_upload` in `push.py`.)
 
-Push compares the local current snapshot with the remote current snapshot
-(#962). It skips an asset only when both snapshots record the same href and the
+Push compares the local current snapshot with the remote current snapshot.
+It skips an asset only when both snapshots record the same href and the
 same sha256. The entry that `current_version` names is the current snapshot. If
 that field is missing or names no entry, push uses the last entry.
 
@@ -108,9 +192,10 @@ that field is missing or names no entry, push uses the last entry.
   that are local only. A force push with no new version needs uploads too, and
   an older local version can list a file that the user deleted.
 - The diff reads only manifests. It cannot see an object that disagrees with
-  its manifest. `push --verify` sends one HEAD per skipped asset (#966). It
-  uploads the asset when the object is missing or its size differs from the
-  local `size_bytes`. The HEADs run through `AsyncIOExecutor` with the push
+  its manifest. `push --verify` sends one HEAD per skipped asset. It
+  uploads the asset when the object is missing, or when its size or its
+  recorded SHA-256 differs from the manifest. An object with no recorded digest
+  gets the size check, and the report counts it (`size_only`). The HEADs run through `AsyncIOExecutor` with the push
   concurrency. Without the flag, push sends no HEAD for a skipped asset. A dry
   run never sends one.
 - With no new version and no `--force`, a verify mismatch uploads only the
@@ -127,8 +212,14 @@ that field is missing or names no entry, push uses the last entry.
   the write uses the ETag precondition. With `--force`, it has no precondition.
 - `_skipped_entries` is the one skip rule. The upload set and the verify set
   both read it, so they cannot drift. The repair count counts the flagged
-  assets that uploaded, not the flagged set. The size check cannot find a
-  wrong object of the same size.
+  assets that uploaded, not the flagged set.
+- `--verify` corrects a wrong Content-Type with a copy of the object onto itself
+  (`upload.content_type_writer`). obstore has no copy that replaces metadata, so this uses
+  boto3 and works on S3 only. One CopyObject request under the ETag is the only
+  form that cannot overwrite another writer, so an object above 5 GiB stays as
+  it is. So does an object with its own ACL, or in a bucket with Object Lock. Push names
+  each object that it leaves and goes on. It never uploads data again for a
+  header.
 
 ## A missing optional derivative warns, a missing data asset raises
 
@@ -138,7 +229,7 @@ namely `visual`, `thumbnail`, `style` and `collection-mirror`. Single-File
 Collections says a collection "may optionally carry a `.pmtiles`, a
 `thumbnail.png`, and a `styles/` directory". Push skips one that left the disk,
 and it warns. Two roles keep the `FileNotFoundError`, namely `data` and `source`.
-Nothing can rebuild those (#735). Conformance gaps belong to `portolan check`,
+Nothing can rebuild those. Conformance gaps belong to `portolan check`,
 not to push.
 
 The predicate `derived_assets.is_optional_derivative` decides. It reads the role
@@ -177,6 +268,15 @@ The dry-run summary counts must match the files it lists, no "Would push N" then
 
 ## Pull must never destroy the last good local copy
 
+- A pull also brings the documents (`_refresh_documents`): the root and
+  intermediate `catalog.json`, `collection.json`, the items, and the side files
+  they name. It does so without a new version too, because documents change
+  without one. The table above decides each file. A replaced local edit goes to
+  `.portolan/replaced/<time of the pull>/`, and a later pull never touches it.
+  `versions.json` moves last, so a failed pull repeats. A JSON document must parse before it
+  replaces the local one.
+- One version number with other data on the two sides is a divergence
+  (`_holds_other_data`). Push and pull both stop on it without `--force`.
 - Download to a **temp file** and `os.replace()` only on success. Never `unlink`
   the existing target before the new bytes are durably written, a transient
   network failure otherwise deletes good data.

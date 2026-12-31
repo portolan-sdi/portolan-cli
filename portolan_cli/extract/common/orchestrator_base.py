@@ -1,31 +1,4 @@
-"""Shared post-extraction catalog lifecycle for extraction orchestrators.
-
-The ArcGIS, WFS, and Carto orchestrators each run the same lifecycle after their
-(genuinely source-specific) layer extraction finishes:
-
-1. Collect the successfully-extracted assets.
-2. Initialize a Portolan catalog and add those assets.
-3. Register any discovered style/legend sidecars as STAC assets, with
-   ``file:size`` and ``file:checksum`` (PTL-AST-003).
-4. Add a provenance ``via`` link to each collection.
-5. Seed the catalog-level ``metadata.yaml`` from harvested service metadata.
-   The source's attribution names the producer (PTL-PRV-001).
-6. Give each collection a thumbnail (PTL-VIZ-001). ``source.build_catalog``
-   does it last, as ``add`` does.
-
-The output of ``portolan extract`` passes ``portolan check`` when the source
-publishes an attribution.
-
-Only three things actually differ between the sources: the per-source title used
-for a ``via`` link, the source-URL that link points at, and the metadata
-serializer that produces the catalog-level ``ExtractedMetadata``. This module
-provides the shared skeleton and parametrizes those pieces via small callables,
-so each orchestrator keeps only its source-specific glue (: all logic
-lives in the library layer).
-
-All library imports are function-local, matching the orchestrators' existing
-pattern, to keep import time low and sidestep import cycles through ``add.py``.
-"""
+"""Shared post-extraction catalog lifecycle for extraction orchestrators."""
 
 from __future__ import annotations
 
@@ -34,36 +7,186 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from portolan_cli.input_hardening import (
+    InputValidationError,
+    relative_write_path,
+    validate_stac_path,
+    validate_write_path,
+)
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from portolan_cli.extract.common.progress import MessageCallback
     from portolan_cli.extract.common.report import ExtractionReport, LayerResult
-    from portolan_cli.licensing import ResolvedLicense
     from portolan_cli.metadata_extraction import ExtractedMetadata
-    from portolan_cli.query import ItemInfo
-    from portolan_cli.run_state import RunState
     from portolan_cli.viz.style import LegendInfo
+    from portolan_core.licensing import ResolvedLicense
+    from portolan_core.query import ItemInfo
+    from portolan_core.run_state import RunState
 
 logger = logging.getLogger(__name__)
+
+
+def validate_extraction_destinations(
+    output_dir: Path,
+    relatives: Iterable[Path],
+    *,
+    known: dict[Path, bool] | None = None,
+    reuse: Path | None = None,
+    directory: bool = False,
+    stac: bool = False,
+) -> dict[Path, bool]:
+    """Validate file and directory destinations; True in the plan denotes a directory."""
+    root = output_dir.resolve()
+    destinations: dict[Path, bool] = {}
+    for relative in relatives:
+        validate_write_path(root, relative, directory=directory)
+        if stac:
+            validate_stac_path(output_dir.absolute() / relative)
+            validate_stac_path(root / relative)
+        for path in (*relative.parents, relative):
+            is_directory = path != relative or directory
+            previous = destinations.get(path, known.get(path) if known is not None else None)
+            if previous is not None and previous != is_directory:
+                raise InputValidationError(
+                    f"Extraction destination '{path}' is both a file and directory"
+                )
+            if previous is False and (path in destinations or relative != reuse):
+                raise InputValidationError(f"Extraction destination '{relative}' aliases '{path}'")
+            destinations[path] = is_directory
+    if known is not None:
+        known.update(destinations)
+    return destinations
+
+
+def validate_extraction_state(
+    output_dir: Path, *names: str, directories: tuple[str, ...] = ()
+) -> None:
+    """Require private state to belong to its root or collection, without aliases."""
+    root = output_dir.resolve()
+    state = Path(".portolan")
+    validate_write_path(root, state, directory=True, private=True)
+    for name in names:
+        validate_write_path(root, state / name, directory=False, private=True)
+    for name in directories:
+        validate_write_path(root, state / name, directory=True, private=True)
+
+
+def validate_extraction_catalog(
+    output_dir: Path,
+    collections: Iterable[Path],
+    *,
+    known: dict[Path, bool] | None = None,
+    data_paths: Iterable[Path] = (),
+) -> None:
+    """Check catalog and collection metadata destinations before catalog extraction."""
+    from portolan_cli.viz.thumbnail import thumbnail_path_for
+    from portolan_core.stac_links import visible_stac_files
+
+    root = output_dir.resolve()
+    validate_extraction_state(output_dir, "metadata.yaml", "config.yaml", ".versions.lock")
+    paths = {Path("versions.json"), *(thumbnail_path_for(path) for path in data_paths)}
+    collection_dirs = set(collections)
+    catalogs = {parent for collection in collection_dirs for parent in collection.parents}
+    documents = {path.relative_to(root) for path in visible_stac_files(root)}
+    for collection in collection_dirs:
+        validate_extraction_state(output_dir / collection, "metadata.yaml")
+        paths.update(collection / name for name in ("versions.json", "items.parquet"))
+        documents.add(collection / "collection.json")
+        validate_extraction_json_candidates(root, collection)
+    documents.update(catalog / "catalog.json" for catalog in catalogs)
+    validate_extraction_destinations(output_dir, sorted(documents), known=known, stac=True)
+    guides = {
+        directory / name
+        for directory in {document.parent for document in documents}
+        for name in ("AGENTS.md", "README.md")
+        if not (output_dir / directory / name).exists()
+    }
+    scaffold_dirs = {path.parent for path in guides}
+    starting_docs = {collection / "collection.json" for collection in collection_dirs}
+    starting_docs.update(doc for doc in documents if doc.parent in scaffold_dirs)
+    _validate_linked_documents(output_dir, starting_docs, documents, known)
+    validate_extraction_destinations(output_dir, sorted(paths | guides), known=known)
+
+
+def validate_extraction_json_candidates(output_dir: Path, directory: Path) -> None:
+    """Check JSON candidates before item discovery can stat or read them."""
+    root = output_dir.resolve()
+    validate_write_path(root, directory, directory=True)
+    validate_extraction_destinations(
+        root, (path.relative_to(root) for path in (root / directory).glob("*.json"))
+    )
+
+
+def _validate_linked_documents(
+    output_dir: Path,
+    starting_docs: set[Path],
+    validated: set[Path],
+    known: dict[Path, bool] | None,
+) -> None:
+    """Check local documents that finalization saves or scaffolding reads."""
+    from portolan_cli.stac_io import LocalStacIO, iter_object_links
+
+    root = output_dir.resolve()
+    io = LocalStacIO(root)
+    pending = [(path, False) for path in sorted(starting_docs)]
+    active: set[Path] = set()
+    visited: set[Path] = set()
+    backlinks: set[Path] = set()
+    while pending or backlinks:
+        # Backlinks are read after the child walk, without following child edges.
+        walk_children = bool(pending)
+        relative, leaving = pending.pop() if walk_children else (backlinks.pop(), False)
+        if leaving:
+            active.remove(relative)
+            visited.add(relative)
+            continue
+        if relative in active:
+            raise InputValidationError(f"STAC child cycle through '{relative}'")
+        if relative in visited:
+            continue
+        if walk_children:
+            active.add(relative)
+            pending.append((relative, True))
+        else:
+            visited.add(relative)
+        if relative not in validated:
+            validate_extraction_destinations(output_dir, [relative], known=known, stac=True)
+            validated.add(relative)
+        node = root / relative
+        if not node.exists():
+            continue
+        try:
+            data: object = io.read_json(str(node))
+        except InputValidationError:
+            raise
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        # The reader returns validated absolute paths for local object links.
+        for link, href in iter_object_links(data):
+            path = io.local_path(href)
+            if path is None:
+                continue
+            target = path.relative_to(root)
+            if link["rel"] not in ("item", "child"):
+                backlinks.add(target)
+            elif walk_children:
+                pending.append((target, False))
+
+
+def validate_extraction_thumbnail(output_dir: Path, path: Path) -> None:
+    """Validate the actual thumbnail chosen for rendering, including its containing path."""
+    validate_extraction_destinations(output_dir, [relative_write_path(output_dir, path)])
 
 
 def collect_successful_parquet_files(
     output_dir: Path,
     report: ExtractionReport,
 ) -> list[Path]:
-    """Return absolute paths of every successfully-extracted asset in the report.
-
-    Layers that failed, were skipped, or produced no output are excluded. The
-    returned list is what gets handed to ``add_files``; an empty list means there
-    is nothing to build a catalog around.
-
-    Args:
-        output_dir: The catalog output directory (asset paths are relative to it).
-        report: The extraction report.
-
-    Returns:
-        Absolute paths to successfully-extracted parquet files.
-    """
+    """Return absolute paths of every successfully-extracted asset in the report."""
     return [
         output_dir / result.output_path
         for result in report.layers
@@ -72,21 +195,12 @@ def collect_successful_parquet_files(
 
 
 def parquet_row_count(path: Path) -> int:
-    """Return the row count of an extracted Parquet file, or 0 when the file is missing.
-
-    The footer read counts as one ``parquet.opens``.
-
-    Args:
-        path: The Parquet file that a source wrote.
-
-    Returns:
-        The number of rows in the file.
-    """
+    """Return the row count of an extracted Parquet file, or 0 when the file is missing."""
     if not path.exists():
         return 0
     import pyarrow.parquet as pq
 
-    from portolan_cli.trace import count
+    from portolan_core.trace import count
 
     count("parquet.opens")
     return int(pq.read_metadata(path).num_rows)
@@ -101,81 +215,49 @@ def init_extracted_catalog(
     description: str | None,
     post_init: Callable[[Path, list[Path], bool], None] | None = None,
     state: RunState | None = None,
+    on_message: MessageCallback | None = None,
 ) -> tuple[list[Path], set[str]] | None:
-    """Initialize a catalog and add the extracted assets.
-
-    Shared core of ``build_catalog`` and the ImageServer catalog step: collect
-    assets, bail out if there are none, initialize the catalog, run an optional
-    ``post_init`` hook (used for source-specific work that must happen *after*
-    ``init_catalog`` but *before* ``add_files`` — e.g. re-applying richer catalog
-    metadata, or enabling tabular support for non-geo outputs), then add the
-    assets.
-
-    When ``output_dir`` is already a Portolan catalog, the ``init_catalog`` step
-    is skipped and the assets are added as new collections (issue #767). This lets
-    a caller extract more layers into a catalog they already built, rather than
-    abort after the download wrote the data.
-
-    Args:
-        output_dir: The catalog output directory.
-        report: The extraction report.
-        catalog_id: Catalog id for ``init_catalog``. None derives it from the
-            output directory name, which is the behavior before issue #821.
-        title: Catalog title for ``init_catalog`` (already filtered by caller).
-        description: Catalog description for ``init_catalog``.
-        post_init: Optional hook called as
-            ``post_init(output_dir, parquet_files, fresh)`` between ``init_catalog``
-            and ``add_files``. ``fresh`` is True only when this call created the
-            catalog. A hook must not overwrite root catalog metadata when ``fresh``
-            is False, because the catalog already belongs to an earlier extraction
-            (issue #832).
-        state: The run state of the extraction. The add stages its versions
-            in it, and the caller commits them. None commits the add at once.
-
-    Returns:
-        The added parquet files and the collections that this add wrote a
-        version for, or ``None`` when there was nothing to add. The caller
-        then stops, because no catalog exists.
-    """
+    """Initialize a catalog and add the extracted assets."""
     from portolan_cli.catalog import CatalogState, detect_state, init_catalog
+    from portolan_cli.extract.common.progress import emit_message
     from portolan_cli.formats import run_scope
-    from portolan_cli.output import warn
+    from portolan_cli.stac_io import extraction_stac_io
 
+    output_dir = output_dir.resolve()
     parquet_files = collect_successful_parquet_files(output_dir, report)
     if not parquet_files:
         return None
 
-    # A directory that is already a Portolan catalog gets the new collections added
-    # to it, not an abort after the download already wrote the data (issue #767). A
-    # caller who runs extract into a directory they already extracted into wants the
-    # new layers added, not a refusal. init_catalog raises CatalogAlreadyExistsError
-    # on a MANAGED directory, so skip it. The catalog already carries a license, so
-    # the add license gate (issue #686) still passes.
+    relatives = [path.relative_to(output_dir) for path in parquet_files]
+    planned = validate_extraction_destinations(output_dir, relatives)
+    validate_extraction_catalog(
+        output_dir, (path.parent for path in relatives), known=planned, data_paths=relatives
+    )
+
+    # An existing catalog gets the new collections added. It already has a license for the add gate.
     fresh = detect_state(output_dir) is not CatalogState.MANAGED
     if fresh:
-        # license_id=None: extract owns metadata.yaml, seeding it from harvested
-        # service metadata in post_init below. Writing a template here first would
-        # make that seeder's O_EXCL create a no-op and drop everything harvested
-        # (issue #686).
-        # init_catalog reports what it had to guess. `init` prints those warnings,
-        # so extract prints them too. Otherwise a derived id that names a tooling
-        # artifact reaches a published catalog unflagged (issue #821).
-        _, init_warnings = init_catalog(
-            output_dir,
-            catalog_id=catalog_id,
-            title=title,
-            description=description,
-            license_id=None,
-        )
+        # license_id=None: a template would make the seeder's O_EXCL create a no-op.
+        # Print what init_catalog had to guess, the way `init` does.
+        with extraction_stac_io(output_dir):
+            _, init_warnings = init_catalog(
+                output_dir,
+                catalog_id=catalog_id,
+                title=title,
+                description=description,
+                license_id=None,
+            )
         for message in init_warnings:
-            warn(message)
+            emit_message(on_message, "warn", message)
 
     elif catalog_id is not None:
         # The catalog already exists and keeps the id it was created with. Say so,
-        # rather than accept the flag and change nothing (issue #821).
-        warn(
+        # rather than accept the flag and change nothing.
+        emit_message(
+            on_message,
+            "warn",
             f"Ignored --id '{catalog_id}'. {output_dir} is already a Portolan "
-            "catalog and keeps the id it was created with."
+            "catalog and keeps the id it was created with.",
         )
 
     if post_init is not None:
@@ -183,29 +265,30 @@ def init_extracted_catalog(
         with run_scope(state):
             post_init(output_dir, parquet_files, fresh)
 
-    added = add_extracted_files(parquet_files, output_dir, state=state)
+    from portolan_cli.report import reporting
+
+    # The add reports each notice here, as `add` prints it.
+    with reporting(on_message):
+        added = add_extracted_files(parquet_files, output_dir, state=state)
     return parquet_files, {item.collection_id for item in added}
 
 
 def add_extracted_files(
-    paths: list[Path], catalog_root: Path, *, state: RunState | None = None
+    paths: list[Path],
+    catalog_root: Path,
+    *,
+    state: RunState | None = None,
+    skip_reasons: dict[Path, str] | None = None,
 ) -> list[ItemInfo]:
-    """Run ``add_files`` and log each file that it leaves out of the catalog.
-
-    ``add_files`` prints nothing itself. A file that ``ignored_files`` matches,
-    or that has no valid collection id, would otherwise vanish in silence.
-    With ``state``, the add stages its versions there and the caller commits
-    them. Without it, the add commits its own.
-
-    Returns:
-        The items that the add wrote.
-    """
+    """Run ``add_files`` and log each file that it leaves out of the catalog."""
     from portolan_cli.add import SKIPS_THAT_TRACK, add_files
+    from portolan_cli.stac_io import extraction_stac_io
 
-    reasons: dict[Path, str] = {}
-    added, _skipped, failures = add_files(
-        paths=paths, catalog_root=catalog_root, skip_reasons=reasons, state=state
-    )
+    reasons = skip_reasons if skip_reasons is not None else {}
+    with extraction_stac_io(catalog_root):
+        added, _skipped, failures = add_files(
+            paths=paths, catalog_root=catalog_root, skip_reasons=reasons, state=state
+        )
     for path, reason in reasons.items():
         if reason not in SKIPS_THAT_TRACK:
             logger.warning("Skipping %s: %s", path.name, reason)
@@ -214,23 +297,26 @@ def add_extracted_files(
     return added
 
 
+def _has_sld(collection_dir: Path) -> bool:
+    """Say whether the collection holds an SLD, as a file or as an asset."""
+    if any((collection_dir / "styles").glob("*.sld")):
+        return True
+    path = collection_dir / "collection.json"
+    if not path.exists():
+        return False
+    assets = json.loads(path.read_text(encoding="utf-8")).get("assets", {})
+    return any(key.startswith("styles/") and key.endswith(".sld") for key in assets)
+
+
 def register_collection_styles(
     output_dir: Path,
     report: ExtractionReport,
     *,
     include_legends: bool = False,
+    on_message: MessageCallback | None = None,
 ) -> None:
-    """Register discovered style (and optionally legend) sidecars as STAC assets.
-
-    Extraction writes style/legend files next to each collection's data; this
-    scans every successful collection and registers whatever it finds (Issue
-    #490 styles, Issue #498 legends).
-
-    Args:
-        output_dir: The catalog output directory.
-        report: The extraction report.
-        include_legends: Also discover and register legend sidecars (WFS/WMS).
-    """
+    """Register discovered style (and optionally legend) sidecars as STAC assets."""
+    from portolan_cli.report import reporting
     from portolan_cli.viz.style import (
         discover_legends,
         discover_styles,
@@ -244,8 +330,10 @@ def register_collection_styles(
         collection_dir = output_dir / Path(result.output_path).parent
 
         styles = discover_styles(collection_dir)
-        if styles:
-            register_style_assets(collection_dir, styles)
+        # An SLD can be there without a style, and its asset can outlive the file.
+        if styles or _has_sld(collection_dir):
+            with reporting(on_message):
+                register_style_assets(collection_dir, styles)
             logger.debug("Registered %d style(s) for %s", len(styles), result.name)
 
         if include_legends:
@@ -259,8 +347,8 @@ def register_collection_styles(
 
 def _stamp_legends(collection_dir: Path, legends: list[LegendInfo]) -> None:
     """Write ``file:size`` and ``file:checksum`` on the legend assets (PTL-AST-003)."""
-    from portolan_cli.json_io import write_json_atomic
     from portolan_cli.stac_parquet import stamp_file_fields
+    from portolan_core.json_io import write_json_atomic
 
     collection_json = collection_dir / "collection.json"
     if not collection_json.exists():
@@ -280,18 +368,7 @@ def add_source_links(
     url_builder: Callable[[str, LayerResult], str],
     title_builder: Callable[[LayerResult], str],
 ) -> None:
-    """Add a provenance ``via`` link to each successfully-extracted collection.
-
-    Per Issue #353 every collection points back at the source it came from. The
-    href and title are source-specific, so they are supplied as callables.
-
-    Args:
-        output_dir: The catalog output directory.
-        report: The extraction report (its ``source_url`` is passed to
-            ``url_builder``).
-        url_builder: Builds the ``via`` href from ``(source_url, layer)``.
-        title_builder: Builds the ``via`` link title from ``layer``.
-    """
+    """Add a provenance ``via`` link to each successfully-extracted collection."""
     from portolan_cli.extract.common.urls import sanitize_published_string
     from portolan_cli.stac import add_via_link
 
@@ -307,7 +384,7 @@ def add_source_links(
         if not collection_path.exists():
             continue
 
-        # The link is published, so it carries no credential (issue #981).
+        # The link is published, so it carries no credential.
         href = sanitize_published_string(url_builder(source_url, layer))
         if href is not None:
             add_via_link(collection_path, href, title=title_builder(layer))
@@ -317,41 +394,34 @@ def seed_catalog_metadata(
     output_dir: Path,
     extracted: ExtractedMetadata | None,
     license_override: ResolvedLicense | None = None,
+    *,
+    on_message: MessageCallback | None = None,
 ) -> None:
-    """Seed the catalog-level ``metadata.yaml`` from harvested service metadata.
-
-    Writes ``{output_dir}/.portolan/metadata.yaml`` from the given serialized
-    metadata, emitting a user-facing confirmation when a file is created. A
-    ``None`` argument (no metadata harvested) is a no-op.
-
-    Args:
-        output_dir: The catalog output directory.
-        extracted: Source-agnostic metadata to seed, or ``None`` to skip.
-        license_override: License resolved from the command line, which wins over
-            anything harvested (issue #686).
-    """
+    """Seed the catalog-level ``metadata.yaml`` from harvested service metadata."""
+    from portolan_cli.extract.common.progress import emit_message
     from portolan_cli.metadata_seeding import seed_metadata_yaml
-    from portolan_cli.output import info, warn
 
     if extracted is None:
         return
 
     metadata_path = output_dir / ".portolan" / "metadata.yaml"
     if seed_metadata_yaml(extracted, metadata_path, license_override=license_override):
-        info(f"Seeded metadata.yaml from {extracted.source_type}")
+        emit_message(on_message, "info", f"Seeded metadata.yaml from {extracted.source_type}")
         if not (extracted.producer or extracted.attribution):
             # A producer is a fact of the source. Portolan does not invent one.
-            warn(
+            emit_message(
+                on_message,
+                "warn",
                 "No producer provider: the source publishes no author and no attribution. "
                 f"Add a provider with the producer role to {metadata_path}. Until then, "
-                "check reports PTL-PRV-001."
+                "check reports PTL-PRV-001.",
             )
-        # The host serves the catalog. Only the person who runs extract knows it,
-        # and a placeholder is never published as one (issue #1039).
-        # A collection takes an inherited contact only on its first add, so the
-        # warning names the collection file, which a re-add applies (#755).
-        warn(
+        # Only the person who runs extract knows the host. A collection takes an
+        # inherited contact only on its first add, so the warning names the collection file.
+        emit_message(
+            on_message,
+            "warn",
             "No host provider: set contact.name and contact.email in "
             f"{output_dir / '<collection>' / '.portolan' / 'metadata.yaml'}, then run "
-            "'portolan add --force <collection>'. Until then, check reports PTL-PRV-002."
+            "'portolan add --force <collection>'. Until then, check reports PTL-PRV-002.",
         )

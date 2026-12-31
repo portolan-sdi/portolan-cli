@@ -1,18 +1,11 @@
-"""Integration tests for adding multi-layer files (GeoPackage, FileGDB).
-
-Tests that `portolan add` correctly handles multi-layer formats by:
-1. Detecting all layers in the file
-2. Converting each layer to a separate GeoParquet file
-3. Creating proper STAC structure for all layers
-
-Per GitHub issue #265.
-"""
+"""Integration tests for adding multi-layer files (GeoPackage, FileGDB)."""
 
 from __future__ import annotations
 
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -20,6 +13,16 @@ from click.testing import CliRunner
 from portolan_cli.cli import cli
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures" / "multilayer"
+
+
+def _assert_add_refused_before_writes(
+    runner: CliRunner, root: Path, source: Path, message: str
+) -> None:
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    result = runner.invoke(cli, ["add", "--portolan-dir", str(root), str(source)])
+    assert result.exit_code == 1
+    assert message in result.output
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
 
 
 @pytest.fixture
@@ -45,6 +48,54 @@ def initialized_catalog(tmp_path: Path) -> Path:
 )
 class TestAddMultilayerIntegration:
     """Integration tests for adding multi-layer files."""
+
+    @pytest.mark.integration
+    def test_a_multilayer_item_collision_refuses_before_conversion(
+        self, runner: CliRunner, initialized_catalog: Path
+    ) -> None:
+        directory = initialized_catalog / "geodata" / "state=01"
+        directory.mkdir(parents=True)
+        source = directory / "multilayer.gpkg"
+        shutil.copy(FIXTURES_DIR / "multilayer.gpkg", source)
+        provider = directory / "state=01.json"
+        provider.write_text('{"provider": "keep"}', "utf-8")
+        _assert_add_refused_before_writes(runner, initialized_catalog, source, "state=01.json")
+
+    @pytest.mark.integration
+    def test_version_key_conflict_refuses_all_layers_before_conversion(
+        self, runner: CliRunner, initialized_catalog: Path
+    ) -> None:
+        from datetime import UTC, datetime
+
+        from portolan_core.versions import (
+            SPEC_VERSION,
+            Asset,
+            Version,
+            VersionsFile,
+            write_versions,
+        )
+
+        directory = initialized_catalog / "geodata"
+        directory.mkdir()
+        source = directory / "multilayer.gpkg"
+        shutil.copy(FIXTURES_DIR / "multilayer.gpkg", source)
+        key = "multilayer_polygons.parquet"
+        version = Version(
+            version="1.0.0",
+            created=datetime.now(UTC),
+            breaking=False,
+            assets={key: Asset(sha256="0" * 64, size_bytes=4, href="geodata/publisher.parquet")},
+            changes=[key],
+        )
+        write_versions(
+            directory / "versions.json",
+            VersionsFile(
+                spec_version=SPEC_VERSION,
+                current_version="1.0.0",
+                versions=[version],
+            ),
+        )
+        _assert_add_refused_before_writes(runner, initialized_catalog, source, "publisher.parquet")
 
     @pytest.mark.integration
     def test_a_layer_whose_asset_key_collides_is_a_skip(
@@ -75,6 +126,45 @@ class TestAddMultilayerIntegration:
             "one of the two files from the collection, or rename it."
         ) in " ".join(result.output.split())
         assert not (collection_dir / "multilayer_points.parquet").exists()
+
+    @pytest.mark.integration
+    @pytest.mark.parametrize("existed", [False, True], ids=["new", "existing"])
+    def test_a_layer_whose_bbox_fails_leaves_no_new_output(
+        self,
+        runner: CliRunner,
+        initialized_catalog: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        existed: bool,
+    ) -> None:
+        from portolan_cli import preparation
+        from portolan_core.errors import CRSTransformError
+
+        collection_dir = initialized_catalog / "geodata"
+        collection_dir.mkdir()
+        gpkg_file = collection_dir / "multilayer.gpkg"
+        shutil.copy(FIXTURES_DIR / "multilayer.gpkg", gpkg_file)
+        lines = collection_dir / "multilayer_lines.parquet"
+        if existed:
+            # An earlier run of this source wrote the layer file.
+            runner.invoke(cli, ["add", "--portolan-dir", str(initialized_catalog), str(gpkg_file)])
+            assert lines.exists()
+        measured = preparation.wgs84_bbox
+
+        def fail_lines(metadata: Any, data_path: Path | None = None) -> list[float]:
+            if data_path is not None and data_path.name == lines.name:
+                raise CRSTransformError("EPSG:999999", "crs not found")
+            return measured(metadata, data_path)
+
+        monkeypatch.setattr(preparation, "wgs84_bbox", fail_lines)
+
+        runner.invoke(
+            cli,
+            ["add", "--force", "--portolan-dir", str(initialized_catalog), str(gpkg_file)],
+            catch_exceptions=False,
+        )
+
+        assert lines.exists() is existed
+        assert (collection_dir / "multilayer_points.parquet").exists()
 
     @pytest.mark.integration
     def test_add_geopackage_converts_all_layers(
@@ -181,9 +271,9 @@ class TestTheProvenanceHashGoesThroughTheRun:
 
     @pytest.mark.integration
     def test_a_geopackage_of_three_layers_is_hashed_once(self, initialized_catalog: Path) -> None:
-        from portolan_cli import trace
         from portolan_cli.convert import convert_multilayer_file
-        from portolan_cli.run_state import RunState
+        from portolan_core import trace
+        from portolan_core.run_state import RunState
 
         collection_dir = initialized_catalog / "geodata"
         collection_dir.mkdir()

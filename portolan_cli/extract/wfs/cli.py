@@ -1,8 +1,4 @@
-"""The ``portolan extract wfs`` command, part of the CLI layer.
-
-The command parses the options, and ``orchestrator.extract_wfs_catalog``
-harvests the layers of an OGC Web Feature Service.
-"""
+"""The ``portolan extract wfs`` command, part of the CLI layer."""
 
 from __future__ import annotations
 
@@ -11,8 +7,8 @@ from pathlib import Path
 import click
 
 from portolan_cli.cli import should_output_json
-from portolan_cli.errors import MissingLicenseError
 from portolan_cli.extract.common import cli_helpers
+from portolan_core.errors import MissingLicenseError
 
 
 @click.command("wfs")
@@ -41,13 +37,14 @@ from portolan_cli.extract.common import cli_helpers
     "--output-crs",
     type=str,
     default=None,
-    help="Target CRS for output (e.g., 'EPSG:4326'). Default keeps source CRS.",
+    help="Target CRS for output (e.g., 'EPSG:4326'). Default: EPSG:4326 when the layer offers "
+    "it, else the layer's default CRS.",
 )
 @click.option(
     "--bbox",
     type=str,
     default=None,
-    help="Bounding box filter: minx,miny,maxx,maxy in output CRS.",
+    help="Bounding box filter: minx,miny,maxx,maxy in output CRS, longitude first.",
 )
 @click.option(
     "--limit",
@@ -87,6 +84,14 @@ from portolan_cli.extract.common import cli_helpers
     help="Subdivide the bbox and retry when a server caps maxFeatures, so "
     "capped layers extract completely (default: enabled).",
 )
+@click.option(
+    "--sort-by",
+    type=str,
+    default=None,
+    help="Attribute that orders the pages of a layer. Default: detected from the layer's schema. "
+    "Set it when the server rejects the detected attribute.",
+)
+@cli_helpers.allow_incomplete_option
 @cli_helpers.run_options("layers")
 @cli_helpers.catalog_options
 @click.pass_context
@@ -108,11 +113,14 @@ def extract_wfs_cmd(
     timeout: float,
     page_size: int,
     auto_tile: bool,
+    sort_by: str | None,
     resume: bool,
     dry_run: bool,
     json_output: bool,
     auto: bool,
     raw: bool,
+    allow_incomplete: bool,
+    verbose: bool,
 ) -> None:
     r"""Extract data from WFS (Web Feature Service) endpoints.
 
@@ -152,6 +160,7 @@ def extract_wfs_cmd(
         # Extract 4 layers in parallel with 5-minute timeout per layer
         portolan extract wfs URL --workers 4 --timeout 300
     """
+    from portolan_cli.extract.common.report import run_extract_command
     from portolan_cli.extract.wfs.orchestrator import (
         ExtractionOptions,
         extract_wfs_catalog,
@@ -191,11 +200,13 @@ def extract_wfs_cmd(
         limit=limit,
         page_size=page_size,
         auto_tile=auto_tile,
+        sort_by=sort_by,
+        allow_incomplete=allow_incomplete,
         license=license_id,
         license_url=license_url,
     )
 
-    on_progress = cli_helpers.make_extract_progress_callback()
+    on_progress = cli_helpers.make_extract_progress_callback(verbose=verbose)
 
     cli_helpers.confirm_extraction(
         url=url,
@@ -211,13 +222,15 @@ def extract_wfs_cmd(
     )
 
     try:
-        report = extract_wfs_catalog(
-            url=url,
-            output_dir=output_dir,
+        result = run_extract_command(
+            extract_wfs_catalog,
+            url,
+            output_dir,
+            options,
             layer_filter=layer_include,
             layer_exclude=layer_exclude,
-            options=options,
             on_progress=None if use_json else on_progress,
+            on_message=cli_helpers.print_message,
         )
     except MissingLicenseError as e:
         cli_helpers.fail_missing_license(e, use_json=use_json, url=url, command="extract-wfs")
@@ -227,4 +240,4 @@ def extract_wfs_cmd(
         )
         raise SystemExit(1) from None
 
-    cli_helpers.output_extract_result(report, output_dir, use_json, dry_run, command="extract-wfs")
+    cli_helpers.output_extract_result(result, use_json, dry_run, command="extract-wfs")

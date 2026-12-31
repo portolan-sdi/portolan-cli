@@ -3,11 +3,11 @@ paths:
   - "portolan_cli/cli.py"
   - "portolan_cli/output.py"
   - "portolan_cli/json_output.py"
-  - "portolan_cli/errors.py"
+  - "packages/portolan-core/src/portolan_core/errors.py"
   - "portolan_cli/input_hardening.py"
   - "portolan_cli/add_progress.py"
-  - "portolan_cli/scan_progress.py"
-  - "portolan_cli/upload_progress.py"
+  - "portolan_cli/scan/progress.py"
+  - "portolan_cli/async_utils.py"
 ---
 
 # CLI surface, output, and the agent-native contract
@@ -92,8 +92,11 @@ the executor.
 
 ## Where to investigate further
 
-- The `input_hardening.py` module docstring for the failure patterns it
-  defends against, and why it rejects valid-looking input.
+- `input_hardening.py` rejects path traversal, query parameters in ids,
+  pre-encoded strings, control characters, and bad URLs. The rules are stricter
+  than a human CLI needs and reject some valid input, such as an uppercase
+  collection id. Do not relax a validator for an edge case. The error class
+  name `InputValidationError` is part of the agent contract.
 
   and input hardening), 0040 (progress and summary).
 - `json_output.py` (`OutputEnvelope`, `ErrorDetail`), `errors.py` (the

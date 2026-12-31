@@ -1,12 +1,7 @@
-"""Tests for parallel pull functionality.
-
-This module tests the ability to pull collections in parallel using
-the --workers flag for catalog-wide pull operations.
-"""
+"""Tests for parallel pull functionality."""
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,31 +11,26 @@ from portolan_cli.sync.pull import (
     PullResult,
     pull_all_collections,
 )
+from tests.unit.conftest import create_empty_collection as _create_collection
+from tests.unit.conftest import no_document_refresh
+from tests.unit.conftest import setup_valid_catalog as _setup_valid_catalog
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-# Mark all tests in this module as unit tests
-pytestmark = pytest.mark.unit
+
+@pytest.fixture
+def no_plan_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("portolan_cli.sync.pull._prepare_pull_plan", AsyncMock())
 
 
-def _setup_valid_catalog(catalog_root: Path) -> None:
-    """Helper to create a valid catalog with .portolan/config.yaml."""
-    portolan_dir = catalog_root / ".portolan"
-    portolan_dir.mkdir(parents=True, exist_ok=True)
-    (portolan_dir / "config.yaml").write_text("version: '1.0'\n")
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.usefixtures(no_document_refresh.__name__, no_plan_preflight.__name__),
+]
 
 
-def _create_collection(catalog_root: Path, name: str) -> None:
-    """Helper to create a collection with versions.json."""
-    collection_dir = catalog_root / name
-    collection_dir.mkdir()
-    (collection_dir / "versions.json").write_text(json.dumps({"versions": []}))
-
-
-# =============================================================================
-# Tests for parallel pull_all_collections()
-# =============================================================================
+# Tests for parallel pull_all_collections
 
 
 class TestPullAllCollectionsParallel:
@@ -104,11 +94,6 @@ class TestPullAllCollectionsParallel:
     def test_workers_greater_than_1_executes_concurrently(
         self, mock_pull: MagicMock, tmp_path: Path
     ) -> None:
-        """workers > 1 executes collections concurrently using asyncio.gather().
-
-        Note: With async migration, concurrency is via asyncio.gather() + semaphore,
-        not ThreadPoolExecutor. We verify all collections are processed.
-        """
         _setup_valid_catalog(tmp_path)
         for name in ["col1", "col2", "col3", "col4"]:
             _create_collection(tmp_path, name)

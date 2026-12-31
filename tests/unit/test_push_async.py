@@ -1,16 +1,4 @@
-"""Unit tests for async push functionality.
-
-Tests for push_async() with concurrent uploads, rate limiting, and circuit breaker.
-
-Following TDD: these tests are written FIRST, before implementation.
-
-Test categories:
-- Concurrent upload behavior
-- Concurrency limit enforcement
-- Rate limit handling
-- Circuit breaker on cascading failures
-- Property-based tests for data integrity
-"""
+"""Unit tests for async push functionality."""
 
 from __future__ import annotations
 
@@ -24,13 +12,14 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from portolan_cli.async_utils import (
+    AdaptiveConcurrencyManager,
     AsyncIOExecutor,
     AsyncProgressReporter,
     CircuitBreaker,
     CircuitBreakerError,
     get_default_concurrency,
 )
-from tests.memory_remote import memory_remote, record_puts, stored_keys
+from tests.memory_remote import memory_remote, record_local_bytes, record_puts, stored_keys
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -38,9 +27,7 @@ if TYPE_CHECKING:
 
     from obstore.store import MemoryStore
 
-# =============================================================================
 # Test fixtures
-# =============================================================================
 
 
 # push uploads collection.json as it is, so the fixtures need no more fields.
@@ -49,11 +36,7 @@ _COLLECTION_JSON = json.dumps({"type": "Collection", "id": "test", "links": []})
 
 @pytest.fixture
 def async_catalog(tmp_path: Path) -> Path:
-    """Create a local catalog with versions.json for async push testing.
-
-    Includes required STAC metadata files (collection.json, item STAC).
-    Multiple assets to test concurrent upload behavior.
-    """
+    """Create a local catalog with versions.json for async push testing."""
     catalog_dir = tmp_path / "catalog"
     catalog_dir.mkdir()
 
@@ -111,7 +94,7 @@ def async_catalog(tmp_path: Path) -> Path:
         (item_dir / f"file{i}.parquet").write_bytes(b"x" * 1024)
 
     # Create item STAC file
-    item_data = {
+    item_data: dict[str, Any] = {
         "type": "Feature",
         "stac_version": "1.0.0",
         "id": "data",
@@ -126,6 +109,7 @@ def async_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
@@ -189,7 +173,7 @@ def many_files_catalog(tmp_path: Path) -> Path:
         (item_dir / f"file{i}.parquet").write_bytes(b"x" * 512)
 
     # Create item STAC file
-    item_data = {
+    item_data: dict[str, Any] = {
         "type": "Feature",
         "stac_version": "1.0.0",
         "id": "data",
@@ -204,12 +188,11 @@ def many_files_catalog(tmp_path: Path) -> Path:
     }
     (item_dir / "data.json").write_text(json.dumps(item_data, indent=2))
 
+    record_local_bytes(catalog_dir, "test")
     return catalog_dir
 
 
-# =============================================================================
 # AsyncIOExecutor Unit Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -318,9 +301,7 @@ class TestAsyncIOExecutor:
         assert results == []
 
 
-# =============================================================================
 # Circuit Breaker Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -380,10 +361,61 @@ class TestCircuitBreaker:
         # Circuit should trip after threshold failures
         assert fail_count >= 3
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("adaptive", [False, True])
+    async def test_queued_items_do_not_start_after_the_breaker_opens(self, adaptive: bool) -> None:
+        """Items that wait for a slot when the breaker opens never run, and the running ones end."""
+        started: list[str] = []
+        ended: list[str] = []
 
-# =============================================================================
+        async def operation(item: str) -> str:
+            started.append(item)
+            # Item 1 ends last. Its success would reset the count of the breaker.
+            await asyncio.sleep(0)
+            # One error leaves the adaptive executor one slot, so item 1 must not hold it.
+            while item == "1" and not (adaptive or executor._circuit_breaker.is_open):
+                await asyncio.sleep(0)
+            ended.append(item)
+            if item == "1":
+                return item
+            raise ValueError("store is down")
+
+        manager = AdaptiveConcurrencyManager(max_concurrency=2) if adaptive else None
+        executor = AsyncIOExecutor[str](
+            concurrency=2, circuit_breaker_threshold=3, adaptive_manager=manager
+        )
+        with pytest.raises(CircuitBreakerError):
+            await executor.execute([str(i) for i in range(50)], operation)
+
+        assert len(started) <= 5
+        assert sorted(ended) == sorted(started)
+
+    @pytest.mark.asyncio
+    async def test_failed_callback_stops_the_queue_and_keeps_its_error(self) -> None:
+        """A closed pipe under the progress output must not upload the rest of the collection."""
+        started: list[str] = []
+
+        async def operation(item: str) -> str:
+            started.append(item)
+            await asyncio.sleep(0.001)
+            return item
+
+        def on_complete(item: str, *_rest: object) -> None:
+            if item == "1":
+                raise BrokenPipeError("stdout is closed")
+
+        with pytest.raises(BrokenPipeError):
+            await AsyncIOExecutor[str](concurrency=2).execute(
+                [str(i) for i in range(50)], operation, on_complete=on_complete
+            )
+        stopped_at = len(started)
+        # A task that the executor left behind would start the next operations here.
+        rest = asyncio.all_tasks() - {asyncio.current_task()}
+        await asyncio.gather(*rest, return_exceptions=True)
+        assert len(started) == stopped_at <= 5
+
+
 # AsyncProgressReporter Tests
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -427,9 +459,7 @@ class TestAsyncProgressReporter:
         assert reporter.files_completed == 1
 
 
-# =============================================================================
-# push_async() Integration Tests
-# =============================================================================
+# push_async Integration Tests
 
 
 @pytest.fixture
@@ -471,7 +501,6 @@ class TestPushAsyncConcurrency:
             destination="s3://test-bucket/catalog",
             concurrency=limit,
             adaptive=False,
-            json_mode=True,
         )
 
         assert result.success is True
@@ -480,11 +509,6 @@ class TestPushAsyncConcurrency:
     async def test_push_async_handles_rate_limit(
         self, async_catalog: Path, remote: MemoryStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Two rate-limited uploads abort the push and roll back the others.
-
-        The remote is empty before the push, so every key it wrote is a key it
-        created, and rollback deletes each one (#965).
-        """
         from portolan_cli.sync.push import push_async
 
         async def rate_limit_first_two(_key: str) -> None:
@@ -497,7 +521,6 @@ class TestPushAsyncConcurrency:
             collection="test",
             destination="s3://test-bucket/catalog",
             concurrency=50,
-            json_mode=True,
         )
 
         assert result.success is False
@@ -510,7 +533,7 @@ class TestPushAsyncConcurrency:
     async def test_push_async_rollback_keeps_keys_that_existed(
         self, async_catalog: Path, remote: MemoryStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Issue #965: an overwritten key survives the rollback with its old bytes."""
+        """An overwritten key survives the rollback with its old bytes."""
         from portolan_cli.sync.push import push_async
 
         obs.put(remote, "catalog/test/data/file0.parquet", b"live bytes")
@@ -525,7 +548,6 @@ class TestPushAsyncConcurrency:
             collection="test",
             destination="s3://test-bucket/catalog",
             concurrency=50,
-            json_mode=True,
         )
 
         assert result.success is False
@@ -548,7 +570,6 @@ class TestPushAsyncConcurrency:
             destination="s3://test-bucket/catalog",
             concurrency=1,
             adaptive=False,
-            json_mode=True,
         )
 
         assert result.success is False
@@ -556,9 +577,7 @@ class TestPushAsyncConcurrency:
         assert stored_keys(remote) == set()
 
 
-# =============================================================================
 # Property-Based Tests with Hypothesis
-# =============================================================================
 
 
 @pytest.mark.unit
@@ -622,9 +641,7 @@ class TestPushAsyncPropertyBased:
         assert max_concurrent <= concurrency
 
 
-# =============================================================================
-# PushVersionDiff Rename Tests (Consolidation item from design doc)
-# =============================================================================
+# PushVersionDiff Rename Tests
 
 
 @pytest.mark.unit
@@ -664,21 +681,15 @@ class TestPushVersionDiffRename:
         assert diff_conflict.has_conflict
 
 
-# =============================================================================
 # Default Concurrency Tests
-# =============================================================================
 
 
 @pytest.mark.unit
 class TestDefaultConcurrency:
-    """Tests for get_default_concurrency().
-
-    Note: Default changed from 50 to 8 in Issue #344 to prevent
-    overwhelming home networks. 8 files × 4 chunks = 32 connections.
-    """
+    """Tests for get_default_concurrency()."""
 
     def test_default_concurrency_returns_8(self) -> None:
-        """Default concurrency should be 8 (Issue #344: lowered from 50)."""
+        """Default concurrency should be 8."""
         assert get_default_concurrency() == 8
 
     def test_default_concurrency_is_positive(self) -> None:

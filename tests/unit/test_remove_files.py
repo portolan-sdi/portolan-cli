@@ -1,21 +1,4 @@
-"""Unit tests for the `portolan rm` file-expansion and deletion helpers.
-
-Covers `_gather_removable_files`, `_remove_one_file`, and `remove_files`.
-Version-tracking behavior lives in `test_remove_versions.py`; these tests build
-catalogs without a `versions.json` unless the assertion needs one, so each one
-isolates the on-disk effect.
-
-The layout under test throughout:
-
-    tmp_path/
-      .portolan/config.yaml      catalog-root sentinel (ADR-0029)
-      mycoll/
-        collection.json          marks the collection dir
-        tunnels.parquet          collection-level asset (ADR-0031)
-        districts/               item dir
-          item.json
-          districts.parquet
-"""
+"""Unit tests for the `portolan rm` file-expansion and deletion helpers."""
 
 from __future__ import annotations
 
@@ -24,8 +7,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from portolan_cli.remove import _gather_removable_files, _remove_one_file, remove_files
-from portolan_cli.versions import (
+from portolan_cli.remove import _gather_removable_files, remove_files
+from portolan_core.versions import (
     SPEC_VERSION,
     Asset,
     Version,
@@ -40,13 +23,17 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.unit
 
 
+def _remove_one_file(path: Path, *, catalog_root: Path, keep: bool, dry_run: bool) -> bool:
+    """Whether ``remove_files`` removed anything for one path."""
+    removed, _skipped = remove_files(
+        paths=[path], catalog_root=catalog_root, keep=keep, dry_run=dry_run
+    )
+    return bool(removed)
+
+
 @pytest.fixture
 def catalog(tmp_path: Path) -> Path:
-    """A managed catalog with one collection holding both asset levels.
-
-    The catalog sits in a subdirectory so `tmp_path` itself stays available as
-    genuinely-outside-the-catalog scratch space.
-    """
+    """A managed catalog with one collection holding both asset levels."""
     root = tmp_path / "catalog"
     portolan_dir = root / ".portolan"
     portolan_dir.mkdir(parents=True)
@@ -57,12 +44,18 @@ def catalog(tmp_path: Path) -> Path:
 
     coll_dir = root / "mycoll"
     coll_dir.mkdir()
-    (coll_dir / "collection.json").write_text("{}\n", encoding="utf-8")
+    (coll_dir / "collection.json").write_text(
+        '{"links": [{"rel": "item", "href": "./districts/item.json"}]}', encoding="utf-8"
+    )
     (coll_dir / "tunnels.parquet").write_bytes(b"fake")
 
     item_dir = coll_dir / "districts"
     item_dir.mkdir()
-    (item_dir / "item.json").write_text("{}\n", encoding="utf-8")
+    (item_dir / "item.json").write_text(
+        '{"type": "Feature", "stac_version": "1.1.0", "assets": '
+        '{"data": {"href": "./districts.parquet", "roles": ["data"]}}}',
+        encoding="utf-8",
+    )
     (item_dir / "districts.parquet").write_bytes(b"fake")
 
     return root
@@ -97,35 +90,14 @@ class TestGatherRemovableFiles:
 
         assert _gather_removable_files(empty) == []
 
-    def test_file_is_paired_with_its_sidecars(self, tmp_path: Path) -> None:
-        """A shapefile drags its sidecars along, primary file first."""
-        shp = tmp_path / "roads.shp"
-        shp.write_bytes(b"fake")
-        for ext in (".dbf", ".shx", ".prj"):
-            (tmp_path / f"roads{ext}").write_bytes(b"fake")
-
-        gathered = _gather_removable_files(shp)
-
-        assert gathered[0] == shp
-        assert set(gathered[1:]) == {
-            tmp_path / "roads.dbf",
-            tmp_path / "roads.shx",
-            tmp_path / "roads.prj",
-        }
-
-    def test_file_without_sidecars_yields_only_itself(self, tmp_path: Path) -> None:
-        """A format with no sidecar convention yields a one-element list."""
+    def test_file_yields_only_itself(self, tmp_path: Path) -> None:
+        """A file is one entry."""
         parquet = tmp_path / "data.parquet"
         parquet.write_bytes(b"fake")
 
         assert _gather_removable_files(parquet) == [parquet]
 
     def test_missing_file_still_yields_itself(self, tmp_path: Path) -> None:
-        """A path that does not exist is returned so it can be untracked.
-
-        `rm --keep` on an already-deleted file must still reach
-        `_remove_one_file` to drop the versions.json entry.
-        """
         missing = tmp_path / "gone.parquet"
 
         assert _gather_removable_files(missing) == [missing]
@@ -134,8 +106,8 @@ class TestGatherRemovableFiles:
 class TestRemoveOneFile:
     """Guards and deletion behavior of `_remove_one_file`."""
 
-    def test_item_level_asset_removes_the_whole_item_dir(self, catalog: Path) -> None:
-        """An item-level asset takes its item dir, and item.json, with it."""
+    def test_item_level_asset_removes_its_item(self, catalog: Path) -> None:
+        """An item-level asset takes item.json with it, and the directory that is then empty."""
         item_dir = catalog / "mycoll" / "districts"
 
         removed = _remove_one_file(
@@ -196,11 +168,6 @@ class TestRemoveOneFile:
         assert (item_dir / "districts.parquet").exists()
 
     def test_missing_and_untracked_file_is_skipped(self, catalog: Path) -> None:
-        """A file that is gone and never tracked is skipped, not reported removed.
-
-        The fixture writes no versions.json for ``mycoll``, so ``gone.parquet``
-        is neither on disk nor tracked. Removing it is a no-op (#803).
-        """
         removed = _remove_one_file(
             catalog / "mycoll" / "gone.parquet",
             catalog_root=catalog,
@@ -212,12 +179,6 @@ class TestRemoveOneFile:
 
     @pytest.mark.parametrize("keep", [False, True])
     def test_missing_but_tracked_file_is_untracked(self, catalog: Path, keep: bool) -> None:
-        """A tracked file that is gone from disk is untracked (#803).
-
-        This is the acceptance case: a user deletes an asset by hand, then runs
-        ``rm`` to drop the phantom versions.json entry. The ``keep`` flag makes
-        no difference because there is nothing on disk to preserve or delete.
-        """
         coll_dir = catalog / "mycoll"
         versions_path = coll_dir / "versions.json"
         write_versions(
@@ -300,20 +261,15 @@ class TestRemoveOneFile:
 
         assert removed is False
 
-    def test_symlink_is_refused(self, catalog: Path) -> None:
-        """A symlink is left alone rather than followed into a delete.
-
-        The target here is inside the catalog, so nothing but the symlink guard
-        can account for the refusal.
-        """
+    def test_only_the_symlink_goes(self, catalog: Path) -> None:
         target = catalog / "mycoll" / "tunnels.parquet"
         link = catalog / "mycoll" / "link.parquet"
         link.symlink_to(target)
 
         removed = _remove_one_file(link, catalog_root=catalog, keep=False, dry_run=False)
 
-        assert removed is False
-        assert link.is_symlink()
+        assert removed is True
+        assert not link.is_symlink()
         assert target.exists()
 
     def test_symlink_can_be_untracked_with_keep(self, catalog: Path) -> None:
@@ -328,19 +284,22 @@ class TestRemoveOneFile:
         assert link.is_symlink()
         assert target.exists()
 
-    def test_symlink_pointing_outside_the_catalog_is_skipped(
-        self, catalog: Path, tmp_path: Path
+    @pytest.mark.parametrize("directory", [False, True])
+    def test_symlink_to_the_outside_leaves_its_target(
+        self, catalog: Path, tmp_path: Path, directory: bool
     ) -> None:
-        """Collection resolution follows the link, so an external target has none."""
-        target = tmp_path / "outside.parquet"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target = outside / "a.parquet"
         target.write_bytes(b"fake")
-        link = catalog / "mycoll" / "link.parquet"
-        link.symlink_to(target)
+        link = catalog / "mycoll" / "link"
+        link.symlink_to(outside if directory else target)
 
-        removed = _remove_one_file(link, catalog_root=catalog, keep=True, dry_run=False)
+        removed = _remove_one_file(link, catalog_root=catalog, keep=False, dry_run=False)
 
-        assert removed is False
-        assert target.exists()
+        assert removed is True
+        assert not link.is_symlink()
+        assert target.read_bytes() == b"fake"
 
     def test_file_outside_catalog_is_skipped(self, catalog: Path, tmp_path: Path) -> None:
         """A path outside the catalog root is skipped instead of raising."""
@@ -353,12 +312,6 @@ class TestRemoveOneFile:
         assert outside.exists()
 
     def test_removal_untracks_the_asset_in_versions_json(self, catalog: Path) -> None:
-        """Deleting a tracked file drops its entry from the collection's versions.json.
-
-        This is the only test that exercises the versions.json lookup by name,
-        so a wrong filename there shows up here rather than as silent no-op
-        untracking.
-        """
         coll_dir = catalog / "mycoll"
         versions_path = coll_dir / "versions.json"
         write_versions(
@@ -446,20 +399,12 @@ class TestRemoveFiles:
         assert skipped == [stray]
 
     def test_expands_a_directory_argument(self, catalog: Path) -> None:
-        """Passing an item dir accounts for every file inside it and clears the dir.
-
-        The first file removed takes the whole item dir with it (item-level
-        assets own their directory), so the remaining files report as skipped.
-        Which file comes first depends on `rglob` order, so assert the partition
-        covers both files rather than pinning either side.
-        """
         item_dir = catalog / "mycoll" / "districts"
         contents = {item_dir / "item.json", item_dir / "districts.parquet"}
 
         removed, skipped = remove_files(paths=[item_dir], catalog_root=catalog)
 
-        assert set(removed) | set(skipped) == contents
-        assert len(removed) == 1
+        assert (set(removed), skipped) == (contents, [])
         assert not item_dir.exists()
 
     def test_processes_every_path_argument(self, catalog: Path) -> None:

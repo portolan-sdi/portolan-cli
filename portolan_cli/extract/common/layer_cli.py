@@ -1,10 +1,4 @@
-"""The ``portolan extract <name>`` command for a LayerSource (#947).
-
-``extractor_from(source).cli_command()`` builds the command here. It has the
-options that every layer-based extractor shares, and it reports through the
-same helpers as the built-in extract commands. This module is part of the
-CLI layer.
-"""
+"""The ``portolan extract <name>`` command for a LayerSource."""
 
 from __future__ import annotations
 
@@ -14,22 +8,15 @@ from typing import TYPE_CHECKING
 import click
 
 from portolan_cli.cli import should_output_json
-from portolan_cli.errors import MissingLicenseError
 from portolan_cli.extract.common import cli_helpers
+from portolan_core.errors import MissingLicenseError
 
 if TYPE_CHECKING:
     from portolan_cli.extract.common.source import LayerSource
 
 
 def build_command(layer_source: LayerSource) -> click.Command:
-    """Build the Click command that runs ``layer_source``.
-
-    Args:
-        layer_source: The source to extract.
-
-    Returns:
-        A command named after the source.
-    """
+    """Build the Click command that runs ``layer_source``."""
     name = layer_source.name
     command_name = f"extract-{name}"
 
@@ -71,7 +58,9 @@ def build_command(layer_source: LayerSource) -> click.Command:
         json_output: bool,
         auto: bool,
         raw: bool,
+        verbose: bool,
     ) -> None:
+        from portolan_cli.extract.common.report import ExtractRunResult
         from portolan_cli.extract.common.source import LayerSourceOptions, run_layer_extraction
         from portolan_cli.output import detail, info
 
@@ -111,7 +100,10 @@ def build_command(layer_source: LayerSource) -> click.Command:
                 url,
                 target,
                 options,
-                on_progress=None if use_json else cli_helpers.make_extract_progress_callback(),
+                on_progress=None
+                if use_json
+                else cli_helpers.make_extract_progress_callback(verbose=verbose),
+                on_message=cli_helpers.print_message,
             )
         except MissingLicenseError as e:
             cli_helpers.fail_missing_license(e, use_json=use_json, url=url, command=command_name)
@@ -120,6 +112,8 @@ def build_command(layer_source: LayerSource) -> click.Command:
                 use_json, type(e).__name__, f"Extraction failed: {e}", url, command=command_name
             )
             raise SystemExit(1) from None
-        cli_helpers.output_extract_result(report, target, use_json, dry_run, command=command_name)
+        cli_helpers.output_extract_result(
+            ExtractRunResult(report, target), use_json, dry_run, command=command_name
+        )
 
     return command

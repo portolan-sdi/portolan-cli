@@ -1,8 +1,4 @@
-"""Tests for statistics extraction module.
-
-Tests raster band statistics (via rasterio) and parquet column statistics (via PyArrow).
-Stats enabled by default, approx mode for raster, PyArrow-only for parquet.
-"""
+"""Tests for statistics extraction module."""
 
 from __future__ import annotations
 
@@ -268,3 +264,102 @@ class TestExtractParquetStatistics:
         assert "geometry" in results
         assert results["geometry"].min_value is None
         assert results["geometry"].max_value is None
+
+
+def test_parquet_statistics_skip_registered_binary_extension(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.metadata.statistics import extract_parquet_statistics
+
+    class BinaryGeometry(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.binary(), "portolan.test.geometry")
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, _storage_type: pa.DataType, _serialized: bytes
+        ) -> BinaryGeometry:
+            return cls()
+
+    geometry = BinaryGeometry()
+    pa.register_extension_type(geometry)  # type: ignore[arg-type]
+    try:
+        values = pa.ExtensionArray.from_storage(geometry, pa.array([b"wkb1", b"wkb2"]))
+        path = tmp_path / "data.parquet"
+        pq.write_table(pa.table({"shape": values, "id": [1, 2]}), path)
+        stats = extract_parquet_statistics(path)
+        assert "shape" not in stats
+        assert stats["id"].to_stac_dict() == {"minimum": 1, "maximum": 2}
+    finally:
+        pa.unregister_extension_type("portolan.test.geometry")
+
+
+def test_parquet_statistics_skip_builtin_uuid_extension(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.metadata.statistics import extract_parquet_statistics
+
+    if not hasattr(pa, "uuid"):
+        pytest.skip("PyArrow does not provide the built-in UUID extension")
+    values = pa.array([b"\x00" * 16, b"\x01" * 16], type=pa.uuid())
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"uuid": values, "id": [1, 2]}), path)
+    stats = extract_parquet_statistics(path)
+    assert "uuid" not in stats
+    assert stats["id"].to_stac_dict() == {"minimum": 1, "maximum": 2}
+
+
+def test_parquet_statistics_skip_binary_view_storage(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.metadata.statistics import extract_parquet_statistics
+
+    if not hasattr(pa, "binary_view") or not hasattr(pa, "opaque"):
+        pytest.skip("PyArrow does not provide binary views and opaque extensions")
+    binary = pa.array([b"one", b"two"], type=pa.binary_view())
+    opaque_binary = pa.ExtensionArray.from_storage(
+        pa.opaque(pa.binary_view(), "binary", "portolan"), binary
+    )
+    opaque_integer = pa.ExtensionArray.from_storage(
+        pa.opaque(pa.int32(), "integer", "portolan"), pa.array([1, 2], type=pa.int32())
+    )
+    path = tmp_path / "data.parquet"
+    pq.write_table(
+        pa.table({"binary": binary, "opaque_binary": opaque_binary, "integer": opaque_integer}),
+        path,
+    )
+    stats = extract_parquet_statistics(path)
+    assert set(stats) == {"integer"}
+    assert stats["integer"].to_stac_dict() == {"minimum": 1, "maximum": 2}
+
+
+def test_parquet_statistics_skip_binary_dictionary_values(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.metadata.statistics import extract_parquet_statistics
+
+    binary = pa.array([b"one", b"two"]).dictionary_encode()
+    text = pa.array(["one", "two"]).dictionary_encode()
+    columns: dict[str, pa.Array] = {"binary": binary, "text": text}
+    if hasattr(pa, "opaque"):
+        columns["opaque_binary"] = pa.ExtensionArray.from_storage(
+            pa.opaque(binary.type, "binary", "portolan"), binary
+        )
+        columns["opaque_text"] = pa.ExtensionArray.from_storage(
+            pa.opaque(text.type, "text", "portolan"), text
+        )
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table(columns), path)
+    stats = extract_parquet_statistics(path)
+    assert "binary" not in stats
+    assert "opaque_binary" not in stats
+    assert stats["text"].to_stac_dict() == {"minimum": "one", "maximum": "two"}
+    if "opaque_text" in columns:
+        assert stats["opaque_text"].to_stac_dict() == stats["text"].to_stac_dict()

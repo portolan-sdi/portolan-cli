@@ -1,23 +1,20 @@
-"""Unit tests for the Portolan profile schema URI declaration (issue #654).
-
-rashid's PTL-CNF-001 makes the versioned profile URI a MUST on every catalog
-and collection, and PTL-CNF-002 flags an object whose URI differs from the
-root's. ``ensure_portolan_schema_uri`` is the single writer that satisfies both.
-"""
+"""Unit tests for the Portolan profile schema URI declaration."""
 
 from __future__ import annotations
 
+import importlib
 import re
 
 import pytest
-from rashid.schema import bundled_schema_versions
+from rashid_core.api import newest_profile_version
 
-from portolan_cli.constants import PORTOLAN_SCHEMA_URI, PORTOLAN_SPEC_VERSION
 from portolan_cli.stac import ensure_portolan_schema_uri
+from portolan_core import constants
+from portolan_core.constants import PORTOLAN_SCHEMA_URI, PORTOLAN_SPEC_VERSION
 
 pytestmark = pytest.mark.unit
 
-# The pattern rashid matches profile URIs against (rashid.rules.conformance).
+# The pattern rashid matches profile URIs against (rashid_core.rules.conformance).
 RASHID_PATTERN = re.compile(
     r"^https://schemas\.portolan-sdi\.org/portolan/v\d+\.\d+\.\d+/schema\.json$"
 )
@@ -31,9 +28,22 @@ class TestSchemaUriConstant:
 
     def test_spec_version_is_the_newest_schema_rashid_bundles(self) -> None:
         """The CLI cannot drift from the validator: it reads the version off it."""
-        newest = max(bundled_schema_versions())
+        assert newest_profile_version().removeprefix("v") == PORTOLAN_SPEC_VERSION
 
-        assert newest.removeprefix("v") == PORTOLAN_SPEC_VERSION
+    def test_spec_version_orders_versions_numerically(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """v0.10.0 is newer than v0.9.0. A string sort put v0.9.0 last."""
+        # rashid has no public hook to fake a wheel, so this patches the private function behind
+        # newest_profile_version.
+        monkeypatch.setattr(
+            "rashid_core._profile.bundled_profile_versions", lambda: ("v0.9.0", "v0.10.0")
+        )
+        try:
+            assert importlib.reload(constants).PORTOLAN_SPEC_VERSION == "0.10.0"
+        finally:
+            monkeypatch.undo()
+            importlib.reload(constants)
 
     def test_spec_version_is_a_bare_semver_triple(self) -> None:
         """No leading ``v``: the URI template and the JSON payload both want digits."""
@@ -84,7 +94,7 @@ class TestEnsurePortolanSchemaUri:
         assert doc["stac_extensions"] == [PORTOLAN_SCHEMA_URI]
 
     def test_keeps_a_newer_profile_version(self) -> None:
-        """A re-add must not stamp the bundled version over a newer release (issue #755)."""
+        """A re-add must not stamp the bundled version over a newer release."""
         newer = _bumped_minor(PORTOLAN_SCHEMA_URI)
         doc: dict[str, object] = {"stac_extensions": [newer]}
 
