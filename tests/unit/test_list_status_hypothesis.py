@@ -133,6 +133,7 @@ class TestListStatusHypothesis:
         # Skip STAC metadata filenames - these are intentionally excluded from list output
         # by _STAC_METADATA_FILES in catalog_list.py (they're catalog infrastructure, not assets)
         assume(filename not in {"item.json", "collection.json", "catalog.json", "versions.json"})
+        assume(filename != f"{item_name}.json")
         # Skip patterns that match default ignored files
         for pattern in DEFAULT_IGNORED_FILES:
             if pattern.startswith("*"):
@@ -154,7 +155,8 @@ class TestListStatusHypothesis:
             result = runner.invoke(cli, ["list", "--catalog", str(tmp_path)])
 
         # File should appear in output (possibly with status indicator)
-        assert filename in result.output or result.exit_code != 0
+        assert result.exit_code == 0, result.output
+        assert filename in result.output
 
     @pytest.mark.unit
     @settings(
