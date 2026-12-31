@@ -385,47 +385,53 @@ def check_credentials(destination: str, profile: str | None = None) -> tuple[boo
 # Store Setup
 
 
+# obstore reads these two itself, and its own opt-ins apply to them.
+_OBSTORE_ENDPOINTS = ("AWS_ENDPOINT_URL", "AWS_ENDPOINT")
+
+
+def _env_flag(name: str) -> bool:
+    """Read an AWS switch the way obstore does."""
+    return os.environ.get(name, "").lower() in {"1", "true", "on", "yes", "y"}
+
+
 def _resolve_s3_endpoint_settings(
     s3_endpoint: str | None,
     s3_use_ssl: bool | None,
     profile: str | None = None,
     *,
     report: Report | None = None,
-) -> tuple[str | None, bool]:
-    """Resolve S3 endpoint settings from the argument, the environment, or the profile."""
+) -> tuple[str | None, bool, str | None]:
+    """Resolve the S3 endpoint, its TLS setting, and the AWS source that named it."""
     from portolan_core.config import resolve_s3_endpoint_settings
 
     environment_settings = resolve_s3_endpoint_settings()
-    endpoint = s3_endpoint if s3_endpoint is not None else environment_settings.endpoint
     use_ssl = s3_use_ssl if s3_use_ssl is not None else environment_settings.use_ssl
-    if endpoint is not None:
-        return endpoint, use_ssl
+    if endpoint := s3_endpoint or environment_settings.endpoint:
+        return endpoint, use_ssl, None
 
-    # obstore reads AWS_ENDPOINT_URL itself, with its AWS_ALLOW_HTTP opt-in.
-    # Leave it to obstore, so a plaintext local endpoint keeps working.
-    if os.environ.get("AWS_ENDPOINT_URL_S3"):
-        aws_endpoint: str | None = os.environ["AWS_ENDPOINT_URL_S3"]
-        source = "AWS_ENDPOINT_URL_S3"
-    elif os.environ.get("AWS_ENDPOINT_URL"):
-        return None, use_ssl
-    else:
-        # The profile applies even when the caller names none, as it does for
-        # the AWS CLI.
-        effective_profile = _effective_profile(profile)
-        aws_endpoint = _read_profile_endpoint_url(effective_profile)
-        source = f"AWS profile '{effective_profile}'"
+    # The profile applies even when the caller names none, as it does for
+    # the AWS CLI. AWS_ENDPOINT is no AWS name, so it comes last.
+    effective_profile = _effective_profile(profile)
+    candidates = {
+        "AWS_ENDPOINT_URL_S3": os.environ.get("AWS_ENDPOINT_URL_S3"),
+        "AWS_ENDPOINT_URL": os.environ.get("AWS_ENDPOINT_URL"),
+        f"AWS profile '{effective_profile}'": _read_profile_endpoint_url(effective_profile),
+        "AWS_ENDPOINT": os.environ.get("AWS_ENDPOINT"),
+    }
+    source, aws_endpoint = next(((k, v) for k, v in candidates.items() if v), (None, None))
     if aws_endpoint is None:
-        return None, use_ssl
+        return None, use_ssl, None
 
     # Name the source, so a redirected upload is never silent.
     # The caller may print this line, so it holds no credential of the URL.
     tell(report, "detail", f"Endpoint {_redact_endpoint(aws_endpoint)} from {source}")
 
-    # Both sources write a full URL, so its scheme carries the TLS setting.
-    # An explicit argument or PORTOLAN_S3_USE_SSL still wins.
-    if s3_use_ssl is None and os.environ.get("PORTOLAN_S3_USE_SSL") is None:
+    # Each source writes a full URL, so its scheme carries the TLS setting.
+    # An explicit setting wins, except over the variables that obstore reads.
+    explicit = s3_use_ssl is not None or os.environ.get("PORTOLAN_S3_USE_SSL") is not None
+    if source in _OBSTORE_ENDPOINTS or not explicit:
         use_ssl = not aws_endpoint.startswith("http://")
-    return aws_endpoint, use_ssl
+    return aws_endpoint, use_ssl, source
 
 
 def _should_load_profile(profile: str) -> bool:
@@ -439,16 +445,24 @@ def _should_load_profile(profile: str) -> bool:
 S3Credentials = tuple[str | None, str | None, str | None, str | None]
 
 
+def _environment_credentials() -> S3Credentials | None:
+    """Return the key pair of the environment and its token. AWS_TOKEN is an obstore name."""
+    access_key = os.environ.get("AWS_ACCESS_KEY_ID")
+    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
+    if not (access_key and secret_key):
+        return None
+    token = os.environ.get("AWS_SESSION_TOKEN") or os.environ.get("AWS_TOKEN")
+    return access_key, secret_key, token, None
+
+
 def _resolve_s3_credentials(profile: str | None) -> S3Credentials:
     """Load credentials from an explicit profile or the process environment."""
     if profile is not None and _should_load_profile(profile):
         return _load_aws_credentials_from_profile(profile)
 
-    access_key = os.environ.get("AWS_ACCESS_KEY_ID")
-    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY")
-    session_token = os.environ.get("AWS_SESSION_TOKEN")
-    if access_key and secret_key:
-        return access_key, secret_key, session_token, None
+    environment = _environment_credentials()
+    if environment is not None:
+        return environment
     return _load_aws_credentials_from_profile(_effective_profile(profile))
 
 
@@ -515,8 +529,10 @@ def _resolve_s3_region(
     s3_region: str | None, profile_region: str | None, bucket: str
 ) -> str | None:
     """Resolve a region from explicit, environment, profile, or bucket settings."""
-    if s3_region:
-        return s3_region
+    from portolan_core.config import get_setting
+
+    if configured := get_setting("region", s3_region):
+        return str(configured)
     environment_region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
     if environment_region:
         return environment_region
@@ -545,17 +561,32 @@ def _normalize_s3_endpoint(endpoint: str) -> str:
     return endpoint
 
 
-def _add_s3_endpoint_settings(
-    store_kwargs: dict[str, str | bool], endpoint: str | None, use_ssl: bool
-) -> None:
-    """Add path-style custom endpoint settings to S3 store options."""
-    if endpoint is None:
-        return
-    store_kwargs["virtual_hosted_style_request"] = False
-    protocol = "https" if use_ssl else "http"
-    store_kwargs["endpoint"] = f"{protocol}://{_normalize_s3_endpoint(endpoint)}"
-    if "region" not in store_kwargs:
-        store_kwargs["region"] = "us-east-1"
+def _s3_credential_kwargs(
+    profile: str | None, report: Report | None
+) -> tuple[dict[str, Any], str | None]:
+    """Return the store options for one credential source, and the region of the profile."""
+    access_key, secret_key, session_token, region = _resolve_s3_credentials(profile)
+    # Environment keys skip the profile credentials, but the endpoint still
+    # comes from the profile. Read the region the profile signs with.
+    region = region or _read_profile_setting(_effective_profile(profile), "region")
+    if not (access_key and secret_key):
+        provider = _resolve_credential_provider(profile)
+        if provider is not None:
+            config: Mapping[str, Any] = getattr(provider, "config", {})
+            return {"credential_provider": provider}, region or config.get("region")
+        environment = _environment_credentials()
+        if environment is None:
+            return {}, region
+        access_key, secret_key, session_token, _ = environment
+        tell(report, "detail", f"Credentials from the environment, not AWS profile '{profile}'")
+
+    keys = {"access_key_id": access_key, "secret_access_key": secret_key}
+    if session_token:
+        return {**keys, "aws_session_token": session_token}, region
+    if os.environ.keys() & {"AWS_SESSION_TOKEN", "AWS_TOKEN"}:
+        # obstore adds this token to a bare key pair, but not to a provider.
+        return {"credential_provider": lambda: {**keys, "expires_at": None}}, region
+    return keys, region
 
 
 def _create_s3_store(
@@ -567,42 +598,42 @@ def _create_s3_store(
     *,
     report: Report | None = None,
 ) -> ObjectStore:
-    """Create an S3 store with credentials and endpoint settings."""
-    endpoint, use_ssl = _resolve_s3_endpoint_settings(
+    """Create an S3 store. obstore reads AWS_* for a setting that is absent, so name each one."""
+    endpoint, use_ssl, source = _resolve_s3_endpoint_settings(
         s3_endpoint, s3_use_ssl, profile, report=report
     )
     bucket = bucket_url.replace("s3://", "").split("/")[0]
-    access_key, secret_key, session_token, profile_region = _resolve_s3_credentials(profile)
-    credential_provider = None
-    if not (access_key and secret_key):
-        credential_provider = _resolve_credential_provider(profile)
-    if profile_region is None:
-        # Environment keys skip the profile credentials, but the endpoint still
-        # comes from the profile. Read the region the profile signs with.
-        profile_region = _read_profile_setting(_effective_profile(profile), "region")
-    region = _resolve_s3_region(s3_region, profile_region, bucket)
+    store_kwargs, profile_region = _s3_credential_kwargs(profile, report)
+    region = _resolve_s3_region(s3_region, profile_region, bucket) or "us-east-1"
 
-    has_credentials = any((access_key, secret_key, session_token, credential_provider))
-    if endpoint and not use_ssl and has_credentials:
-        raise InsecureS3EndpointError(_normalize_s3_endpoint(_redact_endpoint(endpoint)))
+    obstore_endpoint = source in _OBSTORE_ENDPOINTS
+    plaintext = endpoint is not None and not use_ssl
+    unsigned = plaintext and not (obstore_endpoint and _env_flag("AWS_ALLOW_HTTP"))
+    if endpoint and unsigned and store_kwargs:
+        opt_in = "Set AWS_ALLOW_HTTP=true to allow it." if obstore_endpoint else ""
+        raise InsecureS3EndpointError(
+            _normalize_s3_endpoint(_redact_endpoint(endpoint)), opt_in=opt_in
+        )
 
-    store_kwargs: dict[str, Any] = {}
-    if region:
-        store_kwargs["region"] = region
-    if credential_provider is not None:
-        store_kwargs["credential_provider"] = credential_provider
-    if access_key and secret_key:
-        store_kwargs["access_key_id"] = access_key
-        store_kwargs["secret_access_key"] = secret_key
-        if session_token:
-            store_kwargs["aws_session_token"] = session_token
-    if "." in bucket:
-        store_kwargs["virtual_hosted_style_request"] = False
-    _add_s3_endpoint_settings(store_kwargs, endpoint, use_ssl)
+    virtual_hosted = (
+        "." not in bucket
+        and (endpoint is None or obstore_endpoint)
+        and _env_flag("AWS_VIRTUAL_HOSTED_STYLE_REQUEST")
+    )
+    store_kwargs |= {"region": region, "virtual_hosted_style_request": virtual_hosted}
+    if endpoint is not None:
+        url = f"{'https' if use_ssl else 'http'}://{_normalize_s3_endpoint(endpoint)}"
+        # obstore takes the second name first, and reads both from AWS_*.
+        store_kwargs |= {"endpoint": url, "aws_endpoint_url_s3": url}
+    elif os.environ.keys() & {"AWS_ENDPOINT_URL_S3", *_OBSTORE_ENDPOINTS}:
+        # An empty variable panics in obstore, so give the address it would build.
+        host = f"{bucket}.s3" if virtual_hosted else "s3"
+        store_kwargs["aws_endpoint_url_s3"] = f"https://{host}.{region}.amazonaws.com"
 
-    if endpoint and not use_ssl:
+    if unsigned or _env_flag("AWS_SKIP_SIGNATURE"):
         store_kwargs["skip_signature"] = True
-        return S3Store(bucket, client_options={"allow_http": True}, **store_kwargs)
+    if plaintext:
+        store_kwargs["client_options"] = {"allow_http": True}
     return S3Store(bucket, **store_kwargs)
 
 
@@ -1005,13 +1036,21 @@ def _s3_client(store: S3Store) -> Any:
     credential: Any = provider() if provider is not None else config
     # obstore ignores the endpoint_url of an AWS profile that the store does not use.
     settings: dict[str, Any] = {"ignore_configured_endpoint_urls": True}
-    if str(config.get("virtual_hosted_style_request", "")).lower() == "false":
-        settings["s3"] = {"addressing_style": "path"}
+    endpoint = config.get("endpoint")
+    virtual = str(config.get("virtual_hosted_style_request", "")).lower() == "true"
+    settings["s3"] = {"addressing_style": "virtual" if virtual else "path"}
+    if endpoint and virtual:
+        # obstore uses this address as it is, and boto3 always adds the bucket to it.
+        scheme, bucket_host, host = endpoint.partition(f"://{config['bucket']}.")
+        if not bucket_host:
+            address = _redact_endpoint(endpoint)
+            raise NotImplementedError(f"boto3 cannot send a request to the bucket at {address}")
+        endpoint = f"{scheme}://{host}"
     if str(config.get("skip_signature", "")).lower() == "true":
         settings["signature_version"] = UNSIGNED
     return boto3.client(
         "s3",
-        endpoint_url=config.get("endpoint") or os.environ.get("AWS_ENDPOINT_URL"),
+        endpoint_url=endpoint,
         region_name=config.get("region"),
         aws_access_key_id=credential.get("access_key_id"),
         aws_secret_access_key=credential.get("secret_access_key"),
@@ -1037,9 +1076,7 @@ def server_of(store: ObjectStore) -> str:
     """Return the endpoint or the account of a store, which its URL does not give."""
     config: dict[str, Any] = dict(getattr(store, "config", {}))
     endpoint = config.get("endpoint")
-    if type(store).__name__ == "S3Store":
-        endpoint = endpoint or os.environ.get("AWS_ENDPOINT_URL")
-    elif type(store).__name__ == "AzureStore":
+    if type(store).__name__ == "AzureStore":
         # obstore reads the account from the environment and leaves it out of the config.
         names = ("STORAGE_ENDPOINT", "ENDPOINT", "STORAGE_ACCOUNT_NAME", "ACCOUNT_NAME")
         given = [os.environ.get(f"AZURE_{name}") for name in names]

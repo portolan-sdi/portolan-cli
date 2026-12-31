@@ -30,11 +30,12 @@ def test_the_endpoint_line_holds_no_credential(url: str, monkeypatch: pytest.Mon
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", url)
     lines: list[tuple[str, str]] = []
 
-    endpoint, _ = _resolve_s3_endpoint_settings(
+    endpoint, _, source = _resolve_s3_endpoint_settings(
         None, None, report=lambda level, text: lines.append((level, text))
     )
 
     assert endpoint is not None
+    assert source == "AWS_ENDPOINT_URL_S3"
     assert "hunter2" in endpoint
     assert len(lines) == 1
     assert "hunter2" not in lines[0][1]

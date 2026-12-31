@@ -1406,6 +1406,7 @@ class TestMultiCloudStoreSetup:
             region="us-east-1",
             access_key_id="access_key",
             secret_access_key="secret_key",
+            virtual_hosted_style_request=False,
         )
         assert prefix == "catalog"
 
@@ -1431,6 +1432,7 @@ class TestMultiCloudStoreSetup:
             region="eu-west-1",
             access_key_id="env_access_key",
             secret_access_key="env_secret_key",
+            virtual_hosted_style_request=False,
         )
 
     @pytest.mark.unit
@@ -1455,7 +1457,7 @@ class TestMultiCloudStoreSetup:
 
     @pytest.mark.unit
     def test_setup_store_s3_no_region(self) -> None:
-        """setup_store should work without region (uses AWS SDK defaults)."""
+        """An empty AWS_REGION would reach obstore if the store named no region."""
         from portolan_cli.sync.upload import setup_store
 
         with (
@@ -1470,7 +1472,7 @@ class TestMultiCloudStoreSetup:
             setup_store("s3://mybucket/data")
 
         call_kwargs = mock_s3.call_args[1]
-        assert "region" not in call_kwargs
+        assert call_kwargs["region"] == "us-east-1"
 
     @pytest.mark.unit
     def test_setup_store_gcs(self) -> None:
