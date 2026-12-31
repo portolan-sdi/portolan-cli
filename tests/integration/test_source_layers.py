@@ -211,6 +211,32 @@ def test_a_published_layer_file_keeps_its_name(
     assert _rows(root / "c") == [("own", 1)] * occupied + [("roads", 5)]
 
 
+def test_a_published_file_keeps_its_name_when_the_first_name_is_free(
+    root: Path, run_cli: RunCli
+) -> None:
+    source = _write(root / "c" / "a.gpkg", Layer("roads", 2), Layer("parks", 3))
+    single = _write(root / "c" / "b.gpkg", Layer("trees", 1))
+    own = geopandas.GeoDataFrame({"src": ["own"]}, geometry=[Point(0, 0)], crs="EPSG:4326")
+    taken = [root / "c" / name for name in ("a_roads.parquet", "b.parquet")]
+    for path in taken:
+        own.to_parquet(path)
+    run_cli("add", "--portolan-dir", str(root), str(root / "c"))
+    for path in taken:
+        run_cli("rm", "--portolan-dir", str(root), "--force", str(path))
+    source.unlink()
+    single.unlink()
+    _write(source, Layer("roads", 5), Layer("parks", 3))
+    _write(single, Layer("trees", 4))
+
+    run_cli("add", "--portolan-dir", str(root), str(root / "c"))
+
+    assert {path.name: _rows(path) for path in (root / "c").glob("*.parquet")} == {
+        "a_parks.parquet": [("parks", 3)],
+        "a_roads-gpkg.parquet": [("roads", 5)],
+        "b-gpkg.parquet": [("trees", 4)],
+    }
+
+
 def test_a_layer_file_of_the_operator_is_no_published_layer(root: Path, run_cli: RunCli) -> None:
     _write(root / "c" / "a.gpkg", Layer("roads", 5))
     own = geopandas.GeoDataFrame({"src": ["own"]}, geometry=[Point(0, 0)], crs="EPSG:4326")

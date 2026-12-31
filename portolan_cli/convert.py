@@ -622,7 +622,12 @@ def claim_output(
         validate_candidate(output)
     if output.resolve() == source.resolve():
         return output
-    for candidate in (output, distinct_output_path(source, output)):
+    distinct = distinct_output_path(source, output)
+    candidates = [output, distinct]
+    # A published file keeps its name after the file with the first name goes.
+    if not output.exists() and distinct.exists() and _produced_by(distinct, source, state):
+        candidates.reverse()
+    for candidate in candidates:
         if validate_candidate is not None and candidate != output:
             validate_candidate(candidate)
         available = (
@@ -632,7 +637,7 @@ def claim_output(
         )
         if available and (state is None or state.reserve_output(source, candidate)):
             return candidate
-    raise OutputExistsError(source.name, output.name, distinct_output_path(source, output).name)
+    raise OutputExistsError(source.name, output.name, distinct.name)
 
 
 def split_layers(source: Path, state: RunState | None = None) -> list[str]:
