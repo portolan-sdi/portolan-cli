@@ -1203,7 +1203,11 @@ region = eu-west-1
     )
 
     (aws_dir / "credentials").write_text(
-        """[plaintext]
+        """[proxy]
+aws_access_key_id = AKIAPROXYKEY
+aws_secret_access_key = proxysecret
+
+[plaintext]
 aws_access_key_id = AKIAPLAINKEY
 aws_secret_access_key = plainsecret
 """

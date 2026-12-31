@@ -15,8 +15,8 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 from obstore.store import S3Store
 
-from portolan_cli.sync import upload
-from portolan_core.errors import InsecureS3EndpointError
+from portolan_cli.sync import download, upload
+from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsError
 from tests.conftest import cleared_environ
 
 if TYPE_CHECKING:
@@ -66,6 +66,13 @@ class Recorder:
         return {(m[1], m[2]) for m in found if m}
 
 
+@pytest.fixture
+def shell() -> Iterator[pytest.MonkeyPatch]:
+    """Set variables in an environment without the settings of the developer."""
+    with cleared_environ(), pytest.MonkeyPatch.context() as patch:
+        yield patch
+
+
 @pytest.fixture(scope="module")
 def servers() -> Iterator[dict[str, Recorder]]:
     recorders = {source: Recorder() for source in SOURCES}
@@ -83,6 +90,12 @@ def aws_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def head(store: Any) -> None:
     with pytest.raises(FileNotFoundError):
         obs.head(store, "k")
+
+
+def assert_unsigned(server: Recorder, count: int) -> None:
+    assert len(server.requests) == count
+    sent = {(r["Authorization"], r["x-amz-security-token"]) for r in server.requests}
+    assert sent == {(None, None)}
 
 
 def boto3_url(store: Any) -> str:
@@ -165,13 +178,19 @@ TOKENS = st.none() | st.sampled_from(["", "token"])
 
 
 @given(
-    profile=st.sampled_from([None, "default", "work", "absent"]),
+    profile=st.sampled_from([None, "", "default", "work", "absent", "partial"]),
     env_keys=st.booleans(),
     env_token=TOKENS,
     token_name=st.sampled_from(["AWS_SESSION_TOKEN", "AWS_TOKEN"]),
     profile_token=st.booleans(),
+    unsigned=st.booleans(),
 )
-@example("work", True, "token", "AWS_SESSION_TOKEN", False)
+@example("work", True, "token", "AWS_SESSION_TOKEN", False, False)
+@example("absent", True, None, "AWS_SESSION_TOKEN", False, False)
+@example("absent", False, None, "AWS_SESSION_TOKEN", False, False)
+@example("absent", True, "token", "AWS_SESSION_TOKEN", False, True)
+@example("work", True, "token", "AWS_SESSION_TOKEN", True, True)
+@example("partial", True, "token", "AWS_SESSION_TOKEN", False, True)
 def test_key_secret_and_token_have_one_source(
     servers: dict[str, Recorder],
     aws_dir: Path,
@@ -180,6 +199,7 @@ def test_key_secret_and_token_have_one_source(
     env_token: str | None,
     token_name: str,
     profile_token: bool,
+    unsigned: bool,
 ) -> None:
     pytest.importorskip("boto3")
     sections = [
@@ -187,6 +207,7 @@ def test_key_secret_and_token_have_one_source(
         + (f"aws_session_token = {name}token\n" if profile_token else "")
         for name in ("default", "work")
     ]
+    sections.append("[partial]\naws_access_key_id = partialkey\n")
     credentials = aws_dir / "credentials"
     credentials.write_text("\n".join(sections), encoding="utf-8")
     server = servers["AWS_ENDPOINT_URL"]
@@ -197,21 +218,27 @@ def test_key_secret_and_token_have_one_source(
         "AWS_SHARED_CREDENTIALS_FILE": str(credentials),
         **(ENV_KEYS if env_keys else {}),
         **({} if env_token is None else {token_name: env_token and "envtoken"}),
+        **({"AWS_SKIP_SIGNATURE": "true"} if unsigned else {}),
     }
     source = "work" if profile == "work" else "env" if env_keys else "default"
-    if profile == "absent" and not env_keys:
-        environment["AWS_SKIP_SIGNATURE"] = "true"
-        source = ""
     has_token = env_token == "token" if source == "env" else profile_token
 
     with cleared_environ(**environment):
         upload._boto3_credential_provider.cache_clear()
+        if profile in {"absent", "partial"} and not unsigned:
+            with pytest.raises(ProfileCredentialsError, match=f"AWS profile '{profile}'"):
+                upload._create_s3_store("s3://demo", profile, None, None, None)
+            assert not server.requests
+            return
         store: Any = upload._create_s3_store("s3://demo", profile, None, None, None)
         head(store)
-        client = upload._s3_client(store) if source else None
+        client = upload._s3_client(store)
+        if unsigned:
+            with pytest.raises(client.exceptions.ClientError):
+                client.head_object(Bucket="demo", Key="k")
 
-    if client is None:
-        assert server.scopes() == set()
+    if unsigned:
+        assert_unsigned(server, 2)
         return
     token = f"{source}token" if has_token else None
     assert server.scopes() == {(f"{source}key", "us-east-1")}
@@ -260,20 +287,139 @@ def test_an_empty_variable_keeps_the_virtual_hosted_address() -> None:
     with cleared_environ(**flags, **ENV_KEYS):
         store: Any = upload._create_s3_store("s3://demo", None, None, None, None)
 
-    assert "https://demo.s3.us-east-1.amazonaws.com" in store.config.values()
+    assert store.config["endpoint_url_s3"] == "https://demo.s3.us-east-1.amazonaws.com"
 
 
-def test_a_profile_without_keys_reports_the_environment_keys(aws_dir: Path) -> None:
-    (aws_dir / "empty").write_text("[bare]\nregion = us-west-2\n", encoding="utf-8")
-    lines: list[str] = []
-    files = {"AWS_CONFIG_FILE": str(aws_dir / "empty"), "AWS_SHARED_CREDENTIALS_FILE": "absent"}
-    with cleared_environ(**files, **ENV_KEYS):
+@pytest.mark.parametrize("source", ["--profile", "PORTOLAN_AWS_PROFILE", "PORTOLAN_PROFILE"])
+@pytest.mark.parametrize("command", ["push", "pull", "clone", "sync"])
+def test_a_named_profile_without_keys_stops_every_command(
+    command: str,
+    source: str,
+    fault_catalog: Path,
+    tmp_path: Path,
+    run_cli: CliHarness,
+    shell: pytest.MonkeyPatch,
+    servers: dict[str, Recorder],
+) -> None:
+    server = servers["AWS_ENDPOINT_URL"]
+    server.requests.clear()
+    environment = ENV_KEYS | {"AWS_ENDPOINT_URL": server.url, "AWS_ALLOW_HTTP": "true"}
+    environment |= {"AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "no-file")}
+    environment |= {"AWS_CONFIG_FILE": str(tmp_path / "no-file")}
+    named = ["--profile", "absent"] if source == "--profile" else []
+    if not named:
+        environment[source] = "absent"
+    for name, value in environment.items():
+        shell.setenv(name, value)
+    target = [str(tmp_path / "clone")] if command == "clone" else ["--catalog", str(fault_catalog)]
+    target += ["--collection", "imagery"] if command == "sync" else []
+
+    result = run_cli(command, "s3://demo/c", *target, *named, expect=None)
+
+    assert not server.requests
+    assert result.exit_code == 1
+    assert "AWS profile 'absent' failed to supply credentials" in result.output
+    assert "AWS_SKIP_SIGNATURE=true" in result.output
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "",
+        "aws_access_key_id = half",
+        "credential_process = false",
+        "sso_start_url = https://sso.example.test\nsso_region = us-east-1\n"
+        "sso_account_id = 1\nsso_role_name = reader",
+        "aws_access_key_id = workkey\naws_secret_access_key = worksecret",
+    ],
+    ids=["endpoint_only", "partial", "failing_process", "expired_sso", "complete"],
+)
+@pytest.mark.parametrize("env_keys", [True, False])
+def test_an_unsigned_request_uses_no_credential_of_the_profile(
+    servers: dict[str, Recorder], tmp_path: Path, settings: str, env_keys: bool
+) -> None:
+    pytest.importorskip("boto3")
+    server = servers["profile"]
+    server.requests.clear()
+    config = tmp_path / "config"
+    config.write_text(
+        f"[profile public]\nendpoint_url = {server.url}\n{settings}\n", encoding="utf-8"
+    )
+    environment = ENV_KEYS | {"AWS_SESSION_TOKEN": "envtoken"} if env_keys else {}
+    environment |= {"HOME": str(tmp_path), "AWS_CONFIG_FILE": str(config)}
+    environment |= {"AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "no-file")}
+    with cleared_environ(AWS_SKIP_SIGNATURE="true", **environment):
         upload._boto3_credential_provider.cache_clear()
-        upload._create_s3_store(
-            "s3://demo", "bare", None, None, None, report=lambda _level, text: lines.append(text)
-        )
+        result = download.download_file("s3://demo/k", tmp_path / "k", profile="public")
+        store: Any = upload._create_s3_store("s3://demo", "public", None, None, None)
+        client = upload._s3_client(store)
+        with pytest.raises(client.exceptions.ClientError):
+            client.head_object(Bucket="demo", Key="k")
 
-    assert "Credentials from the environment, not AWS profile 'bare'" in lines
+    assert not result.success
+    assert_unsigned(server, 2)
+
+
+@pytest.mark.parametrize("command", ["push", "pull", "clone", "sync"])
+def test_an_unsigned_command_ignores_a_failing_credential_process(
+    command: str,
+    fault_catalog: Path,
+    tmp_path: Path,
+    run_cli: CliHarness,
+    shell: pytest.MonkeyPatch,
+    servers: dict[str, Recorder],
+) -> None:
+    pytest.importorskip("boto3")
+    server = servers["profile"]
+    server.requests.clear()
+    config = tmp_path / "config"
+    process = f"endpoint_url = {server.url}\ncredential_process = false\n"
+    config.write_text(f"[profile public]\n{process}", encoding="utf-8")
+    shell.setenv("AWS_CONFIG_FILE", str(config))
+    shell.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-file"))
+    shell.setenv("AWS_SKIP_SIGNATURE", "true")
+    for name, value in ENV_KEYS.items():
+        shell.setenv(name, value)
+    upload._boto3_credential_provider.cache_clear()
+    target = [str(tmp_path / "clone")] if command == "clone" else ["--catalog", str(fault_catalog)]
+    target += ["--collection", "imagery"] if command == "sync" else []
+
+    result = run_cli(command, "s3://demo/c", *target, "--profile", "public", expect=None)
+
+    assert "failed to supply credentials" not in result.output
+    assert_unsigned(server, len(server.requests) or 1)
+
+
+def test_aws_profile_alone_does_not_replace_the_environment_keys(
+    servers: dict[str, Recorder],
+) -> None:
+    server = servers["AWS_ENDPOINT_URL"]
+    server.requests.clear()
+    environment = {"AWS_ENDPOINT_URL": server.url, "AWS_ALLOW_HTTP": "true", **ENV_KEYS}
+    with cleared_environ(AWS_PROFILE="absent", **environment):
+        head(upload._create_s3_store("s3://demo", None, None, None, None))
+
+    assert server.scopes() == {("envkey", "us-east-1")}
+
+
+@pytest.mark.parametrize("name", ["upload_file", "upload_directory", "download_file"])
+def test_a_named_profile_without_keys_stops_each_library_call(
+    name: str, servers: dict[str, Recorder], tmp_path: Path
+) -> None:
+    server = servers["AWS_ENDPOINT_URL"]
+    server.requests.clear()
+    (tmp_path / "k").write_bytes(b"old")
+    local = tmp_path if name == "upload_directory" else tmp_path / "k"
+    call: Any = getattr(download if name == "download_file" else upload, name)
+    ends = ("s3://demo/k", local) if name == "download_file" else (local, "s3://demo/k")
+    files = {"AWS_CONFIG_FILE": "no-file", "AWS_SHARED_CREDENTIALS_FILE": "no-file"}
+    with (
+        cleared_environ(AWS_ENDPOINT_URL=server.url, AWS_ALLOW_HTTP="true", **files, **ENV_KEYS),
+        pytest.raises(ProfileCredentialsError, match="AWS profile 'absent'"),
+    ):
+        call(*ends, profile="absent")
+
+    assert not server.requests
 
 
 def test_a_virtual_hosted_endpoint_is_the_same_for_boto3() -> None:
@@ -309,14 +455,14 @@ def test_every_command_signs_for_the_portolan_region(
     fault_catalog: Path,
     tmp_path: Path,
     run_cli: CliHarness,
-    monkeypatch: pytest.MonkeyPatch,
+    shell: pytest.MonkeyPatch,
 ) -> None:
     server = servers["AWS_ENDPOINT_URL"]
     server.requests.clear()
     environment = ENV_KEYS | {"AWS_ENDPOINT_URL": server.url, "AWS_ALLOW_HTTP": "true"}
     environment |= {"AWS_REGION": "us-west-2", "PORTOLAN_REGION": "eu-central-1"}
     for name, value in environment.items():
-        monkeypatch.setenv(name, value)
+        shell.setenv(name, value)
     target = tmp_path / "clone" if command == "clone" else "--catalog"
     rest = [] if command == "clone" else [str(fault_catalog)]
 

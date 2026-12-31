@@ -229,6 +229,8 @@ def _try_infer_region_from_bucket(bucket: str) -> str | None:
 
 def _check_s3_credentials(profile: str | None = None) -> tuple[bool, str]:
     """Check if S3 credentials are available."""
+    if _env_flag("AWS_SKIP_SIGNATURE"):
+        return True, ""
     # With profile credentials, check the file, then credential_process.
     # `_should_load_profile` decides, as the upload does: env keys beat the default profile.
     if profile and _should_load_profile(profile):
@@ -250,7 +252,7 @@ def _check_s3_credentials(profile: str | None = None) -> tuple[bool, str]:
         hints.append("  Then credential_process, an assumed role, a web")
         hints.append("  identity token, and IAM Identity Center all work.")
         hints.append("")
-        hints.append("Or use environment variables instead:")
+        hints.append("Or do not name a profile, and use environment variables:")
         hints.append("  export AWS_ACCESS_KEY_ID=your_access_key")
         hints.append("  export AWS_SECRET_ACCESS_KEY=your_secret_key")
         return False, "\n".join(hints)
@@ -561,24 +563,30 @@ def _normalize_s3_endpoint(endpoint: str) -> str:
     return endpoint
 
 
-def _s3_credential_kwargs(
-    profile: str | None, report: Report | None
-) -> tuple[dict[str, Any], str | None]:
+def _s3_credential_kwargs(profile: str | None) -> tuple[dict[str, Any], str | None]:
     """Return the store options for one credential source, and the region of the profile."""
+    profile = profile or None
     access_key, secret_key, session_token, region = _resolve_s3_credentials(profile)
     # Environment keys skip the profile credentials, but the endpoint still
     # comes from the profile. Read the region the profile signs with.
     region = region or _read_profile_setting(_effective_profile(profile), "region")
+    if _env_flag("AWS_SKIP_SIGNATURE"):
+        # An unsigned request uses no account.
+        return {}, region
     if not (access_key and secret_key):
         provider = _resolve_credential_provider(profile)
         if provider is not None:
             config: Mapping[str, Any] = getattr(provider, "config", {})
             return {"credential_provider": provider}, region or config.get("region")
-        environment = _environment_credentials()
-        if environment is None:
-            return {}, region
-        access_key, secret_key, session_token, _ = environment
-        tell(report, "detail", f"Credentials from the environment, not AWS profile '{profile}'")
+        # Other credentials can write to another account. "default" can be a caller's default.
+        if profile is not None and profile != "default":
+            raise ProfileCredentialsError(
+                profile,
+                "it has none. Add keys to the profile, install 'portolan-cli[aws]' for SSO "
+                "and role profiles, or do not name a profile. For public data, set "
+                "AWS_SKIP_SIGNATURE=true.",
+            )
+        return {}, region
 
     keys = {"access_key_id": access_key, "secret_access_key": secret_key}
     if session_token:
@@ -603,7 +611,7 @@ def _create_s3_store(
         s3_endpoint, s3_use_ssl, profile, report=report
     )
     bucket = bucket_url.replace("s3://", "").split("/")[0]
-    store_kwargs, profile_region = _s3_credential_kwargs(profile, report)
+    store_kwargs, profile_region = _s3_credential_kwargs(profile)
     region = _resolve_s3_region(s3_region, profile_region, bucket) or "us-east-1"
 
     obstore_endpoint = source in _OBSTORE_ENDPOINTS
