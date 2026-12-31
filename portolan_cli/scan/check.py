@@ -189,6 +189,9 @@ def _reason_to_keep(
         selected = select_handler(source, catalog_path, state=state)
         if selected is None or not is_builtin(selected[0]):
             return "Portolan cannot compare the output of a plugin with it"
+        if output.is_dir():
+            # geoparquet-io skips a partition that exists, and no partition names its source.
+            return "Portolan cannot prove that the partitions came from it"
         if output.suffix.lower() == ".tif":
             import rasterio
 
@@ -211,8 +214,10 @@ def _reason_to_keep(
         layers = pyogrio.list_layers(source)
         if len(layers) != 1 or (source.suffix.lower() == ".gpkg" and _gpkg_tables(source) != 1):
             return "the output holds only one layer of it"
+        count("parquet.opens")
+        rows = pq.read_metadata(output).num_rows
         count("vector.opens")
-        if pyogrio.read_info(source, force_feature_count=True)["features"] != _rows(output):
+        if pyogrio.read_info(source, force_feature_count=True)["features"] != rows:
             return "the output has a different number of rows"
         # A CSV with coordinate columns has no geometry type, and its rows are the proof.
         if layers[0][1] is not None and _source_shapes(source) != _output_shapes(output):
@@ -233,13 +238,6 @@ def _gpkg_tables(source: Path) -> int:
         return int(database.execute(query).fetchone()[0])
 
 
-def _rows(output: Path) -> int:
-    """Count the rows of a Parquet file or of a directory of partitions."""
-    files = list(output.rglob("*.parquet")) if output.is_dir() else [output]
-    count("parquet.opens", len(files))
-    return sum(pq.read_metadata(file).num_rows for file in files)
-
-
 def _source_shapes(source: Path) -> Counter[bytes | None]:
     import pyogrio
 
@@ -248,9 +246,8 @@ def _source_shapes(source: Path) -> Counter[bytes | None]:
 
 
 def _output_shapes(output: Path) -> Counter[bytes | None]:
-    file = next(output.rglob("*.parquet")) if output.is_dir() else output
     count("parquet.opens")
-    geo = json.loads((pq.read_metadata(file).metadata or {})[b"geo"])
+    geo = json.loads((pq.read_metadata(output).metadata or {})[b"geo"])
     column = geo["primary_column"]
     count("parquet.opens")
     table = pq.read_table(output, columns=[column], partitioning=None)

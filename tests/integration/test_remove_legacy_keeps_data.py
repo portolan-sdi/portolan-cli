@@ -213,7 +213,9 @@ def test_a_raster_with_a_lossy_output_stays(root: Path, run_cli: RunCli) -> None
     assert "Kept a.tiff: the output does not hold each pixel of it" in result.output
 
 
-def test_a_source_keeps_its_partition_directory_when_its_neighbor_goes(tmp_path: Path) -> None:
+def test_a_source_keeps_its_partition_directory_when_its_neighbor_goes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     (tmp_path / ".portolan").mkdir()
     (tmp_path / ".portolan" / "config.yaml").write_text(
         "conversion:\n  vector:\n    spatial_index: kdtree\n    partition: true\n",
@@ -227,7 +229,12 @@ def test_a_source_keeps_its_partition_directory_when_its_neighbor_goes(tmp_path:
         frame.to_file(tmp_path / name)
     sources = [tmp_path / "a.geojson", tmp_path / "a.shp"]
 
-    first = convert_directory(tmp_path, file_paths=sources, catalog_path=tmp_path, workers=2)
+    first = check_directory(
+        tmp_path, fix=True, remove_legacy=True, catalog_path=tmp_path, workers=2
+    ).conversion_report
+    assert first is not None
+    assert all(source.exists() for source in sources)
+    assert "Kept a.shp: Portolan cannot prove that the partitions came from it" in caplog.text
     again = convert_directory(tmp_path, file_paths=sources[1:], catalog_path=tmp_path)
 
     outputs = [tmp_path / "a", tmp_path / "a-shp"]
@@ -252,6 +259,21 @@ def test_a_forced_run_writes_a_shared_name_once(root: Path) -> None:
     assert [(result.source, result.output) for result in report.results] == [
         (source, source.with_suffix(".tif"))
     ]
+
+
+def test_a_forced_rewrite_runs_when_the_two_paths_differ_in_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
+    with rasterio.open(tmp_path / "a.tif", "w", driver="COG", **grid) as image:
+        image.write(np.ones((1, 600, 600), "uint8"))
+    monkeypatch.chdir(tmp_path)
+
+    report = convert_directory(
+        tmp_path, output_dir=tmp_path, file_paths=[Path("a.tif")], force=True
+    )
+
+    assert report.succeeded == 1
 
 
 @pytest.fixture(scope="module")

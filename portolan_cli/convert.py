@@ -1411,7 +1411,7 @@ def _claim_outputs(
                 targets[source] = free
                 continue
             targets[source] = target = claim_output(source, expected, state=claims)
-            if force and target != source:
+            if force and claims.resolve(target) != claims.resolve(source):
                 written.add(claims.resolve(target))
         except OutputExistsError as err:
             targets[source] = err
