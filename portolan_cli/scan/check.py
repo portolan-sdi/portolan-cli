@@ -15,12 +15,12 @@ from portolan_cli.convert import (
     convert_directory,
 )
 from portolan_cli.formats import (
+    MULTILAYER_EXTENSIONS,
     CloudNativeStatus,
+    _gdal_layers,
     get_cloud_native_status,
     get_effective_status,
     is_geoparquet,
-    list_attribute_tables,
-    list_layers,
 )
 from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
@@ -164,9 +164,10 @@ def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
             stat = result.source.stat()
             if (stat.st_dev, stat.st_ino) in written:
                 continue
-            layers = [*(list_layers(result.source) or []), *list_attribute_tables(result.source)]
-            if len(layers) > 1:
-                emit("warn", f"Kept {result.source.name}: the output holds only one of its layers")
+            multilayer = result.source.suffix.lower() in MULTILAYER_EXTENSIONS
+            # No layer means that GDAL cannot list them. A table counts as a layer.
+            if multilayer and len(_gdal_layers(result.source)) != 1:
+                emit("warn", f"Kept {result.source.name}: the output can hold only one layer of it")
                 continue
 
         files_to_remove.append(result.source)

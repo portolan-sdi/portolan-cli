@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import geopandas
 import numpy as np
 import pyarrow.parquet as pq
+import pyogrio
 import pytest
 import rasterio
 from rasterio.transform import from_origin
@@ -65,14 +66,15 @@ def test_a_geotiff_that_the_fix_rewrites_stays(root: Path, run_cli: RunCli) -> N
     assert source.exists()
 
 
-@pytest.mark.parametrize("layers", [("roads",), ("roads", "parks")])
+@pytest.mark.parametrize("layers", [("roads",), ("roads", "parks"), ("roads", "a table")])
 def test_a_source_with_an_unconverted_layer_stays(
     root: Path, run_cli: RunCli, layers: tuple[str, ...]
 ) -> None:
     source = root / "c" / "a.gpkg"
     for layer in layers:
-        points = geopandas.GeoDataFrame(geometry=[Point(0, 0)], crs="EPSG:4326")
-        points.to_file(source, layer=layer, driver="GPKG")
+        points = geopandas.GeoDataFrame({"n": [1]}, geometry=[Point(0, 0)], crs="EPSG:4326")
+        frame = points.drop(columns="geometry") if layer == "a table" else points
+        pyogrio.write_dataframe(frame, source, layer=layer, driver="GPKG")
 
     result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
 

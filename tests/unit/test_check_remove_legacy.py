@@ -260,6 +260,24 @@ class TestGetLegacyFilesToRemove:
         assert len(files_to_remove) == 1
 
 
+@pytest.mark.unit
+def test_a_source_with_unreadable_layers_stays(
+    filegdb_directory: Path, converted_parquet: Path
+) -> None:
+    """GDAL lists no layer here, so nothing proves that the output holds all of them."""
+    result = ConversionResult(
+        source=filegdb_directory,
+        output=converted_parquet,
+        format_from="FileGDB",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    assert get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+
+
 # Tests: remove_legacy_files
 
 
