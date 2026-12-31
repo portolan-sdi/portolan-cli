@@ -134,7 +134,11 @@ RULE_REMEDIATION: dict[str, Remediation] = {
         "a browser cannot fetch an s3:// href."
     ),
     # fixer `checksum` wraps sync.checksums
-    "PTL-AST-003": _auto("checksum", "Record file:size and file:checksum on every asset."),
+    "PTL-AST-003": _auto(
+        "checksum",
+        "Omit file:size and file:checksum on self-referencing assets. For other assets, "
+        "record them when available; the checksum recommendation does not apply to Zarr stores.",
+    ),
     "PTL-AST-004": _auto("checksum", "Encode file:checksum as a multihash, not a bare digest."),
     "PTL-AST-005": _instruct(
         "Move the asset onto a collection or an item; a catalog organizes, it does not carry data."

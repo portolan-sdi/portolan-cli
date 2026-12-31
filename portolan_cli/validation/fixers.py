@@ -920,7 +920,7 @@ def _fix_checksums(
     *,
     owned_items: frozenset[Path] | None = None,
 ) -> list[FixResult]:
-    """Recompute file:size and the file:checksum multihash from the asset bytes."""
+    """Reconcile file:size and file:checksum with the local asset targets."""
     from portolan_core.checksums import file_fields
 
     results: list[FixResult] = []
@@ -932,13 +932,19 @@ def _fix_checksums(
             path = _local_asset_path(node, asset, root)
             if path is None:
                 continue
+            if path == node.abs_path:
+                for name in ("file:size", "file:checksum"):
+                    if name in asset:
+                        del asset[name]
+                        changed = True
+                continue
             for name, value in file_fields(path).items():
                 if asset.get(name) != value:
                     asset[name] = value
                     changed = True
         if changed:
             _write_node(node, dry_run=dry_run)
-            results.append(_updated(node, "Recomputed file:size and file:checksum from the bytes"))
+            results.append(_updated(node, "Updated file:size and file:checksum for the assets"))
     return results
 
 

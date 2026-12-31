@@ -161,6 +161,25 @@ def test_unknown_rule_with_hint_uses_it_as_the_requirement(tmp_path: Path) -> No
     assert _matching_lines(output, "Requires:") == ["Requires: Review it"]
 
 
+def test_self_reference_has_consistent_checksum_guidance(tmp_path: Path) -> None:
+    finding = Finding(
+        "PTL-AST-003",
+        Severity.ERROR,
+        "self-referencing asset 'self' must omit file:checksum",
+        "collection.json",
+        json_pointer="/assets/self/file:checksum",
+        fix_hint="remove file:checksum from the asset that refers to this STAC object",
+    )
+    output, payload = _run_check(tmp_path, [finding], [])
+    requirement = payload["findings"][0]["requirement"]
+    assert requirement == (
+        "Omit file:size and file:checksum on self-referencing assets. For other assets, "
+        "record them when available; the checksum recommendation does not apply to Zarr stores."
+    )
+    assert _matching_lines(output, "Auto-fix:") == [f"Auto-fix: {requirement}"]
+    assert _matching_lines(output, "Fix:") == [f"Fix: {finding.fix_hint}"]
+
+
 @pytest.mark.parametrize("flags", [[], ["--fix"], ["--fix", "--dry-run"], ["--verbose"]])
 def test_info_only_report_has_no_action_required(tmp_path: Path, flags: list[str]) -> None:
     output, _ = _run_check(tmp_path, _reporter_findings()[-2:], flags)

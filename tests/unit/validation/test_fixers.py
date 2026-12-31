@@ -1138,6 +1138,28 @@ class TestChecksumFixer:
         assert results == []
         assert "file:size" not in _read_json(collection / "collection.json")["assets"]["data"]
 
+    @pytest.mark.parametrize("href", ["./collection.json", "./%63ollection.json"])
+    @pytest.mark.parametrize("fields", [{}, {"file:size": 1, "file:checksum": "1220" + "0" * 64}])
+    def test_self_referencing_asset_has_no_file_fields(
+        self, tmp_path: Path, href: str, fields: dict[str, Any]
+    ) -> None:
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        data = _read_json(path)
+        data["assets"]["self"] = {"href": href, **fields}
+        _write_json(path, data)
+
+        before = _snapshot(tmp_path)
+        FIXERS["checksum"](tmp_path, True)
+        assert _snapshot(tmp_path) == before
+
+        FIXERS["checksum"](tmp_path, False)
+
+        assets = _read_json(path)["assets"]
+        assert assets["self"] == {"href": href}
+        assert assets["data"]["file:size"] == len(b"hello portolan")
+        assert FIXERS["checksum"](tmp_path, False) == []
+
     def test_dry_run_writes_nothing(self, tmp_path: Path) -> None:
         self._collection_with_file(tmp_path, {})
         before = _snapshot(tmp_path)
