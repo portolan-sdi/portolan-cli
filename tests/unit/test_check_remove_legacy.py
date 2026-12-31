@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from portolan_cli.convert import ConversionReport, ConversionResult, ConversionStatus
 from portolan_cli.scan.check import (
@@ -489,3 +493,63 @@ class TestCheckDirectoryRemoveLegacy:
 @pytest.mark.unit
 class TestRemoveLegacyHypothesis:
     """Property-based tests for remove_legacy logic."""
+
+    @given(
+        runs=st.lists(
+            st.tuples(
+                st.sampled_from("abc"),
+                st.sampled_from("abc"),
+                st.sampled_from(["same", "relative", "symlink", "hard link"]),
+                st.sampled_from([ConversionStatus.SUCCESS, ConversionStatus.INVALID]),
+            ),
+            max_size=4,
+        )
+    )
+    @example(runs=[("a", "a", "same", ConversionStatus.SUCCESS)])
+    @example(runs=[("a", "a", "symlink", ConversionStatus.SUCCESS)])
+    @example(
+        runs=[
+            ("a", "b", "same", ConversionStatus.SUCCESS),
+            ("b", "c", "same", ConversionStatus.SUCCESS),
+        ]
+    )
+    def test_no_output_of_the_run_is_deleted(
+        self, runs: list[tuple[str, str, str, ConversionStatus]]
+    ) -> None:
+        """A source stays when it is an output under any name. Each other converted source goes."""
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            for name in "abc":
+                (directory / name).write_text(name)
+            results = []
+            for index, (source, output, kind, status) in enumerate(runs):
+                target = directory / output
+                alias = directory / f"alias{index}"
+                if kind == "relative":
+                    target = directory / ".." / directory.name / output
+                elif kind != "same":
+                    try:
+                        (os.symlink if kind == "symlink" else os.link)(target, alias)
+                        target = alias
+                    except OSError:  # Windows refuses a symbolic link without the privilege
+                        pass
+                results.append(
+                    ConversionResult(
+                        source=directory / source,
+                        output=target,
+                        format_from="any",
+                        format_to="any",
+                        status=status,
+                        error=None,
+                        duration_ms=0,
+                    )
+                )
+            report = ConversionReport(results=results)
+
+            remove_legacy_files(get_legacy_files_to_remove(report))
+
+            outputs = {output for _, output, _, _ in runs}
+            gone = {source for source, _, _, status in runs if status is ConversionStatus.SUCCESS}
+            assert {name for name in "abc" if (directory / name).exists()} == (
+                set("abc") - (gone - outputs)
+            )

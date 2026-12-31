@@ -19,7 +19,10 @@ from portolan_cli.formats import (
     get_cloud_native_status,
     get_effective_status,
     is_geoparquet,
+    list_attribute_tables,
+    list_layers,
 )
+from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
 from portolan_core.constants import GEOSPATIAL_EXTENSIONS, PARQUET_EXTENSION, SIDECAR_PATTERNS
 
@@ -137,8 +140,15 @@ class CheckReport:
 
 
 def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
-    """Identify legacy source files that can be safely removed after conversion."""
+    """Identify the sources that an output of the conversion fully replaces."""
     files_to_remove: list[Path] = []
+    # The file identity, because one file can have many paths (a link, a relative path, a case).
+    written = {
+        (stat.st_dev, stat.st_ino)
+        for result in report.results
+        if result.output is not None and result.output.exists()
+        for stat in [result.output.stat()]
+    }
 
     for result in report.results:
         # Only include successful conversions
@@ -149,6 +159,15 @@ def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
         if result.output is None or not result.output.exists():
             logger.warning("Skipping legacy removal for %s: output file missing", result.source)
             continue
+
+        if result.source.exists():
+            stat = result.source.stat()
+            if (stat.st_dev, stat.st_ino) in written:
+                continue
+            layers = [*(list_layers(result.source) or []), *list_attribute_tables(result.source)]
+            if len(layers) > 1:
+                emit("warn", f"Kept {result.source.name}: the output holds only one of its layers")
+                continue
 
         files_to_remove.append(result.source)
 
