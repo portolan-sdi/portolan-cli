@@ -95,6 +95,21 @@ def _install_parquet_counter(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(pq.ParquetFile, "__init__", counted_init)
 
 
+def _install_resolve_counter(patch: pytest.MonkeyPatch) -> None:
+    """Count the full path resolutions that portolan asks for, which lstat every parent directory."""
+    from portolan_core import trace
+
+    original = Path.resolve
+
+    def counted_resolve(self: Path, strict: bool = False) -> Path:
+        caller = str(sys._getframe(1).f_globals.get("__name__", ""))
+        if caller.startswith(("portolan_cli", "portolan_core")):
+            trace.count("path.resolves")
+        return original(self, strict)
+
+    patch.setattr(Path, "resolve", counted_resolve)
+
+
 def install_worker_counters() -> None:
     """Install delegated-reader counters in a freshly spawned conversion worker."""
     import pytest
@@ -102,6 +117,7 @@ def install_worker_counters() -> None:
     _install_duckdb_counter()
     # The worker owns these patches for its entire process lifetime.
     _install_parquet_counter(pytest.MonkeyPatch())
+    _install_resolve_counter(pytest.MonkeyPatch())
 
 
 #: The colour of every stub basemap tile. No thumbnail preset uses it, so a
@@ -172,6 +188,7 @@ def run(argv: list[str], *, mem: bool) -> dict[str, Any]:
         guard = NetworkGuard(test=" ".join(argv), sentinel=sentinel)
         patch = stack.enter_context(pytest.MonkeyPatch.context())
         _install_parquet_counter(patch)
+        _install_resolve_counter(patch)
         with contextlib.suppress(ImportError):  # no thumbnail extra, so no basemap
             install_stub_tiles(patch)
         guard.install(patch)
@@ -191,7 +208,7 @@ def run(argv: list[str], *, mem: bool) -> dict[str, Any]:
         "exit_code": exit_code,
         "wall_s": round(wall_s, 3),
         "peak_rss_mb": _peak_rss_mb(),
-        "counters": meta.get("counters", {}),
+        "counters": {"path.resolves": 0, **meta.get("counters", {})},
         "timings": meta.get("timings", []),
         "network": network,
         "sites": {name: dict(calls.most_common()) for name, calls in sorted(sites.items())},

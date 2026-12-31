@@ -432,6 +432,8 @@ class TestTrackedAssets:
 
         monkeypatch.setattr(run_state, "add_version", _no_version)
         assert state.tracked_assets(coll) == {"b.bin": b, "c.bin": new}
+        names = ("a.bin", "b.bin", "c.bin", "d.bin")
+        assert [state.tracked_asset(coll, name) for name in names] == [None, b, new, None]
         assert state.tracked_assets(tmp_path / "none") == {}
 
 

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from portolan_core.checksums import compute_checksum, normalized_sha256
 from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import resolve_below
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
@@ -441,7 +442,8 @@ def versions_asset_key(asset_path: Path, collection_path: Path) -> str:
     A bare-name key would give an item file a second key at the collection root.
     """
     try:
-        return asset_path.resolve().relative_to(collection_path.resolve()).as_posix()
+        collection = collection_path.resolve()
+        return resolve_below(collection, asset_path).relative_to(collection).as_posix()
     except ValueError:
         return asset_path.name
 

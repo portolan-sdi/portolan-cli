@@ -1328,9 +1328,11 @@ def test_unc_item_claim_does_not_access_network_share(
     def windows_absolute(path: Path) -> bool:
         return str(path) == str(Path(href)) or is_absolute(path)
 
-    def guarded_contained_path(root: Path, path: Path) -> Path | None:
+    def guarded_contained_path(
+        root: Path, path: Path, *, physical: Path | None = None
+    ) -> Path | None:
         assert "unavailable" not in str(path), "network path reached filesystem resolution"
-        return contained_path(root, path)
+        return contained_path(root, path, physical=physical)
 
     monkeypatch.setattr(Path, "is_absolute", windows_absolute)
     monkeypatch.setattr(stac_links, "contained_path", guarded_contained_path)

@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests.perf.gates import COUNTER_OWNER, SCALE_SIZES, expected, measure, scale
+from tests.perf.gates import (
+    COUNTER_OWNER,
+    SCALE_SIZES,
+    WORKER_RESOLVES,
+    expected,
+    measure,
+    scale,
+)
 from tests.perf.scenarios import SCENARIOS
 
 if TYPE_CHECKING:
@@ -58,10 +65,12 @@ def test_counters_scale_as_recorded(name: str, tmp_path: Path) -> None:
                 <= parallel["counters"][counter]
                 <= (large["counters"][counter] + 4)
             ), f"{name}: {counter} exceeded one extra config load per worker"
+        extra = parallel["counters"]["path.resolves"] - large["counters"]["path.resolves"]
+        assert 0 <= extra <= WORKER_RESOLVES[name], f"{name}: --workers 4 resolves more paths"
         moved = {
             counter: {"workers 1": large["counters"][counter], "workers 4": count}
             for counter in COUNTER_OWNER
-            if counter not in process_config
+            if counter not in process_config | {"path.resolves"}
             if (count := parallel["counters"][counter]) != large["counters"][counter]
         }
         assert moved == {}, f"{name}: --workers 4 does other work than --workers 1"
