@@ -619,17 +619,18 @@ def _recorded_items(
     by_file, by_id = state.memo(
         "owned.asset.index",
         state.catalog_root,
-        lambda _: owned_asset_index(state.owned_item_paths()),
+        lambda _: owned_asset_index(state.owned_item_paths(), state.item_file),
     )
-    named = [item for item in by_file.get(path.resolve(), ()) if item.keys_of(path)]
+    named = [item for item in by_file.get(state.resolve(path), ()) if item.keys_of(path)]
     if named and _registered_collection_data(path, state):
         named = []
-    named.sort(
-        key=lambda item: (
-            item.path.parent != path.parent.resolve(),
-            item.primary not in item.keys_of(path),
+    if len(named) > 1:
+        named.sort(
+            key=lambda item: (
+                item.path.parent != state.resolve(path.parent),
+                item.primary not in item.keys_of(path),
+            )
         )
-    )
     if item_id and "/" not in item_id and "\\" not in item_id and item_id not in {".", ".."}:
         explicit_path = path.parent / f"{item_id}.json"
         explicit = by_id.get((path.parent.resolve(), item_id))
@@ -642,7 +643,7 @@ def _recorded_items(
     return [
         (
             item.path,
-            owner.relative_to(state.catalog_root.resolve()).as_posix(),
+            owner.relative_to(state.resolve(state.catalog_root)).as_posix(),
             str(item.item.get("id") or item.path.stem),
         )
         for item in named
@@ -692,7 +693,7 @@ def _unchanged_for_add(
     """Check the exact asset key, allowing conversion lookup for a new file."""
     key = versions_asset_key(file_path, collection_dir)
     if state is not None and owned:
-        record = state.tracked_assets(collection_dir).get(key)
+        record = state.tracked_asset(collection_dir, key)
         return record is not None and state.unchanged(file_path, record)
     return is_current(file_path, collection_dir / "versions.json", asset_key=key, state=state)
 
@@ -961,8 +962,6 @@ def _validate_add_destinations(
     path: Path, collection_id: str, recorded: list[_RecordedItem], state: RunState
 ) -> None:
     """Refuse invalid version destinations and newly capturing another collection's asset."""
-    from portolan_core.stac_links import ItemFile
-
     destinations: list[tuple[Path | None, str]] = [
         (document, owner) for document, owner, _ in recorded
     ]
@@ -971,15 +970,11 @@ def _validate_add_destinations(
     for document, owner in destinations:
         directory = state.collection_dir(owner)
         state.require_local_asset_key(path, directory)
-        if directory.resolve() == path.parent.resolve() or not _registered_collection_asset(
-            path, state
-        ):
+        if state.resolve(directory) == state.resolve(
+            path.parent
+        ) or not _registered_collection_asset(path, state):
             continue
-        item = (
-            state.memo("owned.item.file", document, ItemFile.read_stac)
-            if document is not None
-            else None
-        )
+        item = state.item_file(document) if document is not None else None
         if item is None or not item.keys_of(path):
             other = path.parent.resolve().relative_to(state.catalog_root.resolve()).as_posix()
             raise ValueError(f"{path.name} already belongs to collection '{other}'")
@@ -988,16 +983,13 @@ def _validate_add_destinations(
 def _candidate_unchanged(
     path: Path, collection_dir: Path, state: RunState | None, recorded: list[_RecordedItem]
 ) -> bool:
-    from portolan_core.stac_links import ItemFile
-
     if not recorded or state is None:
         return _unchanged_for_add(path, collection_dir, state)
     return all(
         _unchanged_for_add(path, state.collection_dir(owner), state, owned=True)
         for _, owner, _ in recorded
     ) and all(
-        (item := state.memo("owned.item.file", document, ItemFile.read_stac)) is not None
-        and item.keys_of(path)
+        (item := state.item_file(document)) is not None and item.keys_of(path)
         for document, _, _ in recorded
     )
 

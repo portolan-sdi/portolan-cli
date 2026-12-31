@@ -15,7 +15,7 @@ import yaml
 from portolan_core import config as _config
 from portolan_core.checksums import compute_checksum, compute_dir_checksum
 from portolan_core.constants import MTIME_TOLERANCE_SECONDS
-from portolan_core.stac_links import ItemFile, catalog_item_owners, local_item_path
+from portolan_core.stac_links import ItemFile, catalog_item_owners, local_item_path, resolve_below
 from portolan_core.versions import (
     SPEC_VERSION,
     Asset,
@@ -151,6 +151,8 @@ class RunState:
         self.catalog_root = catalog_root
         self._resolved_root = catalog_root.resolve()
         self._lock = threading.Lock()
+        # The owner walk reads items through the memo, which takes the run lock.
+        self._owners_lock = threading.Lock()
         self._output_claims: dict[Path, Path] = {}
         self._item_owners: dict[Path, set[Path]] | None = None
         self._original_items: dict[Path, ItemFile | None] = {}
@@ -162,7 +164,8 @@ class RunState:
         self._versions: dict[Path, tuple[_StatKey, VersionsFile]] = {}
         self._projected: dict[str, tuple[_StatKey | None, int, VersionsFile]] = {}
         self._checksums: dict[Path, tuple[_StatKey, str]] = {}
-        self._memo: dict[tuple[str, Path], tuple[_StatKey, Any]] = {}
+        # By file first, so that invalidate() does not search the entries of every other file.
+        self._memo: dict[Path, dict[tuple[str, Path], tuple[_StatKey, Any]]] = {}
         self._merged: dict[tuple[str, Path], tuple[tuple[Path, ...], tuple[Any, ...], Any]] = {}
         self._staged: dict[str, StagedVersion] = {}
         self._generation = 0
@@ -172,12 +175,26 @@ class RunState:
         """Start the state of a run on the catalog at ``catalog_root``."""
         return cls(catalog_root)
 
+    def resolve(self, path: Path) -> Path:
+        """``path.resolve()`` against the root that this run resolved once."""
+        return resolve_below(self._resolved_root, path)
+
+    def _local(self, path: Path) -> Path | None:
+        return local_item_path(self.catalog_root, path, physical=self._resolved_root)
+
     # ── collections ─────────────────────────────────────────────────────────
 
+    def item_file(self, path: Path) -> ItemFile | None:
+        """The STAC item at ``path``, parsed once per run while the file stays the same."""
+        try:
+            return self.memo("owned.item.file", path, ItemFile.read_stac)
+        except (OSError, RuntimeError):
+            return None
+
     def _owned_items(self) -> dict[Path, set[Path]]:
-        """Initialize the incoming-link index once; callers hold the run lock."""
+        """Initialize the incoming-link index once; callers hold the owners lock."""
         if self._item_owners is None:
-            self._item_owners = catalog_item_owners(self.catalog_root)
+            self._item_owners = catalog_item_owners(self.catalog_root, self.item_file)
         return self._item_owners
 
     def owns_item(self, path: Path) -> bool:
@@ -186,27 +203,27 @@ class RunState:
 
     def item_collections(self, path: Path) -> frozenset[Path]:
         """Every collection directory that owns the given local item."""
-        local = local_item_path(self.catalog_root, path)
-        with self._lock:
+        local = self._local(path)
+        with self._owners_lock:
             return (
                 frozenset(self._owned_items().get(local, ())) if local is not None else frozenset()
             )
 
     def owned_item_paths(self) -> frozenset[Path]:
         """The item paths of this run, including items it has written."""
-        with self._lock:
+        with self._owners_lock:
             return frozenset(self._owned_items())
 
     def mark_item_written(self, path: Path, collection_dir: Path) -> None:
         """Include an item that this run wrote before its collection links to it."""
-        local = local_item_path(self.catalog_root, path)
+        local = self._local(path)
         if local is not None:
-            with self._lock:
-                self._owned_items().setdefault(local, set()).add(collection_dir.resolve())
+            with self._owners_lock:
+                self._owned_items().setdefault(local, set()).add(self.resolve(collection_dir))
 
     def original_item(self, path: Path) -> ItemFile | None:
         """Snapshot the item before the first preparation can rewrite it."""
-        local = path.resolve()
+        local = self.resolve(path)
         with self._lock:
             if local not in self._original_items:
                 self._original_items[local] = ItemFile.read_stac(local)
@@ -217,7 +234,7 @@ class RunState:
 
         Different sources must pick different names even before either worker writes.
         """
-        source, output = source.resolve(), output.resolve()
+        source, output = self.resolve(source), self.resolve(output)
         with self._lock:
             owner = self._output_claims.setdefault(output, source)
             return owner == source
@@ -228,7 +245,7 @@ class RunState:
 
     def _collection_id(self, collection_dir: Path) -> str | None:
         try:
-            return collection_dir.resolve().relative_to(self._resolved_root).as_posix()
+            return self.resolve(collection_dir).relative_to(self._resolved_root).as_posix()
         except ValueError:
             return None
 
@@ -240,7 +257,7 @@ class RunState:
         except FileNotFoundError:
             return None, _empty_versions()
         key = _stat_key(st)
-        resolved = versions_path.resolve()
+        resolved = self.resolve(versions_path)
         parsed = self._once(
             "versions",
             self._versions,
@@ -297,16 +314,29 @@ class RunState:
                     assets.pop(key, None)
         return assets
 
+    def tracked_asset(self, collection_dir: Path, key: str) -> Asset | None:
+        """``tracked_assets(collection_dir).get(key)``, without a copy of the whole map."""
+        _key, disk = self._disk_versions(collection_dir / "versions.json")
+        coll_id = self._collection_id(collection_dir)
+        with self._lock:
+            staged = self._staged.get(coll_id) if coll_id is not None else None
+            if staged is not None and key in staged.removed:
+                return None
+            if staged is not None and key in staged.assets:
+                return staged.assets[key]
+        return disk.versions[-1].assets.get(key) if disk.versions else None
+
     def require_local_asset_key(
         self, path: Path, collection_dir: Path, *, tracked: dict[str, Asset] | None = None
     ) -> str:
         """Return the exact local version key, refusing a foreign record at that key."""
         try:
-            key = path.resolve().relative_to(collection_dir.resolve()).as_posix()
-            href = path.resolve().relative_to(self._resolved_root).as_posix()
+            local = self.resolve(path)
+            key = local.relative_to(self.resolve(collection_dir)).as_posix()
+            href = local.relative_to(self._resolved_root).as_posix()
         except ValueError as err:
             raise ValueError(f"File '{path}' is not inside collection '{collection_dir}'") from err
-        record = (self.tracked_assets(collection_dir) if tracked is None else tracked).get(key)
+        record = self.tracked_asset(collection_dir, key) if tracked is None else tracked.get(key)
         if record is not None and record.href != href:
             raise ValueError(f"Version key '{key}' holds '{record.href}', expected '{href}'")
         return key
@@ -315,13 +345,9 @@ class RunState:
         self, path: Path, collection_dir: Path, *, tracked: dict[str, Asset] | None = None
     ) -> tuple[str, Asset] | None:
         """Return the exact local version key and record without following asset or owner aliases."""
-        local = local_item_path(self.catalog_root, path)
-        owner = local_item_path(self.catalog_root, collection_dir)
-        if (
-            local is None
-            or owner is None
-            or local_item_path(self.catalog_root, owner / "versions.json") is None
-        ):
+        local = self._local(path)
+        owner = self._local(collection_dir)
+        if local is None or owner is None or self._local(owner / "versions.json") is None:
             return None
         records = self.tracked_assets(owner) if tracked is None else tracked
         try:
@@ -333,7 +359,7 @@ class RunState:
 
     def tracked_local_owners(self, path: Path) -> list[tuple[Path, str, Asset]]:
         """Every ancestor version owner that records the exact local asset."""
-        local = local_item_path(self.catalog_root, path)
+        local = self._local(path)
         if local is None:
             return []
         owners: list[tuple[Path, str, Asset]] = []
@@ -359,7 +385,7 @@ class RunState:
         """
         if path.is_dir():
             return compute_dir_checksum(path)
-        resolved = path.resolve()
+        resolved = self.resolve(path)
         key = _stat_key(resolved.stat())
         return self._once(
             "checksum",
@@ -394,22 +420,22 @@ class RunState:
 
         A loader started before this call cannot restore its old value, even on a reused stat key.
         """
-        resolved = path.resolve()
+        resolved = self.resolve(path)
         key = _stat_key(resolved.stat())
         with self._lock:
             self._invalidations[resolved] = self._invalidations.get(resolved, 0) + 1
-            self._memo[kind, resolved] = (key, value)
+            self._memo.setdefault(resolved, {})[kind, resolved] = (key, value)
 
     def memo(self, kind: str, path: Path, loader: Callable[[Path], T]) -> T:
         """Load a value derived from one file once per run, keyed on ``kind`` and the file's stat.
 
         Use it for a Parquet footer, a bbox, or a freshness record. ``loader`` runs on a miss.
         """
-        resolved = path.resolve()
+        resolved = self.resolve(path)
         key = _stat_key(resolved.stat())
         value: T = self._once(
             f"memo:{kind}",
-            self._memo,
+            self._memo.setdefault(resolved, {}),
             (kind, resolved),
             key,
             lambda: loader(path),
@@ -479,9 +505,13 @@ class RunState:
         is_config = filename == _config.CONFIG_FILENAME
         logical = boundary is not None and not is_config
         read = _config.contained_yaml_reader(self._yaml, boundary)
-        files = tuple(
-            _config.find_portolan_files(directory, filename, self.catalog_root, logical=logical)
+        # Resolved paths need no second resolution, so the search takes both kinds as they are.
+        start, root = (
+            (directory, self.catalog_root)
+            if logical
+            else (self.resolve(directory), self._resolved_root)
         )
+        files = tuple(_config.find_portolan_files(start, filename, root, logical=True))
         root_file = _config.get_config_path(self._resolved_root)
         if is_config and root_file not in files and root_file.is_file():
             # The merge reads the catalog file for its legacy collections: section.
@@ -492,7 +522,7 @@ class RunState:
             sources = None  # The merge below raises the typed error.
         # Workers that miss one directory together merge it once.
         with self._config_lock:
-            key = (filename, directory.resolve())
+            key = (filename, self.resolve(directory))
             hit = self._merged.get(key)
             if (
                 hit is not None
@@ -640,13 +670,13 @@ class RunState:
 
         A coarse clock, a reused inode, or a writable mmap can leave the stat key equal.
         """
-        resolved = path.resolve()
+        resolved = self.resolve(path)
         with self._lock:
             self._invalidations[resolved] = self._invalidations.get(resolved, 0) + 1
             self._versions.pop(resolved, None)
             self._checksums.pop(resolved, None)
-            for memo_key in [k for k in self._memo if k[1] == resolved]:
-                del self._memo[memo_key]
+            # Clear it in place: a loader that runs now holds this same dict.
+            self._memo.get(resolved, {}).clear()
             if resolved.name == "versions.json":
                 coll_id = self._collection_id(resolved.parent)
                 if coll_id is not None:

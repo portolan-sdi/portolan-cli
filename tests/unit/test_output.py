@@ -8,14 +8,17 @@ import sys
 from io import StringIO
 from typing import TYPE_CHECKING
 
+import click
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
+from portolan_cli import output
+from portolan_cli.cli import click_writer
 from portolan_cli.output import detail, error, info, success, warn
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 class TestOutputFunctions:
@@ -240,16 +243,29 @@ class TestDryRunMode:
         result = output.getvalue()
         assert "[DRY RUN]" not in result
 
-    @given(st.text(min_size=1))
+    @given(message=st.text(min_size=1))
+    @example(message="\x1b[A")
+    @example(message="\x1b[0m")
+    @example(message="a\x1b[31mb\n")
+    @pytest.mark.parametrize(
+        ("writer", "shown"),
+        [(output.default_writer, str), (click_writer, click.unstyle)],
+        ids=["default", "click"],
+    )
     @pytest.mark.unit
-    def test_dry_run_preserves_message_content(self, message: str) -> None:
-        """Dry-run mode should preserve all message content."""
-        output = StringIO()
-        info(message, file=output, dry_run=True)
+    def test_dry_run_preserves_message_content(
+        self, writer: output.Writer, shown: Callable[[str], str], message: str
+    ) -> None:
+        """Click drops the escape codes of a message off a terminal. The default writer keeps them."""
+        stream = StringIO()
+        previous = output.get_writer()
+        output.set_writer(writer)
+        try:
+            info(message, file=stream, dry_run=True)
+        finally:
+            output.set_writer(previous)
 
-        result = output.getvalue()
-        # Message should appear in output (ignoring ANSI codes)
-        assert message in result or all(char in result for char in message)
+        assert stream.getvalue() == f"→ [DRY RUN] {shown(message)}\n"
 
 
 class TestDryRunAcrossFunctions:

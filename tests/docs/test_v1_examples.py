@@ -80,6 +80,8 @@ def _example_environment(
     environment.update(
         {
             "CATALOG_DIR": str(catalog_dir),
+            # The script runs the first portolan on PATH, which must be the one under test.
+            "PATH": os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]),
             "PORTOLAN_PHL_ARCGIS_URL": arcgis_url,
             "PYTHONIOENCODING": "utf-8",
         }

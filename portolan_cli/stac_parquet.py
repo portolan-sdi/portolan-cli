@@ -104,10 +104,12 @@ def _names_local_mirror(collection_path: Path, entry: Any) -> bool:
 
 def _is_local_mirror_link(collection_path: Path, link: Any) -> bool:
     """Whether a legacy items link registers the local mirror."""
+    # Each item has a link, and only the last check looks at the disk.
     return (
-        _names_local_mirror(collection_path, link)
-        and link.get("type") == PARQUET_MEDIA_TYPE
+        isinstance(link, dict)
         and link.get("rel") == "items"
+        and link.get("type") == PARQUET_MEDIA_TYPE
+        and _names_local_mirror(collection_path, link)
     )
 
 
@@ -264,8 +266,16 @@ def _spatially_ordered(table: pa.Table) -> pa.Table:
     return ordered.replace_schema_metadata(table.schema.metadata)
 
 
-def generate_items_parquet(collection_path: Path, *, state: RunState | None = None) -> Path:
-    """Generate items.parquet from STAC items in a collection."""
+def generate_items_parquet(
+    collection_path: Path,
+    *,
+    state: RunState | None = None,
+    owned: list[tuple[str, Path]] | None = None,
+) -> Path:
+    """Generate items.parquet from STAC items in a collection.
+
+    ``owned`` is its ``_mirror_items``, for a caller that already walked them.
+    """
     try:
         import stac_geoparquet.arrow
     except ImportError as e:
@@ -278,7 +288,8 @@ def generate_items_parquet(collection_path: Path, *, state: RunState | None = No
     run = state if state is not None else RunState.open(_mirror_root(collection_path))
     output_path = collection_path / PARQUET_FILENAME
     require_mirror_destination(collection_path, run)
-    owned = _mirror_items(collection_path, run.catalog_root)
+    if owned is None:
+        owned = _mirror_items(collection_path, run.catalog_root)
     fingerprint = _items_fingerprint(owned)
     if fingerprint is None or not _mirror_is_current(run, collection_path, fingerprint):
         items = _load_item_dicts(collection_path, owned)
@@ -739,11 +750,12 @@ def generate_parquet_mirrors(
             if not (generate_parquet or coerce_bool(enabled, default=True)):
                 continue
             try:
-                if count_items(coll_path, catalog_root=run.catalog_root) == 0:
+                owned = _mirror_items(coll_path, run.catalog_root)
+                if not owned:
                     continue
                 require_mirror_destination(coll_path, run)
 
-                generate_items_parquet(coll_path, state=run)
+                generate_items_parquet(coll_path, state=run, owned=owned)
                 register_mirror_asset(coll_path, state=run)
                 track_parquet_in_versions(
                     coll_path,

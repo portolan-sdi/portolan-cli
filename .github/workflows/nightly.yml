@@ -30,6 +30,7 @@ jobs:
       slow: ${{ steps.check.outputs.slow }}
       gate: ${{ steps.check.outputs.gate }}
       e2e: ${{ steps.check.outputs.e2e }}
+      macos: ${{ steps.check.outputs.macos }}
     steps:
       - name: List the jobs that passed on this commit
         id: check
@@ -51,7 +52,8 @@ jobs:
             done
           fi
           for pair in "scenarios=Perf Scenarios (wall time and peak RSS)" "slow=Slow Tests (Stress/Scale)" \
-            "gate=Gate Self-Test" "e2e=Iceberg E2E Tests (Full Suite)"; do
+            "gate=Gate Self-Test" "e2e=Iceberg E2E Tests (Full Suite)" \
+            "macos=macOS Tests (Python 3.13)"; do
             key=${pair%%=*}
             name=${pair#*=}
             if grep -qxF -- "$name" <<< "$passed"; then
@@ -335,6 +337,65 @@ jobs:
             --durations=15 \
             -v
 
+  macos-tests:
+    # The one macOS run. ci.yml tests Linux and Windows only.
+    name: macOS Tests (Python 3.13)
+    needs: freshness
+    if: ${{ !cancelled() && !inputs.record-baseline && needs.freshness.outputs.macos != 'false' }}
+    runs-on: macos-latest
+    # The suite needs more than 30 minutes on macOS.
+    timeout-minutes: 60
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+      # .python-version pins 3.12, and UV_PYTHON overrides it for uv sync and uv run.
+      UV_PYTHON: '3.13'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 10
+          command: uv python install 3.13
+
+      - name: Install tippecanoe
+        run: brew install tippecanoe
+
+      - name: Install dependencies
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 15
+          max_attempts: 3
+          retry_wait_seconds: 15
+          command: uv sync --all-extras
+
+      - name: Check the interpreter matches the cell
+        env:
+          EXPECTED: '3.13'
+        run: uv run --no-sync python -c 'import os, sys; want = os.environ["EXPECTED"]; got = "%d.%d" % sys.version_info[:2]; print(f"Python {got}, cell {want}"); sys.exit(got != want)'
+
+      - name: Run tests (unit + integration, no network)
+        env:
+          HYPOTHESIS_PROFILE: ci
+        run: |
+          uv run pytest tests/ --ignore=tests/iceberg/ --ignore=tests/perf/ --tb=short \
+            -m "not network and not slow and not benchmark" \
+            -n logical --dist loadscope \
+            --durations=25 --durations-min=1.0
+
+      - name: Run Iceberg unit and integration tests
+        if: ${{ !cancelled() }}
+        run: uv run pytest tests/iceberg/ --tb=short -m "not e2e and not e2e_slow and not network and not slow"
+
   property-tests:
     name: Property Tests (unseeded)
     # The nightly profile: 500 examples and a random seed. The step copies a
@@ -470,7 +531,7 @@ jobs:
   report:
     name: Track Nightly Failures
     # A scheduled failure emails only the last editor of this file, so one issue tracks it.
-    needs: [freshness, rashid-main, scenarios, network-live, slow-tests, property-tests, gate-selftest, iceberg-e2e-full]
+    needs: [freshness, rashid-main, scenarios, network-live, slow-tests, macos-tests, property-tests, gate-selftest, iceberg-e2e-full]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
