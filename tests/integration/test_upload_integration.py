@@ -180,9 +180,9 @@ class TestUrlParsing:
         """Azure URL with path should parse correctly."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        bucket_url, prefix = parse_object_store_url("az://storageaccount/container/data/path")
+        bucket_url, prefix = parse_object_store_url("az://container/data/path")
 
-        assert bucket_url == "az://storageaccount/container"
+        assert bucket_url == "az://container"
         assert prefix == "data/path"
 
 

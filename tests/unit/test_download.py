@@ -300,9 +300,12 @@ class TestDownloadFile:
             mock_store = MagicMock()
             mock_upload_obs.store.from_url.return_value = mock_store
 
-            with patch.dict(os.environ, {"AZURE_STORAGE_ACCOUNT_KEY": "test-key"}):
+            with patch.dict(
+                os.environ,
+                {"AZURE_STORAGE_ACCOUNT_KEY": "test-key", "AZURE_STORAGE_ACCOUNT_NAME": "acct"},
+            ):
                 result = download_file(
-                    source="az://myaccount/mycontainer/data.parquet",
+                    source="az://mycontainer/data.parquet",
                     destination=dest_file,
                 )
 

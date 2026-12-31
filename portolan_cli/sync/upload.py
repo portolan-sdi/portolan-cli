@@ -32,7 +32,7 @@ from obstore.store import (
 
 from portolan_cli.sync.report import Report, tell
 from portolan_core.checksums import compute_checksum, normalized_sha256
-from portolan_core.errors import InsecureS3EndpointError, ProfileCredentialsError
+from portolan_core.errors import ConfigError, InsecureS3EndpointError, ProfileCredentialsError
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
@@ -41,8 +41,6 @@ if TYPE_CHECKING:
     from obstore import PutMode, PutResult
     from obstore.store import S3Credential, S3CredentialProvider
 
-_AZURE_MIN_PARTS = 2
-_AZURE_PREFIX_INDEX = 2
 _MAX_FILES_LISTED = 10
 
 # Type alias for all supported object stores
@@ -92,29 +90,10 @@ def join_remote_url(base: str, path: str) -> str:
 
 def parse_object_store_url(url: str) -> tuple[str, str]:
     """Parse object store URL into (bucket_url, prefix)."""
-    if url.startswith("s3://"):
-        parts = url[5:].split("/", 1)
-        bucket = parts[0]
+    if url.startswith(("s3://", "gs://", "az://")):
+        bucket, _, prefix = url[5:].partition("/")
         # Strip trailing slashes to prevent double-slash in path construction
-        prefix = parts[1].rstrip("/") if len(parts) > 1 else ""
-        return f"s3://{bucket}", prefix
-
-    if url.startswith("gs://"):
-        parts = url[5:].split("/", 1)
-        bucket = parts[0]
-        # Strip trailing slashes to prevent double-slash in path construction
-        prefix = parts[1].rstrip("/") if len(parts) > 1 else ""
-        return f"gs://{bucket}", prefix
-
-    if url.startswith("az://"):
-        # Azure: az://account/container/path
-        parts = url[5:].split("/", 2)
-        if len(parts) < _AZURE_MIN_PARTS:
-            raise ValueError(f"Invalid Azure URL: {url}. Expected az://account/container/path")
-        account, container = parts[0], parts[1]
-        # Strip trailing slashes to prevent double-slash in path construction
-        prefix = parts[_AZURE_PREFIX_INDEX].rstrip("/") if len(parts) > _AZURE_PREFIX_INDEX else ""
-        return f"az://{account}/{container}", prefix
+        return f"{url[:5]}{bucket}", prefix.rstrip("/")
 
     if url.startswith(("https://", "http://")):
         # HTTP stores - return as-is
@@ -359,6 +338,9 @@ def _check_azure_credentials() -> tuple[bool, str]:
 
     hints = []
     hints.append("Azure credentials not found. To configure credentials:")
+    hints.append("")
+    hints.append("Name the storage account, because the URL holds only the container:")
+    hints.append("  export AZURE_STORAGE_ACCOUNT_NAME=your_account")
     hints.append("")
     hints.append("Option 1: Set storage account key")
     hints.append("  export AZURE_STORAGE_ACCOUNT_KEY=your_key")
@@ -661,6 +643,15 @@ def _setup_store_and_kwargs(
             bucket_url, profile, s3_endpoint, s3_region, s3_use_ssl, report=report
         )
     else:
+        # The Azurite emulator has a fixed account.
+        account = os.environ.get("AZURE_STORAGE_ACCOUNT_NAME")
+        if bucket_url.startswith("az://") and not (
+            account or _env_flag("AZURE_STORAGE_USE_EMULATOR")
+        ):
+            raise ConfigError(
+                f"{bucket_url} names a container and no storage account. "
+                "Set AZURE_STORAGE_ACCOUNT_NAME to the account."
+            )
         # Non-S3 stores (GCS, Azure, HTTP)
         store = obs.store.from_url(bucket_url)
 
@@ -1086,7 +1077,7 @@ def server_of(store: ObjectStore) -> str:
     endpoint = config.get("endpoint")
     if type(store).__name__ == "AzureStore":
         # obstore reads the account from the environment and leaves it out of the config.
-        names = ("STORAGE_ENDPOINT", "ENDPOINT", "STORAGE_ACCOUNT_NAME", "ACCOUNT_NAME")
+        names = ("STORAGE_ENDPOINT", "ENDPOINT", "STORAGE_ACCOUNT_NAME")
         given = [os.environ.get(f"AZURE_{name}") for name in names]
         endpoint = next(filter(None, [endpoint, config.get("account_name"), *given]), None)
     return str(endpoint or "").rstrip("/")

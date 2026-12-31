@@ -1499,41 +1499,18 @@ class TestMultiCloudStoreSetup:
         assert prefix == "prefix"
 
     @pytest.mark.unit
-    def test_setup_store_azure_with_key(self) -> None:
+    def test_setup_store_azure(self) -> None:
         from portolan_cli.sync.upload import setup_store
 
-        with patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url:
+        with (
+            cleared_environ(AZURE_STORAGE_ACCOUNT_NAME="acct"),
+            patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url,
+        ):
             mock_from_url.return_value = MagicMock()
 
-            _store, prefix = setup_store("az://account/mycontainer/catalog")
+            _store, prefix = setup_store("az://mycontainer/data/v1")
 
-        mock_from_url.assert_called_once_with("az://account/mycontainer")
-        assert prefix == "catalog"
-
-    @pytest.mark.unit
-    def test_setup_store_azure_with_sas_token(self) -> None:
-        from portolan_cli.sync.upload import setup_store
-
-        with patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url:
-            mock_from_url.return_value = MagicMock()
-
-            _store, prefix = setup_store("az://account/mycontainer/data")
-
-        mock_from_url.assert_called_once_with("az://account/mycontainer")
-        assert prefix == "data"
-
-    @pytest.mark.unit
-    def test_setup_store_azure_parses_prefix(self) -> None:
-        from portolan_cli.sync.upload import setup_store
-
-        with patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url:
-            mock_from_url.return_value = MagicMock()
-
-            # Azure format: az://account/container/prefix
-            _store, prefix = setup_store("az://myaccount/mycontainer/data/v1")
-
-        # bucket_url = az://account/container, prefix = data/v1
-        mock_from_url.assert_called_once_with("az://myaccount/mycontainer")
+        mock_from_url.assert_called_once_with("az://mycontainer")
         assert prefix == "data/v1"
 
     @pytest.mark.unit
