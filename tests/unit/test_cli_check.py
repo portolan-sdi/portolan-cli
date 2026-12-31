@@ -783,9 +783,10 @@ class TestFixSplitRendering:
     @staticmethod
     def _render(capsys: pytest.CaptureFixture[str], **fix: Any) -> str:
         from portolan_cli.cli import _print_fix_split
+        from portolan_cli.validation.report import CheckFindingView
 
         payload = {"findings": fix.pop("findings", []), "fix": {"fixed_count": 0, **fix}}
-        _print_fix_split(payload)
+        _print_fix_split(payload, CheckFindingView.from_findings(payload["findings"]))
         return capsys.readouterr().out
 
     @pytest.mark.unit
@@ -876,6 +877,8 @@ class TestFixSplitRendering:
         out = self._render(capsys, findings=payload["findings"], **fix)
         rows = [line for line in out.splitlines() if "PTL-DAT-006 roads.json" in line]
         assert out.count("the automatic fix did not resolve this") == 1
+        assert len(rows) == 1
+        assert "Ordering failed" in rows[-1]
         assert rows[-1].endswith("[the automatic fix did not resolve this]")
 
 

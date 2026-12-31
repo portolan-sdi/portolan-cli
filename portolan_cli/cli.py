@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from portolan_cli.convert import ConversionResult
     from portolan_cli.metadata.fix import FixReport
     from portolan_cli.sync.pull import PullResult
+    from portolan_cli.validation.report import CheckFindingView
     from portolan_core.query import ItemInfo
     from portolan_core.run_state import RunState
     from portolan_core.status import CollectionStatus
@@ -914,34 +915,55 @@ def info_cmd(
             info_output(line)
 
 
-def _print_finding(finding: Any, requirement: str) -> None:
-    """Print one rashid finding: rule id, path, message, then how to resolve it."""
-    render = {
-        RashidSeverity.ERROR: error,
-        RashidSeverity.WARNING: warn,
-    }.get(finding.severity, info_output)
-    render(f"{finding.rule_id} {finding.path}: {finding.message}")
-    if finding.fix_hint:
-        detail(f"  Fix: {finding.fix_hint}")
-    elif requirement:
-        detail(f"  Requires: {requirement}")
+def _print_finding(
+    finding: dict[str, Any], *, compact: bool = False, survivor: bool = False
+) -> None:
+    """Print the finding's message, effective remediation and specific hint."""
+    severity = finding["severity"]
+    render = (
+        detail
+        if compact
+        else {
+            RashidSeverity.ERROR.value: error,
+            RashidSeverity.WARNING.value: warn,
+        }.get(severity, info_output)
+    )
+    line = f"{finding['rule_id']} {finding['path']}: {finding['message']}"
+    if survivor:
+        line += " [the automatic fix did not resolve this]"
+    render(f"  {line}" if compact else line)
+
+    indent = "    " if compact else "  "
+    hint = finding.get("fix_hint")
+    if severity == RashidSeverity.INFO.value:
+        if hint:
+            detail(f"{indent}Suggestion: {hint}")
+        return
+
+    label = {"auto": "Auto-fix", "instruct": "Requires", "external": "Host setting"}[
+        finding["remediation"]
+    ]
+    requirement = (
+        finding.get("requirement") or hint or "Review the finding and decide how to resolve it."
+    )
+    if hint and hint != requirement:
+        detail(f"{indent}Fix: {hint}")
+    detail(f"{indent}{label}: {requirement}")
 
 
-def _print_findings(report: Any, *, verbose: bool) -> None:
+def _print_findings(view: CheckFindingView, *, verbose: bool) -> None:
     """Print findings grouped by severity, worst first."""
-    from portolan_cli.validation import remediation_for
-
     groups = (
-        ("Errors", report.errors),
-        ("Warnings", report.warnings),
-        ("Suggestions", report.infos if verbose else []),
+        ("Errors", [f for f in view.actionable if f["severity"] == RashidSeverity.ERROR.value]),
+        ("Warnings", [f for f in view.actionable if f["severity"] == RashidSeverity.WARNING.value]),
+        ("Suggestions", view.suggestions if verbose else []),
     )
     for heading, findings in groups:
         if not findings:
             continue
         info_output(f"{heading} ({len(findings)}):")
         for finding in findings:
-            _print_finding(finding, remediation_for(finding.rule_id).requirement)
+            _print_finding(finding)
 
 
 def _print_check_summary(report: Any, *, strict: bool) -> None:
@@ -961,17 +983,33 @@ def _print_check_summary(report: Any, *, strict: bool) -> None:
     error(f"Catalog does not conform: {', '.join(parts)}")
 
 
-def _print_remediation_split(payload: dict[str, Any]) -> None:
+def _print_remediation_split(view: CheckFindingView) -> None:
     """Tell the user which findings `--fix` handles and which need them."""
-    counts = payload.get("counts_by_remediation")
-    if not counts or not any(counts.values()):
-        return
+    from portolan_cli.validation.report import count_by_remediation
+
+    counts = count_by_remediation(view.actionable)
     if counts["auto"]:
         detail(f"  {counts['auto']} fixable by `portolan check --fix`")
     if counts["instruct"]:
-        detail(f"  {counts['instruct']} need a decision (see Requires: lines)")
+        verb = "needs" if counts["instruct"] == 1 else "need"
+        detail(f"  {counts['instruct']} {verb} a decision (see Requires: lines)")
     if counts["external"]:
-        detail(f"  {counts['external']} are hosting-server settings")
+        settings = (
+            "is a hosting-server setting"
+            if counts["external"] == 1
+            else "are hosting-server settings"
+        )
+        detail(f"  {counts['external']} {settings}")
+
+
+def _print_hidden_suggestions(view: CheckFindingView, *, verbose: bool) -> None:
+    """Say how to see informational findings omitted from the terminal report."""
+    if not verbose and view.suggestions:
+        count = len(view.suggestions)
+        noun = "finding" if count == 1 else "findings"
+        detail(
+            f"  {count} informational {noun} (use --verbose to see {'it' if count == 1 else 'them'})"
+        )
 
 
 def _print_format_check_results(report: Any, *, verbose: bool = False) -> None:
@@ -1277,10 +1315,13 @@ def _output_check_result(
     if use_json:
         _output_check_json(payload, failed=result.failed)
     else:
+        from portolan_cli.validation.report import CheckFindingView
+
+        view = CheckFindingView.from_findings(payload.get("findings", []))
         post_fix = fixed and not dry_run
-        _render_check(result.outcome, payload, verbose=verbose, strict=strict, post_fix=post_fix)
+        _render_check(result.outcome, view, verbose=verbose, strict=strict, post_fix=post_fix)
         if fixed:
-            _print_fix_split(payload, dry_run=dry_run)
+            _print_fix_split(payload, view, dry_run=dry_run)
 
     if result.failed or not payload["passed"]:
         raise SystemExit(1)
@@ -1362,7 +1403,9 @@ def _print_fix_skips(skipped: dict[str, list[str]]) -> None:
         detail(f"  {fixer_key}: {reasons[0] if reasons else 'nothing to change'}")
 
 
-def _print_fix_split(payload: dict[str, Any], *, dry_run: bool = False) -> None:
+def _print_fix_split(
+    payload: dict[str, Any], view: CheckFindingView, *, dry_run: bool = False
+) -> None:
     """Render the post-fix verdict: what --fix handled, what still needs a person."""
     from portolan_cli.validation.report import finding_occurrences
 
@@ -1381,29 +1424,21 @@ def _print_fix_split(payload: dict[str, Any], *, dry_run: bool = False) -> None:
         (item["rule_id"], item["path"], item.get("json_pointer"), item.get("index", 0))
         for item in fix_data.get("survivors") or []
     }
-    findings = payload.get("findings", [])
-
     success(f"Fixed automatically ({fix_data.get('fixed_count', 0)})")
     if applied:
         detail(f"  Applied: {', '.join(applied)}")
     _print_fix_skips(skipped)
 
-    if not findings:
+    if not view.actionable:
         return
-    info_output(f"Action required ({len(findings)}):")
-    for finding, key in finding_occurrences(findings):
-        requirement = (
-            finding.get("requirement") or finding.get("fix_hint") or finding.get("message", "")
-        )
-        line = f"{finding['rule_id']} {finding['path']}: {requirement}"
-        if key in survivors:
-            line += " [the automatic fix did not resolve this]"
-        detail(f"  {line}")
+    info_output(f"Action required ({len(view.actionable)}):")
+    for finding, key in finding_occurrences(view.actionable):
+        _print_finding(finding, compact=True, survivor=key in survivors)
 
 
 def _render_check(
     outcome: Any,
-    payload: dict[str, Any],
+    view: CheckFindingView,
     *,
     verbose: bool,
     strict: bool,
@@ -1417,10 +1452,11 @@ def _render_check(
 
     if outcome.report is not None:
         if verbose or not post_fix:
-            _print_findings(outcome.report, verbose=verbose)
+            _print_findings(view, verbose=verbose)
         _print_check_summary(outcome.report, strict=strict)
         if not post_fix:
-            _print_remediation_split(payload)
+            _print_remediation_split(view)
+        _print_hidden_suggestions(view, verbose=verbose)
 
     if outcome.format_report is not None:
         info_output("Source files:")

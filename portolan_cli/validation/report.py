@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
+
+from rashid_core.api import Severity
 
 from portolan_cli.validation.remediation import Bucket, remediation_of
 from portolan_core.constants import PORTOLAN_SPEC_VERSION
@@ -26,6 +29,31 @@ def _enrich(finding: Any) -> dict[str, Any]:
     return payload
 
 
+def count_by_remediation(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """Count the effective remediation buckets for the supplied findings."""
+    counts = dict.fromkeys((bucket.value for bucket in Bucket), 0)
+    for finding in findings:
+        counts[finding["remediation"]] += 1
+    return counts
+
+
+@dataclass(frozen=True)
+class CheckFindingView:
+    """Findings that need action and informational suggestions for terminal output."""
+
+    actionable: list[dict[str, Any]]
+    suggestions: list[dict[str, Any]]
+
+    @classmethod
+    def from_findings(cls, findings: Iterable[dict[str, Any]]) -> CheckFindingView:
+        actionable: list[dict[str, Any]] = []
+        suggestions: list[dict[str, Any]] = []
+        for finding in findings:
+            target = suggestions if finding["severity"] == Severity.INFO.value else actionable
+            target.append(finding)
+        return cls(actionable, suggestions)
+
+
 def build_check_payload(
     outcome: CheckOutcome, *, mode: str, fix_failed: bool = False
 ) -> dict[str, Any]:
@@ -39,12 +67,7 @@ def build_check_payload(
 
     report = outcome.report
     if report is not None:
-        counts = dict.fromkeys((bucket.value for bucket in Bucket), 0)
-        findings = []
-        for finding in report.findings:
-            enriched = _enrich(finding)
-            counts[enriched["remediation"]] += 1
-            findings.append(enriched)
+        findings = [_enrich(finding) for finding in report.findings]
 
         payload.update(
             passed=report.passed and not fix_failed,
@@ -53,7 +76,7 @@ def build_check_payload(
             warning_count=len(report.warnings),
             info_count=len(report.infos),
             findings=findings,
-            counts_by_remediation=counts,
+            counts_by_remediation=count_by_remediation(findings),
         )
 
     if outcome.format_report is not None:
