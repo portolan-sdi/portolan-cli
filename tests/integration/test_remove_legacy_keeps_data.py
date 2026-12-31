@@ -434,6 +434,42 @@ def test_a_source_keeps_its_partition_directory_when_its_neighbor_goes(
         assert {row["src"] for table in values for row in table.to_pylist()} == {source.name}
 
 
+@pytest.mark.parametrize(("taken", "output"), [("a-shp", "a"), ("a", "a-shp")])
+def test_partitions_take_a_name_that_no_file_has(
+    root: Path, run_cli: RunCli, taken: str, output: str
+) -> None:
+    config = root / ".portolan" / "config.yaml"
+    with config.open("a", encoding="utf-8") as text:
+        text.write("conversion:\n  vector:\n    spatial_index: kdtree\n    partition: true\n")
+    points = [Point(index % 200 / 20, index // 200 / 20) for index in range(60_000)]
+    frame = geopandas.GeoDataFrame({"n": range(60_000)}, geometry=points, crs="EPSG:4326")
+    frame.to_file(root / "c" / "a.shp")
+    (root / "c" / taken).write_text("notes", encoding="utf-8")
+
+    result = run_cli("check", str(root), "--fix", expect=None)
+
+    assert "Converted 1 file(s)" in result.output
+    assert (root / "c" / taken).read_text(encoding="utf-8") == "notes"
+    parts = (root / "c" / output).rglob("*.parquet")
+    assert sum(pq.read_metadata(part).num_rows for part in parts) == 60_000
+
+
+@pytest.mark.parametrize(
+    ("name", "output"), [("a.parquet", "a-shp.parquet"), ("a-shp.parquet", "a.parquet")]
+)
+def test_a_file_output_takes_a_name_that_no_directory_has(
+    root: Path, run_cli: RunCli, name: str, output: str
+) -> None:
+    write_source(root / "c" / "a.shp", [SQUARE])
+    (root / "c" / name).mkdir()
+    (root / "c" / name / "notes.txt").write_text("notes", encoding="utf-8")
+
+    run_cli("check", str(root), "--fix", expect=None)
+
+    assert pq.read_metadata(root / "c" / output).num_rows == 1
+    assert (root / "c" / name / "notes.txt").read_text(encoding="utf-8") == "notes"
+
+
 def test_a_forced_run_writes_a_shared_name_once(root: Path) -> None:
     source = root / "c" / "a.tiff"
     write_tiff(source, 1)

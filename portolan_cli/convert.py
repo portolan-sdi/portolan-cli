@@ -1416,8 +1416,15 @@ def _claim_outputs(
                 # Partitions name no source. Only the second name shows whose directory it is.
                 expected = expected.with_name(source.stem)
                 second = distinct_output_path(source, expected)
-                names = [second] if second.exists() else [expected, second]
-                free = next((name for name in names if claims.reserve_output(source, name)), None)
+                names = [second] if second.is_dir() else [expected, second]
+                free = next(
+                    (
+                        name
+                        for name in names
+                        if not name.is_file() and claims.reserve_output(source, name)
+                    ),
+                    None,
+                )
                 if free is None:
                     raise OutputExistsError(source.name, expected.name, second.name)
                 targets[source] = free
