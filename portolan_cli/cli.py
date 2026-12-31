@@ -961,15 +961,48 @@ def _print_check_summary(report: Any, *, strict: bool) -> None:
     error(f"Catalog does not conform: {', '.join(parts)}")
 
 
-def _print_remediation_split(payload: dict[str, Any]) -> None:
+def _print_remediation_split(payload: dict[str, Any], *, verbose: bool = False) -> None:
     """Tell the user which findings `--fix` handles and which need them."""
-    counts = payload.get("counts_by_remediation")
-    if not counts or not any(counts.values()):
+    findings = payload.get("findings")
+    if findings is not None:
+        shown = findings if verbose else [f for f in findings if f.get("severity") != "info"]
+        counts = {"auto": 0, "instruct": 0, "external": 0}
+        for finding in shown:
+            bucket = finding.get("remediation")
+            if bucket in counts:
+                counts[bucket] += 1
+        hidden_instruct = (
+            0
+            if verbose
+            else sum(
+                1
+                for f in findings
+                if f.get("severity") == "info" and f.get("remediation") == "instruct"
+            )
+        )
+    else:
+        counts = payload.get("counts_by_remediation")
+        shown = []
+        hidden_instruct = 0
+
+    if not counts or (not any(counts.values()) and hidden_instruct == 0):
         return
     if counts["auto"]:
         detail(f"  {counts['auto']} fixable by `portolan check --fix`")
     if counts["instruct"]:
-        detail(f"  {counts['instruct']} need a decision (see Requires: lines)")
+        instruct_shown = [f for f in shown if f.get("remediation") == "instruct"]
+        has_fix = any(f.get("fix_hint") for f in instruct_shown)
+        has_requires = any((not f.get("fix_hint")) and f.get("requirement") for f in instruct_shown)
+        if has_fix and has_requires:
+            pointer = "see Fix: / Requires: lines"
+        elif has_fix:
+            pointer = "see Fix: lines"
+        else:
+            pointer = "see Requires: lines"
+        extra = f"; {hidden_instruct} more with --verbose" if hidden_instruct else ""
+        detail(f"  {counts['instruct']} need a decision ({pointer}{extra})")
+    elif hidden_instruct:
+        detail(f"  {hidden_instruct} need a decision (run with --verbose to see them)")
     if counts["external"]:
         detail(f"  {counts['external']} are hosting-server settings")
 
@@ -1422,7 +1455,7 @@ def _render_check(
             _print_findings(outcome.report, verbose=verbose)
         _print_check_summary(outcome.report, strict=strict)
         if not post_fix:
-            _print_remediation_split(payload)
+            _print_remediation_split(payload, verbose=verbose)
 
     if outcome.format_report is not None:
         info_output("Source files:")

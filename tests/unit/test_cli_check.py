@@ -1087,3 +1087,41 @@ class TestMetadataFixOutsideACatalog:
             }
         ]
         assert list(tmp_path.iterdir()) == []
+
+
+class TestRemediationSplitOutput:
+    """Remediation summary matches shown findings and points only to printed labels."""
+
+    @pytest.mark.unit
+    def test_excludes_hidden_info_and_points_to_fix_lines(self, capsys: Any) -> None:
+        from portolan_cli.cli import _print_remediation_split
+
+        payload = {
+            "findings": [
+                {
+                    "rule_id": "PTL-COG-001",
+                    "severity": "warning",
+                    "remediation": "instruct",
+                    "fix_hint": "Convert to COG",
+                    "requirement": "Must be COG",
+                },
+                {
+                    "rule_id": "PTL-DAT-006",
+                    "severity": "info",
+                    "remediation": "instruct",
+                    "fix_hint": "Sort items",
+                    "requirement": "Spatially sort",
+                },
+            ],
+            "counts_by_remediation": {"auto": 0, "instruct": 2, "external": 0},
+        }
+
+        _print_remediation_split(payload, verbose=False)
+        out = capsys.readouterr().out
+        assert "1 need a decision (see Fix: lines; 1 more with --verbose)" in out
+        assert "Requires:" not in out
+
+        _print_remediation_split(payload, verbose=True)
+        out_verbose = capsys.readouterr().out
+        assert "2 need a decision (see Fix: lines)" in out_verbose
+        assert "--verbose" not in out_verbose
