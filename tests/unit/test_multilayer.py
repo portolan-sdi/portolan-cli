@@ -201,7 +201,7 @@ class TestMultiLayerConversion:
 
 
 class TestGpkgNonSpatialLayers:
-    """gpkg_contents-based listing excludes non-spatial tables."""
+    """The layer listing excludes non-spatial tables."""
 
     def _gpkg_with_layer_styles(self, tmp_path: Path) -> Path:
         """Copy the multilayer fixture and register a QGIS layer_styles table."""
@@ -234,20 +234,9 @@ class TestGpkgNonSpatialLayers:
         assert sorted(layers) == sorted(expected)
 
     @pytest.mark.unit
-    def test_matches_fixture_listing(self) -> None:
-        """gpkg_contents listing agrees with the delegated listing on clean files."""
-        from portolan_cli.formats import _gpkg_feature_layers, list_layers
-
-        direct = _gpkg_feature_layers(FIXTURES_DIR / "multilayer.gpkg")
-        assert direct is not None
-        expected = list_layers(FIXTURES_DIR / "multilayer.gpkg")
-        assert expected is not None
-        assert sorted(direct) == sorted(expected)
-
-    @pytest.mark.unit
-    def test_non_gpkg_returns_none(self, tmp_path: Path) -> None:
-        from portolan_cli.formats import _gpkg_feature_layers
+    def test_an_unreadable_file_lists_no_layer(self, tmp_path: Path) -> None:
+        from portolan_cli.formats import list_layers
 
         not_gpkg = tmp_path / "plain.gpkg"
         not_gpkg.write_text("not a sqlite file")
-        assert _gpkg_feature_layers(not_gpkg) is None
+        assert list_layers(not_gpkg) is None

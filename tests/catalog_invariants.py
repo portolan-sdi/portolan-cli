@@ -16,6 +16,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 import yaml
 
+from portolan_core.checksums import compute_dir_checksum, compute_dir_size
+
 if TYPE_CHECKING:
     from click.testing import Result
 
@@ -502,10 +504,12 @@ def _check_versions(cat: _Catalog, stac_targets: set[Path]) -> list[Violation]:
                         "P-VERSIONS-KEY", where, f"key {name!r} names a file other than {href}"
                     )
                 )
-            if not target.is_file():
+            # A FileGDB is one asset that is a directory.
+            is_filegdb = target.suffix == ".gdb" and target.is_dir()
+            if not (is_filegdb or target.is_file()):
                 found.append(Violation("P-VERSIONS-MATCH", where, f"{name!r}: {href} is missing"))
                 continue
-            size = target.stat().st_size
+            size = compute_dir_size(target) if is_filegdb else target.stat().st_size
             if entry.get("size_bytes") != size:
                 found.append(
                     Violation(
@@ -514,7 +518,7 @@ def _check_versions(cat: _Catalog, stac_targets: set[Path]) -> list[Violation]:
                         f"{name!r}: size_bytes {entry.get('size_bytes')} != {size}",
                     )
                 )
-            digest = _sha256(target)
+            digest = compute_dir_checksum(target) if is_filegdb else _sha256(target)
             if entry.get("sha256") != digest:
                 found.append(
                     Violation(

@@ -2644,7 +2644,11 @@ def convert_vector(
     """
     import geoparquet_io as gpio
 
-    from portolan_cli.convert import _write_partitioned, repair_shapefile_encoding_sidecar
+    from portolan_cli.convert import (
+        _write_partitioned,
+        only_layer,
+        repair_shapefile_encoding_sidecar,
+    )
 
     claim_state = (
         RunState.open(catalog_root) if catalog_root is not None and current_run() is None else None
@@ -2696,10 +2700,12 @@ def convert_vector(
     if not (settings.partition and settings.spatial_index != "none"):
         partition_dir = None
     resolved = settings
+    layer = only_layer(source)
+    selection = {} if layer is None else {"layer": layer}
 
     def _run() -> None:
         table = apply_vector_settings(
-            gpio.convert(str(source)), resolved, partitioned=partition_dir is not None
+            gpio.convert(str(source), **selection), resolved, partitioned=partition_dir is not None
         )
         if partition_dir is None:
             with_provenance(table, source).write(str(output_path))

@@ -518,63 +518,32 @@ MULTILAYER_EXTENSIONS: frozenset[str] = _reg.extensions_where(is_multilayer=True
 
 
 def list_layers(path: Path) -> list[str] | None:
-    """List all layers in a multi-layer geospatial file."""
-    import geoparquet_io as gpio
+    """List the layers with a geometry in a multi-layer geospatial file."""
+    return [name for name, geometry in _gdal_layers(path) if geometry is not None] or None
 
+
+def list_attribute_tables(path: Path) -> list[str]:
+    """List the tables with no geometry in a multi-layer geospatial file."""
+    return [name for name, geometry in _gdal_layers(path) if geometry is None]
+
+
+def _gdal_layers(path: Path) -> list[tuple[str, str | None]]:
+    """Read each layer name and geometry type, or nothing for another format."""
     if not path.exists():
         raise FileNotFoundError(f"File not found: {path}")
+    if path.suffix.lower() not in MULTILAYER_EXTENSIONS:
+        return []
 
-    extension = path.suffix.lower()
+    # Not gpio.list_layers: it can return file paths of a FileGDB, and an unknown layer name crashes it.
+    # https://github.com/geoparquet/geoparquet-io/issues/1472 and https://github.com/geoparquet/geoparquet-io/issues/1473
+    import pyogrio
 
-    # Single-layer formats return None
-    # Also check for directory-based formats
-    if extension not in MULTILAYER_EXTENSIONS and not (path.is_dir() and extension == ".gdb"):
-        return None
-
-    # Read gpkg_contents directly so non-spatial tables never become assets.
-    if extension == ".gpkg":
-        feature_layers = _gpkg_feature_layers(path)
-        if feature_layers is not None:
-            return feature_layers or None
-
-    # Delegate to geoparquet-io for both GeoPackage and FileGDB
+    count("vector.opens")
     try:
-        layers = gpio.list_layers(str(path.resolve()))
-        if not layers:
-            return None
-        # Filter out empty strings and internal tables (Workspace, feature datasets)
-        # Only return actual feature layers
-        feature_layers = [
-            layer
-            for layer in layers
-            if (
-                layer and layer not in ("", "Workspace") and not layer.startswith("fd")
-            )  # feature dataset containers
-            or "_" in layer  # but keep fd1_lyr1 style names
-        ]
-        return feature_layers or None
-    except Exception as e:
-        logger.error("Failed to list layers in %s: %s", path, e)
-        return None
-
-
-def _gpkg_feature_layers(path: Path) -> list[str] | None:
-    """Feature layers of a GeoPackage, straight from ``gpkg_contents``."""
-    import sqlite3
-
-    try:
-        con = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
-        try:
-            rows = con.execute(
-                "SELECT table_name FROM gpkg_contents WHERE data_type = 'features'"
-                " ORDER BY table_name"
-            ).fetchall()
-        finally:
-            con.close()
-    except sqlite3.Error as e:
-        logger.debug("Could not read gpkg_contents from %s: %s", path, e)
-        return None
-    return [row[0] for row in rows]
+        return [(str(name), geometry) for name, geometry in pyogrio.list_layers(path)]
+    except Exception as e:  # the conversion reports the file
+        logger.debug("Failed to list layers in %s: %s", path, e)
+        return []
 
 
 def is_multilayer(path: Path) -> bool:

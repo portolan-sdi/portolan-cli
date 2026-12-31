@@ -28,11 +28,13 @@ from portolan_cli.conversion_config import (
     settings_override,
 )
 from portolan_cli.formats import (
+    MULTILAYER_EXTENSIONS,
     CloudNativeStatus,
     current_run,
     get_cloud_native_status,
     in_run,
     invalidate,
+    list_layers,
     remember,
     run_scope,
 )
@@ -42,6 +44,7 @@ from portolan_cli.viz.thumbnail import (
 )
 from portolan_core.constants import GEOSPATIAL_EXTENSIONS
 from portolan_core.errors import (
+    ConversionError,
     ConversionFailedError,
     InvalidOutputError,
     OutputExistsError,
@@ -614,9 +617,26 @@ def claim_output(
     raise OutputExistsError(source.name, output.name, distinct_output_path(source, output).name)
 
 
+def split_layers(source: Path, state: RunState | None = None) -> list[str]:
+    """Name the layers that get one output each, or nothing when ``source`` gets one output."""
+    layers = list_layers(source) or []
+    if len(layers) != 1:
+        return layers
+
+    def published(name: str) -> bool:
+        output = source.parent / f"{name}.parquet"
+        return any(
+            path.exists() and _produced_by(path, source, state)
+            for path in (output, distinct_output_path(source, output))
+        )
+
+    # A published layer file keeps its name, or its collection would hold the layer twice.
+    keep = published(f"{source.stem}_{layers[0]}") and not published(source.stem)
+    return layers if keep else []
+
+
 def _batch_has_output_inputs(paths: list[Path], catalog_root: Path, state: RunState | None) -> bool:
     """Report whether one batch input is also another input's possible output."""
-    from portolan_cli.formats import list_layers
     from portolan_cli.plugins.formats import handler_for
 
     inputs = {path.resolve() for path in paths}
@@ -624,12 +644,10 @@ def _batch_has_output_inputs(paths: list[Path], catalog_root: Path, state: RunSt
         try:
             handler = handler_for(source, catalog_root, state=state)
             outputs = [handler.output_path(source, source.parent)] if handler else []
-            if source.suffix.lower() in (".gpkg", ".gdb"):
-                layers = list_layers(source) or []
-                if len(layers) > 1:
-                    outputs.extend(
-                        source.with_name(f"{source.stem}_{layer}.parquet") for layer in layers
-                    )
+            outputs.extend(
+                source.with_name(f"{source.stem}_{layer}.parquet")
+                for layer in split_layers(source, state)
+            )
         except Exception:  # preparation reports handler/input errors per file
             logger.debug("Could not inspect output dependencies for %s", source, exc_info=True)
             continue
@@ -1503,6 +1521,22 @@ class LayerConversionResult:
     error: str | None = None
 
 
+def only_layer(source: Path) -> str | None:
+    """Name the layer that a conversion to one file reads, or None for a single-layer format."""
+    if source.suffix.lower() not in MULTILAYER_EXTENSIONS:
+        return None
+    layers = list_layers(source)
+    if layers is None:
+        raise ConversionError(f"GDAL finds no layer with a geometry in {source.name}")
+    if len(layers) > 1:
+        emit(
+            "warn",
+            f"{source.name} has {len(layers)} layers, and only '{layers[0]}' is converted. "
+            "Run 'portolan add' to convert each layer.",
+        )
+    return layers[0]
+
+
 def convert_multilayer_file(
     source: Path,
     output_dir: Path,
@@ -1512,8 +1546,6 @@ def convert_multilayer_file(
     validate_output: Callable[[Path], None] | None = None,
 ) -> list[LayerConversionResult]:
     """Convert all layers to GeoParquet, validating their destinations before writing."""
-    from portolan_cli.formats import list_layers
-
     if not source.exists():
         raise FileNotFoundError(f"Source file not found: {source}")
 
@@ -1524,8 +1556,7 @@ def convert_multilayer_file(
     layers = list_layers(source)
     if layers is None or len(layers) == 0:
         raise ValueError(
-            f"Could not enumerate layers in {source}. "
-            "FileGDB requires GDAL; GeoPackage should work with sqlite3."
+            f"Could not enumerate layers in {source}. GDAL finds no layer with a geometry in it."
         )
 
     outputs: list[tuple[str, Path | OutputExistsError]] = []
