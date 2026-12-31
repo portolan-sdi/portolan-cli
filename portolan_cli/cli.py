@@ -1364,6 +1364,8 @@ def _print_fix_skips(skipped: dict[str, list[str]]) -> None:
 
 def _print_fix_split(payload: dict[str, Any], *, dry_run: bool = False) -> None:
     """Render the post-fix verdict: what --fix handled, what still needs a person."""
+    from portolan_cli.validation.report import finding_occurrences
+
     fix_data: dict[str, Any] = payload.get("fix", {})
     applied = fix_data.get("applied", [])
     skipped: dict[str, list[str]] = fix_data.get("skipped", {})
@@ -1389,16 +1391,12 @@ def _print_fix_split(payload: dict[str, Any], *, dry_run: bool = False) -> None:
     if not findings:
         return
     info_output(f"Action required ({len(findings)}):")
-    seen: dict[tuple[str, str | None, str | None], int] = {}
-    for finding in findings:
+    for finding, key in finding_occurrences(findings):
         requirement = (
             finding.get("requirement") or finding.get("fix_hint") or finding.get("message", "")
         )
         line = f"{finding['rule_id']} {finding['path']}: {requirement}"
-        key = (finding["rule_id"], finding["path"], finding.get("json_pointer"))
-        index = seen.get(key, 0)
-        seen[key] = index + 1
-        if (*key, index) in survivors:
+        if key in survivors:
             line += " [the automatic fix did not resolve this]"
         detail(f"  {line}")
 

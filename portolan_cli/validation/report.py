@@ -9,7 +9,7 @@ from portolan_cli.validation.remediation import Bucket, remediation_of
 from portolan_core.constants import PORTOLAN_SPEC_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from portolan_cli.metadata.fix import FixReport
     from portolan_cli.validation.runner import CheckOutcome
@@ -102,18 +102,27 @@ def build_fix_payload(
     return payload
 
 
-def _auto_occurrences(findings: Iterable[Any]) -> list[tuple[str, str | None, str | None, int]]:
-    """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys."""
+FindingKey = tuple[str, str | None, str | None, int]
+
+
+def finding_occurrences(
+    findings: Iterable[dict[str, Any]],
+) -> Iterator[tuple[dict[str, Any], FindingKey | None]]:
+    """Pair each AUTO finding with its occurrence key, and other findings with None."""
     seen: dict[tuple[str, str | None, str | None], int] = {}
-    keys: list[tuple[str, str | None, str | None, int]] = []
     for finding in findings:
-        if remediation_of(finding).bucket is not Bucket.AUTO:
+        if finding["remediation"] != Bucket.AUTO.value:
+            yield finding, None
             continue
-        group = (finding.rule_id, finding.path, finding.json_pointer)
+        group = (finding["rule_id"], finding["path"], finding.get("json_pointer"))
         index = seen.get(group, 0)
         seen[group] = index + 1
-        keys.append((*group, index))
-    return keys
+        yield finding, (*group, index)
+
+
+def _auto_occurrences(findings: Iterable[Any]) -> list[FindingKey]:
+    """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys."""
+    return [key for _, key in finding_occurrences(_enrich(f) for f in findings) if key is not None]
 
 
 def annotate_survivors(
