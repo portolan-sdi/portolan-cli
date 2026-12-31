@@ -783,9 +783,10 @@ class TestFixSplitRendering:
     @staticmethod
     def _render(capsys: pytest.CaptureFixture[str], **fix: Any) -> str:
         from portolan_cli.cli import _print_fix_split
+        from portolan_cli.validation.report import CheckFindingView
 
         payload = {"findings": fix.pop("findings", []), "fix": {"fixed_count": 0, **fix}}
-        _print_fix_split(payload)
+        _print_fix_split(payload, CheckFindingView.from_findings(payload["findings"]))
         return capsys.readouterr().out
 
     @pytest.mark.unit
@@ -837,6 +838,10 @@ class TestFixSplitRendering:
             "rule_id": "PTL-BBX-001",
             "path": "roads/collection.json",
             "requirement": "Recompute the bbox.",
+            "severity": "error",
+            "message": "The bbox is invalid.",
+            "remediation": "auto",
+            "auto_fixable": True,
         }
         out = self._render(
             capsys,
@@ -850,6 +855,31 @@ class TestFixSplitRendering:
             ],
         )
         assert out.count("the automatic fix did not resolve this") == 2
+
+    @pytest.mark.unit
+    def test_info_does_not_consume_an_auto_survivor_index(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from rashid_core import Finding
+        from rashid_core.api import Report, Severity
+
+        from portolan_cli.validation.report import annotate_survivors, build_check_payload
+        from portolan_cli.validation.runner import CheckOutcome
+
+        findings = [
+            Finding("PTL-DAT-006", Severity.INFO, "Ordering could not be evaluated", "roads.json"),
+            Finding("PTL-DAT-006", Severity.WARNING, "Ordering failed", "roads.json"),
+        ]
+        outcome = CheckOutcome(Report(findings=findings), None, None, None)
+        payload = build_check_payload(outcome, mode="all")
+        fix = {"auto_count": 1}
+        annotate_survivors(fix, outcome, pre_findings=findings)
+        out = self._render(capsys, findings=payload["findings"], **fix)
+        rows = [line for line in out.splitlines() if "PTL-DAT-006 roads.json" in line]
+        assert out.count("the automatic fix did not resolve this") == 1
+        assert len(rows) == 1
+        assert "Ordering failed" in rows[-1]
+        assert rows[-1].endswith("[the automatic fix did not resolve this]")
 
 
 # Exit-code contract per mode

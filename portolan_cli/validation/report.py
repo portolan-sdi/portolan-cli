@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Any
 
-from portolan_cli.validation.remediation import Bucket, remediation_of
+from rashid_core.api import Severity
+
+from portolan_cli.validation.remediation import (
+    Bucket,
+    Remediation,
+    paired_checksum_keys,
+    remediations_of,
+)
 from portolan_core.constants import PORTOLAN_SPEC_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from portolan_cli.metadata.fix import FixReport
     from portolan_cli.validation.runner import CheckOutcome
@@ -17,13 +25,53 @@ if TYPE_CHECKING:
 VALIDATOR_NAME = "rashid"
 
 
-def _enrich(finding: Any) -> dict[str, Any]:
+def _enrich(finding: Any, remediation: Remediation) -> dict[str, Any]:
     payload: dict[str, Any] = finding.to_dict()
-    remediation = remediation_of(finding)
     payload["remediation"] = remediation.bucket.value
     payload["auto_fixable"] = remediation.bucket is Bucket.AUTO
     payload["requirement"] = remediation.requirement
     return payload
+
+
+def count_by_remediation(findings: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """Count the effective remediation buckets for the supplied findings."""
+    counts = dict.fromkeys((bucket.value for bucket in Bucket), 0)
+    for finding in findings:
+        counts[finding["remediation"]] += 1
+    return counts
+
+
+def _has_redundant_checksum_hint(
+    finding: dict[str, Any], omissions: set[tuple[str | None, str | None]]
+) -> bool:
+    return (
+        finding["rule_id"] == "PTL-AST-004"
+        and (finding["path"], finding.get("json_pointer")) in omissions
+    )
+
+
+@dataclass(frozen=True)
+class CheckFindingView:
+    """Findings that need action and informational suggestions for terminal output."""
+
+    actionable: list[dict[str, Any]]
+    suggestions: list[dict[str, Any]]
+
+    @classmethod
+    def from_findings(cls, findings: list[dict[str, Any]]) -> CheckFindingView:
+        actionable: list[dict[str, Any]] = []
+        suggestions: list[dict[str, Any]] = []
+        omissions = paired_checksum_keys(
+            (f["rule_id"], f["path"], f.get("json_pointer")) for f in findings
+        )
+        for finding in findings:
+            target = suggestions if finding["severity"] == Severity.INFO.value else actionable
+            target.append(
+                {**finding, "fix_hint": None}
+                if _has_redundant_checksum_hint(finding, omissions)
+                else finding
+            )
+        return cls(actionable, suggestions)
 
 
 def build_check_payload(
@@ -39,12 +87,10 @@ def build_check_payload(
 
     report = outcome.report
     if report is not None:
-        counts = dict.fromkeys((bucket.value for bucket in Bucket), 0)
-        findings = []
-        for finding in report.findings:
-            enriched = _enrich(finding)
-            counts[enriched["remediation"]] += 1
-            findings.append(enriched)
+        findings = [
+            _enrich(finding, remediation)
+            for finding, remediation in remediations_of(report.findings)
+        ]
 
         payload.update(
             passed=report.passed and not fix_failed,
@@ -53,7 +99,7 @@ def build_check_payload(
             warning_count=len(report.warnings),
             info_count=len(report.infos),
             findings=findings,
-            counts_by_remediation=counts,
+            counts_by_remediation=count_by_remediation(findings),
         )
 
     if outcome.format_report is not None:
@@ -96,24 +142,39 @@ def build_fix_payload(
     payload["selected"] = selected
     payload["skipped"] = skipped
     payload["auto_count"] = sum(
-        1 for finding in pre_findings if remediation_of(finding).bucket is Bucket.AUTO
+        remediation.bucket is Bucket.AUTO for _, remediation in remediations_of(pre_findings)
     )
     payload["dry_run"] = dry_run
     return payload
 
 
-def _auto_occurrences(findings: Iterable[Any]) -> list[tuple[str, str | None, str | None, int]]:
-    """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys."""
+FindingKey = tuple[str, str | None, str | None, int]
+
+
+def finding_occurrences(
+    findings: Iterable[dict[str, Any]],
+) -> Iterator[tuple[dict[str, Any], FindingKey | None]]:
+    """Pair each AUTO finding with its occurrence key, and other findings with None."""
     seen: dict[tuple[str, str | None, str | None], int] = {}
-    keys: list[tuple[str, str | None, str | None, int]] = []
     for finding in findings:
-        if remediation_of(finding).bucket is not Bucket.AUTO:
+        if finding["remediation"] != Bucket.AUTO.value:
+            yield finding, None
             continue
-        group = (finding.rule_id, finding.path, finding.json_pointer)
+        group = (finding["rule_id"], finding["path"], finding.get("json_pointer"))
         index = seen.get(group, 0)
         seen[group] = index + 1
-        keys.append((*group, index))
-    return keys
+        yield finding, (*group, index)
+
+
+def _auto_occurrences(findings: Iterable[Any]) -> list[FindingKey]:
+    """AUTO findings as ``(rule_id, path, json_pointer, occurrence index)`` keys."""
+    return [
+        key
+        for _, key in finding_occurrences(
+            _enrich(f, remediation) for f, remediation in remediations_of(findings)
+        )
+        if key is not None
+    ]
 
 
 def annotate_survivors(

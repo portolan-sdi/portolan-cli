@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rashid_core.api import Severity
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 
 class Bucket(Enum):
@@ -82,8 +85,8 @@ RULE_REMEDIATION: dict[str, Remediation] = {
     # fixer `links` is new in Phase 3; it rewrites the structural link block
     "PTL-LNK-001": _auto(
         "links",
-        "Add the required structural links: root and parent on catalogs and collections, "
-        "root, parent, and collection on items.",
+        "Give every object a root link, non-root objects a parent link, and items a collection link. "
+        "The root catalog and roots of alternate-language trees need no parent.",
     ),
     "PTL-LNK-002": _auto(
         "links",
@@ -134,7 +137,11 @@ RULE_REMEDIATION: dict[str, Remediation] = {
         "a browser cannot fetch an s3:// href."
     ),
     # fixer `checksum` wraps sync.checksums
-    "PTL-AST-003": _auto("checksum", "Record file:size and file:checksum on every asset."),
+    "PTL-AST-003": _auto(
+        "checksum",
+        "Omit file:size and file:checksum on self-referencing assets. For other assets, "
+        "record them when available; the checksum recommendation does not apply to Zarr stores.",
+    ),
     "PTL-AST-004": _auto("checksum", "Encode file:checksum as a multihash, not a bare digest."),
     "PTL-AST-005": _instruct(
         "Move the asset onto a collection or an item; a catalog organizes, it does not carry data."
@@ -504,16 +511,88 @@ PARTITION_URL_REMEDIATION = Remediation(
     "URL, so delete one that clients cannot list. Then set PORTOLAN_REMOTE and run "
     "`portolan check --fix`, or run `portolan push`, which writes it to the published copy.",
 )
+SELF_REFERENCE_REMEDIATION = _instruct(
+    "Omit file:size and file:checksum on this self-referencing asset."
+)
 
 
 def remediation_of(finding: Any) -> Remediation:
     """How one finding is remediated: its rule's row, except an INFO is never AUTO."""
+    pointer = getattr(finding, "json_pointer", None) or ""
+    hint = getattr(finding, "fix_hint", None) or ""
+    rule_id = finding.rule_id
     if finding.rule_id == "PTL-PRT-002" or (
-        finding.rule_id == "PTL-PRT-001"
-        and getattr(finding, "json_pointer", None) == "/partition:glob"
+        finding.rule_id == "PTL-PRT-001" and pointer == "/partition:glob"
     ):
         return PARTITION_URL_REMEDIATION
-    remediation = remediation_for(finding.rule_id)
+    if rule_id == "PTL-AST-001" and pointer.endswith("/href"):
+        return _instruct("Set the asset href to the file it refers to.")
+    if rule_id == "PTL-LNK-006" and pointer.startswith(("/assets/", "/item_assets/")):
+        return _instruct("Correct the href to a valid IRI reference.")
+    if rule_id == "PTL-LNK-006" and hint.startswith("percent-encode "):
+        # The syntax finding does not name the relation, so keep conditional structural repair.
+        return Remediation(
+            Bucket.INSTRUCT,
+            None if finding.severity is Severity.INFO else "links",
+            "Correct the href to a valid IRI reference. `portolan check --fix` can rebuild "
+            "structural links; edit other links directly.",
+        )
+    if rule_id == "PTL-LIV-002" and getattr(finding, "expected", None) is not None:
+        return _instruct("Regenerate file:size so it matches the hosted bytes.")
+    # Real Rashid diagnostics pin this removal hint under both default and overridden severities.
+    if rule_id == "PTL-AST-003" and hint.startswith("remove "):
+        return SELF_REFERENCE_REMEDIATION
+    remediation = remediation_for(rule_id)
     if remediation.bucket is Bucket.AUTO and finding.severity is Severity.INFO:
         return Remediation(Bucket.INSTRUCT, None, remediation.requirement)
     return remediation
+
+
+def paired_checksum_keys(
+    identities: Iterable[tuple[str, str | None, str | None]],
+) -> set[tuple[str | None, str | None]]:
+    """AST-003 and AST-004 at the same checksum pointer identify a self-reference."""
+    omissions: set[tuple[str | None, str | None]] = set()
+    malformed: set[tuple[str | None, str | None]] = set()
+    for rule_id, path, pointer in identities:
+        if not (pointer or "").endswith("/file:checksum"):
+            continue
+        if rule_id == "PTL-AST-003":
+            omissions.add((path, pointer))
+        elif rule_id == "PTL-AST-004":
+            malformed.add((path, pointer))
+    return omissions & malformed
+
+
+def remediations_of(findings: Iterable[Any]) -> Iterator[tuple[Any, Remediation]]:
+    """Resolve effective policies together when multiple findings concern one field."""
+    items = list(findings)
+    omissions = paired_checksum_keys(
+        (f.rule_id, getattr(f, "path", None), getattr(f, "json_pointer", None)) for f in items
+    )
+    missing_hrefs = {
+        (getattr(f, "path", None), pointer.rsplit("/", 1)[0])
+        for f in items
+        if f.rule_id == "PTL-AST-001"
+        and (pointer := getattr(f, "json_pointer", None) or "").endswith("/href")
+    }
+    for finding in items:
+        key = (getattr(finding, "path", None), getattr(finding, "json_pointer", None))
+        parent, _, field = (key[1] or "").rpartition("/")
+        if key in omissions and finding.rule_id == "PTL-AST-004":
+            yield finding, _instruct("Omit file:checksum on this self-referencing asset.")
+        elif key in omissions and finding.rule_id == "PTL-AST-003":
+            yield finding, SELF_REFERENCE_REMEDIATION
+        elif (
+            finding.rule_id in {"PTL-AST-001", "PTL-AST-003", "PTL-AST-004"}
+            and field in ("type", "roles", "file:size", "file:checksum")
+            and (key[0], parent) in missing_hrefs
+        ):
+            yield (
+                finding,
+                _instruct(
+                    "Set the asset href before running portolan check --fix to fill its metadata."
+                ),
+            )
+        else:
+            yield finding, remediation_of(finding)

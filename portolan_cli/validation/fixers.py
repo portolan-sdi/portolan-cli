@@ -26,7 +26,7 @@ from rashid_core.api import (
 
 from portolan_cli.metadata.fix import FixAction, FixReport, FixResult, skipped_outside_paths
 from portolan_cli.report import emit
-from portolan_cli.validation.remediation import remediation_of
+from portolan_cli.validation.remediation import remediations_of
 from portolan_core.errors import InvalidStacObjectError
 from portolan_core.stac_links import (
     carry_link_fields,
@@ -1632,8 +1632,8 @@ def _refresh_collection_fields(
 def auto_fixer_keys(findings: Iterable[Any]) -> list[str]:
     """The distinct fixer keys the findings call for, in execution order."""
     wanted = set()
-    for finding in findings:
-        fixer = remediation_of(finding).fixer
+    for _, remediation in remediations_of(findings):
+        fixer = remediation.fixer
         if fixer in FIXERS:
             wanted.add(fixer)
     for composite, members in _COMPOSED_OF.items():

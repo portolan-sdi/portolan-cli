@@ -9,13 +9,13 @@ from typing import Any
 
 import pytest
 from rashid_core import validate
-from rashid_core.api import Severity, ValidationOptions
+from rashid_core.api import RulesConfig, Severity, ValidationOptions
 from rashid_core.model import Finding
 
 from portolan_cli.metadata.fix import FixAction, FixResult
 from portolan_cli.validation import fixers as fixers_module
 from portolan_cli.validation.fixers import FIXERS, apply_fixers, auto_fixer_keys
-from portolan_cli.validation.remediation import RULE_REMEDIATION, Bucket
+from portolan_cli.validation.remediation import RULE_REMEDIATION, Bucket, remediation_of
 
 pytestmark = pytest.mark.unit
 
@@ -78,6 +78,49 @@ def _tiny_catalog(root: Path, *, collection: str = "roads") -> Path:
         },
     )
     return root / collection
+
+
+@pytest.mark.parametrize("relation", ["child", "license"])
+def test_iri_syntax_finding_keeps_structural_repair_available(
+    tmp_path: Path, relation: str
+) -> None:
+    _tiny_catalog(tmp_path, collection="summer roads")
+    path = tmp_path / "catalog.json"
+    data = _read_json(path)
+    href = "./summer roads/collection.json"
+    data["links"] = [{"rel": relation, "href": href, "type": "application/json"}]
+    _write_json(path, data)
+
+    findings = [
+        finding
+        for finding in validate(tmp_path, options=ValidationOptions(data=False)).findings
+        if finding.rule_id == "PTL-LNK-006" and finding.actual == href
+    ]
+    assert len(findings) == 1
+    assert remediation_of(findings[0]).bucket is Bucket.INSTRUCT
+    assert auto_fixer_keys(findings) == ["links"]
+    apply_fixers(tmp_path, findings, dry_run=False)
+    repaired = next(link["href"] for link in _read_json(path)["links"] if link["rel"] == relation)
+    assert repaired == ("./summer%20roads/collection.json" if relation == "child" else href)
+
+
+def test_informational_iri_syntax_finding_never_selects_links(tmp_path: Path) -> None:
+    _tiny_catalog(tmp_path, collection="summer roads")
+    path = tmp_path / "catalog.json"
+    data = _read_json(path)
+    data["links"] = [{"rel": "child", "href": "./summer roads/collection.json"}]
+    _write_json(path, data)
+    options = ValidationOptions(
+        data=False, config=RulesConfig(severity_overrides={"PTL-LNK-006": Severity.INFO})
+    )
+    findings = [
+        finding
+        for finding in validate(tmp_path, options=options).findings
+        if finding.rule_id == "PTL-LNK-006"
+    ]
+    assert len(findings) == 1
+    assert findings[0].severity is Severity.INFO
+    assert auto_fixer_keys(findings) == []
 
 
 def _organizing_catalog(root: Path, *, collection: str = "roads") -> Path:
@@ -1074,6 +1117,86 @@ class TestChecksumFixer:
         data["assets"] = {"data": {"href": "./roads.parquet", **asset}}
         _write_json(collection / "collection.json", data)
         return collection
+
+    def test_self_reference_requires_manual_correction(self, tmp_path: Path) -> None:
+        collection = self._collection_with_file(tmp_path, {})
+        path = collection / "collection.json"
+        data = _read_json(path)
+        data["assets"]["self"] = {
+            "href": "./collection.json",
+            "file:size": 1,
+            "file:checksum": "0" * 64,
+        }
+        _write_json(path, data)
+
+        def self_findings() -> list[Finding]:
+            return [
+                finding
+                for finding in validate(tmp_path, options=ValidationOptions(data=False)).findings
+                if finding.rule_id in {"PTL-AST-003", "PTL-AST-004"}
+                and (finding.json_pointer or "").startswith("/assets/self/")
+            ]
+
+        findings = self_findings()
+        assert len(findings) == 3
+        before = _snapshot(tmp_path)
+        result = apply_fixers(tmp_path, findings, dry_run=False)
+        assert result.selected == []
+        assert _snapshot(tmp_path) == before
+
+        data["assets"]["self"] = {"href": "./collection.json"}
+        _write_json(path, data)
+        assert self_findings() == []
+
+    @pytest.mark.parametrize(
+        ("field", "value"), [("file:size", 1), ("file:checksum", "1220" + "0" * 64)]
+    )
+    @pytest.mark.parametrize("severity", [None, Severity.WARNING])
+    def test_rashid_self_reference_diagnostic_keeps_manual_ownership(
+        self, tmp_path: Path, field: str, value: Any, severity: Severity | None
+    ) -> None:
+        collection = _tiny_catalog(tmp_path)
+        path = collection / "collection.json"
+        data = _read_json(path)
+        data["assets"] = {"self": {"href": "./collection.json", field: value}}
+        _write_json(path, data)
+        overrides = {"PTL-AST-003": severity} if severity is not None else {}
+        options = ValidationOptions(data=False, config=RulesConfig(severity_overrides=overrides))
+
+        findings = [
+            finding
+            for finding in validate(tmp_path, options=options).findings
+            if finding.rule_id == "PTL-AST-003" and finding.json_pointer == f"/assets/self/{field}"
+        ]
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding.severity is (severity or Severity.ERROR)
+        assert finding.fix_hint is not None
+        assert finding.fix_hint.startswith("remove ")
+        assert remediation_of(finding).bucket is Bucket.INSTRUCT
+        assert auto_fixer_keys(findings) == []
+
+    @pytest.mark.parametrize("fields", [{}, {"file:checksum": "0" * 64}])
+    def test_empty_asset_does_not_select_metadata_fixers(
+        self, tmp_path: Path, fields: dict[str, Any]
+    ) -> None:
+        collection = _tiny_catalog(tmp_path)
+        path = collection / "collection.json"
+        data = _read_json(path)
+        data["assets"] = {"empty": fields}
+        _write_json(path, data)
+
+        findings = [
+            finding
+            for finding in validate(tmp_path, options=ValidationOptions(data=False)).findings
+            if finding.rule_id in {"PTL-AST-001", "PTL-AST-003", "PTL-AST-004"}
+            and (finding.json_pointer or "").startswith("/assets/empty/")
+        ]
+        assert {finding.json_pointer for finding in findings} == {
+            f"/assets/empty/{field}"
+            for field in ("href", "type", "roles", "file:size", "file:checksum")
+        }
+        assert auto_fixer_keys(findings) == []
 
     def test_size_and_checksum_are_computed(self, tmp_path: Path) -> None:
         import hashlib
