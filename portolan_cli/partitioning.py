@@ -5,7 +5,11 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import shutil
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
@@ -13,6 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from portolan_core.config import get_setting
+from portolan_core.errors import ConversionError
 from portolan_core.json_io import write_json_atomic
 from portolan_core.stac_links import (
     contained_link_target,
@@ -24,8 +29,7 @@ from portolan_core.stac_links import (
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-    from pathlib import Path
+    from collections.abc import Iterable, Iterator
 
     from portolan_core.config import ConfigSource
 
@@ -67,6 +71,26 @@ PARTITION_COLUMNS = {
     "quadkey": "quadkey",
     "a5": "a5_cell",
 }
+
+
+@contextmanager
+def outside_key_value_directories(source: Path) -> Iterator[Path]:
+    """Yield a path to ``source`` that no ``key=value`` directory is part of.
+
+    DuckDB writes the directory value over a column of the file: https://github.com/geoparquet/geoparquet-io/issues/1545
+    """
+    if not any("=" in part for part in source.parent.parts):
+        yield source
+        return
+    with tempfile.TemporaryDirectory(prefix="portolan-read-") as scratch:
+        link = Path(scratch) / source.name
+        if "=" in scratch:
+            raise ConversionError(f"set TMPDIR to a path with no '=' to read {source.name}")
+        try:
+            link.symlink_to(source.absolute())
+        except OSError:  # Windows refuses a link without the privilege
+            shutil.copy2(source, link)
+        yield link
 
 
 def should_partition(
@@ -181,8 +205,6 @@ def partition_geoparquet(
     verbose: bool = False,
 ) -> list[Path]:
     """Partition a GeoParquet file using spatial indexing."""
-    import shutil
-
     from geoparquet_io.core.partition.by_kdtree import (
         partition_by_kdtree,
     )
@@ -194,25 +216,27 @@ def partition_geoparquet(
 
     partition_col = PARTITION_COLUMNS.get(strategy, f"{strategy}_cell")
 
-    try:
-        # Call geoparquet-io partition function
-        # Hive=True (each partition becomes a STAC Item with item.json)
-        partition_by_kdtree(
-            input_parquet=str(input_path),
-            output_folder=str(output_dir),
-            hive=True,
-            auto_target_rows=("rows", target_rows),
-            keep_kdtree_column=True,  # Enable partition pruning
-            verbose=verbose,
-            compression="ZSTD",
-            compression_level=15,
-        )
-    except Exception:
-        # Rollback: remove any partial partition directories created
-        for partition_dir in output_dir.glob(f"{partition_col}=*"):
-            if partition_dir.is_dir():
-                shutil.rmtree(partition_dir)
-        raise
+    # The rollback removes partitions, so an unusable source must fail before it.
+    with outside_key_value_directories(input_path) as source:
+        try:
+            # Call geoparquet-io partition function
+            # Hive=True (each partition becomes a STAC Item with item.json)
+            partition_by_kdtree(
+                input_parquet=str(source),
+                output_folder=str(output_dir),
+                hive=True,
+                auto_target_rows=("rows", target_rows),
+                keep_kdtree_column=True,  # Enable partition pruning
+                verbose=verbose,
+                compression="ZSTD",
+                compression_level=15,
+            )
+        except Exception:
+            # Rollback: remove any partial partition directories created
+            for partition_dir in output_dir.glob(f"{partition_col}=*"):
+                if partition_dir.is_dir():
+                    shutil.rmtree(partition_dir)
+            raise
 
     # Collect created partition files
     return _collect_partition_files(output_dir, strategy)

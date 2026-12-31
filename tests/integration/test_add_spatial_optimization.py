@@ -184,6 +184,43 @@ class TestAnAddReadsEachFooterOnce:
         assert _covering(target) is not None
 
 
+class TestALocalTimeBecomesUtc:
+    """The writer has no other time zone. The instants stay, and the operator reads the old zone."""
+
+    @pytest.mark.parametrize("command", ["add", "check --fix"])
+    def test_the_rewrite_keeps_each_instant_and_names_the_zone(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        root = tmp_path / "catalog"
+        target = root / "roads" / "roads.parquet"
+        target.parent.mkdir(parents=True)
+        table = pq.read_table(POINTS)
+        instants = [
+            1_700_000_000_000_001_000 + row for row in range(0, table.num_rows * 1000, 1000)
+        ]
+        seen = pa.array(instants, pa.timestamp("ns", "Europe/Paris"))
+        pq.write_table(table.append_column("seen", seen), target)
+        _init(root)
+        config = root / ".portolan" / "config.yaml"
+        rewrites = config.read_text(encoding="utf-8")
+        if command == "check --fix":
+            config.write_text(rewrites + "conversion:\n  vector:\n    add_bbox: false\n")
+        output = _add(root, target)
+        if command == "check --fix":
+            assert "Europe/Paris" not in output
+            config.write_text(rewrites)
+            output = CliRunner().invoke(cli, ["check", str(root), "--fix"]).output
+
+        assert "Column 'seen' is now in UTC. It was in Europe/Paris." in output
+        kept = pq.read_table(target).sort_by("seen")["seen"]
+        assert kept.type == pa.timestamp("us", "UTC")
+        assert kept.cast(pa.timestamp("ns", "UTC")).cast(pa.int64()).to_pylist() == instants
+        report = CliRunner().invoke(cli, ["check", str(root)]).output
+        assert "PTL-DAT-020" in report
+        assert "PTL-DAT-007" not in report
+        assert "PTL-DAT-012" not in report
+
+
 class TestAddLeavesFilesAlone:
     def test_conformant_geoparquet_is_copied_untouched(self, tmp_path: Path) -> None:
         """A file that already carries the column costs nothing to add."""

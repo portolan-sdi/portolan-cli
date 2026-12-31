@@ -38,11 +38,12 @@ from portolan_cli.formats import (
     remember,
     run_scope,
 )
+from portolan_cli.partitioning import outside_key_value_directories
 from portolan_cli.report import emit
 from portolan_cli.viz.thumbnail import (
     thumbnail_path_for,
 )
-from portolan_core.constants import GEOSPATIAL_EXTENSIONS
+from portolan_core.constants import GEOSPATIAL_EXTENSIONS, TABULAR_EXTENSIONS
 from portolan_core.errors import (
     ConversionError,
     ConversionFailedError,
@@ -493,6 +494,23 @@ def _provenance_path(source: Path, state: RunState | None = None) -> tuple[str, 
     if state is not None and resolved.is_relative_to(state.catalog_root.resolve()):
         return "catalog", resolved.relative_to(state.catalog_root.resolve()).as_posix()
     return "absolute", resolved.as_posix()
+
+
+def read_source(source: Path, layer: str | None = None) -> Any:
+    """Read a vector or tabular file as a geoparquet-io table with only the file's own columns."""
+    import geoparquet_io as gpio
+
+    suffix = source.suffix.lower()
+    if suffix == ".parquet":
+        # Not gpio.convert: it renames the geometry column and repairs shapes.
+        return gpio.read(str(source), partitioning=None)
+    if layer is not None:
+        return gpio.convert(str(source), layer=layer)
+    if suffix not in TABULAR_EXTENSIONS:
+        # GDAL reads no column from the path, and a shapefile needs the files beside it.
+        return gpio.convert(str(source))
+    with outside_key_value_directories(source) as path:
+        return gpio.convert(str(path))
 
 
 def with_provenance(table: Any, source: Path) -> Any:
@@ -1627,16 +1645,13 @@ def _convert_vector_layer(
     settings: VectorSettings | None = None,
 ) -> None:
     """Convert a single layer from a multi-layer file to GeoParquet."""
-    import geoparquet_io as gpio
-
     if settings is None:
         settings = VectorSettings()
 
     resolved = settings
 
     def _run() -> None:
-        table = gpio.convert(source, layer=layer)
-        table = apply_vector_settings(table, resolved)
+        table = apply_vector_settings(read_source(source, layer), resolved)
         with_provenance(table, source).write(output)
 
     run_with_transient_convert_retry(_run, source_name=f"{source.name}:{layer}")

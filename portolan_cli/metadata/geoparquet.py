@@ -6,8 +6,10 @@ import base64
 import hashlib
 import json
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, TypeVar, overload
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from pyproj import CRS
 from pyproj.exceptions import CRSError
@@ -17,10 +19,9 @@ from portolan_core.models.schema import ColumnSchema, SchemaModel
 from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
-    import pyarrow as pa
 from portolan_core.bbox import BBOX_2D_LEN
 
 T = TypeVar("T")
@@ -228,9 +229,8 @@ def _spatial_layout(parquet: pq.ParquetFile) -> SpatialLayout:
     primary = geo.get("primary_column", "geometry")
     columns = geo.get("columns")
     column_meta = columns.get(primary, {}) if isinstance(columns, dict) else {}
-    covering = column_meta.get("covering") if isinstance(column_meta, dict) else None
-    bbox_paths = covering.get("bbox") if isinstance(covering, dict) else None
-    if not isinstance(bbox_paths, dict):
+    bbox_paths = _bbox_paths(column_meta)
+    if bbox_paths is None:
         return SpatialLayout(is_geoparquet=True, has_bbox_covering=False)
 
     # The covering entry names the leaf paths of the struct. Its root must be a
@@ -242,6 +242,13 @@ def _spatial_layout(parquet: pq.ParquetFile) -> SpatialLayout:
     return SpatialLayout(is_geoparquet=True, has_bbox_covering=covers)
 
 
+def _bbox_paths(column_meta: Any) -> dict[str, Any] | None:
+    """The leaf paths of the bbox covering that a ``geo`` column entry declares, or None."""
+    covering = column_meta.get("covering") if isinstance(column_meta, dict) else None
+    paths = covering.get("bbox") if isinstance(covering, dict) else None
+    return paths if isinstance(paths, dict) else None
+
+
 class RewriteFidelity(NamedTuple):
     """What a rewrite must not lose, read from one Parquet footer."""
 
@@ -250,6 +257,8 @@ class RewriteFidelity(NamedTuple):
     columns: frozenset[str]
     extra_keys: frozenset[bytes] = frozenset()
     geo_columns: dict[str, dict[str, Any]] | None = None
+    #: The type of each column, without the bbox covering that the writer owns.
+    types: Mapping[str, pa.DataType] = MappingProxyType({})
     field_metadata: dict[str | tuple[str, ...], dict[bytes, bytes]] | None = None
 
 
@@ -285,6 +294,8 @@ def _rewrite_fidelity(parquet: pq.ParquetFile) -> RewriteFidelity:
         for name, entry in (columns.items() if isinstance(columns, dict) else ())
         if isinstance(entry, dict)
     }
+    paths = (_bbox_paths(column_meta) or {}).values()
+    covering = {path[0] for path in paths if isinstance(path, list) and path}
     return RewriteFidelity(
         row_count=parquet.metadata.num_rows,
         crs=crs,
@@ -292,7 +303,33 @@ def _rewrite_fidelity(parquet: pq.ParquetFile) -> RewriteFidelity:
         extra_keys=frozenset(metadata) - _WRITER_OWNED_KEYS,
         geo_columns=geo_columns,
         field_metadata=_raw_field_metadata(parquet, frozenset(geo_columns)),
+        types={
+            field.name: _plain_type(field.type)
+            for field in parquet.schema_arrow
+            if field.name not in covering
+        },
     )
+
+
+def _plain_type(kind: pa.DataType) -> pa.DataType:
+    """Remove what a rewrite may change without loss: the encoding, and a coarser time unit."""
+    if isinstance(kind, pa.BaseExtensionType):
+        kind = kind.storage_type
+    if isinstance(kind, pa.DictionaryType):
+        kind = kind.value_type
+    if pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
+        return pa.string()
+    if pa.types.is_large_binary(kind) or pa.types.is_binary_view(kind):
+        return pa.binary()
+    if isinstance(kind, pa.TimestampType) and kind.unit != "ns":
+        return pa.timestamp("us", kind.tz)
+    if pa.types.is_time32(kind):
+        return pa.time64("us")
+    if isinstance(kind, pa.ListType | pa.LargeListType | pa.FixedSizeListType):
+        return pa.list_(_plain_type(kind.value_type))
+    if isinstance(kind, pa.StructType):
+        return pa.struct([(field.name, _plain_type(field.type)) for field in kind])
+    return kind
 
 
 def _raw_field_metadata(

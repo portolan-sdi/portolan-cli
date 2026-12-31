@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pystac
+from pyarrow.types import is_null
 from pyproj import CRS
 
 from portolan_cli.collection_id import normalize_collection_id, validate_collection_id
@@ -32,6 +33,7 @@ from portolan_cli.convert import (
     claim_output,
     convert_with_handler,
     distinct_output_path,
+    read_source,
     run_with_transient_convert_retry,
     with_provenance,
 )
@@ -67,6 +69,7 @@ from portolan_cli.metadata_yaml import (
     apply_temporal_defaults,
     validate_metadata,
 )
+from portolan_cli.partitioning import PARTITION_COLUMNS
 from portolan_cli.plugins.formats import FormatContext, extension_of, handler_for
 from portolan_cli.raster_assets import (
     RASTER_SUFFIXES,
@@ -147,6 +150,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
     from datetime import datetime
 
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     from portolan_cli.plugins.formats import FormatHandler
@@ -2642,8 +2646,6 @@ def convert_vector(
         Path to the output GeoParquet file, or ``partition_dir`` when the
         table was written as partitions.
     """
-    import geoparquet_io as gpio
-
     from portolan_cli.convert import (
         _write_partitioned,
         only_layer,
@@ -2701,11 +2703,10 @@ def convert_vector(
         partition_dir = None
     resolved = settings
     layer = only_layer(source)
-    selection = {} if layer is None else {"layer": layer}
 
     def _run() -> None:
         table = apply_vector_settings(
-            gpio.convert(str(source), **selection), resolved, partitioned=partition_dir is not None
+            read_source(source, layer), resolved, partitioned=partition_dir is not None
         )
         if partition_dir is None:
             with_provenance(table, source).write(str(output_path))
@@ -2761,12 +2762,10 @@ def _rewrite_parquet_in_place(
     source: Path, settings: VectorSettings, before: RewriteFidelity | None
 ) -> None:
     """Rewrite a GeoParquet file with the vector settings applied."""
-    import geoparquet_io as gpio
-
     temp_path = source.with_name(f".{source.stem}{REWRITE_TEMP_INFIX}.parquet")
 
     def _run() -> None:
-        table = apply_vector_settings(gpio.convert(str(source)), settings)
+        table = apply_vector_settings(read_source(source), settings)
         table.write(str(temp_path))
 
     try:
@@ -2779,7 +2778,15 @@ def _rewrite_parquet_in_place(
         footer = open_footer(temp_path)
         try:
             rewritten = footer if footer is not None else temp_path
-            _assert_rewrite_kept_everything(source, rewritten, before)
+            _assert_rewrite_kept_everything(
+                source,
+                rewritten,
+                before,
+                # A quadkey sort adds the same column as a quadkey index.
+                index_columns={
+                    PARTITION_COLUMNS.get(name) for name in (settings.spatial_index, settings.sort)
+                },
+            )
             metadata = geoparquet_metadata_of(footer) if footer is not None else None
         finally:
             if footer is not None:
@@ -2789,6 +2796,10 @@ def _rewrite_parquet_in_place(
         if footer is not None and metadata is not None:
             remember("parquet.footer", source, footer)
             remember("geoparquet.metadata", source, metadata)
+        for name, kind in before.types.items() if before is not None else ():
+            # The guard lets a time zone change only to UTC.
+            if (zone := getattr(kind, "tz", None)) not in (None, "UTC"):
+                emit("warn", f"Column '{name}' is now in UTC. It was in {zone}.")
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -2811,8 +2822,30 @@ def _means_wgs84(crs: Any) -> bool:
         return False
 
 
+def _keeps_instants(source: Path, name: str, before: pa.DataType, after: pa.DataType) -> bool:
+    """Report whether a column with a time zone kept each instant when it became UTC in us."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if after != pa.timestamp("us", "UTC") or getattr(before, "tz", None) is None:
+        return False
+    count("parquet.opens")
+    # Not DuckDB: it reads ns in microseconds and hides the loss.
+    with pq.ParquetFile(source) as parquet:
+        try:
+            for batch in parquet.iter_batches(columns=[name]):
+                batch.column(0).cast(after)
+        except pa.ArrowInvalid:
+            return False
+    return True
+
+
 def _assert_rewrite_kept_everything(
-    source: Path, rewritten: Path | pq.ParquetFile, before: RewriteFidelity | None
+    source: Path,
+    rewritten: Path | pq.ParquetFile,
+    before: RewriteFidelity | None,
+    *,
+    index_columns: AbstractSet[str | None] = frozenset(),
 ) -> None:
     """Refuse a rewrite that would replace good data with worse data.
 
@@ -2832,6 +2865,21 @@ def _assert_rewrite_kept_everything(
     dropped = before.columns - after.columns
     if dropped:
         raise RewriteFidelityError(source.name, f"the columns {sorted(dropped)}")
+
+    added = after.types.keys() - before.columns - index_columns
+    if added:
+        raise RewriteFidelityError(
+            source.name, f"its schema, because the rewrite added the columns {sorted(added)}"
+        )
+    for name, kind in before.types.items():
+        if (
+            not is_null(kind)
+            and after.types.get(name, kind) != kind
+            and not _keeps_instants(source, name, kind, after.types[name])
+        ):
+            raise RewriteFidelityError(
+                source.name, f"the type of the column {name}: {kind} became {after.types[name]}"
+            )
 
     lost_keys = before.extra_keys - after.extra_keys
     if lost_keys:
@@ -2888,8 +2936,6 @@ def _lost_field_metadata(before: RewriteFidelity, after: RewriteFidelity) -> str
 
 def convert_tabular(source: Path, dest_dir: Path, *, state: RunState | None = None) -> Path:
     """Convert tabular file to Parquet using geoparquet-io."""
-    import geoparquet_io as gpio
-
     default_path = dest_dir / f"{source.stem}.parquet"
     output_path = claim_output(source, default_path, state=state)
 
@@ -2903,7 +2949,7 @@ def convert_tabular(source: Path, dest_dir: Path, *, state: RunState | None = No
     # gpio.convert() reads plain tables with geometry_column=None (gpio v1.2.0+ writes them
     # correctly). The shared retry covers a transient DuckDB "Query interrupted".
     def _run() -> None:
-        table = gpio.convert(str(source))
+        table = read_source(source)
         with_provenance(table, source).write(str(output_path))
 
     if state is None:
