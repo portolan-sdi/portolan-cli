@@ -371,6 +371,31 @@ def test_a_raster_goes_only_when_the_output_has_each_band_and_each_pixel(
     assert get_legacy_files_to_remove(ConversionReport(results=[result])) == [source] * goes
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_source_stays_when_only_its_last_shape_differs(tmp_path: Path, *, moved: bool) -> None:
+    """The rows fill more than one batch of 65,536 rows."""
+    source, output = tmp_path / "a.fgb", tmp_path / "a.parquet"
+    places = np.arange(65_600.0)
+    frame = geopandas.GeoDataFrame(geometry=geopandas.points_from_xy(places, places), crs=3857)
+    frame.to_file(source, SPATIAL_INDEX="NO")
+    places[-1] += moved
+    frame.set_geometry(geopandas.points_from_xy(places, places), crs=3857).to_parquet(output)
+    result = ConversionResult(
+        source=source,
+        output=output,
+        format_from="FlatGeobuf",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    kept = get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+
+    assert kept == moved
+
+
 # Tests: remove_legacy_files
 
 

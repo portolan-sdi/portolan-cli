@@ -217,28 +217,52 @@ def _reason_to_keep(
                     )
                 )
             return None if same else "the output does not hold each pixel of it"
-        import pyogrio
-
-        count("vector.opens")
-        layers = pyogrio.list_layers(source)
-        if len(layers) != 1 or (source.suffix.lower() == ".gpkg" and _gpkg_tables(source) != 1):
-            return "the output holds only one layer of it"
-        if _source_shapes(source) != _output_shapes(output):
-            return "the output has other rows or shapes"
+        return _reason_to_keep_vector(source, output)
     except Exception as err:  # an unknown content is a reason to keep the file
         logger.debug("Could not compare %s with %s", source, output, exc_info=err)
         return "Portolan cannot compare it with its output"
+
+
+def _reason_to_keep_vector(source: Path, output: Path) -> str | None:
+    import pyogrio
+
+    suffix = source.suffix.lower()
+    count("vector.opens")
+    layers = [str(name) for name, _ in pyogrio.list_layers(source)]
+    if len(layers) != 1:
+        return "the output holds only one layer of it"
+    if suffix == ".gpkg":
+        tables, columns = _gpkg_contents(source, layers[0])
+        if tables != 1:
+            return "the output holds only one layer of it"
+        count("parquet.opens")
+        missing = columns - set(pq.read_schema(output).names)
+        if missing:
+            return f"the output has no column {', '.join(sorted(missing))}"
+    if suffix == ".shp":
+        encoding = source.with_suffix(".cpg")
+        # The conversion writes ISO-8859-1 when it finds no encoding, and that is a guess.
+        if not encoding.exists() or encoding.read_text(errors="replace").strip() == "ISO-8859-1":
+            return "its .cpg file does not prove the encoding of its text"
+    if _source_shapes(source) != _output_shapes(output):
+        return "the output has other rows or shapes"
     return None
 
 
-def _gpkg_tables(source: Path) -> int:
-    """Count the tables of the user, because pyogrio lists no raster and no unregistered table."""
-    query = (
+def _gpkg_contents(source: Path, layer: str) -> tuple[int, set[str]]:
+    """Count the tables and name the columns, because GDAL can skip a table or a column."""
+    tables = (
         "SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'view') "
         "AND name NOT GLOB 'gpkg_*' AND name NOT GLOB 'rtree_*' AND name NOT GLOB 'sqlite_*'"
     )
+    # The output can give the geometry another name.
+    columns = (
+        "SELECT name FROM pragma_table_info(?1) WHERE name NOT IN "
+        "(SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?1)"
+    )
     with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as database:
-        return int(database.execute(query).fetchone()[0])
+        names = {str(name) for (name,) in database.execute(columns, (layer,))}
+        return int(database.execute(tables).fetchone()[0]), names
 
 
 def _source_shapes(source: Path) -> tuple[int, int]:

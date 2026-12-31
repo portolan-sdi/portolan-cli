@@ -235,7 +235,7 @@ def test_a_tiff_with_two_images_stays_as_it_is(
         result = run_cli("add", "--portolan-dir", str(root), str(source), expect=None)
 
     assert source.read_bytes() == before
-    assert "lost 1 of its 2 images" in result.output
+    assert "has 2 images, and a COG holds one. The file is unchanged." in result.output
 
 
 def test_a_tiled_tiff_with_two_images_gets_no_statistics(root: Path, run_cli: RunCli) -> None:
@@ -248,7 +248,7 @@ def test_a_tiled_tiff_with_two_images_gets_no_statistics(root: Path, run_cli: Ru
 
     with rasterio.open(source) as image:
         assert len(image.subdatasets) == 2
-    assert "lost 1 of its 2 images" in result.output
+    assert "has 2 images, and a COG holds one. The file is unchanged." in result.output
 
 
 def test_a_text_source_stays_because_a_conversion_changes_its_values(
@@ -270,6 +270,66 @@ def test_a_text_source_stays_because_a_conversion_changes_its_values(
         assert (root / "c" / name).with_suffix(".parquet").exists()
         assert (root / "c" / name).read_text(encoding="utf-8") == text
         assert f"Kept {name}: its values are text" in result.output
+
+
+@converts_geopackage
+@pytest.mark.parametrize(
+    ("declared", "goes"),
+    [
+        ("TEXT(20)", True),
+        ("VARCHAR(20)", False),
+        ("BIGINT", False),
+        ("NUMERIC(10,2)", False),
+        ("TIMESTAMP", False),
+        ("UUID", False),
+        ("JSON", False),
+    ],
+)
+def test_a_geopackage_stays_when_gdal_ignores_one_of_its_columns(
+    root: Path, run_cli: RunCli, declared: str, *, goes: bool
+) -> None:
+    source = root / "c" / "a.gpkg"
+    write_source(source, [SQUARE])
+    with closing(sqlite3.connect(source)) as database:
+        database.execute(f"ALTER TABLE a ADD COLUMN extra {declared}")
+        database.commit()
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert source.exists() != goes
+    assert ("Kept a.gpkg: the output has no column extra" in result.output) != goes
+
+
+@pytest.mark.parametrize("encoding_file", [True, False])
+def test_a_shapefile_stays_when_nothing_names_its_encoding(
+    root: Path, run_cli: RunCli, *, encoding_file: bool
+) -> None:
+    """``check --fix`` writes a guess to the missing file, and Cyrillic text then changes."""
+    source = root / "c" / "a.shp"
+    frame = geopandas.GeoDataFrame({"name": ["Привет"]}, geometry=[SQUARE], crs="EPSG:4326")
+    frame.to_file(source, encoding="cp1251")
+    if not encoding_file:
+        source.with_suffix(".cpg").unlink()
+
+    # The second run finds the guess of the first run.
+    for flags in ([], ["--remove-legacy"]):
+        run_cli("check", str(root), "--fix", *flags, expect=None)
+
+    assert source.exists() != encoding_file
+    names = pq.read_table(source.with_suffix(".parquet"))["name"].to_pylist()
+    assert (names == ["Привет"]) == encoding_file
+
+
+@converts_geopackage
+def test_the_case_of_the_extension_has_no_effect(root: Path, run_cli: RunCli) -> None:
+    write_source(root / "c" / "a.gpkg", [SQUARE], frozenset({"raster"}))
+    (root / "c" / "a.gpkg").rename(root / "c" / "a.GPKG")
+    (root / "c" / "b.CSV").write_text("n,lat,lon\n1,1,1\n", encoding="utf-8")
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert "Kept a.GPKG: the output holds only one layer of it" in result.output
+    assert "Kept b.CSV: its values are text" in result.output
 
 
 def test_the_xml_metadata_of_a_source_stays(root: Path, run_cli: RunCli) -> None:
@@ -303,8 +363,9 @@ def test_two_identical_rasters_get_one_output_each(
     }
 
 
+@pytest.mark.parametrize("relative", ["files", "output"])
 def test_two_copies_of_an_old_output_get_one_output_each(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
 ) -> None:
     """The copies name a third file as their source, and the two paths differ in spelling."""
     write_tiff(tmp_path / "old.tiff", 1)
@@ -313,9 +374,10 @@ def test_two_copies_of_an_old_output_get_one_output_each(
         shutil.copy(tmp_path / "old.tif", tmp_path / name)
     monkeypatch.chdir(tmp_path)
 
-    report = convert_directory(
-        tmp_path, output_dir=tmp_path, file_paths=[Path("a.tif"), Path("a.tiff")], force=True
-    )
+    inputs, output = (Path(), tmp_path) if relative == "files" else (tmp_path, Path())
+    files = [inputs / "a.tif", inputs / "a.tiff"]
+
+    report = convert_directory(tmp_path, output_dir=output, file_paths=files, force=True)
 
     names = [result.output and result.output.name for result in report.results]
     assert names == ["a.tif", "a-tiff.tif"]

@@ -49,7 +49,6 @@ from portolan_core.errors import (
     ConversionFailedError,
     InvalidOutputError,
     OutputExistsError,
-    RewriteFidelityError,
 )
 from portolan_core.trace import count, current_span, span
 
@@ -1144,8 +1143,10 @@ def _rio_cogeo_cog(
 def _require_one_image(src: Any) -> None:
     """Refuse a file with more images, because a COG holds one and the others would go."""
     if src.subdatasets:
-        images = len(src.subdatasets)
-        raise RewriteFidelityError(Path(src.name).name, f"{images - 1} of its {images} images")
+        raise ConversionError(
+            f"{Path(src.name).name} has {len(src.subdatasets)} images, and a COG holds one. "
+            "The file is unchanged."
+        )
 
 
 def _cog_scratch(output: Path) -> Path:
