@@ -299,7 +299,8 @@ def test_a_geopackage_stays_when_gdal_ignores_one_of_its_columns(
     result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
 
     assert source.exists() != goes
-    assert (f"Kept a.gpkg: the output has no column {column.split()[0]}" in result.output) != goes
+    name = column.split(maxsplit=1)[0]
+    assert (f"Kept a.gpkg: the output has no column {name}" in result.output) != goes
 
 
 @pytest.mark.parametrize("encoding_file", [True, False])
