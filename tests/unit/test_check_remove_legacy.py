@@ -284,11 +284,32 @@ def test_a_source_with_unreadable_layers_stays(
 
 
 @pytest.mark.unit
+def test_a_source_that_a_plugin_converts_stays(tmp_path: Path) -> None:
+    """A plugin can claim a built-in extension, and its output can lack a column."""
+    source = tmp_path / "a.geojson"
+    shutil.copy(VALID / "points.geojson", source)
+    result = ConversionResult(
+        source=source,
+        output=VALID / "points.parquet",
+        format_from="GeoJSON",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+    report = ConversionReport(results=[result])
+
+    assert get_legacy_files_to_remove(report) == [source]
+    with patch("portolan_cli.plugins.formats.select_handler", return_value=("other", None)):
+        assert get_legacy_files_to_remove(report) == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "reason"),
     [
         ("a.csv", "the output has a different number of rows"),
-        ("a.plugin", "Portolan cannot compare a plugin format with its output"),
+        ("a.plugin", "Portolan cannot compare the output of a plugin with it"),
     ],
 )
 def test_a_source_that_nothing_proves_replaced_stays(

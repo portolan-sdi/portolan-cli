@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pyarrow.parquet as pq
 
 from portolan_cli.conversion_config import ConversionOverrides, get_conversion_overrides
@@ -29,6 +30,7 @@ from portolan_cli.formats import (
 from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
 from portolan_core.constants import GEOSPATIAL_EXTENSIONS, PARQUET_EXTENSION, SIDECAR_PATTERNS
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -143,7 +145,9 @@ class CheckReport:
 # Legacy File Removal Functions
 
 
-def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
+def get_legacy_files_to_remove(
+    report: ConversionReport, catalog_path: Path | None = None, state: RunState | None = None
+) -> list[Path]:
     """Identify the sources that an output of the conversion provably replaces."""
     files_to_remove: list[Path] = []
     # The file identity, because one file can have many paths (a link, a relative path, a case).
@@ -166,7 +170,7 @@ def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
         elif written[(output.stat().st_dev, output.stat().st_ino)] > 1:
             reason = "another source has the same output"
         else:
-            reason = _reason_to_keep(source, output)
+            reason = _reason_to_keep(source, output, catalog_path, state)
         if reason is None:
             files_to_remove.append(source)
         else:
@@ -175,22 +179,39 @@ def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
     return files_to_remove
 
 
-def _reason_to_keep(source: Path, output: Path) -> str | None:
+def _reason_to_keep(
+    source: Path, output: Path, catalog_path: Path | None, state: RunState | None
+) -> str | None:
     """Say what the output can lack of its source, or None when the output holds all of it."""
-    if source.suffix.lower() not in GEOSPATIAL_EXTENSIONS:
-        return "Portolan cannot compare a plugin format with its output"
+    from portolan_cli.plugins.formats import is_builtin, select_handler
+
     try:
+        selected = select_handler(source, catalog_path, state=state)
+        if selected is None or not is_builtin(selected[0]):
+            return "Portolan cannot compare the output of a plugin with it"
         if output.suffix.lower() == ".tif":
             import rasterio
 
+            count("raster.opens")
+            count("raster.opens")
             with rasterio.open(source) as old, rasterio.open(output) as new:
-                same = not old.subdatasets and (old.count, old.shape) == (new.count, new.shape)
-            return None if same else "the output does not hold each image or band of it"
+                same = (
+                    not old.subdatasets
+                    and (old.count, old.shape) == (new.count, new.shape)
+                    # A lossy COG keeps the size and changes the values.
+                    and all(
+                        np.array_equal(old.read(window=part), new.read(window=part), equal_nan=True)
+                        for _, part in new.block_windows(1)
+                    )
+                )
+            return None if same else "the output does not hold each pixel of it"
         import pyogrio
 
+        count("vector.opens")
         layers = pyogrio.list_layers(source)
         if len(layers) != 1 or (source.suffix.lower() == ".gpkg" and _gpkg_tables(source) != 1):
             return "the output holds only one layer of it"
+        count("vector.opens")
         if pyogrio.read_info(source, force_feature_count=True)["features"] != _rows(output):
             return "the output has a different number of rows"
         # A CSV with coordinate columns has no geometry type, and its rows are the proof.
@@ -214,20 +235,24 @@ def _gpkg_tables(source: Path) -> int:
 
 def _rows(output: Path) -> int:
     """Count the rows of a Parquet file or of a directory of partitions."""
-    files = output.rglob("*.parquet") if output.is_dir() else [output]
+    files = list(output.rglob("*.parquet")) if output.is_dir() else [output]
+    count("parquet.opens", len(files))
     return sum(pq.read_metadata(file).num_rows for file in files)
 
 
 def _source_shapes(source: Path) -> Counter[bytes | None]:
     import pyogrio
 
+    count("vector.opens")
     return _count_shapes(pyogrio.raw.read(source, columns=[])[2])
 
 
 def _output_shapes(output: Path) -> Counter[bytes | None]:
     file = next(output.rglob("*.parquet")) if output.is_dir() else output
+    count("parquet.opens")
     geo = json.loads((pq.read_metadata(file).metadata or {})[b"geo"])
     column = geo["primary_column"]
+    count("parquet.opens")
     table = pq.read_table(output, columns=[column], partitioning=None)
     return _count_shapes(table.column(column).to_pylist())
 
@@ -381,7 +406,7 @@ def check_directory(
 
         # Handle legacy file removal (only after actual conversions, not dry run)
         if remove_legacy and conversion_report is not None:
-            files_to_remove = get_legacy_files_to_remove(conversion_report)
+            files_to_remove = get_legacy_files_to_remove(conversion_report, catalog_path, state)
             if files_to_remove:
                 removed, errors = remove_legacy_files(files_to_remove)
                 report.legacy_removal_report = LegacyRemovalReport(

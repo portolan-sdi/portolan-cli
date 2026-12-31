@@ -24,6 +24,7 @@ from rasterio.transform import from_origin
 from shapely import from_wkb, normalize
 from shapely.geometry import Point, Polygon, box
 
+from portolan_cli.convert import convert_directory
 from portolan_cli.scan.check import check_directory
 
 if TYPE_CHECKING:
@@ -194,6 +195,47 @@ def test_a_tiff_stays_when_it_has_a_second_image(root: Path, run_cli: RunCli, pa
 
     assert source.with_suffix(".tif").exists()
     assert source.exists() == (pages > 1)
+
+
+def test_a_raster_with_a_lossy_output_stays(root: Path, run_cli: RunCli) -> None:
+    source = root / "c" / "a.tiff"
+    grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
+    noise = np.random.default_rng(0).integers(0, 255, (1, 600, 600), "uint8")
+    place = from_origin(0, 1, 0.001, 0.001)
+    with rasterio.open(source, "w", driver="GTiff", transform=place, **grid) as image:
+        image.write(noise)
+    with (root / ".portolan" / "config.yaml").open("a", encoding="utf-8") as config:
+        config.write("conversion:\n  cog:\n    compression: JPEG\n")
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert source.with_suffix(".tif").exists()
+    assert "Kept a.tiff: the output does not hold each pixel of it" in result.output
+
+
+def test_a_source_keeps_its_partition_directory_when_its_neighbor_goes(tmp_path: Path) -> None:
+    (tmp_path / ".portolan").mkdir()
+    (tmp_path / ".portolan" / "config.yaml").write_text(
+        "conversion:\n  vector:\n    spatial_index: kdtree\n    partition: true\n",
+        encoding="utf-8",
+    )
+    points = [Point(index % 200 / 20, index // 200 / 20) for index in range(60_000)]
+    for name in ("a.geojson", "a.shp"):
+        frame = geopandas.GeoDataFrame(
+            {"src": [name] * len(points)}, geometry=points, crs="EPSG:4326"
+        )
+        frame.to_file(tmp_path / name)
+    sources = [tmp_path / "a.geojson", tmp_path / "a.shp"]
+
+    first = convert_directory(tmp_path, file_paths=sources, catalog_path=tmp_path, workers=2)
+    again = convert_directory(tmp_path, file_paths=sources[1:], catalog_path=tmp_path)
+
+    outputs = [tmp_path / "a", tmp_path / "a-shp"]
+    assert [result.output for result in first.results] == outputs
+    assert [result.output for result in again.results] == outputs[1:]
+    for source, output in zip(sources, outputs, strict=True):
+        values = [pq.ParquetFile(path).read(["src"]) for path in output.rglob("*.parquet")]
+        assert {row["src"] for table in values for row in table.to_pylist()} == {source.name}
 
 
 def test_a_forced_run_writes_a_shared_name_once(root: Path) -> None:
