@@ -595,7 +595,17 @@ class TestConfigSeam:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("platform", "free"), [("linux", True), ("darwin", False)])
+@pytest.mark.parametrize(
+    ("platform", "free"),
+    [
+        pytest.param(
+            "linux",
+            True,
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="WindowsPath ignores case"),
+        ),
+        ("darwin", False),
+    ],
+)
 def test_names_that_differ_in_case_are_one_output_where_the_file_system_ignores_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, *, free: bool
 ) -> None:
