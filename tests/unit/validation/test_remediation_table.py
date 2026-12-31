@@ -74,6 +74,23 @@ class TestBucketInvariants:
         }
         assert live_buckets == {Bucket.EXTERNAL}
 
+    def test_expose_headers_requirement_names_no_header_list(self) -> None:
+        """rashid names the missing headers, so a list copied here goes stale."""
+        requirement = RULE_REMEDIATION["PTL-LIV-004"].requirement
+        named = [
+            header
+            for header in (
+                "Content-Type",
+                "Content-Length",
+                "Content-Range",
+                "Accept-Ranges",
+                "ETag",
+            )
+            if header in requirement
+        ]
+        assert named == []
+        assert "Access-Control-Expose-Headers" in requirement
+
     def test_unserved_link_target_is_a_push_not_a_host_setting(self) -> None:
         remediation = RULE_REMEDIATION["PTL-LIV-006"]
         assert remediation.bucket is Bucket.INSTRUCT
