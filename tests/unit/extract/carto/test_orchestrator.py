@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from portolan_cli.extract.carto import orchestrator
 from portolan_cli.extract.carto.discovery import (
@@ -25,7 +29,7 @@ from portolan_cli.extract.common.report import LayerResult, save_report, source_
 from tests.support.extract import make_report
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
 
 pytestmark = [pytest.mark.unit]
 
@@ -36,8 +40,17 @@ def _result(tables: list[CartoTableInfo]) -> CartoDiscoveryResult:
     )
 
 
-def _patch_discovery(monkeypatch: pytest.MonkeyPatch, tables: list[CartoTableInfo]) -> None:
-    """Patch enumeration (names) and geometry resolution (per-name lookup)."""
+def _no_count(*_: Any, **__: Any) -> dict[str, Any]:
+    raise CartoDiscoveryError("no count")
+
+
+def _patch_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tables: list[CartoTableInfo],
+    count: Callable[..., dict[str, Any]] = _no_count,
+) -> None:
+    """Patch enumeration (names), geometry resolution (per-name lookup), and the row count."""
+    monkeypatch.setattr(orchestrator, "carto_sql_request", count, raising=False)
     geom_by_name = {t.name: t.has_geometry for t in tables}
     name_only = [CartoTableInfo(t.name, id=t.id) for t in tables]
     monkeypatch.setattr(orchestrator, "discover_carto_tables", lambda *a, **k: _result(name_only))
@@ -374,3 +387,70 @@ def test_rerun_warns_of_old_hashed_collections(
         assert any(str(tmp_path / path) in message for message in caplog.messages)
         assert (tmp_path / path / "collection.json").is_file()
         assert f"./{path}/collection.json" in children
+
+
+_count = st.none() | st.integers(0, 60)
+
+
+@given(before=_count, after=_count, sent=st.integers(1, 60), limit=st.none() | st.integers(1, 60))
+@example(before=100, after=100, sent=40, limit=None)
+@example(before=100, after=100, sent=40, limit=40)
+@example(before=40, after=0, sent=40, limit=None)
+def test_a_table_is_kept_only_when_it_has_the_counted_rows(
+    before: int | None, after: int | None, sent: int, limit: int | None
+) -> None:
+    import geoparquet_io.core.carto as gpio_carto
+
+    answers = iter([before, after])
+
+    def count(*_: Any, **__: Any) -> dict[str, Any]:
+        answer = next(answers)
+        return _no_count() if answer is None else {"rows": [{"count": answer}]}
+
+    def convert(**kwargs: Any) -> None:
+        pq.write_table(pa.table({"a": range(sent)}), kwargs["output_file"])
+
+    with pytest.MonkeyPatch.context() as patch, tempfile.TemporaryDirectory() as folder:
+        _patch_discovery(patch, [CartoTableInfo("parcels", id=0, has_geometry=True)], count=count)
+        patch.setattr(gpio_carto, "convert_carto_to_geoparquet", convert)
+        report = extract_carto_catalog(
+            "https://phl.carto.com",
+            Path(folder),
+            options=ExtractionOptions(raw=True, retries=1, limit=limit),
+        )
+
+    layer = report.layers[0]
+    counts = [answer for answer in (before, after) if answer is not None]
+    known = {min(answer, limit or answer) for answer in counts}
+    assert (layer.status == "success") == (len(known) < 2 and max(known, default=0) <= sent)
+    check = layer.completeness or {}
+    assert (check.get("outcome") == "verified") == (known == {sent})
+    assert check.get("next_row") is None
+
+
+@pytest.mark.parametrize("answer", [None, {}, {"rows": []}, {"rows": [{"count": None}]}])
+def test_a_failed_count_warns_and_obeys_the_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: dict[str, Any] | None
+) -> None:
+    import geoparquet_io.core.carto as gpio_carto
+
+    timeouts = []
+
+    def count(*_: Any, **kwargs: Any) -> dict[str, Any]:
+        timeouts.append(kwargs["timeout"])
+        return _no_count() if answer is None else answer
+
+    def convert(**kwargs: Any) -> None:
+        pq.write_table(pa.table({"a": [1]}), kwargs["output_file"])
+
+    _patch_discovery(monkeypatch, [CartoTableInfo("parcels", id=0)], count=count)
+    monkeypatch.setattr(gpio_carto, "convert_carto_to_geoparquet", convert)
+    report = extract_carto_catalog(
+        "https://phl.carto.com", tmp_path, options=ExtractionOptions(raw=True, timeout=1.5)
+    )
+
+    layer = report.layers[0]
+    assert layer.status == "success"
+    assert (layer.completeness or {})["outcome"] == "unverified"
+    assert sum("The row count failed" in warning for warning in layer.warnings) == 2
+    assert timeouts == [1.5, 1.5]

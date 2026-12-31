@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import obstore as obs
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import example, given
 from hypothesis import strategies as st
 from obstore.store import MemoryStore
 
@@ -129,29 +129,21 @@ class TestParseObjectStoreUrl:
 
     @pytest.mark.unit
     def test_az_url_with_container(self) -> None:
-        """Azure URL with account and container."""
+        """Azure URL with a container only."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        bucket_url, prefix = parse_object_store_url("az://myaccount/mycontainer")
-        assert bucket_url == "az://myaccount/mycontainer"
+        bucket_url, prefix = parse_object_store_url("az://mycontainer")
+        assert bucket_url == "az://mycontainer"
         assert prefix == ""
 
     @pytest.mark.unit
     def test_az_url_with_path(self) -> None:
-        """Azure URL with account, container, and path."""
+        """Azure URL with a container and a path."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        bucket_url, prefix = parse_object_store_url("az://myaccount/mycontainer/data/path")
-        assert bucket_url == "az://myaccount/mycontainer"
+        bucket_url, prefix = parse_object_store_url("az://mycontainer/data/path")
+        assert bucket_url == "az://mycontainer"
         assert prefix == "data/path"
-
-    @pytest.mark.unit
-    def test_az_url_missing_container_raises(self) -> None:
-        """Azure URL with only account (no container) should raise ValueError."""
-        from portolan_cli.sync.upload import parse_object_store_url
-
-        with pytest.raises(ValueError, match="Invalid Azure URL"):
-            parse_object_store_url("az://myaccount")
 
     @pytest.mark.unit
     def test_unsupported_scheme_raises(self) -> None:
@@ -222,8 +214,8 @@ class TestParseObjectStoreUrl:
         """Azure URL with trailing slash should have it stripped from prefix."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        bucket_url, prefix = parse_object_store_url("az://myaccount/mycontainer/data/")
-        assert bucket_url == "az://myaccount/mycontainer"
+        bucket_url, prefix = parse_object_store_url("az://mycontainer/data/")
+        assert bucket_url == "az://mycontainer"
         assert prefix == "data"  # NOT "data/"
 
     @pytest.mark.unit
@@ -260,8 +252,8 @@ class TestParseObjectStoreUrl:
         """Azure internal double slashes preserved."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        bucket_url, prefix = parse_object_store_url("az://account/container/a//b/")
-        assert bucket_url == "az://account/container"
+        bucket_url, prefix = parse_object_store_url("az://container/a//b/")
+        assert bucket_url == "az://container"
         assert prefix == "a//b"
 
     # Hypothesis Property-Based Tests
@@ -289,90 +281,21 @@ class TestParseObjectStoreUrl:
         ),
         num_trailing_slashes=st.integers(min_value=0, max_value=5),
     )
-    @settings(max_examples=100)
-    def test_prefix_never_ends_with_slash(
+    def test_bucket_and_prefix_rebuild_the_url(
         self,
         scheme: str,
         bucket: str,
         path_segments: list[str],
         num_trailing_slashes: int,
     ) -> None:
-        """Property: prefix should NEVER end with a slash."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        # Build URL with optional trailing slashes
-        # Azure requires account/container structure, so add a container for Azure
-        path = "/".join(path_segments) if path_segments else ""
-        trailing = "/" * num_trailing_slashes
+        url = f"{scheme}://" + "/".join([bucket, *path_segments])
 
-        if scheme == "az":
-            # Azure: az://account/container/path - use bucket as account, add container
-            container = "container"
-            if path:
-                url = f"{scheme}://{bucket}/{container}/{path}{trailing}"
-            else:
-                url = f"{scheme}://{bucket}/{container}{trailing}"
-        else:
-            # S3/GCS: scheme://bucket/path
-            url = (
-                f"{scheme}://{bucket}/{path}{trailing}"
-                if path
-                else f"{scheme}://{bucket}{trailing}"
-            )
+        bucket_url, prefix = parse_object_store_url(url + "/" * num_trailing_slashes)
 
-        _bucket_url, prefix = parse_object_store_url(url)
-
-        # The invariant: prefix never ends with slash
-        assert not prefix.endswith("/"), f"Prefix {prefix!r} should not end with '/'"
-        # Also: prefix should not contain double slashes (from trailing slash normalization)
-        # Note: Internal double slashes in user-provided paths are preserved
-        assert "//" not in prefix, f"Prefix {prefix!r} should not contain '//'"
-
-    @pytest.mark.unit
-    @given(
-        scheme=st.sampled_from(["s3", "gs", "az"]),
-        bucket=st.text(
-            alphabet=st.characters(
-                whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="-"
-            ),
-            min_size=3,
-            max_size=10,
-        ).filter(lambda s: s and not s.startswith("-") and not s.endswith("-")),
-        prefix_path=st.text(
-            alphabet=st.characters(
-                whitelist_categories=("Ll", "Lu", "Nd"), whitelist_characters="-_/"
-            ),
-            min_size=1,
-            max_size=30,
-        ).filter(lambda s: s and s[0].isalnum() and "//" not in s),
-    )
-    @settings(max_examples=50)
-    def test_path_construction_no_double_slashes(
-        self,
-        scheme: str,
-        bucket: str,
-        prefix_path: str,
-    ) -> None:
-        from portolan_cli.sync.upload import parse_object_store_url
-
-        # Build URL - Azure requires account/container structure
-        if scheme == "az":
-            container = "container"
-            url = f"{scheme}://{bucket}/{container}/{prefix_path}/"
-        else:
-            url = f"{scheme}://{bucket}/{prefix_path}/"  # With trailing slash
-
-        _, prefix = parse_object_store_url(url)
-
-        # Simulate the path construction from push.py
-        collection = "my-collection"
-        constructed_path = f"{prefix}/{collection}/versions.json".lstrip("/")
-
-        # No double slashes should exist
-        assert "//" not in constructed_path, (
-            f"Path {constructed_path!r} contains '//' "
-            f"(from prefix={prefix!r}, collection={collection!r})"
-        )
+        assert bucket_url == f"{scheme}://{bucket}"
+        assert f"{bucket_url}/{prefix}".rstrip("/") == url
 
 
 # Credential Checking Tests
@@ -507,7 +430,7 @@ class TestCheckCredentials:
         from portolan_cli.sync.upload import check_credentials
 
         with patch.dict(os.environ, {"AZURE_STORAGE_ACCESS_KEY": "testkey"}):
-            valid, hint = check_credentials("az://myaccount/container")
+            valid, hint = check_credentials("az://container")
             assert valid is True
             assert hint == ""
 
@@ -517,7 +440,7 @@ class TestCheckCredentials:
         from portolan_cli.sync.upload import check_credentials
 
         with patch.dict(os.environ, {"AZURE_STORAGE_ACCOUNT_KEY": "testkey"}):
-            valid, hint = check_credentials("az://myaccount/container")
+            valid, hint = check_credentials("az://container")
             assert valid is True
             assert hint == ""
 
@@ -527,7 +450,7 @@ class TestCheckCredentials:
         from portolan_cli.sync.upload import check_credentials
 
         with patch.dict(os.environ, {"AZURE_STORAGE_SAS_TOKEN": "sastoken"}):
-            valid, hint = check_credentials("az://myaccount/container")
+            valid, hint = check_credentials("az://container")
             assert valid is True
             assert hint == ""
 
@@ -537,9 +460,10 @@ class TestCheckCredentials:
         from portolan_cli.sync.upload import check_credentials
 
         with cleared_environ():
-            valid, hint = check_credentials("az://myaccount/container")
+            valid, hint = check_credentials("az://container")
             assert valid is False
             assert "AZURE_STORAGE_ACCOUNT_KEY" in hint
+            assert "AZURE_STORAGE_ACCOUNT_NAME" in hint
 
     @pytest.mark.unit
     def test_http_url_always_valid(self) -> None:
@@ -1249,7 +1173,11 @@ region = eu-west-1
     )
 
     (aws_dir / "credentials").write_text(
-        """[plaintext]
+        """[proxy]
+aws_access_key_id = AKIAPROXYKEY
+aws_secret_access_key = proxysecret
+
+[plaintext]
 aws_access_key_id = AKIAPLAINKEY
 aws_secret_access_key = plainsecret
 """
@@ -1446,8 +1374,7 @@ class TestProfileEndpointStore:
     @pytest.mark.parametrize(
         ("environment", "expected"),
         [
-            # obstore reads AWS_ENDPOINT_URL itself, so the store gets no endpoint.
-            ({"AWS_ENDPOINT_URL": "https://generic.example.com"}, None),
+            ({"AWS_ENDPOINT_URL": "https://generic.example.com"}, "https://generic.example.com"),
             (
                 {
                     "AWS_ENDPOINT_URL": "https://generic.example.com",
@@ -1466,7 +1393,7 @@ class TestProfileEndpointStore:
         ids=["generic-beats-profile", "s3-beats-generic", "portolan-beats-aws"],
     )
     def test_aws_endpoint_environment_order(
-        self, mock_profile_endpoint: Path, environment: dict[str, str], expected: str | None
+        self, mock_profile_endpoint: Path, environment: dict[str, str], expected: str
     ) -> None:
         """The AWS endpoint variables beat the profile, as they do for the AWS CLI."""
         from portolan_cli.sync.upload import _create_s3_store

@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from portolan_cli.extract.carto.discovery import (
     CartoDiscoveryError,
     CartoDiscoveryResult,
     CartoTableInfo,
+    carto_sql_request,
     discover_carto_tables,
     quote_table_identifier,
     table_has_geometry,
     tables_from_names,
 )
+from portolan_cli.extract.common.completeness import check_rows
 from portolan_cli.extract.common.orchestrator_base import parquet_row_count
 from portolan_cli.extract.common.report import MetadataExtracted
 from portolan_cli.extract.common.source import (
     Discovery,
+    LayerFetch,
     LayerMetadata,
     LayerRef,
     LayerSourceOptions,
@@ -70,6 +74,7 @@ class ExtractionOptions:
     license: str | None = None
     license_url: str | None = None
     catalog_id: str | None = None
+    allow_incomplete: bool = False
 
 
 def _build_table_query_url(sql_api_url: str, table_name: str) -> str:
@@ -180,12 +185,33 @@ class CartoLayerSource:
             filtered=True,
         )
 
-    def fetch(self, source: str, layer: LayerRef, dest: Path) -> int:
-        """Write the table with geoparquet-io's ``convert_carto_to_geoparquet``."""
+    def _count(self, source: str, table: CartoTableInfo, warnings: list[str]) -> int | None:
+        """Count the rows that the filters select. Without an answer, warn and return None."""
+        from geoparquet_io.core import carto as gpio_carto
+
+        options = self.options
+        query = gpio_carto._build_carto_count_query(
+            table.name, options.where, options.bbox if table.has_geometry else None
+        )
+        api_key = options.api_key or os.environ.get(gpio_carto.CARTO_API_KEY_ENV)
+        try:
+            answer: Any = carto_sql_request(source, query, api_key=api_key, timeout=options.timeout)
+            return int(answer["rows"][0]["count"])
+        except (CartoDiscoveryError, LookupError, TypeError, ValueError) as err:
+            warnings.append(f"The row count failed: {err!r}")
+            return None
+
+    def fetch(self, source: str, layer: LayerRef, dest: Path) -> LayerFetch:
+        """Write the table, and compare the rows with the server's count."""
         from geoparquet_io.core import carto as gpio_carto
 
         table: CartoTableInfo = layer.data
         options = self.options
+        if options.where:
+            # Security: the count sends this SQL before geoparquet-io can refuse it.
+            gpio_carto.validate_where_clause(options.where)
+        warnings: list[str] = []
+        before = self._count(source, table, warnings)
         gpio_carto.convert_carto_to_geoparquet(
             url=source,
             table_name=table.name,
@@ -200,7 +226,17 @@ class CartoLayerSource:
             overwrite=True,
             geometry=table.has_geometry,
         )
-        return parquet_row_count(dest)
+        rows = parquet_row_count(dest)
+        check, incomplete = check_rows(
+            table.name,
+            before=before,
+            after=self._count(source, table, warnings),
+            returned=rows,
+            limit=options.limit,
+            # SQL COUNT(*) is exact. 0 means no rows, and no row can follow the counted ones.
+            exact=True,
+        )
+        return LayerFetch(rows, check, warnings=(*warnings, *check.warnings), incomplete=incomplete)
 
     def layer_metadata(self, source: str, layer: LayerRef) -> LayerMetadata:
         """Seed table provenance. Carto has no per-table description."""
@@ -238,6 +274,7 @@ def extract_carto_catalog(
         raw=options.raw,
         retries=options.retries,
         workers=options.workers,
+        allow_incomplete=options.allow_incomplete,
         catalog_id=options.catalog_id,
         license=options.license,
         license_url=options.license_url,

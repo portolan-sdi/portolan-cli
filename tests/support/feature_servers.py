@@ -1,4 +1,4 @@
-"""Small WFS and ArcGIS servers on loopback, with the faults that real servers have."""
+"""Small WFS, ArcGIS and Carto servers on loopback, with the faults that real servers have."""
 
 from __future__ import annotations
 
@@ -309,3 +309,41 @@ class FakeArcGIS(_LoopbackServer):
                 for r in rows
             ],
         }
+
+
+@dataclass
+class FakeCarto(_LoopbackServer):
+    """A Carto account with one table. ``after`` is the count once the rows are sent."""
+
+    rows: list[Row]
+    before: int
+    after: int
+    fail: Callable[[dict[str, str]], Answer | None] = lambda _query: None
+
+    @property
+    def url(self) -> str:
+        return f"{self.base}/api/v2/sql"
+
+    def respond(self, path: str, query: dict[str, str]) -> Answer:
+        sql = query["q"].lower()
+        if query.get("format") == "GeoJSON":
+            features = [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [row["x"], row["y"]]},
+                    "properties": {"fid": row["fid"], "name": row["name"]},
+                }
+                for row in self.rows
+            ]
+            return (
+                200,
+                "application/json",
+                json.dumps({"type": "FeatureCollection", "features": features}),
+            )
+        if "count(*)" in sql:
+            sent = any(request.get("format") == "GeoJSON" for request in self.requests)
+            count = self.after if sent else self.before
+            return 200, "application/json", json.dumps({"rows": [{"count": count}]})
+        fields = {"fid": {"type": "number"}, "the_geom": {"type": "geometry", "srid": 4326}}
+        row = {"table_name": "places", "srid": 4326, "has_geom": 1}
+        return 200, "application/json", json.dumps({"rows": [row], "fields": fields})

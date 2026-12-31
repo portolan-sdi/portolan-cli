@@ -1,9 +1,9 @@
 # Check an extracted layer
 
-`portolan extract wfs` and `portolan extract arcgis` compare the rows of each
-layer with the row count of the server, before and after the download. The
-result is in `.portolan/extraction-report.json`, in the `completeness` object
-of the layer.
+`portolan extract wfs`, `portolan extract arcgis`, and `portolan extract carto`
+compare the rows of each layer with the row count of the server, before and
+after the download. The result is in `.portolan/extraction-report.json`, in the
+`completeness` object of the layer.
 
 | `outcome` | Meaning | Layer |
 |---|---|---|
@@ -18,7 +18,8 @@ of the layer.
 the data file.
 
 A server can limit its count. The run therefore also asks for one row after the
-last one. The `next_row` field records the answer:
+last one. A Carto count has no limit, so the run does not ask. The `next_row`
+field records the answer:
 
 - `none`: the probe returned no row.
 - `found`: the server has more rows, and the layer is `short`.
@@ -34,6 +35,7 @@ including non-round counts. It skips the WFS probe when repeated rows are proven
 or the requested `--limit` is reached.
 
 A matching count and `none` give `verified` when the other row checks pass.
+A Carto table needs only the matching count.
 Reaching an explicit `--limit` with a matching count also gives `verified`.
 An inconclusive or missing probe otherwise leaves a matching download `unverified`.
 

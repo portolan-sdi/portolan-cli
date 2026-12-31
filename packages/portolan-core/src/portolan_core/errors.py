@@ -753,10 +753,10 @@ class InsecureS3EndpointError(ConfigError):
     code = "PRTLN-CFG003"
     endpoint: str
 
-    def __init__(self, endpoint: str) -> None:
+    def __init__(self, endpoint: str, *, opt_in: str = "") -> None:
         super().__init__(
             "Refusing to send S3 credentials over plaintext HTTP. "
-            "Use HTTPS or remove the credentials for anonymous access.",
+            f"Use HTTPS or remove the credentials for anonymous access. {opt_in}".rstrip(),
             endpoint=endpoint,
         )
 
