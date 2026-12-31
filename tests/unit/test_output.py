@@ -356,10 +356,13 @@ class TestWriter:
 
     @pytest.mark.unit
     @pytest.mark.usefixtures("default_writer")
-    def test_default_writer_colors_a_terminal_like_click(self) -> None:
+    def test_default_writer_colors_a_terminal_like_click(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A terminal gets the same ANSI codes that ``click.style`` makes."""
         import click
 
+        monkeypatch.delenv("NO_COLOR", raising=False)
         stream = _TTY()
 
         success("hello", file=stream)
@@ -370,6 +373,37 @@ class TestWriter:
             f"{click.style(' ', dim=True)} {click.style('step', dim=True)}"
         )
         assert stream.getvalue() == expected
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", ["click", "default"])
+    @given(
+        message=st.text(st.characters(exclude_characters="\x1b", exclude_categories=["Cs"])),
+        style=st.sampled_from(["success", "info", "warn", "error", "detail", "progress"]),
+        value=st.sampled_from([None, "", "1", "0"]),
+    )
+    def test_no_color_removes_every_escape_code(
+        self, name: str, message: str, style: str, value: str | None
+    ) -> None:
+        """A terminal gets color unless NO_COLOR has a value. https://no-color.org"""
+        from portolan_cli import output
+        from portolan_cli.cli import click_writer
+
+        stream = _TTY()
+        previous = output.get_writer()
+        output.set_writer(click_writer if name == "click" else output.default_writer)
+        try:
+            with pytest.MonkeyPatch.context() as env:
+                env.delenv("NO_COLOR", raising=False)
+                if value is not None:
+                    env.setenv("NO_COLOR", value)
+                if style == "progress":
+                    output.progress(message, current=1, total=2, file=stream)
+                else:
+                    getattr(output, style)(message, file=stream)
+        finally:
+            output.set_writer(previous)
+
+        assert ("\x1b" in stream.getvalue()) is not bool(value)
 
     @pytest.mark.unit
     @pytest.mark.usefixtures("default_writer")

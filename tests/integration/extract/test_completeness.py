@@ -16,11 +16,20 @@ from hypothesis import strategies as st
 from portolan_cli.cli import cli
 from portolan_cli.extract.arcgis.orchestrator import ExtractionOptions as ArcGISOptions
 from portolan_cli.extract.arcgis.orchestrator import extract_arcgis_catalog
+from portolan_cli.extract.carto.orchestrator import ExtractionOptions as CartoOptions
+from portolan_cli.extract.carto.orchestrator import extract_carto_catalog
 from portolan_cli.extract.wfs.discovery import WFSDiscoveryError, discover_layers
 from portolan_cli.extract.wfs.orchestrator import ExtractionOptions as WFSOptions
 from portolan_cli.extract.wfs.orchestrator import extract_wfs_catalog
 from portolan_cli.extract.wfs.query import WFSQuery
-from tests.support.feature_servers import FakeArcGIS, FakeWFS, Row, WFSType, moldova_rows
+from tests.support.feature_servers import (
+    FakeArcGIS,
+    FakeCarto,
+    FakeWFS,
+    Row,
+    WFSType,
+    moldova_rows,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -41,6 +50,13 @@ def _arcgis(server: FakeArcGIS, out: Path, **options: Any) -> LayerResult:
     options = {"raw": True, "no_styles": True, "retries": 1, **options}
     with server:
         report = extract_arcgis_catalog(server.url, out, options=ArcGISOptions(**options))
+    return report.layers[0]
+
+
+def _carto(server: FakeCarto, out: Path, **options: Any) -> LayerResult:
+    options = {"raw": True, "retries": 1, **options}
+    with server:
+        report = extract_carto_catalog(server.url, out, options=CartoOptions(**options))
     return report.layers[0]
 
 
@@ -852,4 +868,56 @@ def test_only_the_commands_that_compare_counts_have_the_option() -> None:
         and "allow_incomplete" in {parameter.name for parameter in command.params}
     }
 
-    assert having == {"arcgis", "wfs"}
+    assert having == {"arcgis", "carto", "wfs"}
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "outcome"),
+    [(100, 100, "short"), (40, 41, "changed"), (40, 40, "verified")],
+)
+def test_carto_fails_an_incomplete_layer(
+    tmp_path: Path, before: int, after: int, outcome: str
+) -> None:
+    layer = _carto(FakeCarto(moldova_rows(40), before, after), tmp_path)
+
+    assert layer.status == ("success" if outcome == "verified" else "failed")
+    assert layer.completeness is not None
+    assert layer.completeness["outcome"] == outcome
+    assert ("is not complete" in (layer.error or "")) is (outcome != "verified")
+
+
+@pytest.mark.parametrize("source", ["option", "environment"])
+def test_the_carto_count_uses_the_filters_of_the_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    server = FakeCarto(moldova_rows(40), 40, 40)
+    key = {"api_key": "secret"} if source == "option" else {}
+    monkeypatch.setenv("CARTO_API_KEY", "secret" if source == "environment" else "other")
+    layer = _carto(server, tmp_path, where="fid >= 0", bbox=(28.0, 47.0, 29.0, 48.0), **key)
+
+    assert layer.completeness is not None
+    counts = [query for query in server.requests if "COUNT(*)" in query["q"]]
+    assert len(counts) >= 2
+    for query in counts:
+        assert "fid >= 0" in query["q"]
+        assert "ST_MakeEnvelope(28.0, 47.0, 29.0, 48.0, 4326)" in query["q"]
+        assert query["api_key"] == "secret"
+
+
+def test_carto_sends_no_sql_that_the_where_check_refuses(tmp_path: Path) -> None:
+    server = FakeCarto(moldova_rows(40), 40, 40)
+    layer = _carto(server, tmp_path, where="1=1; DROP TABLE places")
+
+    assert layer.status == "failed"
+    assert not [query for query in server.requests if "DROP" in query["q"]]
+
+
+def test_the_carto_command_can_keep_an_incomplete_layer(tmp_path: Path) -> None:
+    with FakeCarto(moldova_rows(40), 100, 100) as server:
+        command = ["extract", "carto", server.url, str(tmp_path), "--raw", "--auto"]
+        failed = CliRunner().invoke(cli, command)
+        kept = CliRunner().invoke(cli, [*command, "--allow-incomplete"])
+
+    assert failed.exit_code == 1
+    assert kept.exit_code == 0
+    assert "The source counts 100 rows, and the download has 40." in kept.output

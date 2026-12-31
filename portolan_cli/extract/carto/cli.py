@@ -79,6 +79,7 @@ from portolan_core.errors import MissingLicenseError
     default=120.0,
     help="Per-table request timeout in seconds (default: 120).",
 )
+@cli_helpers.allow_incomplete_option
 @cli_helpers.run_options("tables")
 @cli_helpers.catalog_options
 @click.pass_context
@@ -100,6 +101,7 @@ def extract_carto_cmd(
     workers: int,
     retries: int,
     timeout: float,
+    allow_incomplete: bool,
     resume: bool,
     dry_run: bool,
     json_output: bool,
@@ -163,6 +165,7 @@ def extract_carto_cmd(
         workers=workers,
         retries=retries,
         timeout=timeout,
+        allow_incomplete=allow_incomplete,
         resume=resume,
         dry_run=dry_run,
         raw=raw,

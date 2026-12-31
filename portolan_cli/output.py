@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from contextlib import contextmanager
@@ -59,6 +60,11 @@ def _ansi(text: str, fg: str | None, dim: bool) -> str:
     return "".join(codes) + text + _ANSI_RESET
 
 
+def no_color() -> bool:
+    """Tell if the user opts out of color. See https://no-color.org."""
+    return bool(os.environ.get("NO_COLOR"))
+
+
 def default_writer(
     prefix: str,
     message: str,
@@ -74,7 +80,7 @@ def default_writer(
     """
     stream = file if file is not None else sys.stdout
     isatty = getattr(stream, "isatty", None)
-    if callable(isatty) and isatty():
+    if callable(isatty) and isatty() and not no_color():
         prefix, message = _ansi(prefix, fg, dim), _ansi(message, fg, dim)
     stream.write(f"{prefix} {message}" + ("\n" if nl else ""))
     stream.flush()

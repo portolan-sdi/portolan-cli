@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import os
+import sys
+import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
+import obstore as obs
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+from obstore.store import MemoryStore
 
 from tests.conftest import aws_files_environ, cleared_environ
 
@@ -293,9 +300,12 @@ class TestDownloadFile:
             mock_store = MagicMock()
             mock_upload_obs.store.from_url.return_value = mock_store
 
-            with patch.dict(os.environ, {"AZURE_STORAGE_ACCOUNT_KEY": "test-key"}):
+            with patch.dict(
+                os.environ,
+                {"AZURE_STORAGE_ACCOUNT_KEY": "test-key", "AZURE_STORAGE_ACCOUNT_NAME": "acct"},
+            ):
                 result = download_file(
-                    source="az://myaccount/mycontainer/data.parquet",
+                    source="az://mycontainer/data.parquet",
                     destination=dest_file,
                 )
 
@@ -1195,67 +1205,126 @@ class TestExceptionCleanupInDownloadFile:
     """Tests for exception handler cleanup paths."""
 
     @pytest.mark.unit
-    def test_download_file_cleans_up_on_unexpected_error(self, temp_download_dir: Path) -> None:
-        """download_file should clean up partial file on unexpected exception."""
-        from portolan_cli.sync.download import download_file
+    @pytest.mark.parametrize("single", [True, False], ids=["file", "directory"])
+    @given(
+        old=st.none() | st.binary(max_size=8),
+        new=st.binary(min_size=1, max_size=32),
+        fault=st.sampled_from(["none", "absent", "error", "short", "replace", "interrupt"]),
+        cut=st.integers(min_value=0, max_value=31),
+    )
+    @example(old=b"good", new=b"new", fault="absent", cut=0)
+    @example(old=b"good", new=b"new", fault="error", cut=1)
+    @example(old=b"good", new=b"new", fault="short", cut=1)
+    def test_destination_holds_the_old_or_the_whole_new_bytes(
+        self, single: bool, old: bytes | None, new: bytes, fault: str, cut: int
+    ) -> None:
+        from portolan_cli.sync import download
 
-        dest_file = temp_download_dir / "data.parquet"
+        store = MemoryStore()
+        if fault != "absent":
+            obs.put(store, "a/k", new)
+        cut = min(cut, len(new) - 1)
 
-        def mock_get(store: object, key: str) -> MagicMock:
-            # Create partial file then raise
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            dest_file.write_bytes(b"partial")
-            raise RuntimeError("Unexpected error during download")
+        def damaged(store: MemoryStore, key: str) -> Any:
+            real = obs.get(store, key)
 
+            def chunks() -> Iterator[bytes]:
+                if fault in {"none", "replace"}:
+                    yield new
+                    return
+                yield new[:cut]
+                if fault == "error":
+                    raise OSError("connection lost")
+                if fault == "interrupt":
+                    raise KeyboardInterrupt
+
+            response = MagicMock(meta=real.meta)
+            response.__iter__ = lambda _self: chunks()
+            return response
+
+        refused = patch.object(Path, "replace", side_effect=OSError("disk full"))
         with (
-            patch("portolan_cli.sync.download.obs") as mock_obs,
-            patch("portolan_cli.sync.download.S3Store") as mock_s3_store,
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(download, "obs", MagicMock(get=damaged)),
+            patch.object(download, "_setup_store_and_kwargs", return_value=(store, {})),
+            refused if fault == "replace" else nullcontext(),
         ):
-            mock_store = MagicMock()
-            mock_s3_store.return_value = mock_store
-            mock_obs.get.side_effect = mock_get
+            target = Path(folder) / "data.parquet"
+            if old is not None:
+                target.write_bytes(old)
+            try:
+                if single:
+                    ok = download.download_file("s3://b/a/k", target).success
+                else:
+                    ok = download._download_one_file(store, "a/k", target, len(new))[1] is None
+            except KeyboardInterrupt:
+                ok = False
+            files = {path.name: path.read_bytes() for path in Path(folder).iterdir()}
 
-            with _aws_test_env():
-                result = download_file(
-                    source="s3://mybucket/data.parquet",
-                    destination=dest_file,
-                )
-
-            assert result.success is False
-            # Partial file should be cleaned up
-            assert not dest_file.exists()
+        assert ok is (fault == "none")
+        kept = new if ok else old
+        assert files == ({} if kept is None else {"data.parquet": kept})
 
     @pytest.mark.unit
-    def test_download_file_handles_cleanup_oserror(self, temp_download_dir: Path) -> None:
-        """download_file should handle OSError during cleanup gracefully."""
-        from portolan_cli.sync.download import download_file
+    def test_a_cleanup_error_does_not_hide_the_download_error(
+        self, temp_download_dir: Path
+    ) -> None:
+        from portolan_cli.sync import download
 
-        dest_file = temp_download_dir / "data.parquet"
+        short = MagicMock(meta={"size": 9})
+        short.__iter__ = lambda _self: iter([b"abc"])
+        with (
+            patch.object(download, "obs", MagicMock(get=MagicMock(return_value=short))),
+            patch.object(download, "_setup_store_and_kwargs", return_value=(MagicMock(), {})),
+            patch.object(Path, "unlink", side_effect=OSError("Permission denied")),
+        ):
+            result = download.download_file("s3://b/k", temp_download_dir / "data.parquet")
 
-        def mock_get(store: object, key: str) -> MagicMock:
-            raise RuntimeError("Download error")
+        assert isinstance(result.errors[0][1], download.DownloadIntegrityError)
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX modes")
+    def test_a_replaced_file_keeps_its_mode_and_its_link(self, temp_download_dir: Path) -> None:
+        from portolan_cli.sync import download
+
+        real, link = temp_download_dir / "real", temp_download_dir / "link"
+        real.write_bytes(b"old")
+        real.chmod(0o640)
+        link.symlink_to(real)
+        modes: list[int] = []
+
+        def chunks() -> Iterator[bytes]:
+            modes.extend(p.stat().st_mode & 0o777 for p in temp_download_dir.glob(".tmp-*"))
+            yield b"new"
 
         with (
-            patch("portolan_cli.sync.download.obs") as mock_obs,
-            patch("portolan_cli.sync.download.S3Store") as mock_s3_store,
+            patch.object(download, "obs", MagicMock(get=MagicMock(return_value=chunks()))),
+            patch.object(download, "_setup_store_and_kwargs", return_value=(MagicMock(), {})),
         ):
-            mock_store = MagicMock()
-            mock_s3_store.return_value = mock_store
-            mock_obs.get.side_effect = mock_get
+            result = download._download_one_file(MagicMock(), "k", link, 3)
 
-            # Mock Path.exists to return True, unlink to raise OSError
-            with (
-                patch.object(Path, "exists", return_value=True),
-                patch.object(Path, "unlink", side_effect=OSError("Permission denied")),
-            ):
-                with _aws_test_env():
-                    result = download_file(
-                        source="s3://mybucket/data.parquet",
-                        destination=dest_file,
-                    )
+        assert result == (link, None, 3)
+        assert modes == [0o600]
+        assert link.is_symlink()
+        assert real.read_bytes() == b"new"
+        assert real.stat().st_mode & 0o777 == 0o640
 
-                assert result.success is False
-                # Should not raise, just continue with error result
+    @pytest.mark.unit
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX modes")
+    def test_a_new_file_gets_the_mode_of_the_umask(self, temp_download_dir: Path) -> None:
+        from portolan_cli.sync import download
+
+        store = MemoryStore()
+        obs.put(store, "k", b"new")
+        target = temp_download_dir / "new"
+        umask = os.umask(0o027)
+        try:
+            result = download._download_one_file(store, "k", target, 3)
+        finally:
+            os.umask(umask)
+
+        assert result == (target, None, 3)
+        assert target.stat().st_mode & 0o777 == 0o640
 
 
 class TestGetRemoteFileSize:

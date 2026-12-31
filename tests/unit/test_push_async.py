@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import obstore as obs
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from obstore.store import MemoryStore
 
 from portolan_cli.async_utils import (
     AdaptiveConcurrencyManager,
@@ -23,9 +28,6 @@ from tests.memory_remote import memory_remote, record_local_bytes, record_puts, 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
-
-    from obstore.store import MemoryStore
 
 # Test fixtures
 
@@ -585,35 +587,49 @@ class TestPushAsyncPropertyBased:
     """Property-based tests for push_async() data integrity."""
 
     @given(
-        file_sizes=st.lists(
-            st.integers(min_value=1, max_value=10000),
-            min_size=1,
-            max_size=20,
-        )
+        contents=st.lists(st.binary(min_size=1, max_size=64), min_size=1, max_size=8),
+        folders=st.lists(st.text("ab-_", min_size=1, max_size=4), max_size=3),
+        slashes=st.integers(min_value=0, max_value=3),
+        concurrency=st.integers(min_value=1, max_value=10),
     )
-    @settings(max_examples=20)
-    @pytest.mark.asyncio
-    async def test_concurrent_uploads_preserve_all_data(self, file_sizes: list[int]) -> None:
-        """Verify all files are uploaded regardless of concurrency level."""
-        uploaded_items: list[str] = []
-        upload_lock = asyncio.Lock()
+    def test_push_stores_every_byte_under_the_prefix(
+        self, contents: list[bytes], folders: list[str], slashes: int, concurrency: int
+    ) -> None:
+        from portolan_cli.sync.push import push_async
 
-        async def operation(item: str) -> str:
-            async with upload_lock:
-                uploaded_items.append(item)
-            await asyncio.sleep(0.001)  # Simulate I/O
-            return item
+        prefix = "/".join(folders)
+        assets = {f"{i}.parquet": content for i, content in enumerate(contents)}
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("portolan_cli.sync.upload.S3Store", return_value=MemoryStore()) as s3,
+            patch.dict(os.environ, AWS_ACCESS_KEY_ID="k", AWS_SECRET_ACCESS_KEY="s"),
+        ):
+            collection = Path(folder) / "test"
+            collection.mkdir()
+            (collection / "collection.json").write_text(_COLLECTION_JSON)
+            for name, content in assets.items():
+                (collection / name).write_bytes(content)
+            entries = {name: {"href": f"test/{name}"} for name in assets}
+            version: dict[str, Any] = {
+                "version": "1.0.0",
+                "created": "2024-01-01T00:00:00Z",
+                "assets": entries,
+            }
+            version |= {"breaking": False, "changes": list(assets)}
+            manifest = {"spec_version": "1.0.0", "current_version": "1.0.0", "versions": [version]}
+            (collection / "versions.json").write_text(json.dumps(manifest))
+            record_local_bytes(Path(folder), "test")
+            destination = f"s3://bucket/{prefix}{'/' * slashes}"
+            pushed = push_async(Path(folder), "test", destination, concurrency=concurrency)
+            result = asyncio.run(pushed)
 
-        items = [f"file_{i}_{size}" for i, size in enumerate(file_sizes)]
-
-        executor = AsyncIOExecutor[str](concurrency=5)
-        results = await executor.execute(items, operation)
-
-        # All items should be processed
-        assert len(results) == len(items)
-        assert set(uploaded_items) == set(items)
-        # No errors
-        assert all(r.error is None for r in results)
+        assert result.success, result.errors
+        store = s3.return_value
+        base = f"{prefix}/test" if prefix else "test"
+        documents = {f"{base}/collection.json", f"{base}/versions.json"}
+        assert stored_keys(store) == documents | {f"{base}/{name}" for name in assets}
+        for name, content in assets.items():
+            assert bytes(obs.get(store, f"{base}/{name}").bytes()) == content
 
     @given(concurrency=st.integers(min_value=1, max_value=100))
     @settings(max_examples=10)

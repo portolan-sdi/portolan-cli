@@ -754,6 +754,7 @@ portolan extract carto [OPTIONS] URL [OUTPUT_DIR]
 | `--workers` | integer range (`1` and above) | Parallel workers for table extraction (default: 1). | `1` |
 | `--retries` | integer range (`1` and above) | Attempts per table for a transient failure (default: 3). | `3` |
 | `--timeout` | float range (`0.0` and above) | Per-table request timeout in seconds (default: 120). | `120.0` |
+| `--allow-incomplete` | boolean | Keep a layer that has fewer rows than the server, or whose row count changes during the run. The output may miss rows. The run warns, and the report records both numbers. With --resume, a layer kept this way is downloaded again unless you pass this option again. | `False` |
 | `--resume` | boolean | Resume from existing extraction-report.json (skip succeeded tables). | `False` |
 | `--dry-run` | boolean | List tables without extracting. | `False` |
 | `--json` | boolean | Output extraction report as JSON. | `False` |

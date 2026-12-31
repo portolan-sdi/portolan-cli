@@ -1406,6 +1406,7 @@ class TestMultiCloudStoreSetup:
             region="us-east-1",
             access_key_id="access_key",
             secret_access_key="secret_key",
+            virtual_hosted_style_request=False,
         )
         assert prefix == "catalog"
 
@@ -1431,6 +1432,7 @@ class TestMultiCloudStoreSetup:
             region="eu-west-1",
             access_key_id="env_access_key",
             secret_access_key="env_secret_key",
+            virtual_hosted_style_request=False,
         )
 
     @pytest.mark.unit
@@ -1455,7 +1457,7 @@ class TestMultiCloudStoreSetup:
 
     @pytest.mark.unit
     def test_setup_store_s3_no_region(self) -> None:
-        """setup_store should work without region (uses AWS SDK defaults)."""
+        """An empty AWS_REGION would reach obstore if the store named no region."""
         from portolan_cli.sync.upload import setup_store
 
         with (
@@ -1470,7 +1472,7 @@ class TestMultiCloudStoreSetup:
             setup_store("s3://mybucket/data")
 
         call_kwargs = mock_s3.call_args[1]
-        assert "region" not in call_kwargs
+        assert call_kwargs["region"] == "us-east-1"
 
     @pytest.mark.unit
     def test_setup_store_gcs(self) -> None:
@@ -1497,41 +1499,18 @@ class TestMultiCloudStoreSetup:
         assert prefix == "prefix"
 
     @pytest.mark.unit
-    def test_setup_store_azure_with_key(self) -> None:
+    def test_setup_store_azure(self) -> None:
         from portolan_cli.sync.upload import setup_store
 
-        with patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url:
+        with (
+            cleared_environ(AZURE_STORAGE_ACCOUNT_NAME="acct"),
+            patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url,
+        ):
             mock_from_url.return_value = MagicMock()
 
-            _store, prefix = setup_store("az://account/mycontainer/catalog")
+            _store, prefix = setup_store("az://mycontainer/data/v1")
 
-        mock_from_url.assert_called_once_with("az://account/mycontainer")
-        assert prefix == "catalog"
-
-    @pytest.mark.unit
-    def test_setup_store_azure_with_sas_token(self) -> None:
-        from portolan_cli.sync.upload import setup_store
-
-        with patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url:
-            mock_from_url.return_value = MagicMock()
-
-            _store, prefix = setup_store("az://account/mycontainer/data")
-
-        mock_from_url.assert_called_once_with("az://account/mycontainer")
-        assert prefix == "data"
-
-    @pytest.mark.unit
-    def test_setup_store_azure_parses_prefix(self) -> None:
-        from portolan_cli.sync.upload import setup_store
-
-        with patch("portolan_cli.sync.upload.obs.store.from_url") as mock_from_url:
-            mock_from_url.return_value = MagicMock()
-
-            # Azure format: az://account/container/prefix
-            _store, prefix = setup_store("az://myaccount/mycontainer/data/v1")
-
-        # bucket_url = az://account/container, prefix = data/v1
-        mock_from_url.assert_called_once_with("az://myaccount/mycontainer")
+        mock_from_url.assert_called_once_with("az://mycontainer")
         assert prefix == "data/v1"
 
     @pytest.mark.unit
@@ -1684,40 +1663,7 @@ class TestMalformedDataHandling:
 
 
 class TestPushResultInvariants:
-    """Property-based tests for PushResult invariants using Hypothesis."""
-
-    @pytest.mark.unit
-    @given(
-        success=st.booleans(),
-        files_uploaded=st.integers(min_value=0, max_value=1000),
-        versions_pushed=st.integers(min_value=0, max_value=100),
-        conflicts=st.lists(st.text(min_size=1, max_size=50), max_size=10),
-        errors=st.lists(st.text(min_size=1, max_size=100), max_size=10),
-    )
-    def test_push_result_dataclass_accepts_valid_inputs(
-        self,
-        success: bool,
-        files_uploaded: int,
-        versions_pushed: int,
-        conflicts: list[str],
-        errors: list[str],
-    ) -> None:
-        """PushResult should accept any valid combination of inputs."""
-        from portolan_cli.sync.push import PushResult
-
-        result = PushResult(
-            success=success,
-            files_uploaded=files_uploaded,
-            versions_pushed=versions_pushed,
-            conflicts=conflicts,
-            errors=errors,
-        )
-
-        assert result.success == success
-        assert result.files_uploaded == files_uploaded
-        assert result.versions_pushed == versions_pushed
-        assert result.conflicts == conflicts
-        assert result.errors == errors
+    """The counts of a dry run."""
 
     @pytest.mark.unit
     def test_dry_run_result_always_has_zero_counts(self, local_catalog: Path) -> None:

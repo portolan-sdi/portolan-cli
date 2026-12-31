@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import os
+import shutil
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -28,6 +31,8 @@ from portolan_cli.sync.upload import (
 from portolan_core.trace import submit
 
 if TYPE_CHECKING:
+    from obstore import GetResult
+
     from portolan_cli.sync.report import Report
 
 _MAX_FILES_LISTED = 10
@@ -117,6 +122,32 @@ def _get_local_path_for_file(
 # Download Functions
 
 
+def _save(response: GetResult, local_path: Path, expected_size: int) -> int:
+    """Replace ``local_path`` with the whole object, or leave it as it is. Return the size."""
+    # A link stays a link, and the file it names gets the bytes.
+    target = local_path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".tmp-{os.urandom(6).hex()}")
+    try:
+        # Security: the bytes of a private file stay private while they arrive.
+        mode = 0o600 if target.exists() else 0o666
+        with open(temporary, "xb", opener=lambda path, flags: os.open(path, flags, mode)) as f:
+            f.writelines(response)
+        actual_size = temporary.stat().st_size
+        if expected_size > 0 and actual_size != expected_size:
+            raise DownloadIntegrityError(
+                f"Size mismatch: expected {expected_size} bytes, got {actual_size} bytes"
+            )
+        with suppress(FileNotFoundError):
+            shutil.copymode(target, temporary)
+        temporary.replace(target)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
+    return actual_size
+
+
 def _download_one_file(
     store: ObjectStore,
     remote_key: str,
@@ -131,28 +162,7 @@ def _download_one_file(
         filename = local_path.name
         logger.debug("Downloading %s (%.2f MB) <- %s", filename, size_mb, remote_key)
 
-        # Ensure parent directory exists
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Stream download to file with cleanup on failure
-        try:
-            response = obs.get(store, remote_key)
-            with Path(local_path).open("wb") as f:
-                f.writelines(response)
-        except Exception:
-            # Clean up partial file on any download failure
-            if local_path.exists():
-                local_path.unlink()
-            raise
-
-        # Verify file integrity - actual size must match expected
-        actual_size = local_path.stat().st_size
-        if file_size > 0 and actual_size != file_size:
-            # Clean up corrupted file
-            local_path.unlink()
-            raise DownloadIntegrityError(
-                f"Size mismatch: expected {file_size} bytes, got {actual_size} bytes"
-            )
+        actual_size = _save(obs.get(store, remote_key), local_path, file_size)
 
         elapsed = time.time() - start_time
         speed_mbps = size_mb / elapsed if elapsed > 0 else 0
@@ -160,9 +170,6 @@ def _download_one_file(
         logger.debug("Downloaded %s (%.2f MB/s)", filename, speed_mbps)
         return local_path, None, actual_size
     except Exception as e:
-        # Clean up partial file if it exists (for any uncaught exceptions)
-        if local_path.exists():
-            local_path.unlink()
         logger.warning("%s: %s", local_path.name, e)
         return local_path, e, 0
 
@@ -239,9 +246,6 @@ def download_file(
     try:
         start_time = time.time()
 
-        # Ensure parent directory exists
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-
         # Get the file with streaming
         response = obs.get(store, prefix)
         file_size = response.meta.get("size", 0)
@@ -249,24 +253,7 @@ def download_file(
 
         tell(report, "info", f"Downloading {local_path.name} ({size_mb:.2f} MB) <- {prefix}")
 
-        # Stream download to file with cleanup on failure
-        try:
-            with Path(local_path).open("wb") as f:
-                f.writelines(response)
-        except Exception:
-            # Clean up partial file on any download failure
-            if local_path.exists():
-                local_path.unlink()
-            raise
-
-        # Verify file integrity - actual size must match expected
-        actual_size = local_path.stat().st_size
-        if file_size > 0 and actual_size != file_size:
-            # Clean up corrupted file
-            local_path.unlink()
-            raise DownloadIntegrityError(
-                f"Size mismatch: expected {file_size} bytes, got {actual_size} bytes"
-            )
+        actual_size = _save(response, local_path, file_size)
 
         elapsed = time.time() - start_time
         speed_mbps = size_mb / elapsed if elapsed > 0 else 0
@@ -281,12 +268,6 @@ def download_file(
             errors=[],
         )
     except Exception as e:
-        # Clean up partial file if it exists (may have already been deleted)
-        try:
-            if local_path.exists():
-                local_path.unlink()
-        except OSError:
-            pass  # Already deleted or permission issue
         tell(report, "error", f"Download failed: {e}")
         return DownloadResult(
             success=False,

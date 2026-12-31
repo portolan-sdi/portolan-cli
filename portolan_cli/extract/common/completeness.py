@@ -92,8 +92,9 @@ class IncompleteLayerError(PortolanError):
         self.retry = retry
 
 
-def _capped(count: int | None, limit: int | None) -> int | None:
-    if not count:  # A server that cannot count can answer 0 for a layer with rows.
+def _capped(count: int | None, limit: int | None, *, exact: bool) -> int | None:
+    # A server that cannot count can answer 0 for a layer with rows.
+    if count is None or (count == 0 and not exact):
         return None
     return count if limit is None else min(count, limit)
 
@@ -111,17 +112,19 @@ def check_rows(
     limit: int | None = None,
     next_row: NextRow | None = None,
     retry_short: bool = False,
+    exact: bool = False,
     options: str = "",
 ) -> tuple[RowCheck, IncompleteLayerError | None]:
     """Compare a download with the source's count before and after it. Raise when rows repeat.
 
     ``proven`` is False when equal rows can be source rows. Return the error of a wrong count.
     """
-    first, last = _capped(before, limit), _capped(after, limit)
+    first, last = _capped(before, limit, exact=exact), _capped(after, limit, exact=exact)
     matched = first if last is None else last
     copies = repeated > 0 and proven
     counts = "gives no count" if matched is None else f"counts {matched:,} rows"
-    verified = matched == returned and not repeated and (next_row == "none" or returned == limit)
+    complete = exact or next_row == "none" or returned == limit
+    verified = matched == returned and not repeated and complete
     outcome: Outcome = "verified" if verified else "unverified"
     reason, retry = "", False
     if first is not None and last is not None and first != last:

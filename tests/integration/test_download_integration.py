@@ -297,7 +297,7 @@ class TestUrlParsing:
         """Should correctly parse Azure URLs."""
         from portolan_cli.sync.upload import parse_object_store_url
 
-        bucket_url, prefix = parse_object_store_url("az://myaccount/mycontainer/data/file.parquet")
+        bucket_url, prefix = parse_object_store_url("az://mycontainer/data/file.parquet")
 
-        assert bucket_url == "az://myaccount/mycontainer"
+        assert bucket_url == "az://mycontainer"
         assert prefix == "data/file.parquet"

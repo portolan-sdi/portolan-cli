@@ -33,7 +33,7 @@ from portolan_cli.emit import emit_error, emit_success
 from portolan_cli.input_hardening import InputValidationError
 from portolan_cli.json_output import ErrorDetail, error_envelope, success_envelope
 from portolan_cli.logging_setup import configure_logging
-from portolan_cli.output import detail, error, set_writer, stdout_to_stderr, success, warn
+from portolan_cli.output import detail, error, no_color, set_writer, stdout_to_stderr, success, warn
 from portolan_cli.output import info as info_output
 from portolan_cli.plugins.commands import ExtractGroup, PluginGroup
 from portolan_cli.plugins.manager import PluginWarning
@@ -96,6 +96,7 @@ def click_writer(
         f"{click.style(prefix, fg=fg, dim=dim)} {click.style(message, fg=fg, dim=dim)}",
         file=file,
         nl=nl,
+        color=False if no_color() else None,
     )
 
 
