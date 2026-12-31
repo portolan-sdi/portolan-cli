@@ -303,6 +303,24 @@ def test_two_identical_rasters_get_one_output_each(
     }
 
 
+def test_two_copies_of_an_old_output_get_one_output_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copies name a third file as their source, and the two paths differ in spelling."""
+    write_tiff(tmp_path / "old.tiff", 1)
+    check_directory(tmp_path, fix=True)
+    for name in ("a.tif", "a.tiff"):
+        shutil.copy(tmp_path / "old.tif", tmp_path / name)
+    monkeypatch.chdir(tmp_path)
+
+    report = convert_directory(
+        tmp_path, output_dir=tmp_path, file_paths=[Path("a.tif"), Path("a.tiff")], force=True
+    )
+
+    names = [result.output and result.output.name for result in report.results]
+    assert names == ["a.tif", "a-tiff.tif"]
+
+
 def test_a_raster_with_a_lossy_output_stays(root: Path, run_cli: RunCli) -> None:
     source = root / "c" / "a.tiff"
     grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}

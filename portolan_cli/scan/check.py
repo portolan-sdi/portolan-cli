@@ -274,7 +274,8 @@ def _digest_shapes(batches: Iterable[Any]) -> tuple[int, int]:
 def get_sidecars_for_file(path: Path) -> list[Path]:
     """Get sidecar files for a given primary file."""
     suffix_lower = path.suffix.lower()
-    patterns = SIDECAR_PATTERNS.get(suffix_lower, [])
+    # No output holds the metadata of an XML file.
+    patterns = [ext for ext in SIDECAR_PATTERNS.get(suffix_lower, []) if not ext.endswith(".xml")]
 
     sidecars: list[Path] = []
     stem = path.stem
@@ -282,8 +283,7 @@ def get_sidecars_for_file(path: Path) -> list[Path]:
 
     for ext in patterns:
         sidecar_path = parent / f"{stem}{ext}"
-        # No output holds the metadata of an XML file.
-        if sidecar_path.exists() and not ext.endswith(".xml"):
+        if sidecar_path.exists():
             sidecars.append(sidecar_path)
 
     return sidecars

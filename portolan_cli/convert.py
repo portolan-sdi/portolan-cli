@@ -1403,7 +1403,7 @@ def _claim_outputs(
     settings = get_vector_settings(catalog_path, state=claims)
     targets: _Targets = {}
     written: set[Path] = set()
-    inputs = set(files)
+    inputs = {claims.resolve(path) for path in files}
     for source in files:
         targets[source] = None
         try:
@@ -1421,9 +1421,10 @@ def _claim_outputs(
                     raise OutputExistsError(source.name, expected.name, second.name)
                 targets[source] = free
                 continue
-            if expected != source and expected in inputs:
-                record = claims.memo("conversion.provenance", expected, _recorded_source)
-                if record is None:
+            if expected != source and claims.resolve(expected) in inputs:
+                record = claims.memo("conversion.provenance", expected, _recorded_source) or {}
+                own = {_provenance_path(source, claims)[1], source.resolve().as_posix()}
+                if record.get("path") not in own:
                     # An exact copy of this source is an input too, and it keeps its own name.
                     claims.reserve_output(expected, expected)
             targets[source] = target = claim_output(source, expected, state=claims)
