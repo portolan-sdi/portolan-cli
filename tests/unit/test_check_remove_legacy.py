@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
+from collections import Counter
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,9 @@ from portolan_cli.scan.check import (
     get_legacy_files_to_remove,
     remove_legacy_files,
 )
+
+# One pair of a source and its conversion, because a fake file proves nothing.
+VALID = Path(__file__).parents[1] / "fixtures" / "vector" / "valid"
 
 # Fixtures
 
@@ -125,9 +130,9 @@ class TestGetLegacyFilesToRemove:
         """Should return the source file when conversion succeeded."""
         # Create source and output files
         source = tmp_path / "data.geojson"
-        source.write_text("{}")
+        shutil.copy(VALID / "points.geojson", source)
         output = tmp_path / "data.parquet"
-        output.write_bytes(b"parquet data")
+        shutil.copy(VALID / "points.parquet", output)
 
         result = ConversionResult(
             source=source,
@@ -223,9 +228,9 @@ class TestGetLegacyFilesToRemove:
         """Should only return sources from successful conversions."""
         # Successful conversion
         source1 = tmp_path / "good.geojson"
-        source1.write_text("{}")
+        shutil.copy(VALID / "points.geojson", source1)
         output1 = tmp_path / "good.parquet"
-        output1.write_bytes(b"parquet")
+        shutil.copy(VALID / "points.parquet", output1)
 
         # Failed conversion
         source2 = tmp_path / "bad.geojson"
@@ -276,6 +281,37 @@ def test_a_source_with_unreadable_layers_stays(
     )
 
     assert get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("a.csv", "the output has a different number of rows"),
+        ("a.plugin", "Portolan cannot compare a plugin format with its output"),
+    ],
+)
+def test_a_source_that_nothing_proves_replaced_stays(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
+) -> None:
+    source = tmp_path / name
+    # GDAL reads the GeoJSON under any name, so only the rule for plugins keeps that file.
+    source.write_text(
+        "n\n1\n2\n" if name == "a.csv" else (VALID / "points.geojson").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    result = ConversionResult(
+        source=source,
+        output=VALID / "points.parquet",
+        format_from="any",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    assert get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+    assert f"Kept {name}: {reason}" in caplog.text
 
 
 # Tests: remove_legacy_files
@@ -478,9 +514,9 @@ class TestCheckDirectoryRemoveLegacy:
         data_dir = tmp_path / "data"
         data_dir.mkdir()
         source = data_dir / "test.geojson"
-        source.write_text("{}")
+        shutil.copy(VALID / "points.geojson", source)
         output = data_dir / "test.parquet"
-        output.write_bytes(b"parquet")
+        shutil.copy(VALID / "points.parquet", output)
 
         mock_convert.return_value = ConversionReport(
             results=[
@@ -534,7 +570,7 @@ class TestRemoveLegacyHypothesis:
     def test_no_output_of_the_run_is_deleted(
         self, runs: list[tuple[str, str, str, ConversionStatus]]
     ) -> None:
-        """A source stays when it is an output under any name. Each other converted source goes."""
+        """A source goes only when it is no output, and no other source has its output."""
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             for name in "abc":
@@ -564,10 +600,15 @@ class TestRemoveLegacyHypothesis:
                 )
             report = ConversionReport(results=results)
 
-            remove_legacy_files(get_legacy_files_to_remove(report))
+            with patch("portolan_cli.scan.check._reason_to_keep", return_value=None):
+                remove_legacy_files(get_legacy_files_to_remove(report))
 
-            outputs = {output for _, output, _, _ in runs}
-            gone = {source for source, _, _, status in runs if status is ConversionStatus.SUCCESS}
+            outputs = Counter(output for _, output, _, _ in runs)
+            gone = {
+                source
+                for source, output, _, status in runs
+                if status is ConversionStatus.SUCCESS and outputs[output] == 1
+            }
             assert {name for name in "abc" if (directory / name).exists()} == (
-                set("abc") - (gone - outputs)
+                set("abc") - (gone - set(outputs))
             )

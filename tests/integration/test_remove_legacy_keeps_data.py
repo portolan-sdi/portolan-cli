@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from multiprocessing import get_context
+from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import geopandas
 import numpy as np
@@ -11,14 +18,16 @@ import pyarrow.parquet as pq
 import pyogrio
 import pytest
 import rasterio
+from hypothesis import example, given
+from hypothesis import strategies as st
 from rasterio.transform import from_origin
+from shapely import from_wkb, normalize
 from shapely.geometry import Point, Polygon, box
 
 from portolan_cli.scan.check import check_directory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from pathlib import Path
+    from collections.abc import Callable, Iterator
 
     from click.testing import Result
 
@@ -150,6 +159,43 @@ def test_a_source_without_a_free_output_name_fails_alone(root: Path, run_cli: Ru
     assert "mine" in pq.read_schema(root / "c" / "a.parquet").names
 
 
+@converts_geopackage
+@pytest.mark.parametrize(
+    ("shapes", "extras", "reason"),
+    [
+        ([SQUARE], {"raster"}, "the output holds only one layer of it"),
+        ([SQUARE, BOWTIE], set(), "the conversion changed a shape"),
+    ],
+)
+def test_a_source_with_more_than_its_output_stays(
+    root: Path, run_cli: RunCli, shapes: list[Polygon], extras: set[str], reason: str
+) -> None:
+    source = root / "c" / "a.gpkg"
+    write_source(source, shapes, frozenset(extras))
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert source.with_suffix(".parquet").exists()
+    assert source.exists()
+    assert f"Kept a.gpkg: {reason}" in result.output
+
+
+@pytest.mark.parametrize("pages", [1, 2])
+def test_a_tiff_stays_when_it_has_a_second_image(root: Path, run_cli: RunCli, pages: int) -> None:
+    source = root / "c" / "a.tiff"
+    grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
+    for page in range(pages):
+        append = {"APPEND_SUBDATASET": "YES"} if page else {}
+        place = from_origin(0, 1, 0.001, 0.001)
+        with rasterio.open(source, "w", driver="GTiff", transform=place, **grid, **append) as image:
+            image.write(np.full((1, 600, 600), page + 1, "uint8"))
+
+    run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert source.with_suffix(".tif").exists()
+    assert source.exists() == (pages > 1)
+
+
 def test_a_forced_run_writes_a_shared_name_once(root: Path) -> None:
     source = root / "c" / "a.tiff"
     grid = {"width": 600, "height": 600, "count": 1, "dtype": "uint8", "crs": "EPSG:4326"}
@@ -164,3 +210,58 @@ def test_a_forced_run_writes_a_shared_name_once(root: Path) -> None:
     assert [(result.source, result.output) for result in report.results] == [
         (source, source.with_suffix(".tif"))
     ]
+
+
+@pytest.fixture(scope="module")
+def workers() -> Iterator[ProcessPoolExecutor]:
+    """One pool for all examples, because each new process imports the package again."""
+    with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
+        yield pool
+
+
+Sources = dict[tuple[str, str], tuple[list[Polygon], frozenset[str]]]
+
+
+@converts_geopackage
+@given(
+    sources=st.dictionaries(
+        st.tuples(st.sampled_from("ab"), st.sampled_from(["csv", "shp", "geojson", "gpkg"])),
+        st.tuples(
+            st.lists(st.sampled_from([SQUARE, BOWTIE]), min_size=1, max_size=3),
+            st.frozensets(st.sampled_from(["layer", "table", "raster"])),
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+@example(sources={("a", ext): ([SQUARE], frozenset()) for ext in ("csv", "geojson", "shp")})
+@example(sources={("a", "gpkg"): ([SQUARE], frozenset({"raster"}))})
+@example(sources={("a", "gpkg"): ([SQUARE], frozenset({"table"}))})
+@example(sources={("a", "shp"): ([SQUARE, BOWTIE], frozenset())})
+def test_each_row_is_in_an_output_or_in_a_kept_source(
+    workers: ProcessPoolExecutor, sources: Sources
+) -> None:
+    with tempfile.TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        for (stem, ext), (shapes, extras) in sources.items():
+            write_source(
+                directory / f"{stem}.{ext}", shapes, extras if ext == "gpkg" else frozenset()
+            )
+
+        with patch("concurrent.futures.ProcessPoolExecutor", return_value=nullcontext(workers)):
+            report = check_directory(directory, fix=True, remove_legacy=True, workers=2)
+
+        assert report.conversion_report is not None
+        assert report.conversion_report.succeeded == len(sources)
+        rows = Counter(
+            (row["row"], normalize(from_wkb(row["geometry"])).wkt)
+            for path in directory.glob("*.parquet")
+            for row in pq.read_table(path).to_pylist()
+        )
+        for (stem, ext), (shapes, extras) in sources.items():
+            if (directory / f"{stem}.{ext}").exists():
+                continue
+            assert ext != "gpkg" or not extras
+            for index, shape in enumerate(shapes):
+                stored = Point(2.5, 1.5) if ext == "csv" else shape
+                assert rows[f"{stem}.{ext} {index}", normalize(stored).wkt] == 1

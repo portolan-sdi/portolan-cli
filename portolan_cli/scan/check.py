@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
+import sqlite3
+from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+import pyarrow.parquet as pq
 
 from portolan_cli.conversion_config import ConversionOverrides, get_conversion_overrides
 from portolan_cli.convert import (
@@ -15,9 +21,7 @@ from portolan_cli.convert import (
     convert_directory,
 )
 from portolan_cli.formats import (
-    MULTILAYER_EXTENSIONS,
     CloudNativeStatus,
-    _gdal_layers,
     get_cloud_native_status,
     get_effective_status,
     is_geoparquet,
@@ -140,39 +144,99 @@ class CheckReport:
 
 
 def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
-    """Identify the sources that an output of the conversion fully replaces."""
+    """Identify the sources that an output of the conversion provably replaces."""
     files_to_remove: list[Path] = []
     # The file identity, because one file can have many paths (a link, a relative path, a case).
-    written = {
+    written = Counter(
         (stat.st_dev, stat.st_ino)
         for result in report.results
         if result.output is not None and result.output.exists()
         for stat in [result.output.stat()]
-    }
+    )
 
     for result in report.results:
-        # Only include successful conversions
-        if result.status != ConversionStatus.SUCCESS:
+        source, output = result.source, result.output
+        if result.status != ConversionStatus.SUCCESS or not source.exists():
             continue
-
-        # Safety: verify output actually exists
-        if result.output is None or not result.output.exists():
-            logger.warning("Skipping legacy removal for %s: output file missing", result.source)
+        stat = source.stat()
+        if (stat.st_dev, stat.st_ino) in written:
             continue
-
-        if result.source.exists():
-            stat = result.source.stat()
-            if (stat.st_dev, stat.st_ino) in written:
-                continue
-            multilayer = result.source.suffix.lower() in MULTILAYER_EXTENSIONS
-            # No layer means that GDAL cannot list them. A table counts as a layer.
-            if multilayer and len(_gdal_layers(result.source)) != 1:
-                emit("warn", f"Kept {result.source.name}: the output can hold only one layer of it")
-                continue
-
-        files_to_remove.append(result.source)
+        if output is None or not output.exists():
+            reason: str | None = "the output is missing"
+        elif written[(output.stat().st_dev, output.stat().st_ino)] > 1:
+            reason = "another source has the same output"
+        else:
+            reason = _reason_to_keep(source, output)
+        if reason is None:
+            files_to_remove.append(source)
+        else:
+            emit("warn", f"Kept {source.name}: {reason}")
 
     return files_to_remove
+
+
+def _reason_to_keep(source: Path, output: Path) -> str | None:
+    """Say what the output can lack of its source, or None when the output holds all of it."""
+    if source.suffix.lower() not in GEOSPATIAL_EXTENSIONS:
+        return "Portolan cannot compare a plugin format with its output"
+    try:
+        if output.suffix.lower() == ".tif":
+            import rasterio
+
+            with rasterio.open(source) as old, rasterio.open(output) as new:
+                same = not old.subdatasets and (old.count, old.shape) == (new.count, new.shape)
+            return None if same else "the output does not hold each image or band of it"
+        import pyogrio
+
+        layers = pyogrio.list_layers(source)
+        if len(layers) != 1 or (source.suffix.lower() == ".gpkg" and _gpkg_tables(source) != 1):
+            return "the output holds only one layer of it"
+        if pyogrio.read_info(source, force_feature_count=True)["features"] != _rows(output):
+            return "the output has a different number of rows"
+        # A CSV with coordinate columns has no geometry type, and its rows are the proof.
+        if layers[0][1] is not None and _source_shapes(source) != _output_shapes(output):
+            return "the conversion changed a shape"
+    except Exception as err:  # an unknown content is a reason to keep the file
+        logger.debug("Could not compare %s with %s", source, output, exc_info=err)
+        return "Portolan cannot compare it with its output"
+    return None
+
+
+def _gpkg_tables(source: Path) -> int:
+    """Count the tables of the user, because pyogrio lists no raster and no unregistered table."""
+    query = (
+        "SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'view') "
+        "AND name NOT GLOB 'gpkg_*' AND name NOT GLOB 'rtree_*' AND name NOT GLOB 'sqlite_*'"
+    )
+    with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as database:
+        return int(database.execute(query).fetchone()[0])
+
+
+def _rows(output: Path) -> int:
+    """Count the rows of a Parquet file or of a directory of partitions."""
+    files = output.rglob("*.parquet") if output.is_dir() else [output]
+    return sum(pq.read_metadata(file).num_rows for file in files)
+
+
+def _source_shapes(source: Path) -> Counter[bytes | None]:
+    import pyogrio
+
+    return _count_shapes(pyogrio.raw.read(source, columns=[])[2])
+
+
+def _output_shapes(output: Path) -> Counter[bytes | None]:
+    file = next(output.rglob("*.parquet")) if output.is_dir() else output
+    geo = json.loads((pq.read_metadata(file).metadata or {})[b"geo"])
+    column = geo["primary_column"]
+    table = pq.read_table(output, columns=[column], partitioning=None)
+    return _count_shapes(table.column(column).to_pylist())
+
+
+def _count_shapes(wkb: Any) -> Counter[bytes | None]:
+    """Count equal shapes, because the conversion can sort the rows and turn a ring."""
+    import shapely
+
+    return Counter(shapely.to_wkb(shapely.normalize(shapely.from_wkb(wkb))))
 
 
 def get_sidecars_for_file(path: Path) -> list[Path]:

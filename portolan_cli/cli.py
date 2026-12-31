@@ -1097,7 +1097,7 @@ def _output_check_json(payload: dict[str, Any], *, failed: bool) -> None:
 @click.option(
     "--remove-legacy",
     is_flag=True,
-    help="Remove source files after successful conversion (use with --fix)",
+    help="Remove each source file that its output fully replaces (use with --fix)",
 )
 @click.option(
     "--force",
