@@ -449,7 +449,7 @@ RULE_REMEDIATION: dict[str, Remediation] = {
     # No header list here. The required list changes between rashid and spec
     # versions, and rashid's finding message names the headers the host omits.
     "PTL-LIV-004": _external(
-        "Configure the host to expose the range response headers that the finding names "
+        "Configure the host to expose the response headers that the finding names "
         "via Access-Control-Expose-Headers."
     ),
     "PTL-LIV-005": _external(
