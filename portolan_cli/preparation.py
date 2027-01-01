@@ -2648,9 +2648,9 @@ def convert_vector(
         table was written as partitions.
     """
     from portolan_cli.convert import (
-        _write_partitioned,
         only_layer,
         repair_shapefile_encoding_sidecar,
+        write_partition_directory,
     )
 
     claim_state = (
@@ -2712,7 +2712,7 @@ def convert_vector(
         if partition_dir is None:
             with_provenance(table, source).write(str(output_path))
         else:
-            _write_partitioned(table, partition_dir, resolved)
+            write_partition_directory(table, source, partition_dir, resolved)
 
     run_with_transient_convert_retry(_run, source_name=source.name)
 

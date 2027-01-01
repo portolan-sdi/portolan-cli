@@ -454,6 +454,39 @@ def test_partitions_take_a_name_that_no_file_has(
     assert sum(pq.read_metadata(part).num_rows for part in parts) == 60_000
 
 
+@pytest.mark.parametrize("taken", ["a", "a-geojson"])
+@pytest.mark.parametrize("old", [range(60_000), range(130_000)])
+def test_a_partition_directory_with_other_rows_is_not_an_output(
+    root: Path, run_cli: RunCli, old: range, taken: str
+) -> None:
+    config = root / ".portolan" / "config.yaml"
+    with config.open("a", encoding="utf-8") as text:
+        text.write("conversion:\n  vector:\n    spatial_index: kdtree\n    partition: true\n")
+    source = root / "c" / "a.geojson"
+
+    def write(numbers: range) -> None:
+        points = [Point(index % 200 / 20, index // 200 / 20) for index in range(len(numbers))]
+        geopandas.GeoDataFrame({"n": numbers}, geometry=points, crs="EPSG:4326").to_file(source)
+
+    def files() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in (root / "c").rglob("*.parquet")}
+
+    write(old)
+    run_cli("check", str(root), "--fix", expect=None)
+    (root / "c" / "a").rename(root / "c" / taken)
+    before = files()
+    again = run_cli("check", str(root), "--fix", expect=None)
+    assert "Converted 1 file(s)" in again.output
+    assert files() == before
+
+    write(range(500_000, 560_000))
+    result = run_cli("check", str(root), "--fix", expect=None)
+
+    assert "already holds partitions" in result.output
+    assert "Converted" not in result.output
+    assert files() == before
+
+
 @pytest.mark.parametrize(
     ("name", "output"), [("a.parquet", "a-shp.parquet"), ("a-shp.parquet", "a.parquet")]
 )

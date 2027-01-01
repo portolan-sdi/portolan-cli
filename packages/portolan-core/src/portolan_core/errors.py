@@ -554,7 +554,7 @@ class InvalidOutputError(ConversionError):
 
 
 class PartitionCollisionError(ConversionError):
-    """Raised when a size partition would write into a directory that holds partitions.
+    """Raised when partitions would go into a directory that holds other partitions.
 
     geoparquet-io does not write over an existing cell, so a second write would lose rows.
     """

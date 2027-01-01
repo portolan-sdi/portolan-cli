@@ -12,6 +12,7 @@ import warnings
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from glob import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
@@ -38,7 +39,7 @@ from portolan_cli.formats import (
     remember,
     run_scope,
 )
-from portolan_cli.partitioning import outside_key_value_directories
+from portolan_cli.partitioning import PARTITION_COLUMNS, outside_key_value_directories
 from portolan_cli.report import emit
 from portolan_cli.viz.thumbnail import (
     thumbnail_path_for,
@@ -49,6 +50,7 @@ from portolan_core.errors import (
     ConversionFailedError,
     InvalidOutputError,
     OutputExistsError,
+    PartitionCollisionError,
 )
 from portolan_core.trace import count, current_span, span
 
@@ -928,6 +930,51 @@ def _write_partitioned(table: Any, output_dir: Path, settings: VectorSettings) -
     # Pass hive and the keep_*_column flags on every call; each partition directory must be a STAC Item.
     partition = getattr(table, f"partition_by_{index_type}")
     partition(str(output_dir), hive=True, **{f"keep_{index_type}_column": True}, **sizing)
+
+
+def write_partition_directory(
+    table: Any, source: Path, directory: Path, settings: VectorSettings
+) -> None:
+    """Write the partitions of ``source``, or keep the directory when it holds the same rows.
+
+    Raises:
+        PartitionCollisionError: The directory holds partitions with other rows.
+    """
+    with tempfile.TemporaryDirectory(prefix=".portolan-convert-", dir=directory.parent) as scratch:
+        # geoparquet-io skips a partition file that exists, so it must write to a new directory.
+        new = Path(scratch) / directory.name
+        _write_partitioned(table, new, settings)
+        existing = sorted(directory.rglob("*.parquet"))
+        if not existing:
+            directory.mkdir(exist_ok=True)
+            for entry in new.iterdir():
+                entry.replace(directory / entry.name)
+        elif not _same_rows(
+            sorted(new.rglob("*.parquet")), existing, PARTITION_COLUMNS[settings.spatial_index]
+        ):
+            names = sorted({path.relative_to(directory).parts[0] for path in existing})
+            raise PartitionCollisionError(str(source), str(directory), names)
+
+
+def _same_rows(new: list[Path], existing: list[Path], cell: str) -> bool:
+    """Compare the rows of two sets of partition files. The order of the rows has no effect."""
+    import duckdb
+
+    digests = set()
+    with duckdb.connect() as con:
+        for paths in (new, existing):
+            count("parquet.opens", len(paths))
+            try:
+                # The kdtree cells come from a random sample, so each run can name other cells.
+                row = con.execute(
+                    f'SELECT count(*), sum(hash(r)) FROM (SELECT * EXCLUDE ("{cell}") '  # noqa: S608 - a constant name
+                    "FROM read_parquet(?, hive_partitioning = false)) r",
+                    [[escape(str(path)) for path in paths]],
+                ).fetchone()
+            except (duckdb.BinderException, duckdb.InvalidInputException):
+                return False  # The files have other columns.
+            digests.add(row)
+    return len(digests) == 1
 
 
 #: The GTiff creation option that carries ``conversion.cog.quality`` for each
