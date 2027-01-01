@@ -16,7 +16,7 @@ from portolan_cli.partitioning import (
     build_glob_pattern,
     configured_remote,
     detect_partitioning,
-    item_file_count,
+    linked_file_count,
     missing_partitions,
     reference_partitions,
     reference_published_partitions,
@@ -174,7 +174,7 @@ def test_a_partition_with_an_encoded_name_counts_once(tmp_path: Path, bad_href: 
     }
     (tmp_path / "collection.json").write_text(json.dumps(document), encoding="utf-8")
 
-    assert item_file_count(tmp_path) == 1
+    assert linked_file_count(tmp_path) == 1
     reference_partitions(document, tmp_path, "blocks", "s3://bucket")
     assert "all" not in document["assets"]
 

@@ -410,18 +410,31 @@ def _item_files(document: dict[str, Any], collection_dir: Path) -> set[Path]:
     return {root / name for path in item_paths for name in _partition_files_of(path, root)}
 
 
-def item_file_count(collection_dir: Path) -> int:
-    """How many partition files the items name. Zero without a ``partition:file_count``."""
-    path = collection_dir / "collection.json"
-    document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    document = document if isinstance(document, dict) else {}
-    counted = isinstance(document.get("partition:file_count"), int)
-    return len(_item_files(document, collection_dir)) if counted else 0
+def _linked_partitions(collection_dir: Path, keys: Iterable[Mapping[str, Any]]) -> set[Path]:
+    """Each Parquet file below the directories of ``keys`` that an item or the collection names."""
+    pattern = PurePosixPath(_partition_pattern(key["name"] for key in keys))
+    root = collection_dir.resolve()
+    path = root / "collection.json"
+    linked = _item_files(read_object(path) or {}, root)
+    linked |= {root / name for name in _partition_files_of(path, root) if "*" not in name}
+    return {
+        path
+        for path in linked
+        if len(path.relative_to(root).parts) == len(pattern.parts) and path.match(str(pattern))
+    }
+
+
+def linked_file_count(collection_dir: Path) -> int:
+    """How many partition files the collection names. Zero without a ``partition:file_count``."""
+    document = read_object(collection_dir / "collection.json") or {}
+    if not isinstance(document.get("partition:file_count"), int):
+        return 0
+    return len(_linked_partitions(collection_dir, document.get("partition:keys") or ()))
 
 
 def lower_file_count(collection_dir: Path, before: int) -> None:
-    """Take the files that left the items since ``before`` off ``partition:file_count``."""
-    gone = before - item_file_count(collection_dir)
+    """Take the files that left the collection since ``before`` off ``partition:file_count``."""
+    gone = before - linked_file_count(collection_dir)
     if not before or gone <= 0:
         return
     path = collection_dir / "collection.json"
@@ -730,20 +743,9 @@ def _count_partition_files(directory: Path, partition_columns: list[str]) -> int
 
 def count_partitions(fields: Mapping[str, Any], collection_dir: Path) -> dict[str, Any]:
     """The partition fields, with a count that covers each linked file that is not here."""
-    pattern = PurePosixPath(_partition_pattern(key["name"] for key in fields["partition:keys"]))
-    root = collection_dir.resolve()
-    path = root / "collection.json"
-    linked = _item_files(read_object(path) or {}, root)
-    # A partition can also be an asset of the collection itself.
-    linked |= {root / name for name in _partition_files_of(path, root) if "*" not in name}
-    absent = {
-        path
-        for path in linked
-        if not path.is_file()
-        and len(path.relative_to(root).parts) == len(pattern.parts)
-        and path.match(str(pattern))
-    }
-    return {**fields, "partition:file_count": fields["partition:file_count"] + len(absent)}
+    linked = _linked_partitions(collection_dir, fields["partition:keys"])
+    absent = sum(not path.is_file() for path in linked)
+    return {**fields, "partition:file_count": fields["partition:file_count"] + absent}
 
 
 def detect_partitioning(directory: Path) -> dict[str, Any] | None:

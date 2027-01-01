@@ -88,14 +88,26 @@ def _members(root: Path) -> set[str]:
 
 # Each example runs portolan about ten times, and the input space has 30 values.
 @settings(max_examples=6)
-@given(layout=st.sampled_from(sorted(LAYOUTS)), absent=st.sets(st.integers(0, 3), max_size=3))
-@example(layout="flat", absent={0})
-@example(layout="hive", absent={0, 2})
+@given(
+    layout=st.sampled_from(sorted(LAYOUTS)),
+    absent=st.sets(st.integers(0, 3), max_size=3),
+    assets=st.sets(st.integers(7, 9), max_size=2),
+)
+@example(layout="flat", absent={0}, assets=set())
+@example(layout="hive", absent={0, 2}, assets=set())
+@example(layout="hive", absent={0}, assets={7, 8})
 def test_absent_members_stay_in_the_facts_until_rm_drops_them(
-    layout: str, absent: set[int]
+    layout: str, absent: set[int], assets: set[int]
 ) -> None:
+    """``assets`` are absent partitions that only the collection names."""
     with tempfile.TemporaryDirectory() as directory:
         root = _catalog(Path(directory) / "c", layout, {0, 1, 2, 3})
+        document = _collection(root)
+        for index in assets if layout == "hive" else ():
+            href = f"./{LAYOUTS[layout].format(index)}"
+            document["assets"][str(index)] = {"href": href, "roles": ["data"]}
+            document["partition:file_count"] += 1
+        write_json_atomic(root / "v" / "collection.json", document)
         facts, members = _facts(root), _members(root)
         for index in absent:
             _member(root, layout, index).unlink()
@@ -107,6 +119,10 @@ def test_absent_members_stay_in_the_facts_until_rm_drops_them(
 
         for index in sorted(absent):
             _portolan("rm", "-f", _member(root, layout, index), "--portolan-dir", root)
+        for count, index in enumerate(sorted(assets) if layout == "hive" else (), 1):
+            _portolan("rm", "-f", _member(root, layout, index), "--portolan-dir", root)
+            left = facts["partition:file_count"] - len(absent) - count
+            assert _collection(root)["partition:file_count"] == left
         _add(root)
         rest = _catalog(Path(directory) / "rest", layout, {0, 1, 2, 3} - absent)
         assert (_facts(root), _members(root)) == (_facts(rest), _members(rest))

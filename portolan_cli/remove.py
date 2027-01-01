@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from portolan_cli.discovery import get_sidecars
-from portolan_cli.partitioning import item_file_count, lower_file_count
+from portolan_cli.partitioning import linked_file_count, lower_file_count
 from portolan_cli.report import emit
 from portolan_cli.viz.thumbnail import thumbnail_path_for
 from portolan_core.collection_facts import read_object
@@ -256,7 +256,7 @@ def _remove_target(
     collection_dir = _resolve_collection_dir(target, root) or root / parts[0]
     plan = _plan_removal(target, collection_dir, state)
     before = {
-        directory: item_file_count(directory)
+        directory: linked_file_count(directory)
         for directory in plan.collections
         if not dry_run and directory not in counts
     }
