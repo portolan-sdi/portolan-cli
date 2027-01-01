@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import unquote, urljoin, urlsplit
 
 import geopandas
@@ -411,6 +412,46 @@ def test_remove_drops_the_asset_of_that_file_only(
 
     assert _files_by_key(root / "v" / "collection.json") == {kept: root / "v" / f"{kept}.parquet"}
     assert [p.name for p in sorted((root / "v").glob("*.parquet"))] == [f"{kept}.parquet"]
+
+
+@pytest.mark.parametrize("absent", [False, True])
+@pytest.mark.parametrize("stem", ["a%20b", "r#1"])
+def test_remove_of_an_old_asset_follows_its_record(
+    tmp_path: Path, stem: str, absent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _catalog(tmp_path / "c", {stem, "z"})
+    _as_an_old_release(root)
+    collection, file = root / "v" / "collection.json", root / "v" / f"{stem}.parquet"
+    # This file has no record, so only the record of the other file tells what the href names.
+    _vector(root / "v" / "a b.parquet", 9)
+    if absent:
+        file.unlink()
+    remove = ("rm", "-f", file, "--portolan-dir", root)
+    before = _tree(root)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(
+            "portolan_cli.version_ops.publish_version", Mock(side_effect=OSError("full"))
+        )
+        _portolan(*remove, code=None)
+    assert _tree(root) == before
+
+    _portolan(*remove)
+    assert set(_load(collection)["assets"]) == {"z"}
+
+
+def test_an_encoded_href_beside_an_asset_that_needs_it_stays(tmp_path: Path) -> None:
+    """The record of ``a b`` is gone, and the second href needs the name ``a%20b``."""
+    root = _catalog(tmp_path / "c", {"a b", "a%20b"})
+    path = root / "v" / "versions.json"
+    versions = _load(path)
+    del versions["versions"][-1]["assets"]["a b.parquet"]
+    path.write_text(json.dumps(versions), "utf-8")
+    before = _files_by_key(root / "v" / "collection.json")
+
+    _portolan("check", root, "--fix", code=None)
+
+    assert _files_by_key(root / "v" / "collection.json") == before
 
 
 def test_a_companion_table_href_is_encoded(tmp_path: Path) -> None:

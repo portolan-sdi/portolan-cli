@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import glob
-import json
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -277,10 +276,11 @@ def _remove_target(
             _untrack(target, plan.collections, gone, root)
         return [path for path in gone if not _is_tree(path)], []
     if not dry_run:
-        # The record of a file tells what an old href names, so the assets go first.
-        for path in plan.documents:
-            _drop_assets(path, plan.gone)
+        # The record of a file tells what an old href names, so this finds the assets first.
+        named = {path: _assets_naming(path, plan.gone) for path in plan.documents}
         _untrack(target, plan.collections, [*plan.gone, *plan.untracked], root)
+        for path, keys in named.items():
+            _drop_assets(path, keys)
         for path in [*files, *plan.generated]:
             # missing_ok handles another process that deletes the file first.
             path.unlink(missing_ok=True)
@@ -349,7 +349,7 @@ def _forget_missing_file(
     named = [path for path in plan.documents if path not in collection_paths] + [
         path for path in plan.generated if path.suffix == ".json"
     ]
-    items = [path for path in named if _drop_assets(path, [target], dry_run=True)]
+    items = [path for path in named if _assets_naming(path, [target])]
     from portolan_cli.stac_parquet import PARQUET_FILENAME, has_mirror_asset
 
     known = (
@@ -359,15 +359,16 @@ def _forget_missing_file(
             for d in plan.collections
         )
         or (bool(items) and not keep)
-        or any(_drop_assets(path, [target], dry_run=True) for path in collection_paths)
+        or any(_assets_naming(path, [target]) for path in collection_paths)
     )
     if not known:
         return [], [target]
     if not dry_run:
         gone = [target, *sidecars, *generated]
-        for path in documents:
-            _drop_assets(path, gone)
+        keys_of = {path: _assets_naming(path, gone) for path in documents}
         _untrack(target, plan.collections, gone if keep else [*gone, *plan.untracked], root)
+        for path, keys in keys_of.items():
+            _drop_assets(path, keys)
         for path in generated:
             path.unlink(missing_ok=True)
         if not keep:
@@ -449,15 +450,18 @@ def _without(base_dir: Path, assets: dict[str, Any], gone: Iterable[Path]) -> di
     }
 
 
-def _drop_assets(path: Path, gone: Iterable[Path], *, dry_run: bool = False) -> bool:
-    """Drop each asset of the document at ``path`` that names a file in ``gone``. Whether any did."""
+def _assets_naming(path: Path, gone: Iterable[Path]) -> set[str]:
+    """The keys of the assets of the document at ``path`` that name a file in ``gone``."""
     assets = _assets_of(path)
-    kept = _without(path.parent, assets, gone)
-    if kept != assets and not dry_run:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["assets"] = kept
+    return assets.keys() - _without(path.parent, assets, gone).keys()
+
+
+def _drop_assets(path: Path, keys: set[str]) -> None:
+    """Drop these assets of the document at ``path``."""
+    data = read_object(path) if keys else None
+    if data is not None:
+        data["assets"] = {key: data["assets"][key] for key in data["assets"] if key not in keys}
         write_json_atomic(path, data)
-    return kept != assets
 
 
 def _parquet_facts_before(paths: list[Path]) -> dict[Path, ParquetFacts]:
