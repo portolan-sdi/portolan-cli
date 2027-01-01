@@ -2285,7 +2285,7 @@ def _update_item_with_asset(
     item_json_path = item_json_path or collection_dir / item_id / f"{item_id}.json"
     item_dir = item_json_path.parent
 
-    from portolan_core.stac_links import ItemFile
+    from portolan_core.stac_links import ItemFile, file_href
 
     item = (
         ItemFile.read_stac(item_json_path)
@@ -2316,7 +2316,7 @@ def _update_item_with_asset(
         from portolan_cli.utils import relative_href
 
         item.assets[key] = {
-            "href": relative_href(item_dir.resolve(), companion_path.resolve()),
+            "href": file_href(relative_href(item_dir.resolve(), companion_path.resolve())),
             "type": _get_media_type(companion_path),
             "roles": [_get_asset_role(companion_path)],
         }

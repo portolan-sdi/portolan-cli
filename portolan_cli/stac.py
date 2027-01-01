@@ -29,6 +29,7 @@ from portolan_core.extension_registry import EXTENSION_REGISTRY
 from portolan_core.format_families import VECTOR_EXTENSIONS
 from portolan_core.json_io import write_json_atomic
 from portolan_core.models.schema import nodata_to_json
+from portolan_core.stac_links import href_file_name, resolve_href
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -366,7 +367,7 @@ def _same_href(first: str, second: str) -> bool:
 
 def _gives_up_stem(stored_key: str, asset_key: str, asset: pystac.Asset) -> bool:
     """Report whether a file stored under its stem key now takes its filename key."""
-    path = PurePosixPath(asset.href)
+    path = PurePosixPath(href_file_name(asset.href))
     return stored_key == path.stem and asset_key == path.name and stored_key != asset_key
 
 
@@ -401,7 +402,7 @@ def _is_plain_table(collection: pystac.Collection, href: str) -> bool:
     self_href = collection.get_self_href()
     if self_href is None or "://" in self_href:
         return False
-    path = Path(self_href).parent / href.removeprefix("./")
+    path = resolve_href(Path(self_href).parent, href)
     if not path.is_file():
         return False
 
@@ -416,9 +417,8 @@ def _is_displaced_by(
     """Report whether ``existing`` is a same-stem file that ranks below ``new``."""
     if existing.media_type is None or new.media_type is None:
         return False
-    return PurePosixPath(existing.href).stem == PurePosixPath(new.href).stem and _stem_rank(
-        collection, existing
-    ) > _stem_rank(collection, new)
+    names = [PurePosixPath(href_file_name(asset.href)).stem for asset in (existing, new)]
+    return names[0] == names[1] and _stem_rank(collection, existing) > _stem_rank(collection, new)
 
 
 def _move_displaced_aside(
@@ -433,7 +433,7 @@ def _move_displaced_aside(
         target_key = pmtiles_asset_key(key)
         roles = [ROLE_VISUAL]
     else:
-        target_key = PurePosixPath(displaced.href).name
+        target_key = href_file_name(displaced.href)
         roles = displaced.roles
     holder = collection.assets.get(target_key)
     if holder is not None and not _same_href(holder.href, displaced.href):

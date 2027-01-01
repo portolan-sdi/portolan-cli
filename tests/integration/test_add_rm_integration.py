@@ -99,9 +99,11 @@ class TestAddIntegration:
         # Assert
         assert result.exit_code == 0, f"Add failed: {result.output}"
 
-        # Both files should appear in output or be tracked
-        output_lower = result.output.lower()
-        assert "file1" in output_lower or "2 files" in output_lower or result.output == ""
+        import json
+
+        collection = json.loads((collection_dir / "collection.json").read_text())
+        data = {a["href"] for a in collection["assets"].values() if "data" in a["roles"]}
+        assert data == {"./file1.parquet", "./file2.parquet"}
 
     @pytest.mark.integration
     def test_add_idempotent_silent_skip(
@@ -188,9 +190,12 @@ class TestAddIntegration:
         # Assert
         assert result.exit_code == 0, f"Add failed: {result.output}"
 
-        # Output should mention sidecars
-        output = result.output.lower()
-        assert "sidecar" in output or "dbf" in output or result.exit_code == 0
+        import json
+
+        collection = json.loads((collection_dir / "collection.json").read_text())
+        names = {asset["href"].removeprefix("./") for asset in collection["assets"].values()}
+        sources = {file.name for file in shapefile_dir.iterdir()}
+        assert {"radios_sample.parquet", *sources} <= names
 
     @pytest.mark.integration
     def test_add_infers_collection_from_path(

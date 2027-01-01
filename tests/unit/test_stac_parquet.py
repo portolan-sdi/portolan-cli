@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 from datetime import UTC
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import Any, cast
 
+import pyarrow as pa
 import pytest
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 # Fixtures
 
@@ -706,7 +708,7 @@ def test_failed_mirror_write_preserves_previous_mirror(
     register_mirror_asset(collection_with_items)
     before = set(collection_with_items.iterdir())
 
-    def partial_write(_table: object, path: Path) -> None:
+    def partial_write(_table: object, path: Path, **_options: object) -> None:
         path.write_bytes(b"partial mirror")
         raise OSError("write failed")
 
@@ -879,7 +881,7 @@ def test_failed_mirror_write_preserves_previous_file(
     register_mirror_asset(collection_with_items)
     before = mirror.read_bytes()
 
-    def fail(_table: object, dest: Path) -> None:
+    def fail(_table: object, dest: Path, **_options: object) -> None:
         dest.write_bytes(b"partial output")
         raise OSError("write failed")
 
@@ -1192,7 +1194,6 @@ class TestOwnedItemHrefs:
     def test_structural_target_must_be_a_regular_file(
         self, collection_with_items: Path, monkeypatch: pytest.MonkeyPatch, rel: str
     ) -> None:
-        from typing import Any
 
         from portolan_cli.readme import generate_readme_for_collection
         from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
@@ -1500,6 +1501,131 @@ def test_the_items_mirror_orders_its_rows_spatially(tmp_path: Path) -> None:
     assert len(ids) == len(set(ids)) == 400
     resorted = Table(table, geometry_column="geometry").sort_hilbert().to_arrow()
     assert resorted.column("id").to_pylist() == ids, "items.parquet rows are not in Hilbert order"
+
+
+def _items_at(collection_dir: Path, places: list[int], order: list[int]) -> Path:
+    """Write one item at each place, with a NaN nodata value, linked in ``order``."""
+    collection_dir.mkdir()
+    for index, x in enumerate(places):
+        item = {
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": f"i{index}",
+            "geometry": {"type": "Point", "coordinates": [x, 0]},
+            "bbox": [x, 0, x, 0],
+            "properties": {"datetime": "2024-01-01T00:00:00Z"},
+            "assets": {"data": {"href": "./a.tif", "bands": [{"nodata": "nan"}]}},
+            "links": [],
+        }
+        (collection_dir / f"i{index}.json").write_text(json.dumps(item))
+    links = [{"rel": "item", "href": f"./i{index}.json"} for index in order]
+    collection = {"type": "Collection", "id": "c", "links": links}
+    (collection_dir / "collection.json").write_text(json.dumps(collection))
+    return collection_dir
+
+
+@pytest.mark.unit
+@given(data=st.data(), places=st.lists(st.integers(0, 3), min_size=1, max_size=9))
+@example(data=None, places=[1, 1, 0])
+def test_the_mirror_depends_on_the_items_and_not_on_their_link_order(
+    data: st.DataObject | None, places: list[int]
+) -> None:
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet
+
+    order = list(range(len(places)))
+    shuffled = data.draw(st.permutations(order)) if data else order[::-1]
+    with tempfile.TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.setattr("portolan_cli.stac_parquet._ROW_GROUP_ROWS", 4, raising=False)
+        first, second = (
+            generate_items_parquet(_items_at(Path(directory) / name, places, links))
+            for name, links in (("a", order), ("b", shuffled))
+        )
+        assert first.read_bytes() == second.read_bytes()
+        footer = pq.ParquetFile(first).metadata
+
+    groups = [footer.row_group(index) for index in range(footer.num_row_groups)]
+    assert sum(group.num_rows for group in groups) == len(places)
+    assert max(group.num_rows for group in groups) <= 4
+    assert {group.column(0).compression for group in groups} == {"ZSTD"}
+
+
+@pytest.mark.unit
+def test_the_mirror_of_an_earlier_release_stays_until_an_item_changes(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
+
+    collection_dir = _items_at(tmp_path / "c", [1, 1, 0], [2, 1, 0])
+    mirror = generate_items_parquet(collection_dir)
+    register_mirror_asset(collection_dir)
+    rows = pq.read_table(mirror)
+    # Rows of one place kept the link order, in a Snappy file.
+    pq.write_table(rows.take([0, 2, 1]), mirror)
+    old = mirror.read_bytes()
+
+    generate_items_parquet(collection_dir)
+    assert mirror.read_bytes() == old
+
+    # A copied catalog can write the metadata of the geometry field with other JSON spaces.
+    crs = json.loads(rows.schema.metadata[b"geo"])["columns"]["geometry"]["crs"]
+    respaced: dict[bytes | str, bytes | str] = {
+        "ARROW:extension:name": "geoarrow.wkb",
+        "ARROW:extension:metadata": json.dumps({"crs": crs}, indent=1),
+    }
+    index = rows.schema.get_field_index("geometry")
+    field = pa.field("geometry", pa.binary(), metadata=respaced)
+    plain = rows["geometry"].cast(pa.binary())
+    copied = rows.set_column(index, field, plain).replace_schema_metadata(rows.schema.metadata)
+    pq.write_table(copied, mirror)
+    old = mirror.read_bytes()
+    generate_items_parquet(collection_dir)
+    assert mirror.read_bytes() == old
+
+    pq.write_table(rows, mirror, write_statistics=False)
+    generate_items_parquet(collection_dir)
+    group = pq.read_metadata(mirror).row_group(0)
+    assert all(
+        group.column(i).is_stats_set
+        for i in range(group.num_columns)
+        if group.column(i).path_in_schema.startswith("bbox.")
+    )
+
+    pq.write_table(rows.replace_schema_metadata(None), mirror)
+    generate_items_parquet(collection_dir)
+    assert b"geo" in pq.read_schema(mirror).metadata
+
+    item = json.loads((collection_dir / "i1.json").read_text())
+    item["properties"]["title"] = "New"
+    (collection_dir / "i1.json").write_text(json.dumps(item))
+    generate_items_parquet(collection_dir)
+    assert pq.read_table(mirror)["id"].to_pylist() == ["i2", "i0", "i1"]
+    assert pq.read_table(mirror)["title"].to_pylist() == [None, None, "New"]
+
+
+@pytest.mark.unit
+def test_a_mirror_that_loses_an_item_does_not_replace_the_old_one(
+    collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stac_geoparquet.arrow
+
+    from portolan_cli.stac_parquet import generate_items_parquet, register_mirror_asset
+
+    mirror = collection_with_items / "items.parquet"
+    mirror.write_bytes(b"old mirror")
+    register_mirror_asset(collection_with_items)
+    write = stac_geoparquet.arrow.to_parquet
+
+    def lossy(rows: Any, path: Path, **options: Any) -> None:
+        write(pa.RecordBatchReader.from_stream(rows).read_all().slice(1), path, **options)
+
+    monkeypatch.setattr(stac_geoparquet.arrow, "to_parquet", lossy)
+    with pytest.raises(ValueError, match="does not hold the id of each item"):
+        generate_items_parquet(collection_with_items)
+
+    assert mirror.read_bytes() == b"old mirror"
 
 
 class TestMirrorRegistration:
@@ -2820,7 +2946,6 @@ class TestWriteReadme:
             pytest.param(
                 "?view=1", marks=pytest.mark.skipif(os.name == "nt", reason="Forbidden filename")
             ),
-            "%2Emd",
         ],
     )
     def test_literal_readme_filename_takes_precedence(self, tmp_path: Path, suffix: str) -> None:
@@ -2828,7 +2953,7 @@ class TestWriteReadme:
         from portolan_core.checksums import file_fields
 
         collection = _stale_collection(tmp_path)
-        literal = collection / (f"README{suffix}" if suffix == "%2Emd" else f"README.md{suffix}")
+        literal = collection / f"README.md{suffix}"
         literal.write_text("separate documentation")
         document = collection / "collection.json"
         data = json.loads(document.read_text())
@@ -2912,7 +3037,6 @@ class TestMirrorOnPluginBackend:
     def test_mirror_is_not_published_to_the_plugin(
         self, collection_with_items: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from typing import Any
 
         from portolan_cli import version_ops
         from portolan_cli.stac_parquet import generate_parquet_mirrors

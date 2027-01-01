@@ -17,6 +17,7 @@ from portolan_core.constants import (
     ROLE_DEFAULT,
     SIDECAR_PATTERNS,
 )
+from portolan_core.stac_links import encode_asset_hrefs, href_names
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ def _roles_from_stac_file(stac_file: Path, asset_path: Path) -> set[str] | None:
     assets = data.get("assets")
     if not isinstance(assets, dict):
         return None
+    encode_asset_hrefs(data, stac_file.parent)
     for asset in assets.values():
         if not isinstance(asset, dict):
             continue
@@ -58,8 +60,7 @@ def _roles_from_stac_file(stac_file: Path, asset_path: Path) -> set[str] | None:
         if not href or "://" in href or href.startswith("/"):
             continue
         # Resolve both sides so a symlinked catalog (macOS /var) still matches.
-        candidate = (stac_file.parent / href.removeprefix("./")).resolve()
-        if candidate != asset_path.resolve():
+        if not href_names(stac_file.parent, href, asset_path):
             continue
         roles = asset.get("roles")
         return {str(role) for role in roles} if isinstance(roles, list) else set()

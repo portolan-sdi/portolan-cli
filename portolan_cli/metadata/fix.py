@@ -25,6 +25,7 @@ from portolan_core.stac_links import (
     collection_ancestor,
     contained_link_target,
     contained_path,
+    href_file_name,
     item_of,
     visible_stac_files,
 )
@@ -400,7 +401,9 @@ def _repair_pmtiles_collection(collection_json: Path, *, dry_run: bool) -> FixRe
         collection_dir = collection_json.parent
         for href in missing:
             # Best effort: a custom --layer name is not recorded, so the file stem is used.
-            add_pmtiles_link_to_collection(collection_dir, href, layers=[Path(href).stem])
+            add_pmtiles_link_to_collection(
+                collection_dir, href, layers=[Path(href_file_name(href)).stem]
+            )
         if missing_extension and not missing:
             # Links are complete but the extension declaration is absent;
             # declare it without touching links (preserves custom layers).

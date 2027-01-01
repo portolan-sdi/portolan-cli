@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ from portolan_core.models.schema import nodata_from_json
 from portolan_core.stac_links import (
     contained_asset_path,
     contained_path,
+    encode_asset_hrefs,
     guide_item_hrefs,
     is_relative_asset_href,
     is_stac_item,
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     import pyarrow as pa
+    import pyarrow.parquet as pq
 
     from portolan_core.run_state import RunState
 
@@ -44,6 +47,8 @@ _MAX_HREFS_SHOWN = 5
 # Constants
 PARQUET_FILENAME = "items.parquet"
 PARQUET_MEDIA_TYPE = "application/vnd.apache.parquet"
+#: The most rows in one row group of items.parquet. A reader skips whole groups by their boxes.
+_ROW_GROUP_ROWS = 10_000
 
 
 def _mirror_root(collection_path: Path) -> Path:
@@ -258,12 +263,67 @@ def _set_numeric_nodata(item: dict[str, Any]) -> None:
                 holder["nodata"] = float(nodata)
 
 
-def _spatially_ordered(table: pa.Table) -> pa.Table:
-    """Put the item rows in Hilbert order, which PTL-DAT-006 requires."""
+def _hilbert_ordered(table: pa.Table) -> pa.Table:
+    """Put the item rows in Hilbert order, which PTL-DAT-006 requires. Ties keep their order."""
     from geoparquet_io.api.table import Table
 
     ordered: pa.Table = Table(table, geometry_column="geometry").sort_hilbert().to_arrow()
     return ordered.replace_schema_metadata(table.schema.metadata)
+
+
+def _write_rows(table: pa.Table, path: Path) -> pa.Table:
+    """Write the item rows in Hilbert order, then by id, and return the rows read back."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import stac_geoparquet.arrow
+
+    ordered = _hilbert_ordered(table.sort_by("id")).combine_chunks()
+    # The writer makes one row group of each batch.
+    batches = ordered.to_batches(max_chunksize=_ROW_GROUP_ROWS)
+    reader = pa.RecordBatchReader.from_batches(ordered.schema, batches)
+    stac_geoparquet.arrow.to_parquet(reader, path, compression="zstd")
+    count("parquet.opens")
+    return pq.ParquetFile(path).read()
+
+
+def _has_statistics(group: pq.RowGroupMetaData) -> bool:
+    """Whether the statistics of a row group tell the place of its rows."""
+    columns = [group.column(index) for index in range(group.num_columns)]
+    boxes = [column for column in columns if column.path_in_schema.startswith("bbox.")]
+    return all(box.is_stats_set for box in boxes)
+
+
+def _holds_rows(path: Path, rows: pa.Table) -> bool:
+    """Whether the mirror at ``path`` holds these rows in Hilbert order, in a valid layout."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not path.is_file():
+        return False
+    try:
+        count("parquet.opens")
+        file = pq.ParquetFile(path)
+        old = file.read()
+    except (OSError, pa.ArrowException):
+        return False
+    groups = [file.metadata.row_group(index) for index in range(file.metadata.num_row_groups)]
+    if not all(_has_statistics(group) for group in groups):
+        return False
+    # The metadata names the geometry column and its CRS. That of a field repeats it as JSON text.
+    if (
+        not old.schema.equals(rows.schema)
+        or old.schema.metadata != rows.schema.metadata
+        or not _hilbert_ordered(old)["id"].equals(old["id"])
+    ):
+        return False
+    before, after = (table.sort_by("id").combine_chunks() for table in (old, rows))
+    if not before["id"].equals(after["id"]):
+        return False
+    # A NaN nodata value does not equal itself, so the text of the rows decides.
+    return all(
+        a.equals(b) or repr(a.to_pylist()) == repr(b.to_pylist())
+        for a, b in zip(before.to_batches(1000), after.to_batches(1000), strict=True)
+    )
 
 
 def generate_items_parquet(
@@ -312,12 +372,16 @@ def generate_items_parquet(
                 temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600 if keep_mode else 0o666
             )
             os.close(fd)
-            stac_geoparquet.arrow.to_parquet(_spatially_ordered(table), temporary)
-            if keep_mode:
-                temporary.chmod(stat.S_IMODE(old_mode))
-            temporary.replace(output_path)
-        count("items_parquet.writes")
-        run.invalidate(output_path)
+            rows = _write_rows(table, temporary)
+            if Counter(rows["id"].to_pylist()) != Counter(item["id"] for item in items):
+                raise ValueError(f"The new {PARQUET_FILENAME} does not hold the id of each item")
+            # A file with the same rows stays, so another layout alone makes no new version.
+            if not _holds_rows(output_path, rows):
+                if keep_mode:
+                    temporary.chmod(stat.S_IMODE(old_mode))
+                temporary.replace(output_path)
+                count("items_parquet.writes")
+                run.invalidate(output_path)
     run.memo(_SOURCE_FINGERPRINT, output_path, lambda _path: fingerprint)
     return output_path
 
@@ -483,6 +547,7 @@ def _restamp_document(
         return None
     if not isinstance(data, dict):
         return None
+    encode_asset_hrefs(data, target.parent)
     assets = data.get("assets")
     selected = changed = False
     if isinstance(assets, dict):

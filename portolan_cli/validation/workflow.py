@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -320,7 +319,7 @@ def _reoptimize_targets(
     from portolan_cli.report import emit
     from portolan_cli.stac_parquet import PARQUET_FILENAME
     from portolan_cli.validation.remediation import Bucket, remediations_of
-    from portolan_core.stac_links import contained_asset_path, contained_path
+    from portolan_core.stac_links import contained_asset_path, contained_path, read_object
 
     named: dict[Path, set[str]] = {}
     for finding, remediation in remediations_of(findings):
@@ -335,8 +334,8 @@ def _reoptimize_targets(
         if contained_path(root, node) is None:
             continue
         try:
-            href = json.loads(node.read_text(encoding="utf-8"))["assets"][key]["href"]
-        except (OSError, ValueError, KeyError, TypeError):
+            href = (read_object(node) or {})["assets"][key]["href"]
+        except (KeyError, TypeError):
             continue
         if (
             isinstance(href, str)

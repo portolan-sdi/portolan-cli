@@ -59,67 +59,25 @@ class TestGetSidecarsProperties:
     """Property-based tests for get_sidecars function."""
 
     @pytest.mark.unit
-    @given(filename=safe_filename, ext=sidecar_ext)
+    @given(filename=safe_filename, ext=sidecar_ext, data=st.data())
     @settings(max_examples=50)
-    def test_get_sidecars_deterministic(self, filename: str, ext: str) -> None:
-        """Calling get_sidecars twice with same input returns same result."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            # Create a primary file
-            primary = tmp_path / f"{filename}{ext}"
-            primary.write_bytes(b"test")
-
-            result1 = get_sidecars(primary)
-            result2 = get_sidecars(primary)
-
-            assert result1 == result2, "get_sidecars should be deterministic"
-
-    @pytest.mark.unit
-    @given(filename=safe_filename, ext=sidecar_ext)
-    @settings(max_examples=50)
-    def test_get_sidecars_returns_only_existing(self, filename: str, ext: str) -> None:
-        """get_sidecars only returns paths that exist on disk."""
+    def test_get_sidecars_returns_the_ones_on_disk(
+        self, filename: str, ext: str, data: st.DataObject
+    ) -> None:
+        """The sidecars are the files on disk with the stem and a sidecar extension."""
+        present = data.draw(st.sets(st.sampled_from(sorted(SIDECAR_PATTERNS[ext]))))
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
             primary = tmp_path / f"{filename}{ext}"
-            primary.write_bytes(b"test")
-
-            # Create just ONE sidecar (not all of them)
-            patterns = SIDECAR_PATTERNS.get(ext, [])
-            if patterns:
-                one_sidecar = tmp_path / f"{filename}{patterns[0]}"
-                one_sidecar.write_bytes(b"sidecar")
+            expected = {tmp_path / f"{filename}{sidecar}" for sidecar in present}
+            others = {tmp_path / f"{filename}_x{sidecar}" for sidecar in present}
+            for path in {primary, *expected, *others}:
+                path.write_bytes(b"test")
 
             result = get_sidecars(primary)
 
-            for sidecar_path in result:
-                assert sidecar_path.exists(), f"Returned non-existent sidecar: {sidecar_path}"
-
-    @pytest.mark.unit
-    @given(filename=safe_filename, ext=sidecar_ext)
-    @settings(max_examples=50)
-    def test_get_sidecars_same_stem(self, filename: str, ext: str) -> None:
-        """All returned sidecars have the same stem as the primary file."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            primary = tmp_path / f"{filename}{ext}"
-            primary.write_bytes(b"test")
-
-            # Create all sidecars
-            for sidecar_ext_pattern in SIDECAR_PATTERNS.get(ext, []):
-                sidecar = tmp_path / f"{filename}{sidecar_ext_pattern}"
-                sidecar.write_bytes(b"sidecar")
-
-            result = get_sidecars(primary)
-
-            for sidecar_path in result:
-                # Handle compound extensions like .aux.xml and .shp.xml
-                sidecar_stem = sidecar_path.stem
-                if sidecar_stem.endswith(".aux"):
-                    sidecar_stem = sidecar_stem[:-4]  # Remove .aux part
-                elif sidecar_stem.endswith(".shp"):
-                    sidecar_stem = sidecar_stem[:-4]  # Remove .shp part (for .shp.xml)
-                assert sidecar_stem == filename, f"Sidecar {sidecar_path} has different stem"
+        assert len(result) == len(expected)
+        assert set(result) == expected
 
     @pytest.mark.unit
     @given(filename=safe_filename)

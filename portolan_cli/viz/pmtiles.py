@@ -25,6 +25,7 @@ from portolan_cli.viz.thumbnail import (
 from portolan_core.constants import ROLE_VISUAL
 from portolan_core.errors import PortolanError
 from portolan_core.json_io import write_json_atomic
+from portolan_core.stac_links import encode_asset_hrefs, file_href, resolve_href
 from portolan_core.versions import track_generated_assets
 
 if TYPE_CHECKING:
@@ -145,6 +146,7 @@ def _find_geoparquet_assets(collection_path: Path) -> list[tuple[str, Path]]:
         return []
 
     data = json.loads(collection_json_path.read_text(encoding="utf-8"))
+    encode_asset_hrefs(data, collection_path)
     assets = data.get("assets", {})
 
     geoparquet_assets = []
@@ -153,7 +155,7 @@ def _find_geoparquet_assets(collection_path: Path) -> list[tuple[str, Path]]:
         # (collection-mirror), which is a Parquet of STAC items, and a source.
         if "data" not in asset.get("roles", []):
             continue
-        asset_path = collection_path / str(asset.get("href", "")).removeprefix("./")
+        asset_path = resolve_href(collection_path, str(asset.get("href", "")))
         # The footer decides, not the suffix: a plain table is no tile source.
         # A partition glob such as kdtree_cell=*/*.parquet is no file either.
         if (
@@ -353,6 +355,7 @@ def add_pmtiles_asset_to_collection(
         raise FileNotFoundError(f"collection.json not found in {collection_path}")
 
     data = json.loads(collection_json_path.read_text(encoding="utf-8"))
+    encoded = encode_asset_hrefs(data, collection_path)
     assets = data.get("assets", {})
 
     # An asset that already tracks this file keeps its key; otherwise derive it from the parquet key.
@@ -368,7 +371,7 @@ def add_pmtiles_asset_to_collection(
     # Check if already exists - update extra properties if changed, otherwise skip
     if pmtiles_key in assets:
         existing = assets[pmtiles_key]
-        needs_update = False
+        needs_update = encoded
 
         # Update extra properties if provided
         if extra_properties:
@@ -438,7 +441,7 @@ def add_pmtiles_link_to_collection(
 
     data = json.loads(collection_json_path.read_text(encoding="utf-8"))
 
-    changed = False
+    changed = encode_asset_hrefs(data, collection_path)
 
     # Declare the web-map-links extension (idempotently).
     extensions = data.get("stac_extensions", [])
@@ -597,9 +600,9 @@ def generate_pmtiles_for_collection(  # noqa: PLR0913, PLR0915 - each tippecanoe
         # Use as_posix() for STAC-compliant forward slashes on all platforms
         try:
             pmtiles_rel = pmtiles_path.relative_to(collection_path)
-            pmtiles_href = f"./{pmtiles_rel.as_posix()}"
+            pmtiles_href = f"./{file_href(pmtiles_rel.as_posix())}"
         except ValueError:
-            pmtiles_href = f"./{pmtiles_path.name}"
+            pmtiles_href = f"./{file_href(pmtiles_path.name)}"
 
         # Compute collection-relative PMTiles path for style source URLs
         try:

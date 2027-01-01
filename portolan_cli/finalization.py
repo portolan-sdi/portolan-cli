@@ -16,6 +16,7 @@ from portolan_cli.hookspecs import EnrichContext
 from portolan_cli.humanize import humanize_slug
 from portolan_cli.metadata import extract_geoparquet_metadata
 from portolan_cli.metadata.geoparquet import GeoParquetMetadata
+from portolan_cli.raster_assets import RASTER_SUFFIXES, raster_header, states_a_place
 from portolan_cli.report import emit
 from portolan_cli.stac import (
     DEFAULT_LICENSE,
@@ -40,6 +41,7 @@ from portolan_cli.stac import (
     create_collection,
     declare_file_extension,
     derive_collection_fields,
+    geometry_type_list,
     holds_other_vectors,
     is_hand_written_column,
     merge_table_columns,
@@ -54,6 +56,7 @@ from portolan_cli.stac_io import (
     validate_extraction_stac_destination,
 )
 from portolan_cli.utils import href_root, relative_href
+from portolan_core.bbox import to_2d_bbox
 from portolan_core.collection_facts import read_object
 from portolan_core.config import load_merged_metadata, load_own_metadata
 from portolan_core.errors import InvalidStacObjectError
@@ -63,6 +66,7 @@ from portolan_core.stac_links import (
     ItemFile,
     contained_asset_path,
     contained_path,
+    encode_asset_hrefs,
     file_href,
     in_link_order,
     is_glob_href,
@@ -73,6 +77,7 @@ from portolan_core.stac_links import (
     owned_item_hrefs,
     owned_item_links,
     published_base,
+    resolve_href,
 )
 from portolan_core.versions import (
     Asset,
@@ -417,6 +422,30 @@ def _asset_member_path(
     return path if path is not None and (not is_glob_href(href) or path.is_file()) else None
 
 
+#: Where the west part of a crossing extent starts, and where its east part ends.
+_ANTIMERIDIAN = [-180, 180]
+
+
+def _is_unread(path: Path, state: RunState | None) -> bool:
+    """Whether a file without a readable box states a place that its reader cannot tell."""
+    if not path.exists():
+        return states_a_place(path)
+    if path.suffix.lower() in RASTER_SUFFIXES:
+        return raster_header(path, state) is None
+    if path.suffix.lower() == ".parquet":
+        return _parquet_metadata(path, state) is None
+    return states_a_place(path)
+
+
+def _stored_bbox(collection: pystac.Collection) -> list[float]:
+    """The box of the stored extent. West is above east when the extent crosses the antimeridian."""
+    envelope, *parts = [to_2d_bbox(box) for box in collection.extent.spatial.bboxes]
+    match sorted(parts):
+        case [west, east] if west[2] < east[0] and [west[0], east[2]] == _ANTIMERIDIAN:
+            return [east[0], envelope[1], west[2], envelope[3]]
+    return envelope
+
+
 def _read_wgs84_bbox(
     path: Path, catalog_root: Path | None, state: RunState | None = None
 ) -> list[float] | None:
@@ -482,6 +511,7 @@ def collection_members(
             else items
         )
     ]
+    unread = False
     for asset in collection.assets.values():
         path = _asset_member_path(collection_dir, asset, catalog_root or collection_dir)
         if path is None:
@@ -489,7 +519,12 @@ def collection_members(
         bbox = known.get(str(path.resolve()))
         if bbox is None:
             bbox = _read_wgs84_bbox(path, catalog_root, state)
+        unread = unread or (bbox is None and _is_unread(path, state))
         members.append(CollectionMember(bbox=bbox))
+    if unread and collection.extent.spatial.bboxes:
+        # The stored extent covers the members that this machine cannot read.
+        logger.warning("%s keeps its extent, because some files are not here", collection_dir)
+        members.append(CollectionMember(bbox=_stored_bbox(collection)))
     return members
 
 
@@ -724,14 +759,13 @@ def _collect_parquet_metadata_from_disk(
         if "collection-mirror" in roles or "stac-items" in roles:
             continue
         if asset.href:
-            href = asset.href.removeprefix("./")
-            tracked_hrefs.add(href)
+            tracked_hrefs.add(asset.href.removeprefix("./"))
 
     metadata_list: list[GeoParquetMetadata] = []
 
     root = collection_dir.resolve()
     for href in sorted(tracked_hrefs):
-        parquet_file = collection_dir / href
+        parquet_file = resolve_href(collection_dir, href)
         if "*" in href or parquet_file.suffix.lower() != ".parquet":
             continue
         try:
@@ -741,14 +775,23 @@ def _collect_parquet_metadata_from_disk(
         if ".portolan" in inside.parts or not parquet_file.is_file():
             continue
 
-        try:
-            meta = extract_geoparquet_metadata(parquet_file, state=state)
+        meta = _parquet_metadata(parquet_file, state)
+        if meta is not None:
             metadata_list.append(meta)
-        except Exception as e:
-            # Log but don't fail - file might be corrupted or not a valid parquet
-            logger.warning("Could not read metadata from %s: %s", parquet_file, e)
 
     return metadata_list
+
+
+def _parquet_metadata(path: Path, state: RunState | None) -> GeoParquetMetadata | None:
+    """The metadata of a Parquet file, or None when it is absent or does not read."""
+    if not path.is_file():
+        return None
+    try:
+        return extract_geoparquet_metadata(path, state=state)
+    except Exception as e:
+        # Log but don't fail - file might be corrupted or not a valid parquet
+        logger.warning("Could not read metadata from %s: %s", path, e)
+        return None
 
 
 def _warn_about_stale_assets(
@@ -763,15 +806,7 @@ def _warn_about_stale_assets(
         if not asset.href or is_glob_href(asset.href):
             continue
 
-        # Resolve href relative to collection directory
-        if asset.href.startswith("./"):
-            asset_path = collection_dir / asset.href[2:]
-        elif asset.href.startswith("/"):
-            asset_path = Path(asset.href)
-        else:
-            asset_path = collection_dir / asset.href
-
-        if not asset_path.exists():
+        if not resolve_href(collection_dir, asset.href).exists():
             warnings.append(f"Asset '{key}' references missing file: {asset.href}")
 
     return warnings
@@ -783,14 +818,19 @@ def _ensure_partition_metadata(
     items: list[PreparedItem],
 ) -> list[str]:
     """Add partition metadata to collection from items or auto-detection."""
-    from portolan_cli.partitioning import detect_partitioning, validate_partition_schemas
+    from portolan_cli.partitioning import (
+        count_partitions,
+        detect_partitioning,
+        validate_partition_schemas,
+    )
 
     warnings: list[str] = []
 
     # First, check if any items have explicit partition metadata
     for p in items:
         if p.partition_metadata is not None:
-            add_partition_metadata_to_collection(collection, p.partition_metadata)
+            fields = count_partitions(p.partition_metadata, collection_dir)
+            add_partition_metadata_to_collection(collection, fields)
             # Validate schema consistency for partitioned data
             validation = validate_partition_schemas(collection_dir)
             if not validation.is_consistent and validation.partition_count > 0:
@@ -802,6 +842,7 @@ def _ensure_partition_metadata(
     # No explicit metadata - try auto-detection for pre-existing Hive partitions
     detected = detect_partitioning(collection_dir)
     if detected:
+        detected = count_partitions(detected, collection_dir)
         add_partition_metadata_to_collection(collection, detected)
         logger.debug("Auto-detected Hive partitions in %s: %s", collection_dir, detected)
 
@@ -1037,7 +1078,7 @@ class CompanionAsset:
 def _companion_key(assets: dict[str, Any], path: Path) -> str:
     """The asset key of a companion: its stem, or its name when another file has the stem."""
     key = path.stem
-    if key in assets and assets[key].get("href", "") != f"./{path.name}":
+    if key in assets and assets[key].get("href", "") != f"./{file_href(path.name)}":
         return path.name
     return key
 
@@ -1057,11 +1098,12 @@ def add_companion_assets(
     from portolan_core.checksums import file_fields_from
 
     assets = collection_data.setdefault("assets", {})
+    encode_asset_hrefs(collection_data, collection_dir)
     for companion in companions:
         path = companion.path
         key = _companion_key(assets, path)
         assets[key] = {
-            "href": f"./{path.name}",
+            "href": f"./{file_href(path.name)}",
             "type": _get_media_type(path),
             "roles": [companion.role or _get_asset_role(path)],
             **file_fields_from(state.checksum(path), path.stat().st_size),
@@ -1200,6 +1242,84 @@ def _holds_parquet(collection_dir: Path) -> bool:
     )
 
 
+def _parquet_hrefs(collection: pystac.Collection) -> frozenset[str]:
+    """The href of each Parquet data file of a collection."""
+    return frozenset(
+        asset.href.removeprefix("./")
+        for asset in collection.assets.values()
+        if asset.href.lower().endswith(".parquet")
+        and not _MIRROR_ROLES & set(asset.roles or [])
+        and ("://" not in asset.href or "data" in (asset.roles or []))
+    )
+
+
+def _recorded_counts(
+    paths: dict[str, Path], collection_dir: Path, state: RunState | None
+) -> dict[str, int]:
+    """The feature count that versions.json records for each file, by the href of the file."""
+    tracked = state.tracked_assets(collection_dir) if state is not None else {}
+    records = {h: tracked.get(versions_asset_key(p, collection_dir)) for h, p in paths.items()}
+    return {h: r.feature_count for h, r in records.items() if r and r.feature_count is not None}
+
+
+def _absent_parquet_metadata(
+    collection_dir: Path,
+    collection: pystac.Collection,
+    state: RunState | None,
+) -> list[GeoParquetMetadata]:
+    """The recorded facts of the files that are absent or do not open, so the totals cover them."""
+    paths = {
+        href: resolve_href(collection_dir, href)
+        for href in sorted(_parquet_hrefs(collection))
+        if not is_glob_href(href) and "://" not in href
+    }
+    found = {href: _parquet_metadata(path, state) for href, path in paths.items()}
+    if None in found.values():
+        # A file outside the collection has no part in its totals.
+        found = {h: meta for h, meta in found.items() if contained_path(collection_dir, paths[h])}
+    absent = {href for href, meta in found.items() if meta is None}
+    if not absent:
+        return []
+    # The collection in memory already states the facts of the last file only.
+    stored = read_object(collection_dir / "collection.json") or {}
+    earlier = {str(a.get("href")).removeprefix("./") for a in stored.get("assets", {}).values()}
+    present = {href: meta for href, meta in found.items() if meta is not None and href in earlier}
+    recorded = _recorded_counts(
+        {h: paths[h] for h in absent | present.keys()}, collection_dir, state
+    )
+    counts = {href: meta.feature_count for href, meta in present.items()} | recorded
+    rows, total = sum(counts.get(href, 0) for href in absent), stored.get("table:row_count") or 0
+    needed = set(absent)
+    if not absent <= counts.keys():
+        rows = max(total - sum(counts[href] for href in present), rows)
+    features, total_features = rows, stored.get("geoparquet:feature_count")
+    if total_features is None:
+        total_features = total if "table:primary_geometry" in stored else 0
+    if total_features != total:
+        # Unequal totals show a plain table, and no record tells the kind of an absent file.
+        places = {href for href, meta in present.items() if meta.has_geo}
+        needed |= places
+        spatial = sum(counts[href] for href in places)
+        features = min(max(total_features - spatial, 0), rows)
+    if not needed <= recorded.keys():
+        logger.warning(
+            "The counts of %s are an estimate. A file is not here, and versions.json has no count.",
+            collection_dir,
+        )
+    columns = stored.get("table:columns") or []
+    absent_facts = GeoParquetMetadata(
+        bbox=None,
+        crs=None,
+        geometry_type=stored.get("geoparquet:geometry_types")
+        or geometry_type_list(stored.get("geoparquet:geometry_type"))
+        or None,
+        geometry_column=stored.get("table:primary_geometry"),
+        feature_count=features,
+        schema={c["name"]: c["type"] for c in columns if {"name", "type"} <= c.keys()},
+    )
+    return [absent_facts, replace(absent_facts, feature_count=rows - features, has_geo=False)]
+
+
 def aggregate_table_extension(
     collection: pystac.Collection, metadata: list[Any], context: FormatContext
 ) -> None:
@@ -1221,6 +1341,7 @@ def aggregate_table_extension(
         context.collection_dir, collection, state
     )
     if all_parquet_metadata:
+        all_parquet_metadata += _absent_parquet_metadata(context.collection_dir, collection, state)
         aggregated = aggregate_table_metadata(all_parquet_metadata)
         add_table_extension(
             collection,
@@ -1255,13 +1376,7 @@ def read_parquet_facts(collection_dir: Path) -> ParquetFacts | None:
         "*" in asset.href for asset in collection.assets.values()
     ):
         return None
-    files = frozenset(
-        asset.href.removeprefix("./")
-        for asset in collection.assets.values()
-        if asset.href.lower().endswith(".parquet")
-        and not _MIRROR_ROLES & set(asset.roles or [])
-        and ("://" not in asset.href or "data" in (asset.roles or []))
-    )
+    files = _parquet_hrefs(collection)
     metadata = _collect_parquet_metadata_from_disk(collection_dir, collection)
     complete = len(metadata) >= len(files)
     if not any(m.has_geo for m in metadata):

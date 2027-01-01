@@ -138,10 +138,13 @@ from portolan_core.stac_links import (
     ItemFile,
     contained_asset_path,
     data_asset_key,
+    file_href,
+    href_file_name,
     href_names,
     local_file,
     local_item_path,
     owned_asset_index,
+    resolve_href,
 )
 from portolan_core.trace import count, span
 from portolan_core.versions import Asset, versions_asset_key
@@ -342,7 +345,7 @@ def _scan_item_assets(
         scanned, primary_file, collection_id=collection_id, collection_level=collection_level
     ).items():
         stac_assets[key] = pystac.Asset(
-            href=f"{href_prefix}{scanned_file.path.name}",
+            href=f"{href_prefix}{file_href(scanned_file.path.name)}",
             media_type=scanned_file.media_type,
             roles=[role],
             # Titles come from metadata.yaml or survive from existing metadata via the merge.
@@ -948,7 +951,8 @@ def _scan_keys(
     if previous is None:
         return {}
     recorded = {
-        key: previous.keys_of(primary_file.parent / asset.href) for key, asset in assets.items()
+        key: previous.keys_of(resolve_href(primary_file.parent, asset.href))
+        for key, asset in assets.items()
     }
     measured_keys = {old for keys in recorded.values() for old in keys}
     preserved = _unmeasured_assets(
@@ -977,7 +981,7 @@ def _scan_keys(
             or key in preserved
             or (key == "data" and retain_primary and previous.primary != "data")
         ):
-            key = PurePosixPath(asset.href).name
+            key = href_file_name(asset.href)
         if key in matched or key in preserved:
             holder = (matched | preserved)[key]
             raise AssetKeyCollisionError(collection_id, key, holder.href, asset.href)
@@ -986,7 +990,9 @@ def _scan_keys(
     primary_key = (
         previous.primary
         if retain_primary
-        else next((key for key, asset in matched.items() if asset.href == primary_file.name), None)
+        else next(
+            (k for k, asset in matched.items() if asset.href == file_href(primary_file.name)), None
+        )
     )
     assets.clear()
     if primary_key in matched:
@@ -1091,7 +1097,7 @@ def _merge_item_document(
     for key, asset in assets.items():
         if key in unmeasured_keys:
             continue
-        matched = previous.keys_of(previous.path.parent / asset["href"])
+        matched = previous.keys_of(resolve_href(previous.path.parent, asset["href"]))
         old = (
             previous.assets.get(key)
             if key in matched
@@ -1314,7 +1320,8 @@ def describe_raster_item(
     # Raster nodata defaults: applied to bands missing nodata values
     if context.defaults and isinstance(metadata, COGMetadata) and context.source is not None:
         _apply_nodata_defaults_to_bands(item.properties, metadata, context.defaults, context.source)
-    asset_key = next((key for key, asset in item.assets.items() if asset.href == output.name), None)
+    href = file_href(output.name)
+    asset_key = next((key for key, asset in item.assets.items() if asset.href == href), None)
     add_raster_extension(item, metadata, asset_key=asset_key)
 
 
@@ -1323,7 +1330,7 @@ def rank_collection_batch_assets(items: list[PreparedItem]) -> None:
     entries: list[tuple[int, str, _ScannedFile]] = []
     for index, prepared in enumerate(items):
         for key, asset in (prepared.stac_assets or {}).items():
-            name = PurePosixPath(asset.href).name
+            name = href_file_name(asset.href)
             stem = PurePosixPath(name).stem
             facts = prepared.asset_files.get(name)
             if (
@@ -1820,7 +1827,7 @@ def describe_again(item_path: Path, data_file: Path, collection_dir: Path, state
     successor_key = data_asset_key({key: listed.assets[key] for key in listed.keys_of(data_file)})
     for asset in after["assets"].values():
         successor = href_names(data_file.parent, asset["href"], data_file)
-        for old in listed.keys_of(data_file.parent / asset["href"]):
+        for old in listed.keys_of(resolve_href(data_file.parent, asset["href"])):
             if old not in assets:
                 continue
             stated_asset = assets.pop(old)
@@ -2054,7 +2061,7 @@ def _rescan_assets(
         known = current.assets.get(key)
         if known is not None and (
             known.get("href") == asset.href
-            or key in current.keys_of(item_json_path.parent / asset.href)
+            or key in current.keys_of(resolve_href(item_json_path.parent, asset.href))
         ):
             item.add_asset(
                 key,
@@ -2180,7 +2187,7 @@ def _with_own_proj_codes(
         ".fgb": ("flatgeobuf.metadata", extract_flatgeobuf_metadata),
     }
     for asset in assets.values():
-        path = directory / PurePosixPath(asset.href).name
+        path = directory / href_file_name(asset.href)
         kind, read = readers.get(path.suffix.lower(), ("", None))
         if "data" not in (asset.roles or []):
             continue
