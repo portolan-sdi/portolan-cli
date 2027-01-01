@@ -957,23 +957,25 @@ def write_partition_directory(
 
 
 def _same_rows(new: list[Path], existing: list[Path], cell: str) -> bool:
-    """Compare the rows of two sets of partition files. The order of the rows has no effect."""
+    """Compare the columns, the rows and the cells of two sets of partition files, in any order."""
     import duckdb
 
+    # The kdtree cells come from a random sample, so only their depth is the same in each run.
+    columns = f"* REPLACE (length({cell}) AS {cell})" if cell == "kdtree_cell" else "*"
     digests = set()
     with duckdb.connect() as con:
         for paths in (new, existing):
             count("parquet.opens", len(paths))
             try:
-                # The kdtree cells come from a random sample, so each run can name other cells.
-                row = con.execute(
-                    f'SELECT count(*), sum(hash(r)) FROM (SELECT * EXCLUDE ("{cell}") '  # noqa: S608 - a constant name
-                    "FROM read_parquet(?, hive_partitioning = false)) r",
-                    [[escape(str(path)) for path in paths]],
-                ).fetchone()
+                rows = con.read_parquet(
+                    [escape(str(path)) for path in paths], hive_partitioning=False
+                ).project(columns)
+                # The type of a geometry column names its CRS.
+                schema = str(list(zip(rows.columns, rows.types, strict=True)))
+                digest = rows.query("r", "SELECT count(*), sum(hash(r)) FROM r").fetchone()
             except (duckdb.BinderException, duckdb.InvalidInputException):
                 return False  # The files have other columns.
-            digests.add(row)
+            digests.add((schema, digest))
     return len(digests) == 1
 
 

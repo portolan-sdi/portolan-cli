@@ -488,6 +488,38 @@ def test_a_partition_directory_with_other_rows_is_not_an_output(
 
 
 @pytest.mark.parametrize(
+    ("index", "crs", "resolution", "kept"),
+    [
+        ("kdtree", "EPSG:4326", 2, True),
+        ("kdtree", "EPSG:4258", 2, False),
+        ("kdtree", "EPSG:4326", 3, False),
+        ("quadkey", "EPSG:4326", 2, True),
+        ("quadkey", "EPSG:4326", 3, False),
+    ],
+)
+def test_a_kept_partition_directory_has_the_crs_and_the_cells_of_this_run(
+    tmp_path: Path, index: str, crs: str, resolution: int, *, kept: bool
+) -> None:
+    points = [Point(index % 200 * 0.8, index // 200 * 0.8) for index in range(20_000)]
+    source = tmp_path / "a.shp"
+    (tmp_path / ".portolan").mkdir()
+
+    def convert(crs: str, resolution: int) -> str | None:
+        (tmp_path / ".portolan" / "config.yaml").write_text(
+            f"conversion:\n  vector:\n    spatial_index: {index}\n    partition: true\n"
+            f"    resolution: {resolution}\n",
+            encoding="utf-8",
+        )
+        geopandas.GeoDataFrame({"n": range(20_000)}, geometry=points, crs=crs).to_file(source)
+        report = convert_directory(tmp_path, file_paths=[source], catalog_path=tmp_path)
+        return report.results[0].error
+
+    assert convert("EPSG:4326", 2) is None
+    error = convert(crs, resolution)
+    assert error is None if kept else "already holds partitions" in str(error)
+
+
+@pytest.mark.parametrize(
     ("name", "output"), [("a.parquet", "a-shp.parquet"), ("a-shp.parquet", "a.parquet")]
 )
 def test_a_file_output_takes_a_name_that_no_directory_has(
