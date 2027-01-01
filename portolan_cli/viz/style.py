@@ -217,7 +217,7 @@ def complete_style_sources(
                 continue
             url = source.get("url")
             if not url:
-                source["url"] = pmtiles_source_url(f"../{pmtiles_relative_path}")
+                source["url"] = pmtiles_source_url(f"../{file_href(pmtiles_relative_path)}")
                 changed = True
             elif "://" not in url:
                 source["url"] = pmtiles_source_url(url)
@@ -258,7 +258,7 @@ def write_default_style(
         name="Default",
         geometry_type=geometry_type,
         source_layer=source_layer,
-        pmtiles_relative_path=f"../{pmtiles_relative_path}",
+        pmtiles_relative_path=f"../{file_href(pmtiles_relative_path)}",
         config=config,
         min_zoom=min_zoom,
         max_zoom=max_zoom,

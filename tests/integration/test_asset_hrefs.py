@@ -30,10 +30,12 @@ from portolan_cli.viz.pmtiles import (
     add_pmtiles_link_to_collection,
 )
 from portolan_cli.viz.style import (
+    complete_style_sources,
     discover_legends,
     discover_styles,
     register_legend_assets,
     register_style_assets,
+    write_default_style,
 )
 from portolan_core.query import list_items
 from portolan_core.stac_links import file_href, read_object
@@ -463,6 +465,28 @@ def test_a_companion_table_href_is_encoded(tmp_path: Path) -> None:
     _add(root)
 
     assert [_files_by_key(path).get("t#1") for path in _documents(root)] == [table, scene_table]
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_a_style_loads_the_tiles_of_a_name_with_escapes(tmp_path: Path, bare: bool) -> None:
+    styles = tmp_path / "v" / "styles"
+    styles.mkdir(parents=True)
+    (tmp_path / "v" / "collection.json").write_text('{"assets": {}}', "utf-8")
+    style = styles / "default.json"
+    if bare:
+        style.write_text(json.dumps({"sources": {"data": {"type": "vector"}}}), "utf-8")
+        complete_style_sources(styles.parent, pmtiles_relative_path="a#b%20c?.pmtiles")
+    else:
+        write_default_style(
+            styles.parent,
+            source_layer="a",
+            geometry_type="Point",
+            pmtiles_relative_path="a#b%20c?.pmtiles",
+        )
+
+    url = _load(style)["sources"]["data"]["url"]
+
+    assert _client_path(style, url.removeprefix("pmtiles://")) == tmp_path / "v/a#b%20c?.pmtiles"
 
 
 def test_style_legend_and_tile_hrefs_are_encoded(tmp_path: Path) -> None:
