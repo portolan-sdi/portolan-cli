@@ -466,9 +466,9 @@ def test_a_partition_directory_with_other_rows_is_not_an_output(
 
     def write(numbers: range) -> None:
         points = [Point(index % 200 / 20, index // 200 / 20) for index in range(len(numbers))]
-        geopandas.GeoDataFrame({"filename": numbers}, geometry=points, crs="EPSG:4326").to_file(
-            source
-        )
+        geopandas.GeoDataFrame(
+            {"filename": numbers, "portolan_path": numbers}, geometry=points, crs="EPSG:4326"
+        ).to_file(source)
 
     def files() -> dict[Path, bytes]:
         return {path: path.read_bytes() for path in (root / "c").rglob("*.parquet")}

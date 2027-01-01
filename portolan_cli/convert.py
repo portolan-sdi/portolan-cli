@@ -974,31 +974,30 @@ def _same_rows(new: list[Path], existing: list[Path], cell: str) -> bool:
     # The kdtree cells come from a random sample, so only their depth is the same in each run.
     depth = f" REPLACE (length({cell}) AS {cell})" if cell == "kdtree_cell" else ""
     # A reader that filters on the directory name misses the rows of a misplaced file.
-    key, value = (
-        rf"regexp_extract(portolan_path, '([^/\\]*)=([^/\\]*)[/\\][^/\\]+$', {group})"
-        for group in (1, 2)
-    )
-    value = f"{value} = {cell}" if depth else value
-    query = (
-        f"SELECT * EXCLUDE (portolan_path){depth}, {key}, {value} "  # noqa: S608 - constant names
-        "FROM read_parquet(?, hive_partitioning = false, filename = 'portolan_path')"
-    )
-    digests = set()
+    place = f"? = '{cell}=' || {cell}" if depth else "?"
+    query = f"SELECT *{depth}, {place} FROM read_parquet(?, hive_partitioning = false)"  # noqa: S608 - constant names
+    digests = []
     with duckdb.connect() as con:
         for paths in (new, existing):
-            count("parquet.opens", 2 * len(paths))
-            files = [[escape(str(path)) for path in paths]]
-            try:
-                # The type of a geometry column names its CRS.
-                schema = str(con.execute(f"DESCRIBE {query}", files).fetchall())
-                digest = con.execute(
-                    f"SELECT count(*), sum(hash(r)) FROM ({query}) r",  # noqa: S608 - constant names
-                    files,
-                ).fetchone()
-            except (duckdb.BinderException, duckdb.InvalidInputException):
-                return False  # The files have other columns.
-            digests.add((schema, digest))
-    return len(digests) == 1
+            schemas, rows, total = set(), 0, 0
+            # One file at a time, because DuckDB casts the columns of mixed files to one type.
+            for path in paths:
+                count("parquet.opens", 2)
+                values = [path.parent.name, escape(str(path))]
+                try:
+                    # The type of a geometry column names its CRS.
+                    columns = sorted(con.execute(f"DESCRIBE {query}", values).fetchall())
+                    names = ", ".join('"' + name.replace('"', '""') + '"' for name, *_ in columns)
+                    found, digest = con.execute(
+                        f"SELECT count(*), sum(hash({names})) FROM ({query})",  # noqa: S608 - quoted names
+                        values,
+                    ).fetchall()[0]
+                except duckdb.BinderException:
+                    return False  # The file has no column for the cell.
+                schemas.add(str(columns))
+                rows, total = rows + found, total + (digest or 0)
+            digests.append((schemas, rows, total))
+    return digests[0] == digests[1]
 
 
 #: The GTiff creation option that carries ``conversion.cog.quality`` for each

@@ -2482,24 +2482,35 @@ class TestApplyVectorSettingsSkipsGeometrylessTables:
     [
         # The kdtree cells of two runs can have other names.
         ([("01", "01", {"n": [1]}), ("00", "00", {"n": [2]})], True),
+        # Another geoparquet-io release can write the columns in another order.
+        (
+            [
+                ("00", None, {"kdtree_cell": ["00"], "n": [1]}),
+                ("01", None, {"kdtree_cell": ["01"], "n": [2]}),
+            ],
+            True,
+        ),
         ([("000", "000", {"n": [1]}), ("001", "001", {"n": [2]})], False),
         ([("01", "00", {"n": [1]}), ("00", "01", {"n": [2]})], False),
         ([("0", "00", {"n": [1]}), ("01", "01", {"n": [2]})], False),
         ([("other", "00", {"n": [1]}), ("01", "01", {"n": [2]})], False),
         ([("other=00", "00", {"n": [1]}), ("01", "01", {"n": [2]})], False),
         ([("00", "00", {"n": [1]}), ("01", "01", {"n": [3]})], False),
+        ([("00", "00", {"n": [1]}), ("01", "01", {"n": [2.25]})], False),
         ([("00", "00", {"m": [1]}), ("01", "01", {"m": [2]})], False),
         ([("00", "00", {"n": [1]}), ("01", "01", {"m": [2]})], False),
         ([("00", None, {"n": [1]}), ("01", None, {"n": [2]})], False),
     ],
     ids=[
         "renamed",
+        "reordered",
         "deeper",
         "misplaced",
         "short-name",
         "no-key",
         "other-key",
         "rows",
+        "cast",
         "columns",
         "mixed",
         "no-cell",
