@@ -108,7 +108,6 @@ _.testinspect_geoparquet_returns_metadata  # unused method (tests/unit/test_insp
 _.testvalidate_geoparquet_handles_directory  # unused method (tests/unit/test_convert.py:1939)
 _create_versions_file  # unused function (tests/unit/test_status.py:27)
 _no_rashid  # unused function (tests/unit/validation/test_workflow_notice.py:36)
-converted_parquet  # unused function (tests/unit/test_check_remove_legacy.py:108)
 csv_safe_values  # unused variable (tests/unit/test_csv_skip.py:429)
 DEFAULT_ESRI_COLOR  # unused variable (tests/unit/extract/common/converters/test_esri.py:343)
 empty_remote  # unused function (tests/unit/test_issue_252_catalog_json_roundtrip.py:35)

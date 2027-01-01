@@ -554,7 +554,7 @@ class InvalidOutputError(ConversionError):
 
 
 class PartitionCollisionError(ConversionError):
-    """Raised when a size partition would write into a directory that holds partitions.
+    """Raised when partitions would go into a directory that holds other partitions.
 
     geoparquet-io does not write over an existing cell, so a second write would lose rows.
     """
@@ -564,13 +564,18 @@ class PartitionCollisionError(ConversionError):
     directory: str
     existing: list[str]
 
-    def __init__(self, path: str, directory: str, existing: list[str]) -> None:
+    def __init__(
+        self,
+        path: str,
+        directory: str,
+        existing: list[str],
+        advice: str = "Remove them, or put each large file in its own collection.",
+    ) -> None:
         shown = ", ".join(existing[:_MAX_EXISTING_SHOWN]) + (
             ", ..." if len(existing) > _MAX_EXISTING_SHOWN else ""
         )
         super().__init__(
-            f"cannot partition {path}: {directory} already holds partitions ({shown}). "
-            "Remove them, or put each large file in its own collection.",
+            f"cannot partition {path}: {directory} already holds partitions ({shown}). {advice}",
             path=path,
             directory=directory,
             existing=existing,
@@ -602,6 +607,11 @@ class OutputExistsError(ConversionError):
             source=source,
             output=output,
         )
+        self._second = second
+
+    def __reduce__(self) -> tuple[type[OutputExistsError], tuple[str, str, str | None]]:
+        # `check --fix` sends this error to a worker process.
+        return type(self), (self.source, self.output, self._second)
 
 
 class AmbiguousFormatError(ConversionError):

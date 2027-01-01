@@ -6,8 +6,11 @@ import sys
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
+from portolan_cli.convert import _same_rows
 from portolan_core.errors import CRSMismatchError, CRSTransformError, InvalidBboxError
 
 # Phase 1: ConversionStatus Enum Tests
@@ -2471,6 +2474,66 @@ class TestApplyVectorSettingsSkipsGeometrylessTables:
         apply_vector_settings(_OldTable(), VectorSettings())
 
         assert calls == ["add_bbox", "sort_hilbert"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("existing", "same"),
+    [
+        # The kdtree cells of two runs can have other names.
+        ([("01", "01", {"n": [1]}), ("00", "00", {"n": [2]})], True),
+        # Another geoparquet-io release can write the columns in another order.
+        (
+            [
+                ("00", None, {"kdtree_cell": ["00"], "n": [1]}),
+                ("01", None, {"kdtree_cell": ["01"], "n": [2]}),
+            ],
+            True,
+        ),
+        ([("000", "000", {"n": [1]}), ("001", "001", {"n": [2]})], False),
+        ([("01", "00", {"n": [1]}), ("00", "01", {"n": [2]})], False),
+        ([("0", "00", {"n": [1]}), ("01", "01", {"n": [2]})], False),
+        ([("other", "00", {"n": [1]}), ("01", "01", {"n": [2]})], False),
+        ([("other=00", "00", {"n": [1]}), ("01", "01", {"n": [2]})], False),
+        ([("00", "00", {"n": [1]}), ("01", "01", {"n": [3]})], False),
+        ([("00", "00", {"n": [1]}), ("01", "01", {"n": [2.25]})], False),
+        ([("00", "00", {"m": [1]}), ("01", "01", {"m": [2]})], False),
+        ([("00", "00", {"n": [1]}), ("01", "01", {"m": [2]})], False),
+        ([("00", None, {"n": [1]}), ("01", None, {"n": [2]})], False),
+    ],
+    ids=[
+        "renamed",
+        "reordered",
+        "deeper",
+        "misplaced",
+        "short-name",
+        "no-key",
+        "other-key",
+        "rows",
+        "cast",
+        "columns",
+        "mixed",
+        "no-cell",
+    ],
+)
+def test_partitions_are_the_same_only_with_the_same_rows_in_cells_of_one_depth(
+    tmp_path: Path, existing: list[tuple[str, str | None, dict[str, Any]]], same: bool
+) -> None:
+    def write(name: str, parts: list[tuple[str, str | None, dict[str, Any]]]) -> list[Path]:
+        paths = []
+        for directory, cell, rows in parts:
+            key = "kdtree_cell=" if directory.isdigit() else ""
+            path = tmp_path / name / f"{key}{directory}" / f"{directory}.parquet"
+            path.parent.mkdir(parents=True)
+            pq.write_table(
+                pa.table(rows if cell is None else {**rows, "kdtree_cell": [cell]}), path
+            )
+            paths.append(path)
+        return paths
+
+    new = write("new", [("00", "00", {"n": [1]}), ("01", "01", {"n": [2]})])
+
+    assert _same_rows(new, write("old", existing), "kdtree_cell") is same
 
 
 class TestPartitionedOutputStaysHive:

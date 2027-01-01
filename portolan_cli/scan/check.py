@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import shutil
+import sqlite3
+from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pyarrow.parquet as pq
 
 from portolan_cli.conversion_config import ConversionOverrides, get_conversion_overrides
 from portolan_cli.convert import (
@@ -20,11 +28,13 @@ from portolan_cli.formats import (
     get_effective_status,
     is_geoparquet,
 )
+from portolan_cli.report import emit
 from portolan_cli.scan.detect import is_filegdb
 from portolan_core.constants import GEOSPATIAL_EXTENSIONS, PARQUET_EXTENSION, SIDECAR_PATTERNS
+from portolan_core.trace import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from pathlib import Path
 
     from portolan_cli.metadata.fix import FixReport
@@ -136,29 +146,161 @@ class CheckReport:
 # Legacy File Removal Functions
 
 
-def get_legacy_files_to_remove(report: ConversionReport) -> list[Path]:
-    """Identify legacy source files that can be safely removed after conversion."""
+#: GDAL and DuckDB infer the type of a text value. A long id then becomes a float.
+_TEXT_EXTENSIONS = frozenset({".csv", ".tsv", ".geojson"})
+
+
+def get_legacy_files_to_remove(
+    report: ConversionReport, catalog_path: Path | None = None, state: RunState | None = None
+) -> list[Path]:
+    """Identify the sources that an output of the conversion provably replaces."""
     files_to_remove: list[Path] = []
+    # The file identity, because one file can have many paths (a link, a relative path, a case).
+    written = Counter(
+        (stat.st_dev, stat.st_ino)
+        for result in report.results
+        if result.output is not None and result.output.exists()
+        for stat in [result.output.stat()]
+    )
 
     for result in report.results:
-        # Only include successful conversions
-        if result.status != ConversionStatus.SUCCESS:
+        source, output = result.source, result.output
+        if result.status != ConversionStatus.SUCCESS or not source.exists():
             continue
-
-        # Safety: verify output actually exists
-        if result.output is None or not result.output.exists():
-            logger.warning("Skipping legacy removal for %s: output file missing", result.source)
+        stat = source.stat()
+        if (stat.st_dev, stat.st_ino) in written:
             continue
-
-        files_to_remove.append(result.source)
+        if output is None or not output.exists():
+            reason: str | None = "the output is missing"
+        elif written[(output.stat().st_dev, output.stat().st_ino)] > 1:
+            reason = "another source has the same output"
+        elif source.suffix.lower() in _TEXT_EXTENSIONS:
+            reason = "its values are text, and a conversion can change them"
+        else:
+            reason = _reason_to_keep(source, output, catalog_path, state)
+        if reason is None:
+            files_to_remove.append(source)
+        else:
+            emit("warn", f"Kept {source.name}: {reason}")
 
     return files_to_remove
+
+
+def _reason_to_keep(
+    source: Path, output: Path, catalog_path: Path | None, state: RunState | None
+) -> str | None:
+    """Say what the output can lack of its source, or None when the output holds all of it."""
+    from portolan_cli.plugins.formats import is_builtin, select_handler
+
+    try:
+        selected = select_handler(source, catalog_path, state=state)
+        if selected is None or not is_builtin(selected[0]):
+            return "Portolan cannot compare the output of a plugin with it"
+        if output.is_dir():
+            # geoparquet-io skips a partition that exists, and no partition names its source.
+            return "Portolan cannot prove that the partitions came from it"
+        if output.suffix.lower() == ".tif":
+            import rasterio
+
+            if source.with_name(f"{source.name}.aux.xml").exists():
+                return "the output does not hold its .aux.xml file"
+            count("raster.opens")
+            count("raster.opens")
+            with rasterio.open(source) as old, rasterio.open(output) as new:
+                same = (
+                    not old.subdatasets
+                    and old.shape == new.shape
+                    # A lossy COG keeps the size and changes the values.
+                    and all(
+                        np.array_equal(old.read(window=part), new.read(window=part), equal_nan=True)
+                        for _, part in new.block_windows(1)
+                    )
+                )
+            return None if same else "the output does not hold each pixel of it"
+        return _reason_to_keep_vector(source, output)
+    except Exception as err:  # an unknown content is a reason to keep the file
+        logger.debug("Could not compare %s with %s", source, output, exc_info=err)
+        return "Portolan cannot compare it with its output"
+
+
+def _reason_to_keep_vector(source: Path, output: Path) -> str | None:
+    import pyogrio
+
+    suffix = source.suffix.lower()
+    count("vector.opens")
+    layers = [str(name) for name, _ in pyogrio.list_layers(source)]
+    if len(layers) != 1:
+        return "the output holds only one layer of it"
+    if suffix == ".gpkg":
+        tables, columns = _gpkg_contents(source, layers[0])
+        if tables != 1:
+            return "the output holds only one layer of it"
+        count("parquet.opens")
+        # The conversion writes its own bbox column over a column of the source.
+        missing = columns - (set(pq.read_schema(output).names) - {"bbox"})
+        if missing:
+            return f"the output has no column {', '.join(sorted(missing))}"
+    if suffix == ".shp":
+        encoding = source.with_suffix(".cpg")
+        # The conversion writes ISO-8859-1 when it finds no encoding, and that is a guess.
+        if not encoding.exists() or encoding.read_text(errors="replace").strip() == "ISO-8859-1":
+            return "its .cpg file does not prove the encoding of its text"
+    if _source_shapes(source) != _output_shapes(output):
+        return "the output has other rows or shapes"
+    return None
+
+
+def _gpkg_contents(source: Path, layer: str) -> tuple[int, set[str]]:
+    """Count the tables and name the columns, because GDAL can skip a table or a column."""
+    tables = (
+        "SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'view') "
+        "AND name NOT GLOB 'gpkg_*' AND name NOT GLOB 'rtree_*' AND name NOT GLOB 'sqlite_*'"
+    )
+    # The output can give the geometry another name.
+    columns = (
+        "SELECT name FROM pragma_table_info(?1) WHERE name NOT IN "
+        "(SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?1)"
+    )
+    with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as database:
+        names = {str(name) for (name,) in database.execute(columns, (layer,))}
+        return int(database.execute(tables).fetchone()[0]), names
+
+
+def _source_shapes(source: Path) -> tuple[int, int]:
+    import pyogrio
+
+    count("vector.opens")
+    with pyogrio.raw.open_arrow(source, columns=[], use_pyarrow=True) as (meta, reader):
+        name = meta["geometry_name"] or "wkb_geometry"
+        return _digest_shapes(batch.column(name) for batch in reader)
+
+
+def _output_shapes(output: Path) -> tuple[int, int]:
+    count("parquet.opens")
+    with pq.ParquetFile(output) as file:
+        name = json.loads((file.metadata.metadata or {})[b"geo"])["primary_column"]
+        return _digest_shapes(batch.column(name) for batch in file.iter_batches(columns=[name]))
+
+
+def _digest_shapes(batches: Iterable[Any]) -> tuple[int, int]:
+    """Count and sum the hash of each shape, because the conversion can sort the rows."""
+    import shapely
+
+    rows = total = 0
+    for batch in batches:
+        # The conversion can turn a ring, and a normal shape has one direction.
+        shapes = shapely.normalize(shapely.from_wkb(batch.to_numpy(zero_copy_only=False)))
+        for wkb in shapely.to_wkb(shapes):
+            rows += 1
+            total += int.from_bytes(hashlib.sha256(wkb or b"").digest(), "big")
+    return rows, total
 
 
 def get_sidecars_for_file(path: Path) -> list[Path]:
     """Get sidecar files for a given primary file."""
     suffix_lower = path.suffix.lower()
-    patterns = SIDECAR_PATTERNS.get(suffix_lower, [])
+    # No output holds the metadata of an XML file.
+    patterns = [ext for ext in SIDECAR_PATTERNS.get(suffix_lower, []) if not ext.endswith(".xml")]
 
     sidecars: list[Path] = []
     stem = path.stem
@@ -297,7 +439,7 @@ def check_directory(
 
         # Handle legacy file removal (only after actual conversions, not dry run)
         if remove_legacy and conversion_report is not None:
-            files_to_remove = get_legacy_files_to_remove(conversion_report)
+            files_to_remove = get_legacy_files_to_remove(conversion_report, catalog_path, state)
             if files_to_remove:
                 removed, errors = remove_legacy_files(files_to_remove)
                 report.legacy_removal_report = LegacyRemovalReport(

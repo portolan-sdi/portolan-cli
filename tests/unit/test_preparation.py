@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,6 +20,9 @@ from portolan_cli.preparation import (
 )
 from portolan_core.errors import AssetKeyCollisionError
 from portolan_core.stac_links import data_asset_key
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = pytest.mark.unit
 
@@ -900,7 +903,7 @@ class TestTheGateSeesWhatTheRewriteDrops:
         return path
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("case", ["epoch", "orientation", "undefined-crs", "field-metadata"])
+    @pytest.mark.parametrize("case", ["epoch", "orientation", "field-metadata"])
     def test_the_file_is_kept(self, tmp_path: Path, case: str) -> None:
         from portolan_cli.preparation import convert_vector
         from portolan_cli.report import reporting
@@ -927,12 +930,188 @@ class TestTheGateSeesWhatTheRewriteDrops:
 
         assert "bbox" in pq.read_schema(source).names
 
+    @pytest.mark.unit
+    def test_a_rewrite_keeps_an_undefined_crs(self, tmp_path: Path) -> None:
+        import json
+
+        import pyarrow.parquet as pq
+
+        from portolan_cli.preparation import convert_vector
+
+        source = self._geoparquet(tmp_path / "f.parquet", "undefined-crs")
+
+        convert_vector(source, tmp_path)
+
+        metadata = pq.read_metadata(source).metadata or {}
+        columns = json.loads(metadata[b"geo"])["columns"]
+        assert "covering" in columns["geometry"]
+        assert columns["g2"]["crs"] is None
+
+
+class TestTheGateRefusesAnUnfaithfulRewrite:
+    """A wrong table from the converter leaves the operator's file as it is."""
+
+    @staticmethod
+    def _rewrite(tmp_path: Path, change: Callable[[Any], Any]) -> tuple[bool, str]:
+        """Rewrite a file from a changed table. Return whether it kept its bytes, and the reason."""
+        import geopandas
+        import geoparquet_io as gpio
+        from shapely.geometry import Point
+
+        from portolan_cli.preparation import convert_vector
+        from portolan_core.errors import RewriteFidelityError
+
+        # A row check that reads id from the path would see no change of id.
+        source = tmp_path / "id=1" / "a.parquet"
+        source.parent.mkdir()
+        frame = {"id": [1, 2], "geometry": [Point(0, 0), Point(1, 1)]}
+        geopandas.GeoDataFrame(frame, crs=4326).to_parquet(source)
+        before = source.read_bytes()
+        table = gpio.read(str(source))
+        table = type(table)(change(table.to_arrow()), geometry_column="geometry")
+        with (
+            patch("geoparquet_io.read", return_value=table),
+            patch("geoparquet_io.convert", return_value=table),
+            pytest.raises(RewriteFidelityError) as caught,
+        ):
+            convert_vector(source, source.parent, strict=True)
+        return source.read_bytes() == before, caught.value.lost
+
+    @pytest.mark.unit
+    def test_it_refuses_a_changed_type(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+
+        def change(table: Any) -> Any:
+            return table.set_column(0, "id", table["id"].cast(pa.string()))
+
+        assert self._rewrite(tmp_path, change) == (
+            True,
+            "the type of the column id: int64 became string",
+        )
+
+    @pytest.mark.unit
+    def test_it_refuses_an_added_column(self, tmp_path: Path) -> None:
+        def change(table: Any) -> Any:
+            return table.append_column("gid", table["id"])
+
+        assert self._rewrite(tmp_path, change) == (
+            True,
+            "its schema, because the rewrite added the columns ['gid']",
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("column", "values", "lost"),
+        [
+            ("geometry", ["POINT (0 0.5)", "POINT (1 1)"], "values of the columns ['geometry']"),
+            ("geometry", [None, "POINT (1 1)"], "values of the columns ['geometry']"),
+            ("geometry", ["POINT (1 1)", "POINT (0 0)"], "the match between columns"),
+            ("id", [1, 3], "values of the columns ['id']"),
+        ],
+        ids=["other-shape", "null-shape", "swapped-shapes", "other-value"],
+    )
+    def test_it_refuses_a_changed_row(
+        self, tmp_path: Path, column: str, values: list[Any], lost: str
+    ) -> None:
+        import pyarrow as pa
+        import shapely
+
+        def change(table: Any) -> Any:
+            cells = values if column == "id" else shapely.to_wkb(shapely.from_wkt(values)).tolist()
+            index = table.schema.get_field_index(column)
+            kind = pa.int64() if column == "id" else pa.binary()
+            return table.set_column(index, column, pa.array(cells, kind))
+
+        assert self._rewrite(tmp_path, change) == (True, lost)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("option", "index"),
+        [("spatial_index", name) for name in ("h3", "s2", "quadkey", "a5", "kdtree")]
+        + [("sort", "quadkey")],
+    )
+    def test_the_configured_index_column_is_no_change(
+        self, tmp_path: Path, option: str, index: str
+    ) -> None:
+        import geopandas
+        import pyarrow.parquet as pq
+        from shapely.geometry import Point
+
+        from portolan_cli.conversion_config import VectorSettings
+        from portolan_cli.partitioning import PARTITION_COLUMNS
+        from portolan_cli.preparation import convert_vector
+
+        source = tmp_path / "a.parquet"
+        points = [Point(i / 100, i / 100) for i in range(200)]
+        geopandas.GeoDataFrame({"id": range(200)}, geometry=points, crs=4326).to_parquet(source)
+        settings = VectorSettings(resolution=5, **cast("dict[str, Any]", {option: index}))
+
+        convert_vector(source, tmp_path, settings=settings, strict=True)
+
+        expected = {"id", "geometry", "bbox", PARTITION_COLUMNS[index]}
+        assert set(pq.read_schema(source).names) == expected
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("kind", "values", "rewritten"),
+        [
+            ("dictionary<values=string, indices=int32>", ["a", "b"], True),
+            ("large_string", ["a", "b"], True),
+            ("large_list<large_string>", [["a"], []], True),
+            ("struct<x: large_string>", [{"x": "a"}, {"x": "b"}], True),
+            ("null", [None, None], True),
+            ("time32[ms]", [1, 2], True),
+            ("timestamp[ms, tz=UTC]", [1, 2], True),
+            ("timestamp[ns, tz=UTC]", [1000, -2000, None], True),
+            ("timestamp[ns, tz=UTC]", [1000, 2001, None], False),
+            ("timestamp[us, tz=Europe/Paris]", [1, 2], True),
+            ("timestamp[ns, tz=Europe/Paris]", [1000, -2000, None], True),
+            ("timestamp[ns, tz=Europe/Paris]", [1000, 2001, None], False),
+            ("duration[us]", [1, 2], False),
+        ],
+    )
+    def test_a_rewrite_never_changes_what_a_column_holds(
+        self, tmp_path: Path, kind: str, values: list[Any], rewritten: bool
+    ) -> None:
+        import geopandas
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from shapely.geometry import Point
+
+        from portolan_cli.preparation import convert_vector
+
+        types: dict[str, Any] = {
+            "dictionary<values=string, indices=int32>": pa.dictionary(pa.int32(), pa.string()),
+            "large_string": pa.large_string(),
+            "large_list<large_string>": pa.large_list(pa.large_string()),
+            "struct<x: large_string>": pa.struct([("x", pa.large_string())]),
+            "null": pa.null(),
+            "time32[ms]": pa.time32("ms"),
+            "timestamp[ms, tz=UTC]": pa.timestamp("ms", "UTC"),
+            "timestamp[ns, tz=UTC]": pa.timestamp("ns", "UTC"),
+            "timestamp[us, tz=Europe/Paris]": pa.timestamp("us", "Europe/Paris"),
+            "timestamp[ns, tz=Europe/Paris]": pa.timestamp("ns", "Europe/Paris"),
+            "duration[us]": pa.duration("us"),
+        }
+        source = tmp_path / "a.parquet"
+        points = [Point(i, i) for i in range(len(values))]
+        geopandas.GeoDataFrame(geometry=points, crs=4326).to_parquet(source)
+        table = pq.read_table(source).append_column("v", pa.array(values, types[kind]))
+        pq.write_table(table, source)
+        before = source.read_bytes()
+        held = table["v"].to_pylist()
+
+        convert_vector(source, tmp_path)
+
+        assert (source.read_bytes() != before) is rewritten
+        assert pq.read_table(source)["v"].to_pylist() == held
+
 
 class TestTheRewrittenFooterIsReadOnce:
     """The rewrite gate reads the footer of the new file. The metadata read reuses it."""
 
     @pytest.mark.unit
-    def test_an_in_place_rewrite_opens_two_footers(self, tmp_path: Path) -> None:
+    def test_an_in_place_rewrite_opens_each_file_twice(self, tmp_path: Path) -> None:
         import geopandas
         from click.testing import CliRunner
         from shapely.geometry import Point
@@ -962,8 +1141,8 @@ class TestTheRewrittenFooterIsReadOnce:
 
         assert prepared.created_output is False
         assert "bbox" in metadata.schema
-        # One footer of the source, one of the rewritten file.
-        assert opens == 2
+        # One footer of each file, and one read of each file for its rows.
+        assert opens == 4
 
 
 class TestRasterAddCountsGdalReads:
@@ -1056,7 +1235,11 @@ class TestRewriteOrKeep:
         error = RewriteFidelityError("roads.parquet", "the CRS it declared")
 
         assert self._kept(tmp_path, error) == [
-            ("warn", "Kept roads.parquet as it is: it would lose the CRS it declared")
+            (
+                "warn",
+                "Kept roads.parquet as it is: it would lose the CRS it declared. "
+                "'portolan check' will still report this file.",
+            )
         ]
 
     @pytest.mark.unit

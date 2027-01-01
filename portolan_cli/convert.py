@@ -12,6 +12,7 @@ import warnings
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from glob import escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
@@ -28,23 +29,29 @@ from portolan_cli.conversion_config import (
     settings_override,
 )
 from portolan_cli.formats import (
+    MULTILAYER_EXTENSIONS,
     CloudNativeStatus,
     current_run,
     get_cloud_native_status,
     in_run,
     invalidate,
+    list_layers,
     remember,
     run_scope,
 )
+from portolan_cli.partitioning import PARTITION_COLUMNS, outside_key_value_directories
 from portolan_cli.report import emit
 from portolan_cli.viz.thumbnail import (
     thumbnail_path_for,
 )
-from portolan_core.constants import GEOSPATIAL_EXTENSIONS
+from portolan_core.constants import GEOSPATIAL_EXTENSIONS, TABULAR_EXTENSIONS
 from portolan_core.errors import (
+    ConversionError,
     ConversionFailedError,
     InvalidOutputError,
     OutputExistsError,
+    PartitionCollisionError,
+    PartitionError,
 )
 from portolan_core.trace import count, current_span, span
 
@@ -310,8 +317,9 @@ def convert_file(
     vector_settings: VectorSettings | None = None,
     force: bool = False,
     state: RunState | None = None,
+    target: Path | OutputExistsError | None = None,
 ) -> ConversionResult:
-    """Convert a single file to cloud-native format."""
+    """Convert a single file to cloud-native format, at ``target`` when the caller claimed it."""
     # Each footer read of the file goes through the run memo.
     with span("convert.file", file=source.name), run_scope(state):
         start_time = time.perf_counter()
@@ -360,14 +368,22 @@ def convert_file(
         out_dir = output_dir or source.parent
         with settings_override(cog=cog_settings, vector=vector_settings):
             try:
+                if isinstance(target, OutputExistsError):
+                    raise target
                 partitioned = (
                     None
                     if reoptimize
-                    else _convert_partitioned_by_index(handler, source, out_dir, catalog_path)
+                    else _convert_partitioned_by_index(
+                        handler,
+                        source,
+                        out_dir,
+                        catalog_path,
+                        target.name if target else source.stem,
+                    )
                 )
                 # Size partitioning belongs to `add` only: this path reconverts every run and would collide.
                 output_path = partitioned or convert_with_handler(
-                    handler, source, out_dir, catalog_path, reoptimize=reoptimize
+                    handler, source, out_dir, catalog_path, reoptimize=reoptimize, target=target
                 )
             except InvalidOutputError as err:
                 logger.warning("Conversion completed but validation failed: %s", err)
@@ -445,10 +461,10 @@ def convert_with_handler(
 ) -> Path:
     """Convert ``source`` with its format handler. ``add`` and ``check --fix`` both call this."""
     reoptimize_method = getattr(handler, "reoptimize", None)
-    if reoptimize and reoptimize_method is not None:
+    expected = handler.output_path(source, output_dir)
+    if reoptimize and reoptimize_method is not None and target in (None, expected):
         output: Path = reoptimize_method(source, catalog_root)
         return output
-    expected = handler.output_path(source, output_dir)
     if target is None:
         target = claim_output(source, expected, state=state)
     if target == expected:
@@ -490,6 +506,23 @@ def _provenance_path(source: Path, state: RunState | None = None) -> tuple[str, 
     if state is not None and resolved.is_relative_to(state.catalog_root.resolve()):
         return "catalog", resolved.relative_to(state.catalog_root.resolve()).as_posix()
     return "absolute", resolved.as_posix()
+
+
+def read_source(source: Path, layer: str | None = None) -> Any:
+    """Read a vector or tabular file as a geoparquet-io table with only the file's own columns."""
+    import geoparquet_io as gpio
+
+    suffix = source.suffix.lower()
+    if suffix == ".parquet":
+        # Not gpio.convert: it renames the geometry column and repairs shapes.
+        return gpio.read(str(source), partitioning=None)
+    if layer is not None:
+        return gpio.convert(str(source), layer=layer)
+    if suffix not in TABULAR_EXTENSIONS:
+        # GDAL reads no column from the path, and a shapefile needs the files beside it.
+        return gpio.convert(str(source))
+    with outside_key_value_directories(source) as path:
+        return gpio.convert(str(path))
 
 
 def with_provenance(table: Any, source: Path) -> Any:
@@ -601,7 +634,12 @@ def claim_output(
         validate_candidate(output)
     if output.resolve() == source.resolve():
         return output
-    for candidate in (output, distinct_output_path(source, output)):
+    distinct = distinct_output_path(source, output)
+    candidates = [output, distinct]
+    # A published file keeps its name after the file with the first name goes.
+    if not output.exists() and distinct.exists() and _produced_by(distinct, source, state):
+        candidates.reverse()
+    for candidate in candidates:
         if validate_candidate is not None and candidate != output:
             validate_candidate(candidate)
         available = (
@@ -611,12 +649,29 @@ def claim_output(
         )
         if available and (state is None or state.reserve_output(source, candidate)):
             return candidate
-    raise OutputExistsError(source.name, output.name, distinct_output_path(source, output).name)
+    raise OutputExistsError(source.name, output.name, distinct.name)
+
+
+def split_layers(source: Path, state: RunState | None = None) -> list[str]:
+    """Name the layers that get one output each, or nothing when ``source`` gets one output."""
+    layers = list_layers(source) or []
+    if len(layers) != 1:
+        return layers
+
+    def published(name: str) -> bool:
+        output = source.parent / f"{name}.parquet"
+        return any(
+            path.exists() and _produced_by(path, source, state)
+            for path in (output, distinct_output_path(source, output))
+        )
+
+    # A published layer file keeps its name, or its collection would hold the layer twice.
+    keep = published(f"{source.stem}_{layers[0]}") and not published(source.stem)
+    return layers if keep else []
 
 
 def _batch_has_output_inputs(paths: list[Path], catalog_root: Path, state: RunState | None) -> bool:
     """Report whether one batch input is also another input's possible output."""
-    from portolan_cli.formats import list_layers
     from portolan_cli.plugins.formats import handler_for
 
     inputs = {path.resolve() for path in paths}
@@ -624,12 +679,10 @@ def _batch_has_output_inputs(paths: list[Path], catalog_root: Path, state: RunSt
         try:
             handler = handler_for(source, catalog_root, state=state)
             outputs = [handler.output_path(source, source.parent)] if handler else []
-            if source.suffix.lower() in (".gpkg", ".gdb"):
-                layers = list_layers(source) or []
-                if len(layers) > 1:
-                    outputs.extend(
-                        source.with_name(f"{source.stem}_{layer}.parquet") for layer in layers
-                    )
+            outputs.extend(
+                source.with_name(f"{source.stem}_{layer}.parquet")
+                for layer in split_layers(source, state)
+            )
         except Exception:  # preparation reports handler/input errors per file
             logger.debug("Could not inspect output dependencies for %s", source, exc_info=True)
             continue
@@ -668,21 +721,23 @@ def _convert_to(
     return target
 
 
-def _convert_partitioned_by_index(
-    handler: FormatHandler, source: Path, output_dir: Path, catalog_root: Path | None
-) -> Path | None:
-    """Convert a vector source into Hive partitions by the configured spatial index."""
+def _partitions_by_index(handler: FormatHandler, source: Path, settings: VectorSettings) -> bool:
     from portolan_cli.plugins.formats import handler_named
+
+    partitions = settings.partition and settings.spatial_index != "none"
+    vector = handler is handler_named("geoparquet") and source.suffix.lower() != ".parquet"
+    return partitions and vector
+
+
+def _convert_partitioned_by_index(
+    handler: FormatHandler, source: Path, output_dir: Path, catalog_root: Path | None, name: str
+) -> Path | None:
+    """Convert a vector source into Hive partitions by the configured spatial index, below ``name``."""
     from portolan_cli.preparation import convert_vector
 
-    if handler is not handler_named("geoparquet") or source.suffix.lower() == ".parquet":
+    if not _partitions_by_index(handler, source, get_vector_settings(catalog_root)):
         return None
-    settings = get_vector_settings(catalog_root)
-    if not (settings.partition and settings.spatial_index != "none"):
-        return None
-    output = convert_vector(
-        source, output_dir, catalog_root, partition_dir=output_dir / source.stem
-    )
+    output = convert_vector(source, output_dir, catalog_root, partition_dir=output_dir / name)
     error = validate_geoparquet(output)
     if error is not None:
         raise InvalidOutputError(str(output), error)
@@ -878,6 +933,73 @@ def _write_partitioned(table: Any, output_dir: Path, settings: VectorSettings) -
     partition(str(output_dir), hive=True, **{f"keep_{index_type}_column": True}, **sizing)
 
 
+def write_partition_directory(
+    table: Any, source: Path, directory: Path, settings: VectorSettings
+) -> None:
+    """Write the partitions of ``source``, or keep the directory when it holds the same rows."""
+    import pyarrow.parquet as pq
+
+    with tempfile.TemporaryDirectory(prefix=".portolan-convert-", dir=directory.parent) as scratch:
+        # geoparquet-io skips a partition file that exists, so it must write to a new directory.
+        new = Path(scratch) / directory.name
+        _write_partitioned(table, new, settings)
+        written = sorted(new.rglob("*.parquet"))
+        count("parquet.opens", len(written))
+        lost = table.num_rows - sum(pq.read_metadata(path).num_rows for path in written)
+        if lost:
+            raise PartitionError(
+                f"geoparquet-io left {lost} of {table.num_rows} rows out of the partitions. "
+                f"A row with a null geometry has no {settings.spatial_index} cell."
+            )
+        existing = sorted(directory.rglob("*.parquet"))
+        if not existing:
+            directory.mkdir(exist_ok=True)
+            for entry in new.iterdir():
+                entry.replace(directory / entry.name)
+        elif any(path.parent.parent != directory for path in existing) or not _same_rows(
+            written, existing, PARTITION_COLUMNS[settings.spatial_index]
+        ):
+            names = sorted({path.relative_to(directory).parts[0] for path in existing})
+            advice = (
+                "The source may have changed. Move each file that you need to another directory. "
+                "Delete the directory and run again."
+            )
+            raise PartitionCollisionError(str(source), str(directory), names, advice)
+
+
+def _same_rows(new: list[Path], existing: list[Path], cell: str) -> bool:
+    """Compare the columns, the rows and the cells of two sets of partition files, in any order."""
+    import duckdb
+
+    # The kdtree cells come from a random sample, so only their depth is the same in each run.
+    depth = f" REPLACE (length({cell}) AS {cell})" if cell == "kdtree_cell" else ""
+    # A reader that filters on the directory name misses the rows of a misplaced file.
+    place = f"? = '{cell}=' || {cell}" if depth else "?"
+    query = f"SELECT *{depth}, {place} FROM read_parquet(?, hive_partitioning = false)"  # noqa: S608 - constant names
+    digests = []
+    with duckdb.connect() as con:
+        for paths in (new, existing):
+            schemas, rows, total = set(), 0, 0
+            # One file at a time, because DuckDB casts the columns of mixed files to one type.
+            for path in paths:
+                count("parquet.opens", 2)
+                values = [path.parent.name, escape(str(path))]
+                try:
+                    # The type of a geometry column names its CRS.
+                    columns = sorted(con.execute(f"DESCRIBE {query}", values).fetchall())
+                    names = ", ".join('"' + name.replace('"', '""') + '"' for name, *_ in columns)
+                    found, digest = con.execute(
+                        f"SELECT count(*), sum(hash({names})) FROM ({query})",  # noqa: S608 - quoted names
+                        values,
+                    ).fetchall()[0]
+                except duckdb.BinderException:
+                    return False  # The file has no column for the cell.
+                schemas.add(str(columns))
+                rows, total = rows + found, total + (digest or 0)
+            digests.append((schemas, rows, total))
+    return digests[0] == digests[1]
+
+
 #: The GTiff creation option that carries ``conversion.cog.quality`` for each
 #: codec in ``QUALITY_COMPRESSIONS``.
 _GTIFF_QUALITY_OPTION = {"JPEG": "jpeg_quality", "WEBP": "webp_level"}
@@ -971,6 +1093,7 @@ def copy_to_cog(src: Any, output: Path, options: dict[str, Any], tags: dict[str,
     from rasterio.enums import MaskFlags
     from rasterio.shutil import copy as gdal_copy
 
+    _require_one_image(src)
     _compute_band_statistics(src, approx=src.width * src.height > EXACT_STATISTICS_PIXELS)
     scratch = _cog_scratch(output)
     vrt = scratch.with_suffix(".vrt")
@@ -1065,6 +1188,7 @@ def _rio_cogeo_cog(
     if settings.quality is not None and settings.compression in QUALITY_COMPRESSIONS:
         profile[_GTIFF_QUALITY_OPTION[settings.compression]] = settings.quality
 
+    _require_one_image(src)
     _compute_band_statistics(src, approx=src.width * src.height > EXACT_STATISTICS_PIXELS)
     scratch = _cog_scratch(output)
     try:
@@ -1084,6 +1208,15 @@ def _rio_cogeo_cog(
         scratch.unlink(missing_ok=True)
         raise
     return scratch
+
+
+def _require_one_image(src: Any) -> None:
+    """Refuse a file with more images, because a COG holds one and the others would go."""
+    if src.subdatasets:
+        raise ConversionError(
+            f"{Path(src.name).name} has {len(src.subdatasets)} images, and a COG holds one. "
+            "The file is unchanged."
+        )
 
 
 def _cog_scratch(output: Path) -> Path:
@@ -1282,6 +1415,12 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
                     files.append(item)
         files.sort()
 
+    from portolan_core.run_state import RunState
+
+    targets = _claim_outputs(
+        files, output_dir, catalog_path, state or RunState.open(catalog_path or path), force=force
+    )
+
     # Load conversion settings once and pass them explicitly to every file, so a
     # large batch does not re-read .portolan/config.yaml per file (4,200+ tiles).
     cog_settings = get_cog_settings(catalog_path, state=state) if catalog_path else None
@@ -1289,9 +1428,9 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
 
     # Parallelize only for more than one worker and more than one file.
     effective_workers = workers if workers is not None else 1
-    if effective_workers > 1 and len(files) > 1:
+    if effective_workers > 1 and len(targets) > 1:
         results = _convert_files_parallel(
-            files,
+            targets,
             output_dir=output_dir,
             catalog_path=catalog_path,
             cog_settings=cog_settings,
@@ -1305,7 +1444,7 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
 
     # Serial path
     results = _convert_files_serial(
-        files,
+        targets,
         output_dir=output_dir,
         catalog_path=catalog_path,
         cog_settings=cog_settings,
@@ -1317,8 +1456,68 @@ def convert_directory(  # noqa: PLR0917 - each convert option is an argument
     return ConversionReport(results=results)
 
 
-def _convert_files_serial(
+#: The output of each source. An error replaces the path of a source without a free name.
+_Targets = dict[Path, Path | OutputExistsError | None]
+
+
+def _claim_outputs(
     files: list[Path],
+    output_dir: Path | None,
+    catalog_path: Path | None,
+    claims: RunState,
+    *,
+    force: bool,
+) -> _Targets:
+    """Name each output before a worker starts, because the workers do not share their claims."""
+    from portolan_cli.plugins.formats import handler_for
+
+    settings = get_vector_settings(catalog_path, state=claims)
+    targets: _Targets = {}
+    written: set[Path] = set()
+    inputs = {claims.resolve(path) for path in files}
+    for source in files:
+        targets[source] = None
+        try:
+            handler = handler_for(source, catalog_path, state=claims)
+            if handler is None:
+                continue
+            expected = handler.output_path(source, output_dir or source.parent)
+            if _partitions_by_index(handler, source, settings):
+                # Partitions name no source. Only the second name shows whose directory it is.
+                expected = expected.with_name(source.stem)
+                second = distinct_output_path(source, expected)
+                names = [second] if second.is_dir() else [expected, second]
+                free = next(
+                    (
+                        name
+                        for name in names
+                        if not name.is_file() and claims.reserve_output(source, name)
+                    ),
+                    None,
+                )
+                if free is None:
+                    raise OutputExistsError(source.name, expected.name, second.name)
+                targets[source] = free
+                continue
+            if expected != source and claims.resolve(expected) in inputs:
+                record = claims.memo("conversion.provenance", expected, _recorded_source) or {}
+                own = {_provenance_path(source, claims)[1], source.resolve().as_posix()}
+                if record.get("path") not in own:
+                    # An exact copy of this source is an input too, and it keeps its own name.
+                    claims.reserve_output(expected, expected)
+            targets[source] = target = claim_output(source, expected, state=claims)
+            if force and claims.resolve(target) != claims.resolve(source):
+                written.add(claims.resolve(target))
+        except OutputExistsError as err:
+            targets[source] = err
+        except Exception:  # the conversion reports the error of the file
+            logger.debug("Could not name the output of %s", source, exc_info=True)
+    # A new output of another source replaces the file, so a forced rewrite of the old one is a race.
+    return {p: t for p, t in targets.items() if not (force and claims.resolve(p) in written)}
+
+
+def _convert_files_serial(
+    targets: _Targets,
     *,
     output_dir: Path | None,
     catalog_path: Path | None,
@@ -1330,7 +1529,7 @@ def _convert_files_serial(
 ) -> list[ConversionResult]:
     """Convert files one at a time in the current process."""
     results: list[ConversionResult] = []
-    for file_path in files:
+    for file_path, target in targets.items():
         file_output_dir = output_dir or file_path.parent
         result = convert_file(
             file_path,
@@ -1340,6 +1539,7 @@ def _convert_files_serial(
             vector_settings=vector_settings,
             force=force,
             state=state,
+            target=target,
         )
         results.append(result)
         if on_progress is not None:
@@ -1399,7 +1599,7 @@ def _convert_in_worker(
 
 
 def _convert_files_parallel(
-    files: list[Path],
+    targets: _Targets,
     *,
     output_dir: Path | None,
     catalog_path: Path | None,
@@ -1445,8 +1645,9 @@ def _convert_files_parallel(
                     cog_settings=cog_settings,
                     vector_settings=vector_settings,
                     force=force,
+                    target=target,
                 ): file_path
-                for file_path in files
+                for file_path, target in targets.items()
             }
             for future in as_completed(future_to_file):
                 file_path = future_to_file[future]
@@ -1471,7 +1672,7 @@ def _convert_files_parallel(
                 _record(file_path, result)
     except BrokenProcessPool:
         # A pool can fail to start in restricted environments; finish the batch serially.
-        remaining = [file_path for file_path in files if file_path not in completed]
+        remaining = {path: name for path, name in targets.items() if path not in completed}
         logger.warning(
             "Process pool unavailable; converting %d remaining file(s) serially",
             len(remaining),
@@ -1489,7 +1690,7 @@ def _convert_files_parallel(
         completed.update(dict(zip(remaining, serial_results, strict=True)))
 
     # Preserve the caller's input order regardless of completion order.
-    return [completed[file_path] for file_path in files]
+    return [completed[file_path] for file_path in targets]
 
 
 @dataclass
@@ -1503,6 +1704,22 @@ class LayerConversionResult:
     error: str | None = None
 
 
+def only_layer(source: Path) -> str | None:
+    """Name the layer that a conversion to one file reads, or None for a single-layer format."""
+    if source.suffix.lower() not in MULTILAYER_EXTENSIONS:
+        return None
+    layers = list_layers(source)
+    if layers is None:
+        raise ConversionError(f"GDAL finds no layer with a geometry in {source.name}")
+    if len(layers) > 1:
+        emit(
+            "warn",
+            f"{source.name} has {len(layers)} layers, and only '{layers[0]}' is converted. "
+            "Run 'portolan add' to convert each layer.",
+        )
+    return layers[0]
+
+
 def convert_multilayer_file(
     source: Path,
     output_dir: Path,
@@ -1512,8 +1729,6 @@ def convert_multilayer_file(
     validate_output: Callable[[Path], None] | None = None,
 ) -> list[LayerConversionResult]:
     """Convert all layers to GeoParquet, validating their destinations before writing."""
-    from portolan_cli.formats import list_layers
-
     if not source.exists():
         raise FileNotFoundError(f"Source file not found: {source}")
 
@@ -1524,8 +1739,7 @@ def convert_multilayer_file(
     layers = list_layers(source)
     if layers is None or len(layers) == 0:
         raise ValueError(
-            f"Could not enumerate layers in {source}. "
-            "FileGDB requires GDAL; GeoPackage should work with sqlite3."
+            f"Could not enumerate layers in {source}. GDAL finds no layer with a geometry in it."
         )
 
     outputs: list[tuple[str, Path | OutputExistsError]] = []
@@ -1596,16 +1810,13 @@ def _convert_vector_layer(
     settings: VectorSettings | None = None,
 ) -> None:
     """Convert a single layer from a multi-layer file to GeoParquet."""
-    import geoparquet_io as gpio
-
     if settings is None:
         settings = VectorSettings()
 
     resolved = settings
 
     def _run() -> None:
-        table = gpio.convert(source, layer=layer)
-        table = apply_vector_settings(table, resolved)
+        table = apply_vector_settings(read_source(source, layer), resolved)
         with_provenance(table, source).write(output)
 
     run_with_transient_convert_retry(_run, source_name=f"{source.name}:{layer}")

@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
+from collections import Counter
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import geopandas
+import numpy as np
 import pytest
+import rasterio
+from hypothesis import example, given
+from hypothesis import strategies as st
+from rasterio.transform import from_origin
 
 from portolan_cli.convert import ConversionReport, ConversionResult, ConversionStatus
 from portolan_cli.scan.check import (
@@ -13,6 +23,15 @@ from portolan_cli.scan.check import (
     get_legacy_files_to_remove,
     remove_legacy_files,
 )
+
+# One pair of a source and its conversion, because a fake file proves nothing.
+VALID = Path(__file__).parents[1] / "fixtures" / "vector" / "valid"
+
+
+def _write_source(source: Path) -> None:
+    """Write the rows of ``points.parquet`` in a format that keeps each value."""
+    geopandas.read_file(VALID / "points.geojson").to_file(source)
+
 
 # Fixtures
 
@@ -120,10 +139,10 @@ class TestGetLegacyFilesToRemove:
     ) -> None:
         """Should return the source file when conversion succeeded."""
         # Create source and output files
-        source = tmp_path / "data.geojson"
-        source.write_text("{}")
+        source = tmp_path / "data.fgb"
+        _write_source(source)
         output = tmp_path / "data.parquet"
-        output.write_bytes(b"parquet data")
+        shutil.copy(VALID / "points.parquet", output)
 
         result = ConversionResult(
             source=source,
@@ -218,10 +237,10 @@ class TestGetLegacyFilesToRemove:
     ) -> None:
         """Should only return sources from successful conversions."""
         # Successful conversion
-        source1 = tmp_path / "good.geojson"
-        source1.write_text("{}")
+        source1 = tmp_path / "good.fgb"
+        _write_source(source1)
         output1 = tmp_path / "good.parquet"
-        output1.write_bytes(b"parquet")
+        shutil.copy(VALID / "points.parquet", output1)
 
         # Failed conversion
         source2 = tmp_path / "bad.geojson"
@@ -254,6 +273,127 @@ class TestGetLegacyFilesToRemove:
         assert source1 in files_to_remove
         assert source2 not in files_to_remove
         assert len(files_to_remove) == 1
+
+
+@pytest.mark.unit
+def test_a_source_with_unreadable_layers_stays(
+    filegdb_directory: Path, converted_parquet: Path
+) -> None:
+    """GDAL lists no layer here, so nothing proves that the output holds all of them."""
+    result = ConversionResult(
+        source=filegdb_directory,
+        output=converted_parquet,
+        format_from="FileGDB",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    assert get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+
+
+@pytest.mark.unit
+def test_a_source_that_a_plugin_converts_stays(tmp_path: Path) -> None:
+    """A plugin can claim a built-in extension, and its output can lack a column."""
+    source = tmp_path / "a.fgb"
+    _write_source(source)
+    result = ConversionResult(
+        source=source,
+        output=VALID / "points.parquet",
+        format_from="GeoJSON",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+    report = ConversionReport(results=[result])
+
+    assert get_legacy_files_to_remove(report) == [source]
+    with patch("portolan_cli.plugins.formats.select_handler", return_value=("other", None)):
+        assert get_legacy_files_to_remove(report) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("a.fgb", "the output has other rows or shapes"),
+        ("a.plugin", "Portolan cannot compare the output of a plugin with it"),
+    ],
+)
+def test_a_source_that_nothing_proves_replaced_stays(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
+) -> None:
+    source = tmp_path / name
+    points = geopandas.read_file(VALID / "points.geojson")
+    # GDAL reads a FlatGeobuf under any name, so only the rule for plugins keeps that file.
+    rows = points[1:] if name == "a.fgb" else points
+    rows.to_file(source, driver="FlatGeobuf")
+    result = ConversionResult(
+        source=source,
+        output=VALID / "points.parquet",
+        format_from="any",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    assert get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+    assert f"Kept {name}: {reason}" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("bands", "size", "goes"), [(1, 32, True), (1, 16, False), (2, 32, False)])
+def test_a_raster_goes_only_when_the_output_has_each_band_and_each_pixel(
+    tmp_path: Path, bands: int, size: int, *, goes: bool
+) -> None:
+    """The output has one band of 32 x 32 pixels, or a part of the source."""
+    source, output = tmp_path / "a.tiff", tmp_path / "a.tif"
+    grid = {"driver": "GTiff", "dtype": "uint8", "crs": "EPSG:4326"}
+    place = from_origin(0, 1, 0.01, 0.01)
+    for path, count, width in ((source, bands, 32), (output, 1, size)):
+        with rasterio.open(
+            path, "w", count=count, width=width, height=width, transform=place, **grid
+        ) as image:
+            image.write(np.ones((count, width, width), "uint8"))
+    result = ConversionResult(
+        source=source,
+        output=output,
+        format_from="GeoTIFF",
+        format_to="COG",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    assert get_legacy_files_to_remove(ConversionReport(results=[result])) == [source] * goes
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_source_stays_when_only_its_last_shape_differs(tmp_path: Path, *, moved: bool) -> None:
+    """The rows fill more than one batch of 65,536 rows."""
+    source, output = tmp_path / "a.fgb", tmp_path / "a.parquet"
+    places = np.arange(65_600.0)
+    frame = geopandas.GeoDataFrame(geometry=geopandas.points_from_xy(places, places), crs=3857)
+    frame.to_file(source, SPATIAL_INDEX="NO")
+    places[-1] += moved
+    frame.set_geometry(geopandas.points_from_xy(places, places), crs=3857).to_parquet(output)
+    result = ConversionResult(
+        source=source,
+        output=output,
+        format_from="FlatGeobuf",
+        format_to="GeoParquet",
+        status=ConversionStatus.SUCCESS,
+        error=None,
+        duration_ms=0,
+    )
+
+    kept = get_legacy_files_to_remove(ConversionReport(results=[result])) == []
+
+    assert kept == moved
 
 
 # Tests: remove_legacy_files
@@ -333,9 +473,9 @@ class TestRemoveLegacyFiles:
         # Primary file should be gone
         assert not shp.exists()
 
-        # ALL sidecars should be gone (including XML metadata)
+        # Only the XML metadata stays, because no output holds it.
         for sidecar in sidecars:
-            assert not (parent / sidecar).exists(), f"{sidecar} should be removed"
+            assert (parent / sidecar).exists() == sidecar.endswith(".xml"), sidecar
 
         # Primary file should be in removed list
         assert shp in removed
@@ -455,10 +595,10 @@ class TestCheckDirectoryRemoveLegacy:
         """Should call remove_legacy_files after successful conversions."""
         data_dir = tmp_path / "data"
         data_dir.mkdir()
-        source = data_dir / "test.geojson"
-        source.write_text("{}")
+        source = data_dir / "test.fgb"
+        _write_source(source)
         output = data_dir / "test.parquet"
-        output.write_bytes(b"parquet")
+        shutil.copy(VALID / "points.parquet", output)
 
         mock_convert.return_value = ConversionReport(
             results=[
@@ -489,3 +629,68 @@ class TestCheckDirectoryRemoveLegacy:
 @pytest.mark.unit
 class TestRemoveLegacyHypothesis:
     """Property-based tests for remove_legacy logic."""
+
+    @given(
+        runs=st.lists(
+            st.tuples(
+                st.sampled_from("abc"),
+                st.sampled_from("abc"),
+                st.sampled_from(["same", "relative", "symlink", "hard link"]),
+                st.sampled_from([ConversionStatus.SUCCESS, ConversionStatus.INVALID]),
+            ),
+            max_size=4,
+        )
+    )
+    @example(runs=[("a", "a", "same", ConversionStatus.SUCCESS)])
+    @example(runs=[("a", "a", "symlink", ConversionStatus.SUCCESS)])
+    @example(
+        runs=[
+            ("a", "b", "same", ConversionStatus.SUCCESS),
+            ("b", "c", "same", ConversionStatus.SUCCESS),
+        ]
+    )
+    def test_no_output_of_the_run_is_deleted(
+        self, runs: list[tuple[str, str, str, ConversionStatus]]
+    ) -> None:
+        """A source goes only when it is no output, and no other source has its output."""
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            for name in "abc":
+                (directory / name).write_text(name)
+            results = []
+            for index, (source, output, kind, status) in enumerate(runs):
+                target = directory / output
+                alias = directory / f"alias{index}"
+                if kind == "relative":
+                    target = directory / ".." / directory.name / output
+                elif kind != "same":
+                    try:
+                        (os.symlink if kind == "symlink" else os.link)(target, alias)
+                        target = alias
+                    except OSError:  # Windows refuses a symbolic link without the privilege
+                        pass
+                results.append(
+                    ConversionResult(
+                        source=directory / source,
+                        output=target,
+                        format_from="any",
+                        format_to="any",
+                        status=status,
+                        error=None,
+                        duration_ms=0,
+                    )
+                )
+            report = ConversionReport(results=results)
+
+            with patch("portolan_cli.scan.check._reason_to_keep", return_value=None):
+                remove_legacy_files(get_legacy_files_to_remove(report))
+
+            outputs = Counter(output for _, output, _, _ in runs)
+            gone = {
+                source
+                for source, output, _, status in runs
+                if status is ConversionStatus.SUCCESS and outputs[output] == 1
+            }
+            assert {name for name in "abc" if (directory / name).exists()} == (
+                set("abc") - (gone - set(outputs))
+            )

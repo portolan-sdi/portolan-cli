@@ -234,7 +234,7 @@ def test_a_removal_updates_the_table_facts(tmp_path: Path) -> None:
     assert "geoparquet:geometry_types" not in stac
     assert stac["table:row_count"] == 5
     assert stac["table:primary_geometry"] == "geom"
-    assert {column["name"] for column in stac["table:columns"]} == {"n", "geom", "code"}
+    assert {column["name"] for column in stac["table:columns"]} == {"n", "geom", "bbox", "code"}
 
     remove_files(paths=[line], catalog_root=root)
     stac = _collection(root)

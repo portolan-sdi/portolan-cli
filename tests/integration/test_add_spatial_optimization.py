@@ -107,7 +107,7 @@ class TestDefaultAddWritesACoveringColumn:
 class TestTheSourceFooterIsReadOnce:
     """convert_vector reads the source footer once, and closes it before the swap."""
 
-    def test_the_in_place_rewrite_opens_the_source_once(
+    def test_the_in_place_rewrite_reads_the_source_footer_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from portolan_cli import preparation
@@ -134,8 +134,9 @@ class TestTheSourceFooterIsReadOnce:
         # The replace of the source succeeded: it now carries the covering.
         assert output == source
         assert _covering(source) is not None
-        # One open of the source, one of the rewritten sibling. Both close.
-        assert opens == 2
+        # One footer of the source and one of the rewritten sibling. Both close.
+        # One more read of each compares the rows.
+        assert opens == 4
         assert len(opened) == 2
         assert all(parquet.closed for parquet in opened)
         # No handle holds the file, so it deletes on every platform.
@@ -170,7 +171,7 @@ class TestAnAddReadsEachFooterOnce:
 
         assert self._opens(root, target, monkeypatch) == 1
 
-    def test_a_rewritten_geoparquet_add_reads_two_footers(
+    def test_a_rewritten_geoparquet_add_opens_each_file_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         root = tmp_path / "catalog"
@@ -179,9 +180,46 @@ class TestAnAddReadsEachFooterOnce:
         shutil.copy(POINTS, target)
         _init(root)
 
-        # The source before the rewrite, and the rewritten file.
-        assert self._opens(root, target, monkeypatch) == 2
+        # The footer and the rows of the source, and of the rewritten file.
+        assert self._opens(root, target, monkeypatch) == 4
         assert _covering(target) is not None
+
+
+class TestALocalTimeBecomesUtc:
+    """The writer has no other time zone. The instants stay, and the operator reads the old zone."""
+
+    @pytest.mark.parametrize("command", ["add", "check --fix"])
+    def test_the_rewrite_keeps_each_instant_and_names_the_zone(
+        self, tmp_path: Path, command: str
+    ) -> None:
+        root = tmp_path / "catalog"
+        target = root / "roads" / "roads.parquet"
+        target.parent.mkdir(parents=True)
+        table = pq.read_table(POINTS)
+        instants = [
+            1_700_000_000_000_001_000 + row for row in range(0, table.num_rows * 1000, 1000)
+        ]
+        seen = pa.array(instants, pa.timestamp("ns", "Europe/Paris"))
+        pq.write_table(table.append_column("seen", seen), target)
+        _init(root)
+        config = root / ".portolan" / "config.yaml"
+        rewrites = config.read_text(encoding="utf-8")
+        if command == "check --fix":
+            config.write_text(rewrites + "conversion:\n  vector:\n    add_bbox: false\n")
+        output = _add(root, target)
+        if command == "check --fix":
+            assert "Europe/Paris" not in output
+            config.write_text(rewrites)
+            output = CliRunner().invoke(cli, ["check", str(root), "--fix"]).output
+
+        assert "Column 'seen' is now in UTC. It was in Europe/Paris." in output
+        kept = pq.read_table(target).sort_by("seen")["seen"]
+        assert kept.type == pa.timestamp("us", "UTC")
+        assert kept.cast(pa.timestamp("ns", "UTC")).cast(pa.int64()).to_pylist() == instants
+        report = CliRunner().invoke(cli, ["check", str(root)]).output
+        assert "PTL-DAT-020" in report
+        assert "PTL-DAT-007" not in report
+        assert "PTL-DAT-012" not in report
 
 
 class TestAddLeavesFilesAlone:

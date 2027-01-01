@@ -24,6 +24,8 @@ reimplement geometry or raster math.
 ## Delegate, never reimplement, and guard the known crashes
 
 - Conversion goes through `geoparquet-io` (vector) and `rio-cogeo` (raster).
+- Read each vector or tabular source through `convert.read_source`. A direct
+  `gpio.convert` lets a `key=value` directory change a column.
 - `conversion_config.overview_levels` counts the COG overviews for every writer.
   rio-cogeo and rasterio count from the shorter side, which fails PTL-DAT-011 on
   a raster that is over one tile on one side.

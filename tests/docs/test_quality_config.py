@@ -84,7 +84,7 @@ OBJECT_STORE_IMPORTERS = frozenset(
 )
 
 # Delete only. Lower these numbers when a name or a clone goes away.
-VULTURE_WHITELIST_NAMES = 94
+VULTURE_WHITELIST_NAMES = 93
 JSCPD_BASELINE_FINGERPRINTS = 498
 
 

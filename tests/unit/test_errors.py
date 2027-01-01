@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 
 from portolan_core.errors import (
@@ -25,6 +27,7 @@ from portolan_core.errors import (
     ItemError,
     ItemNotFoundError,
     MissingGeometryError,
+    OutputExistsError,
     PortolanError,
     SchemaColumnNotFoundError,
     # Schema errors
@@ -481,3 +484,11 @@ def test_arcgis_auth_error_code_and_message() -> None:
     assert err.code == "PRTLN-EXT002"
     assert "token request failed" in str(err)
     assert err.to_dict()["context"]["url"] == "https://x/generateToken"
+
+
+@pytest.mark.unit
+def test_a_worker_process_can_receive_the_output_exists_error() -> None:
+    # A copy calls `__reduce__`, as the queue of the process pool does.
+    error = OutputExistsError("a.shp", "a.parquet", "a-shp.parquet")
+
+    assert str(copy.copy(error)) == str(error)

@@ -30,6 +30,7 @@ from portolan_cli.convert import (
     convert_multilayer_file,
     distinct_output_path,
     preserve_cog_replacements,
+    split_layers,
 )
 from portolan_cli.discovery import get_sidecars, iter_files_with_sidecars, iter_geospatial_files
 from portolan_cli.finalization import (
@@ -73,6 +74,7 @@ from portolan_cli.formats import (
     in_run,
     is_geoparquet,
     is_multilayer,
+    list_attribute_tables,
     list_layers,
 )
 from portolan_cli.hookspecs import EnrichContext
@@ -218,8 +220,8 @@ def _batch_sibling_paths(
     for source in sources:
         paths = planned[source] = {source.resolve()}
         try:
-            layers = list_layers(source)
-            if layers and len(layers) > 1:
+            layers = split_layers(source, state)
+            if layers:
                 outputs = [source.with_name(f"{source.stem}_{layer}.parquet") for layer in layers]
             else:
                 handler = handler_for(source, catalog_root, state=state)
@@ -1162,7 +1164,12 @@ def _prepare_single_file(
 ) -> _FileOutcome:
     """Prepare one source file inside an ``add.file`` span."""
     with span("add.file", file=file_path.name, collection=coll_id):
-        return _prepare_file(file_path, coll_id, opts)
+        reason = f"this table of {file_path.name} has no geometry"
+        tables = dict.fromkeys((file_path / t for t in list_attribute_tables(file_path)), reason)
+        if tables and list_layers(file_path) is None:
+            return ([], [], None, tables)
+        prepared, failures, deferred, skips = _prepare_file(file_path, coll_id, opts)
+        return (prepared, failures, deferred, {**skips, **tables})
 
 
 def _selected_recorded_item(
@@ -1222,7 +1229,7 @@ def _prepare_file(
 ) -> _FileOutcome:
     """Prepare one source file for finalization (phase 2, parallelizable)."""
     # Multi-layer files (GeoPackage, FileGDB) split into one item per layer.
-    if is_multilayer(file_path):
+    if split_layers(file_path, opts.state):
         prepared_list, failure_list, skips = _prepare_multilayer_file(file_path, coll_id, opts)
         return (prepared_list, failure_list, None, skips)
 

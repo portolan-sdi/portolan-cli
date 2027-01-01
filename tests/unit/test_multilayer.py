@@ -38,17 +38,13 @@ class TestLayerEnumeration:
         assert set(layers) == {"standalone", "fd1_lyr1", "fd1_lyr2", "fd2_lyr"}
 
     @pytest.mark.unit
-    def test_single_layer_file_returns_one_layer(self) -> None:
-        """Single-layer GeoJSON returns one layer (or None for single-layer formats)."""
+    def test_a_single_layer_format_lists_no_layer(self) -> None:
         from portolan_cli.formats import list_layers
 
         geojson_path = (
             Path(__file__).parent.parent / "fixtures" / "vector" / "valid" / "points.geojson"
         )
-        layers = list_layers(geojson_path)
-
-        # Single-layer formats return a list with one item or None
-        assert layers is None or len(layers) == 1
+        assert list_layers(geojson_path) is None
 
     @pytest.mark.unit
     def test_list_layers_nonexistent_file_raises(self) -> None:
@@ -93,20 +89,45 @@ class TestMultiLayerConversion:
     """Tests for converting multi-layer files."""
 
     @pytest.mark.unit
-    def test_convert_multilayer_returns_multiple_results(self, tmp_path: Path) -> None:
-        """Converting a multi-layer file returns one result per layer."""
+    @pytest.mark.skipif(
+        sys.platform == "darwin",
+        reason="Flaky segfault in geoparquet-io on macOS, see geoparquet/geoparquet-io#322",
+    )
+    @pytest.mark.parametrize(
+        ("source", "content"),
+        [
+            (
+                "multilayer.gpkg",
+                {
+                    "points": (3, ["Point"]),
+                    "lines": (2, ["LineString"]),
+                    "polygons": (2, ["Polygon"]),
+                },
+            ),
+            (
+                "featuredataset.gdb",
+                dict.fromkeys(["standalone", "fd1_lyr1", "fd1_lyr2", "fd2_lyr"], (0, [])),
+            ),
+        ],
+    )
+    def test_each_layer_converts_to_its_own_file(
+        self, tmp_path: Path, source: str, content: dict[str, tuple[int, list[str]]]
+    ) -> None:
+        import pyarrow.parquet as pq
+
         from portolan_cli.convert import convert_multilayer_file
+        from portolan_cli.formats import read_geo_metadata
 
-        gpkg_path = FIXTURES_DIR / "multilayer.gpkg"
-        results = convert_multilayer_file(gpkg_path, output_dir=tmp_path)
+        results = convert_multilayer_file(FIXTURES_DIR / source, output_dir=tmp_path)
 
-        # Should have 3 results (one per layer)
-        assert len(results) == 3
-
-        # Each result should have a unique output file
-        output_files = [r.output for r in results if r.output]
-        assert len(output_files) == 3
-        assert len(set(output_files)) == 3  # All unique
+        stem = Path(source).stem
+        assert sorted((r.layer, r.success, r.output) for r in results) == sorted(
+            (layer, True, tmp_path / f"{stem}_{layer}.parquet") for layer in content
+        )
+        for layer, expected in content.items():
+            path = tmp_path / f"{stem}_{layer}.parquet"
+            geo = (read_geo_metadata(path) or {})["columns"]["geometry"]
+            assert (pq.read_metadata(path).num_rows, geo["geometry_types"]) == expected
 
     @pytest.mark.unit
     def test_a_foreign_layer_file_stays(self, tmp_path: Path) -> None:
@@ -127,81 +148,9 @@ class TestMultiLayerConversion:
         assert results["points"].output == tmp_path / "multilayer_points-gpkg.parquet"
         assert results["lines"].output == tmp_path / "multilayer_lines.parquet"
 
-    @pytest.mark.unit
-    def test_convert_multilayer_output_naming(self, tmp_path: Path) -> None:
-        """Output files are named with layer suffix: source_layername.parquet."""
-        from portolan_cli.convert import convert_multilayer_file
-
-        gpkg_path = FIXTURES_DIR / "multilayer.gpkg"
-        results = convert_multilayer_file(gpkg_path, output_dir=tmp_path)
-
-        expected_names = {
-            "multilayer_points.parquet",
-            "multilayer_lines.parquet",
-            "multilayer_polygons.parquet",
-        }
-        actual_names = {r.output.name for r in results if r.output}
-
-        assert actual_names == expected_names
-
-    @pytest.mark.unit
-    def test_convert_multilayer_filegdb(self, tmp_path: Path) -> None:
-        """FileGDB multi-layer conversion produces one file per layer."""
-        from portolan_cli.convert import convert_multilayer_file
-
-        gdb_path = FIXTURES_DIR / "featuredataset.gdb"
-        results = convert_multilayer_file(gdb_path, output_dir=tmp_path)
-
-        # Should have 4 results
-        assert len(results) == 4
-
-        expected_names = {
-            "featuredataset_standalone.parquet",
-            "featuredataset_fd1_lyr1.parquet",
-            "featuredataset_fd1_lyr2.parquet",
-            "featuredataset_fd2_lyr.parquet",
-        }
-        actual_names = {r.output.name for r in results if r.output}
-
-        assert actual_names == expected_names
-
-    @pytest.mark.unit
-    @pytest.mark.skipif(
-        sys.platform == "darwin",
-        reason="Flaky segfault in geoparquet-io on macOS, see geoparquet/geoparquet-io#322",
-    )
-    def test_convert_multilayer_validates_output(self, tmp_path: Path) -> None:
-        """Each converted layer produces valid GeoParquet."""
-        from portolan_cli.convert import convert_multilayer_file
-
-        gpkg_path = FIXTURES_DIR / "multilayer.gpkg"
-        results = convert_multilayer_file(gpkg_path, output_dir=tmp_path)
-
-        # All results should be successful
-        for result in results:
-            assert result.success, f"Conversion failed for {result.layer}: {result.error}"
-            assert result.output is not None
-            assert result.output.exists()
-            assert result.output.suffix == ".parquet"
-
-    @pytest.mark.unit
-    @pytest.mark.skipif(
-        sys.platform == "darwin",
-        reason="Flaky SIGABRT in geoparquet-io on macOS ARM64, see geoparquet/geoparquet-io#322",
-    )
-    def test_convert_multilayer_preserves_layer_name(self, tmp_path: Path) -> None:
-        """Each result includes the original layer name."""
-        from portolan_cli.convert import convert_multilayer_file
-
-        gpkg_path = FIXTURES_DIR / "multilayer.gpkg"
-        results = convert_multilayer_file(gpkg_path, output_dir=tmp_path)
-
-        layer_names = {r.layer for r in results}
-        assert layer_names == {"points", "lines", "polygons"}
-
 
 class TestGpkgNonSpatialLayers:
-    """gpkg_contents-based listing excludes non-spatial tables."""
+    """The layer listing excludes non-spatial tables."""
 
     def _gpkg_with_layer_styles(self, tmp_path: Path) -> Path:
         """Copy the multilayer fixture and register a QGIS layer_styles table."""
@@ -234,20 +183,9 @@ class TestGpkgNonSpatialLayers:
         assert sorted(layers) == sorted(expected)
 
     @pytest.mark.unit
-    def test_matches_fixture_listing(self) -> None:
-        """gpkg_contents listing agrees with the delegated listing on clean files."""
-        from portolan_cli.formats import _gpkg_feature_layers, list_layers
-
-        direct = _gpkg_feature_layers(FIXTURES_DIR / "multilayer.gpkg")
-        assert direct is not None
-        expected = list_layers(FIXTURES_DIR / "multilayer.gpkg")
-        assert expected is not None
-        assert sorted(direct) == sorted(expected)
-
-    @pytest.mark.unit
-    def test_non_gpkg_returns_none(self, tmp_path: Path) -> None:
-        from portolan_cli.formats import _gpkg_feature_layers
+    def test_an_unreadable_file_lists_no_layer(self, tmp_path: Path) -> None:
+        from portolan_cli.formats import list_layers
 
         not_gpkg = tmp_path / "plain.gpkg"
         not_gpkg.write_text("not a sqlite file")
-        assert _gpkg_feature_layers(not_gpkg) is None
+        assert list_layers(not_gpkg) is None
