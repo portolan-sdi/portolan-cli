@@ -51,6 +51,7 @@ from portolan_core.errors import (
     InvalidOutputError,
     OutputExistsError,
     PartitionCollisionError,
+    PartitionError,
 )
 from portolan_core.trace import count, current_span, span
 
@@ -936,20 +937,34 @@ def write_partition_directory(
     table: Any, source: Path, directory: Path, settings: VectorSettings
 ) -> None:
     """Write the partitions of ``source``, or keep the directory when it holds the same rows."""
+    import pyarrow.parquet as pq
+
     with tempfile.TemporaryDirectory(prefix=".portolan-convert-", dir=directory.parent) as scratch:
         # geoparquet-io skips a partition file that exists, so it must write to a new directory.
         new = Path(scratch) / directory.name
         _write_partitioned(table, new, settings)
+        written = sorted(new.rglob("*.parquet"))
+        count("parquet.opens", len(written))
+        lost = table.num_rows - sum(pq.read_metadata(path).num_rows for path in written)
+        if lost:
+            raise PartitionError(
+                f"geoparquet-io left {lost} of {table.num_rows} rows out of the partitions. "
+                f"A row with a null geometry has no {settings.spatial_index} cell."
+            )
         existing = sorted(directory.rglob("*.parquet"))
         if not existing:
             directory.mkdir(exist_ok=True)
             for entry in new.iterdir():
                 entry.replace(directory / entry.name)
-        elif not _same_rows(
-            sorted(new.rglob("*.parquet")), existing, PARTITION_COLUMNS[settings.spatial_index]
+        elif any(path.parent.parent != directory for path in existing) or not _same_rows(
+            written, existing, PARTITION_COLUMNS[settings.spatial_index]
         ):
             names = sorted({path.relative_to(directory).parts[0] for path in existing})
-            raise PartitionCollisionError(str(source), str(directory), names)
+            advice = (
+                "The source may have changed. Move each file that you need to another directory. "
+                "Delete the directory and run again."
+            )
+            raise PartitionCollisionError(str(source), str(directory), names, advice)
 
 
 def _same_rows(new: list[Path], existing: list[Path], cell: str) -> bool:
@@ -957,18 +972,29 @@ def _same_rows(new: list[Path], existing: list[Path], cell: str) -> bool:
     import duckdb
 
     # The kdtree cells come from a random sample, so only their depth is the same in each run.
-    columns = f"* REPLACE (length({cell}) AS {cell})" if cell == "kdtree_cell" else "*"
+    depth = f" REPLACE (length({cell}) AS {cell})" if cell == "kdtree_cell" else ""
+    # A reader that filters on the directory name misses the rows of a misplaced file.
+    key, value = (
+        rf"regexp_extract(portolan_path, '([^/\\]*)=([^/\\]*)[/\\][^/\\]+$', {group})"
+        for group in (1, 2)
+    )
+    value = f"{value} = {cell}" if depth else value
+    query = (
+        f"SELECT * EXCLUDE (portolan_path){depth}, {key}, {value} "  # noqa: S608 - constant names
+        "FROM read_parquet(?, hive_partitioning = false, filename = 'portolan_path')"
+    )
     digests = set()
     with duckdb.connect() as con:
         for paths in (new, existing):
-            count("parquet.opens", len(paths))
+            count("parquet.opens", 2 * len(paths))
+            files = [[escape(str(path)) for path in paths]]
             try:
-                rows = con.read_parquet(
-                    [escape(str(path)) for path in paths], hive_partitioning=False
-                ).project(columns)
                 # The type of a geometry column names its CRS.
-                schema = str(list(zip(rows.columns, rows.types, strict=True)))
-                digest = rows.query("r", "SELECT count(*), sum(hash(r)) FROM r").fetchone()
+                schema = str(con.execute(f"DESCRIBE {query}", files).fetchall())
+                digest = con.execute(
+                    f"SELECT count(*), sum(hash(r)) FROM ({query}) r",  # noqa: S608 - constant names
+                    files,
+                ).fetchone()
             except (duckdb.BinderException, duckdb.InvalidInputException):
                 return False  # The files have other columns.
             digests.add((schema, digest))

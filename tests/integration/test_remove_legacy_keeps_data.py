@@ -466,7 +466,9 @@ def test_a_partition_directory_with_other_rows_is_not_an_output(
 
     def write(numbers: range) -> None:
         points = [Point(index % 200 / 20, index // 200 / 20) for index in range(len(numbers))]
-        geopandas.GeoDataFrame({"n": numbers}, geometry=points, crs="EPSG:4326").to_file(source)
+        geopandas.GeoDataFrame({"filename": numbers}, geometry=points, crs="EPSG:4326").to_file(
+            source
+        )
 
     def files() -> dict[Path, bytes]:
         return {path: path.read_bytes() for path in (root / "c").rglob("*.parquet")}
@@ -483,6 +485,8 @@ def test_a_partition_directory_with_other_rows_is_not_an_output(
     result = run_cli("check", str(root), "--fix", expect=None)
 
     assert "already holds partitions" in result.output
+    assert "The source may have changed." in result.output
+    assert "Delete the directory and run again." in result.output
     assert "Converted" not in result.output
     assert files() == before
 
@@ -517,6 +521,36 @@ def test_a_kept_partition_directory_has_the_crs_and_the_cells_of_this_run(
     assert convert("EPSG:4326", 2) is None
     error = convert(crs, resolution)
     assert error is None if kept else "already holds partitions" in str(error)
+
+    if kept:
+        cell = next((tmp_path / "a").iterdir())
+        (tmp_path / "a" / "extra").mkdir()
+        cell.rename(tmp_path / "a" / "extra" / cell.name)
+        assert "already holds partitions" in str(convert(crs, resolution))
+
+
+@pytest.mark.parametrize(("index", "lost"), [("quadkey", 1), ("kdtree", 0)])
+def test_a_partitioned_conversion_fails_when_a_row_has_no_cell(
+    root: Path, run_cli: RunCli, index: str, lost: int
+) -> None:
+    config = root / ".portolan" / "config.yaml"
+    with config.open("a", encoding="utf-8") as text:
+        text.write(f"conversion:\n  vector:\n    spatial_index: {index}\n    partition: true\n")
+    points = np.array([Point(index % 200 / 20, index // 200 / 20) for index in range(60_000)])
+    points[0] = None
+    source = root / "c" / "a.geojson"
+    geopandas.GeoDataFrame({"n": range(60_000)}, geometry=points, crs="EPSG:4326").to_file(source)
+
+    result = run_cli("check", str(root), "--fix", "--remove-legacy", expect=None)
+
+    assert source.exists()
+    parts = list((root / "c").rglob("*.parquet"))
+    if lost:
+        assert "1 of 60000 rows" in result.output
+        assert "null geometry" in result.output
+        assert [path.name for path in (root / "c").iterdir() if path.is_dir()] == []
+    else:
+        assert sum(pq.read_metadata(part).num_rows for part in parts) == 60_000
 
 
 @pytest.mark.parametrize(

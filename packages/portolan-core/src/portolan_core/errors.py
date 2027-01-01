@@ -564,13 +564,18 @@ class PartitionCollisionError(ConversionError):
     directory: str
     existing: list[str]
 
-    def __init__(self, path: str, directory: str, existing: list[str]) -> None:
+    def __init__(
+        self,
+        path: str,
+        directory: str,
+        existing: list[str],
+        advice: str = "Remove them, or put each large file in its own collection.",
+    ) -> None:
         shown = ", ".join(existing[:_MAX_EXISTING_SHOWN]) + (
             ", ..." if len(existing) > _MAX_EXISTING_SHOWN else ""
         )
         super().__init__(
-            f"cannot partition {path}: {directory} already holds partitions ({shown}). "
-            "Remove them, or put each large file in its own collection.",
+            f"cannot partition {path}: {directory} already holds partitions ({shown}). {advice}",
             path=path,
             directory=directory,
             existing=existing,
